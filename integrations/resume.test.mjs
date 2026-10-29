@@ -1,4 +1,5 @@
-// Hook behavior regressions using API-shaped lifecycle fixtures, not live model calls.
+// V2 contract fixtures: direct client results, data envelopes, registered hooks,
+// synchronous tool transforms, router getters and setup-returned cleanup.
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,20 +19,70 @@ async function hook(name, initial) {
     export function createRoot(fn) { return fn(() => {}); }
     export function on(_source, fn) { return fn; }
     export function untrack(fn) { return fn(); }`;
+  const sdk = `export const Plugin = { define(value) { if (!value.id || typeof value.setup !== 'function') throw Error('Invalid V2 plugin'); return value; } };`;
   let source = await readFile(new URL(name, import.meta.url), "utf8");
   source = source.replace('"./reporter.js"', JSON.stringify(`data:text/javascript,${encodeURIComponent(reporter)}`));
   source = source.replace('"solid-js"', JSON.stringify(`data:text/javascript,${encodeURIComponent(solid)}`));
+  source = source.replace(/"@opencode\/plugin(?:\/tui)?"/, JSON.stringify(`data:text/javascript,${encodeURIComponent(sdk)}`));
   source = source.replace('"./checks.js"', JSON.stringify(new URL("./checks.js", import.meta.url).href));
   source = source.replaceAll("process.env.CRIT_RESUME_ID", initial === undefined ? "undefined" : JSON.stringify(initial));
-  source += `\n// ${key}\n`;
-  fixture.module = await import(`data:text/javascript,${encodeURIComponent(source)}`);
+  fixture.module = await import(`data:text/javascript,${encodeURIComponent(source)}#${key}`);
   return fixture;
 }
+async function settle() { for (let i = 0; i < 40; i++) await Promise.resolve(); }
 
-// Drain finite promise work in the fixtures; there are no polling timers.
-async function settle() {
-  for (let i = 0; i < 20; i++) await Promise.resolve();
+// Emit resolves only after the consumer asks for its next event, so async check
+// cleanup is complete without timers or timing-based assertions.
+function serverContext(directory = "/workspace", sessions = new Map()) {
+  const hooks = new Map();
+  const tools = new Map();
+  let next, accepted;
+  const ctx = {
+    location: { directory },
+    shell: { hook: async (name, fn) => hooks.set(`shell:${name}`, fn) },
+    session: {
+      get: async ({ sessionID }) => sessions.get(sessionID),
+      hook: async (name, fn) => hooks.set(name, fn),
+    },
+    tool: { transform: async (fn) => {
+      const result = fn({ add: (tool) => { tools.set(tool.name, tool); } });
+      assert.equal(result, undefined, "V2 transforms are synchronous edits");
+    } },
+    event: { subscribe: ({ signal }) => ({
+      [Symbol.asyncIterator]() { return this; },
+      next() {
+        accepted?.(); accepted = undefined;
+        return new Promise((resolve) => {
+          next = resolve;
+          if (signal.aborted) resolve({ done: true });
+          else signal.addEventListener("abort", () => resolve({ done: true }), { once: true });
+        });
+      },
+    }) },
+  };
+  return { ctx, hooks, tools, async emit(type, data, location) {
+    await new Promise((resolve) => { accepted = resolve; next({ value: { type, data, location }, done: false }); });
+  } };
 }
+function tuiApi(route, sessions = new Map()) {
+  const events = new Map();
+  const api = {
+    location: { directory: "/workspace" },
+    ui: { router: { current: () => route } },
+    data: {
+      session: { get: (id) => sessions.get(id) },
+      on: (name, fn) => { events.set(name, fn); return () => events.delete(name); },
+    },
+    client: {
+      session: { get: async ({ sessionID }) => sessions.get(sessionID), active: async () => ({}) },
+      permission: { request: { list: async () => ({ data: [] }) } },
+      form: { list: async () => ({ data: [] }) },
+    },
+  };
+  return { api, events, go(value) { route = value; },
+    fire(type, data, location) { events.get(type)?.({ type, data, location }); } };
+}
+const sessionRoute = (sessionID) => ({ type: "session", sessionID });
 
 test("OMP same-directory switches, lazy durability and child isolation", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "crit-resume-"));
@@ -48,27 +99,25 @@ test("OMP same-directory switches, lazy durability and child isolation", async (
     await writeFile(file, "durable-first");
     await handlers.get("session_start")({}, ctx);
     assert.equal(fixture.reports.at(-1).identity, file);
-    id = "second";
-    file = path.join(directory, "second.jsonl");
+    id = "second"; file = path.join(directory, "second.jsonl");
     await handlers.get("session_switch")({ reason: "new" }, ctx);
-    assert.equal(fixture.reports.at(-1).identity, null, "new unsaved chat clears old identity");
+    assert.equal(fixture.reports.at(-1).identity, null);
     const count = fixture.reports.length;
     await handlers.get("session_start")({}, { ...ctx, hasUI: false });
     await handlers.get("agent_start")({}, { ...ctx, sessionManager: { getSessionId: () => "child" } });
-    assert.equal(fixture.reports.length, count, "subagents cannot steal selection");
+    assert.equal(fixture.reports.length, count);
     await writeFile(file, "durable-second");
     await handlers.get("agent_end")({ willContinue: true }, ctx);
-    assert.equal(fixture.reports.at(-1).identity, file, "first durable chat identity is refreshed");
+    assert.equal(fixture.reports.at(-1).identity, file);
     await rm(file);
     await handlers.get("agent_end")({ willContinue: true }, ctx);
-    assert.equal(fixture.reports.at(-1).identity, undefined, "transient disappearance does not erase durable chat");
-    id = "branched";
-    file = path.join(directory, "branched.jsonl");
+    assert.equal(fixture.reports.at(-1).identity, undefined);
+    id = "branched"; file = path.join(directory, "branched.jsonl");
     await writeFile(file, "durable-branched");
     await handlers.get("session_branch")({ reason: "btw" }, ctx);
-    assert.equal(fixture.reports.at(-1).identity, file, "a branch selects the new session file");
+    assert.equal(fixture.reports.at(-1).identity, file);
     await handlers.get("agent_start")({}, ctx);
-    assert.equal(fixture.reports.at(-1).state, "working", "the branched session keeps reporting");
+    assert.equal(fixture.reports.at(-1).state, "working");
     await handlers.get("session_shutdown")({}, ctx);
   } finally {
     if (previousOwner === undefined) delete process.env.OMPCODE;
@@ -77,272 +126,168 @@ test("OMP same-directory switches, lazy durability and child isolation", async (
   }
 });
 
-test("OpenCode TUI root boundaries, route changes, reconnect and disposal", async () => {
+test("V2 TUI root boundaries, plugin overlays, reconnect, selection and disposal", async () => {
   const fixture = await hook("opencode-tui.js");
-  const events = new Map();
-  let dispose;
-  const sessions = new Map([
-    ["root-a", { id: "root-a" }], ["child-a", { id: "child-a", parentID: "root-a" }],
-    ["root-b", { id: "root-b" }], ["child-b", { id: "child-b", parentID: "root-a" }],
-  ]);
-  const api = {
-    route: { current: { name: "session", params: { sessionID: "root-a" } } },
-    state: { session: { get: (id) => sessions.get(id) } },
-    client: {
-      session: { get: async ({ sessionID }) => ({ data: sessions.get(sessionID) }), status: async () => ({ data: {} }) },
-      permission: { list: async () => ({ data: [] }) }, question: { list: async () => ({ data: [] }) },
-    },
-    event: { on: (name, fn) => { events.set(name, fn); return () => {}; } },
-    lifecycle: { onDispose: (fn) => { dispose = fn; } },
-  };
-  await fixture.module.default.tui(api);
+  const host = tuiApi(sessionRoute("root-a"), new Map([
+    ["root-a", { id: "root-a" }], ["child", { id: "child", parentID: "root-a" }],
+    ["root-b", { id: "root-b" }],
+  ]));
+  const dispose = await fixture.module.default.setup(host.api);
+  const go = async (route) => { host.go(route); fixture.effects.forEach((fn) => fn()); await settle(); };
   await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root-a");
-  api.route.current = { name: "session", params: { sessionID: "child-a" } };
-  fixture.effects.forEach((fn) => fn());
-  await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root-a", "browsing child retains root");
-  events.get("server.connected")();
-  await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root-a", "reconnect preserves root boundary");
-  api.route.current = { name: "session", params: { sessionID: "root-b" } };
-  fixture.effects.forEach((fn) => fn());
-  await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root-b");
-  events.get("session.deleted")({ type: "session.deleted", properties: { info: { id: "root-b" } } });
-  assert.equal(fixture.reports.at(-1).identity, null, "removed selected chat is cleared");
+  assert.equal(fixture.reports.at(-1).identity, "root-a");
+  await go(sessionRoute("child"));
+  assert.equal(fixture.reports.at(-1).identity, "root-a");
+  host.fire("server.connected", {}); await settle();
+  assert.equal(fixture.reports.at(-1).identity, "root-a");
+  await go({ type: "plugin", id: "diff", name: "diff" });
+  host.fire("session.execution.started", { sessionID: "child" });
+  assert.equal(fixture.reports.at(-1).state, "working");
+  host.fire("form.created", { form: { id: "form", sessionID: "child", title: "Choose a branch", fields: [] } });
+  assert.equal(fixture.reports.at(-1).message, "Choose a branch");
+  host.fire("form.cancelled", { id: "form", sessionID: "child" });
+  assert.equal(fixture.reports.at(-1).state, "working");
+  host.fire("session.execution.succeeded", { sessionID: "child" });
+  assert.equal(fixture.reports.at(-1).state, "idle");
+  await go(sessionRoute("root-b"));
+  assert.equal(fixture.reports.at(-1).identity, "root-b");
+  host.fire("session.deleted", { sessionID: "root-b" });
+  assert.equal(fixture.reports.at(-1).identity, null);
   await dispose();
-  assert.equal(fixture.reports.at(-1).identity, undefined, "disposal does not erase a valid selection");
+  assert.equal(host.events.size, 0);
+  assert.equal(fixture.reports.at(-1).identity, undefined);
 });
 
-test("OpenCode TUI ignores stale async selection and isolates direct child attachment", async () => {
+test("V2 TUI ignores stale lookups and isolates direct child attachment", async () => {
   const fixture = await hook("opencode-tui.js");
+  const sessions = new Map([["child", { id: "child", parentID: "root" }], ["root", { id: "root" }],
+    ["sibling", { id: "sibling", parentID: "root" }]]);
+  const host = tuiApi(sessionRoute("old"), sessions);
   let resolveOld;
-  const events = new Map();
-  const sessions = new Map([["child", { id: "child", parentID: "root" }], ["root", { id: "root" }]]);
-  const api = {
-    route: { current: { name: "session", params: { sessionID: "old" } } },
-    state: { session: { get: (id) => sessions.get(id) } },
-    client: {
-      session: {
-        get: ({ sessionID }) => sessionID === "old" ? new Promise((resolve) => { resolveOld = resolve; })
-          : Promise.resolve({ data: sessions.get(sessionID) }),
-        status: async () => ({ data: { sibling: { type: "busy" } } }),
-      },
-      permission: { list: async () => ({ data: [] }) }, question: { list: async () => ({ data: [] }) },
-    },
-    event: { on: (name, fn) => { events.set(name, fn); return () => {}; } },
-    lifecycle: { onDispose() {} },
-  };
-  await fixture.module.default.tui(api);
-  api.route.current = { name: "session", params: { sessionID: "child" } };
-  fixture.effects.forEach((fn) => fn());
-  await settle();
-  resolveOld({ data: { id: "old" } });
-  await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "child", "direct child owns only its subtree");
-  assert.ok(!fixture.reports.some((r) => r.state === "working"), "sibling activity cannot mark a direct child working");
-  assert.ok(!fixture.reports.some((r) => r.identity === "old"), "stale lookup cannot replace selection");
-  api.route.current = { name: "home" };
-  fixture.effects.forEach((fn) => fn());
-  assert.equal(fixture.reports.at(-1).identity, null, "Home explicitly clears chat");
+  host.api.client.session.get = ({ sessionID }) => sessionID === "old"
+    ? new Promise((resolve) => { resolveOld = resolve; }) : Promise.resolve(sessions.get(sessionID));
+  host.api.client.session.active = async () => ({ sibling: { type: "running" } });
+  const dispose = await fixture.module.default.setup(host.api);
+  host.go(sessionRoute("child")); fixture.effects.forEach((fn) => fn()); await settle();
+  resolveOld({ id: "old" }); await settle();
+  assert.equal(fixture.reports.at(-1).identity, "child");
+  assert.ok(!fixture.reports.some((r) => r.state === "working" || r.identity === "old"));
+  host.go({ type: "home" }); fixture.effects.forEach((fn) => fn());
+  assert.equal(fixture.reports.at(-1).identity, null);
+  await dispose();
 });
 
-test("OpenCode Mini/local switches and child events cannot replace resume identity", async () => {
-  const previousArgs = process.argv;
-  process.argv = ["node", "opencode", "--mini"];
-  try {
-    const fixture = await hook("opencode.js", "restored");
-    const handlers = await fixture.module.default.server();
-    assert.equal(fixture.reports.at(-1).identity, "restored");
-    await handlers.event({ event: { type: "session.created", properties: { info: { id: "child", parentID: "restored" } } } });
-    await handlers["chat.message"]({ sessionID: "child" });
-    assert.equal(fixture.reports.at(-1).identity, "restored");
-    await handlers.event({ event: { type: "session.created", properties: { info: { id: "new-root" } } } });
-    assert.equal(fixture.reports.at(-1).identity, "new-root");
-    await handlers.event({ event: { type: "session.deleted", properties: { info: { id: "new-root" } } } });
-    assert.equal(fixture.reports.at(-1).identity, null);
-  } finally {
-    process.argv = previousArgs;
+test("V2 startup Home preserves restored selection, including removal before route hydration", async () => {
+  for (const removed of [false, true]) {
+    const fixture = await hook("opencode-tui.js", "root");
+    const host = tuiApi({ type: "home" }, new Map([["child", { id: "child", parentID: "root" }]]));
+    const dispose = await fixture.module.default.setup(host.api);
+    assert.ok(!fixture.reports.some((r) => r.identity === null));
+    if (removed) {
+      host.fire("session.deleted", { sessionID: "root" });
+      assert.equal(fixture.reports.at(-1).identity, null);
+    } else {
+      host.go(sessionRoute("child")); fixture.effects.forEach((fn) => fn()); await settle();
+      assert.equal(fixture.reports.at(-1).identity, "root");
+    }
+    await dispose();
   }
 });
 
-test("restored OpenCode launch identity survives startup Home until selection resolves", async () => {
-  const fixture = await hook("opencode-tui.js", "root");
-  const api = {
-    route: { current: { name: "home" } },
-    state: { session: { get: (id) => ({ id, ...(id === "child" ? { parentID: "root" } : {}) }) } },
-    client: {
-      session: { status: async () => ({ data: {} }) },
-      permission: { list: async () => ({ data: [] }) },
-      question: { list: async () => ({ data: [] }) },
-    },
-    event: { on: () => () => {} },
-    lifecycle: { onDispose() {} },
-  };
-  await fixture.module.default.tui(api);
-  assert.ok(!fixture.reports.some((r) => r.identity === null), "transient startup Home must preserve restore target");
-  api.route.current = { name: "session", params: { sessionID: "child" } };
-  fixture.effects.forEach((fn) => fn());
-  await settle();
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root");
-});
-
-test("removed restored chat is cleared before authoritative selection is available", async () => {
-  const fixture = await hook("opencode-tui.js", "removed");
-  const events = new Map();
-  const api = {
-    route: { current: { name: "home" } },
-    event: { on: (name, fn) => { events.set(name, fn); return () => {}; } },
-    lifecycle: { onDispose() {} },
-  };
-  await fixture.module.default.tui(api);
-  events.get("session.deleted")({ type: "session.deleted", properties: { info: { id: "removed" } } });
-  assert.equal(fixture.reports.at(-1).identity, null);
-});
-
-// API-shaped OpenCode TUI host; `events` collects the plugin's event subscriptions.
-function tuiApi(events, route, sessions) {
-  return {
-    route: { current: route },
-    state: { session: { get: (id) => sessions.get(id) } },
-    client: {
-      session: { get: async ({ sessionID }) => ({ data: sessions.get(sessionID) }), status: async () => ({ data: {} }) },
-      permission: { list: async () => ({ data: [] }) }, question: { list: async () => ({ data: [] }) },
-    },
-    event: { on: (name, fn) => { events.set(name, fn); return () => {}; } },
-    lifecycle: { onDispose() {} },
-  };
-}
-
-test("plugin routes keep the selected root", async () => {
+test("V2 TUI hydration replays terminal permission events and rejects incomplete evidence", async () => {
   const fixture = await hook("opencode-tui.js");
-  const events = new Map();
-  const sessions = new Map([["root", { id: "root" }], ["child", { id: "child", parentID: "root" }]]);
-  const api = tuiApi(events, { name: "session", params: { sessionID: "root" } }, sessions);
-  const child = { name: "session", params: { sessionID: "child" } };
-  const go = async (route) => {
-    api.route.current = route;
-    fixture.effects.forEach((fn) => fn());
-    await settle();
-  };
-  await fixture.module.default.tui(api);
-  await settle();
-  await go(child);
-  // OpenCode routes plugin pages, such as the built-in /diff viewer, as { name: <plugin route id>, params }.
-  await go({ name: "diff", params: { mode: "git", sessionID: "child", returnRoute: child } });
-  assert.ok(!fixture.reports.some((r) => r.identity === null), "a plugin route is not Home");
-  events.get("session.status")({ type: "session.status", properties: { sessionID: "child", status: { type: "busy" } } });
-  assert.equal(fixture.reports.at(-1).state, "working", "live state still flows under a plugin route");
-  await go(child);
-  assert.ok(!fixture.reports.some((r) => r.identity === null), "returning is not Home either");
-  assert.equal(fixture.reports.findLast((r) => r.identity)?.identity, "root", "returning keeps the root boundary");
+  const host = tuiApi(sessionRoute("root"), new Map([["root", { id: "root" }]]));
+  let snapshot;
+  host.api.client.permission.request.list = () => new Promise((resolve) => { snapshot = resolve; });
+  const dispose = await fixture.module.default.setup(host.api);
+  const request = { id: "permission", sessionID: "root", action: "shell", source: { type: "tool", messageID: "msg", id: "call" } };
+  host.fire("permission.asked", request);
+  host.fire("session.tool.success", { sessionID: "root", assistantMessageID: "msg", id: "call" });
+  host.api.client.session.message = { get: async () => ({ content: [{ type: "tool", id: "call", state: { status: "completed" } }] }) };
+  snapshot({ data: [request] }); await settle();
+  assert.equal(fixture.reports.at(-1).state, "idle");
+  host.api.client.session.active = async () => { throw Error("disconnected"); };
+  host.fire("server.connected", {}); await settle();
+  assert.equal(fixture.reports.at(-1).state, "unknown");
+  await dispose();
 });
 
-test("OpenCode errors survive the idle published after them", async () => {
-  const error = { name: "APIError", data: { message: "Quota exceeded" } };
-  const stillBlocked = (fixture, since) => {
-    const reports = fixture.reports.slice(since);
-    assert.ok(reports.length > 0 && reports.every((r) => r.state === "blocked" && r.message === "Quota exceeded"),
-      `idle replaced the error: ${JSON.stringify(reports)}`);
-  };
+test("V2 execution errors survive idle until the next execution", async () => {
+  const fixture = await hook("opencode-tui.js");
+  const host = tuiApi(sessionRoute("root"), new Map([["root", { id: "root" }]]));
+  const dispose = await fixture.module.default.setup(host.api); await settle();
+  host.fire("session.execution.failed", { sessionID: "root", error: { message: "Quota exceeded" } });
+  host.fire("session.status", { sessionID: "root", status: { type: "idle" } });
+  host.fire("session.idle", { sessionID: "root" });
+  assert.equal(fixture.reports.at(-1).state, "blocked");
+  assert.equal(fixture.reports.at(-1).message, "Quota exceeded");
+  host.fire("session.execution.started", { sessionID: "root" });
+  assert.equal(fixture.reports.at(-1).state, "working");
+  await dispose();
+});
 
-  const tui = await hook("opencode-tui.js");
-  const events = new Map();
-  await tui.module.default.tui(tuiApi(events, { name: "session", params: { sessionID: "root" } },
-    new Map([["root", { id: "root" }]])));
-  await settle();
-  const fire = (type, properties) => events.get(type)({ type, properties: { sessionID: "root", ...properties } });
-  fire("session.status", { status: { type: "busy" } });
-  const tuiSince = tui.reports.length;
-  // OpenCode publishes session.error, then idle, as the failed turn ends.
-  fire("session.error", { error });
-  fire("session.status", { status: { type: "idle" } });
-  fire("session.idle", {});
-  stillBlocked(tui, tuiSince);
-  fire("session.status", { status: { type: "busy" } });
-  assert.equal(tui.reports.at(-1).state, "working");
-  assert.equal(tui.reports.at(-1).message, undefined, "the next turn clears the error");
-
+test("V2 local server selection, descendants, errors and unload lifecycle", async () => {
   const previousArgs = process.argv;
   process.argv = ["node", "opencode", "run", "hello"];
   try {
-    const server = await hook("opencode.js");
-    const handlers = await server.module.default.server();
-    const send = (type, properties) => handlers.event({ event: { type, properties: { sessionID: "root", ...properties } } });
-    await handlers.event({ event: { type: "session.created", properties: { info: { id: "root" } } } });
-    await send("session.status", { status: { type: "busy" } });
-    const serverSince = server.reports.length;
-    await send("session.error", { error });
-    await send("session.status", { status: { type: "idle" } });
-    await send("session.idle", {});
-    stillBlocked(server, serverSince);
-    await send("session.status", { status: { type: "busy" } });
-    assert.equal(server.reports.at(-1).state, "working");
-    assert.equal(server.reports.at(-1).message, undefined, "the next turn clears the error");
-  } finally {
-    process.argv = previousArgs;
-  }
+    const fixture = await hook("opencode.js", "restored");
+    const host = serverContext("/workspace", new Map([["child", { id: "child", parentID: "restored" }]]));
+    const dispose = await fixture.module.default.setup(host.ctx);
+    assert.equal(fixture.reports.at(-1).identity, "restored");
+    await host.emit("session.created", { sessionID: "child", parentID: "restored" });
+    await host.hooks.get("prompt")({ sessionID: "child" });
+    assert.equal(fixture.reports.at(-1).identity, "restored");
+    await host.emit("session.execution.started", { sessionID: "child" });
+    assert.equal(fixture.reports.at(-1).state, "working");
+    await host.emit("session.created", { sessionID: "root" });
+    await host.emit("session.execution.failed", { sessionID: "root", error: { message: "Quota exceeded" } });
+    await host.emit("session.idle", { sessionID: "root" });
+    assert.equal(fixture.reports.at(-1).message, "Quota exceeded");
+    await host.emit("session.execution.started", { sessionID: "root" });
+    assert.equal(fixture.reports.at(-1).state, "working");
+    await host.emit("session.deleted", { sessionID: "root" });
+    assert.equal(fixture.reports.at(-1).identity, null);
+    await dispose();
+    assert.equal(fixture.reports.at(-1).state, "unknown");
+  } finally { process.argv = previousArgs; }
 });
 
-test("OpenCode pins the pane owner for child shells", async () => {
-  const keys = ["CRIT_ENV", "CRIT_SESSION", "CRIT_SOCKET", "CRIT_AGENT_PID"];
+test("V2 attached/server processes do not report local lifecycle", async () => {
+  const saved = process.argv;
+  try {
+    for (const args of [[], ["serve"], ["run", "--attach=http://localhost:4096", "hello"]]) {
+      process.argv = ["node", "opencode", ...args];
+      const fixture = await hook("opencode.js");
+      const dispose = await fixture.module.default.setup(serverContext().ctx);
+      assert.equal(fixture.reports.length, 0);
+      await dispose();
+    }
+  } finally { process.argv = saved; }
+});
+
+test("V2 shell hooks pin nested ownership and every model hook deduplicates structured notes", async () => {
+  const keys = ["CRIT_ENV", "CRIT_BIN", "CRIT_AGENT_PID", "CRIT_SANDBOX_NOTE"];
   const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
-  const previousArgs = process.argv;
-  const shellEnv = async (hooks) => {
-    const output = { env: {} };
-    await hooks["shell.env"]({ cwd: "/" }, output);
-    return output.env;
-  };
   try {
-    process.env.CRIT_ENV = "1";
-    // The TUI server worker snapshots process.env before the TUI plugin claims the pane.
-    for (const argv of [["node", "opencode"], ["node", "opencode", "run", "hello"]]) {
-      process.argv = argv;
-      const fixture = await hook("opencode.js");
-      assert.deepEqual(await shellEnv(await fixture.module.default.server()),
-        { CRIT_AGENT_PID: String(process.pid) }, argv.join(" "));
+    Object.assign(process.env, { CRIT_ENV: "1", CRIT_AGENT_PID: String(process.pid + 1),
+      CRIT_SANDBOX_NOTE: "Scratch goes under $TMPDIR, never /tmp." });
+    delete process.env.CRIT_BIN;
+    const fixture = await hook("opencode.js");
+    const host = serverContext();
+    const dispose = await fixture.module.default.setup(host.ctx);
+    const shell = { env: {} };
+    await host.hooks.get("shell:create.before")(shell);
+    assert.deepEqual(shell.env, { CRIT_AGENT_PID: String(process.pid) });
+    for (const kind of ["context", "compaction", "generate", "title"]) {
+      const event = { system: [{ type: "text", text: "Original" }] };
+      await host.hooks.get(kind)(event); await host.hooks.get(kind)(event);
+      assert.deepEqual(event.system, [{ type: "text", text: "Original" }, { type: "text", text: process.env.CRIT_SANDBOX_NOTE }]);
     }
-    // A nested run cannot claim the pane (no reporter), but its children must not either.
-    Object.assign(process.env, {
-      CRIT_SESSION: "5", CRIT_SOCKET: "/unused/crit.sock", CRIT_AGENT_PID: String(process.pid + 1),
-    });
-    const nested = (await import("./opencode.js")).default;
-    assert.deepEqual(await shellEnv(await nested.server()), { CRIT_AGENT_PID: String(process.pid) });
-    delete process.env.CRIT_ENV;
-    assert.deepEqual(await shellEnv(await nested.server()), {}, "outside Crit nothing is injected");
+    delete process.env.CRIT_ENV; delete process.env.CRIT_SANDBOX_NOTE;
+    const outside = { env: {} }; await host.hooks.get("shell:create.before")(outside);
+    assert.deepEqual(outside.env, {});
+    await dispose();
   } finally {
-    process.argv = previousArgs;
-    for (const key of keys) {
-      if (saved[key] === undefined) delete process.env[key];
-      else process.env[key] = saved[key];
-    }
-  }
-});
-
-test("OpenCode adds Crit's sandbox note to the system prompt once", async () => {
-  const saved = process.env.CRIT_SANDBOX_NOTE;
-  const previousArgs = process.argv;
-  const note = "Scratch space: create every scratch file under $TMPDIR (/var/tmp/crit-u/app-0123); never under /tmp.";
-  try {
-    // The TUI's server worker, and a local `opencode run` that claims the pane.
-    for (const argv of [["node", "opencode"], ["node", "opencode", "run", "hello"]]) {
-      process.argv = argv;
-      const fixture = await hook("opencode.js");
-      const transform = (await fixture.module.default.server())["experimental.chat.system.transform"];
-      process.env.CRIT_SANDBOX_NOTE = note;
-      const output = { system: ["You are OpenCode."] };
-      await transform({ sessionID: "ses_a", model: {} }, output);
-      await transform({ sessionID: "ses_a", model: {} }, output);
-      assert.deepEqual(output.system, ["You are OpenCode.", note], argv.join(" "));
-      delete process.env.CRIT_SANDBOX_NOTE;
-      const outside = { system: ["You are OpenCode."] };
-      await transform({ sessionID: "ses_a", model: {} }, outside);
-      assert.deepEqual(outside.system, ["You are OpenCode."], "outside Crit nothing is added");
-    }
-  } finally {
-    process.argv = previousArgs;
-    if (saved === undefined) delete process.env.CRIT_SANDBOX_NOTE;
-    else process.env.CRIT_SANDBOX_NOTE = saved;
+    for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
   }
 });

@@ -351,7 +351,7 @@ impl Store {
 }
 
 /// The workspace state directory, `$XDG_STATE_HOME/crit`, else `~/.local/state/crit`.
-fn state_directory() -> Result<PathBuf> {
+pub(crate) fn state_directory() -> Result<PathBuf> {
     // The XDG spec says a relative XDG_STATE_HOME is invalid and must be ignored, as
     // `compose::manifest` does; the Compose state and this store then share one base.
     let base = match std::env::var_os("XDG_STATE_HOME")

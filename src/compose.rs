@@ -1,3 +1,4 @@
+use crate::terminal::output_within;
 use crate::worktree::Worktree;
 use anyhow::{Context, Result, bail, ensure};
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -13,6 +14,27 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Run the project's unmodified Compose workflow, including interactive commands.
+/// Replacing this process preserves Docker's exit status, signals and terminal.
+pub fn native_cli(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("docker");
+    let args = if args.first().is_some_and(|arg| arg == "--repo") {
+        command.current_dir(args.get(1).context("--repo requires a path")?);
+        &args[2..]
+    } else {
+        args
+    };
+    let args = if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else {
+        args
+    };
+    command.arg("compose").args(args);
+    Err(command.exec())
+        .context("could not run docker compose; install Docker and its Compose plugin")
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Environment {
@@ -264,12 +286,7 @@ fn compose_files(worktree: &Worktree, settings: &Settings) -> Result<Vec<PathBuf
 }
 
 fn state_root() -> Result<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .context("XDG_STATE_HOME or HOME is required to store checking manifests")?;
-    let root = state.join("crit/check-compose");
+    let root = crate::restore::state_directory()?.join("check-compose");
     fs::create_dir_all(&root)?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
@@ -284,16 +301,12 @@ fn identity(repository: &Path) -> String {
 }
 
 fn manifest(worktree: &Worktree) -> Result<Manifest> {
-    let root = state_root()?;
     if worktree.path.is_dir()
         && let Ok(repository) = crate::worktree::discover(&worktree.path)
     {
-        let project = identity(&repository.common_dir);
-        return Ok(Manifest {
-            path: root.join(&project).join("compose.json"),
-            project,
-        });
+        return repository_manifest(&repository);
     }
+    let root = state_root()?;
     // The checkout can disappear after startup. The private, durable manifest is
     // the authority for locating its runtime, never a legacy worktree id.
     let path = crate::worktree::canonical_path(&worktree.path)?;
@@ -325,12 +338,20 @@ fn manifest(worktree: &Worktree) -> Result<Manifest> {
     )
 }
 
-pub fn project_id(worktree: &Worktree) -> Result<String> {
-    Ok(manifest(worktree)?.project)
+pub fn project_id(repository: &crate::worktree::Repository) -> String {
+    identity(&repository.common_dir)
 }
 
-pub fn project_lock_path(worktree: &Worktree) -> Result<PathBuf> {
-    let manifest = manifest(worktree)?;
+fn repository_manifest(repository: &crate::worktree::Repository) -> Result<Manifest> {
+    let project = project_id(repository);
+    Ok(Manifest {
+        path: state_root()?.join(&project).join("compose.json"),
+        project,
+    })
+}
+
+pub fn project_lock_path(repository: &crate::worktree::Repository) -> Result<PathBuf> {
+    let manifest = repository_manifest(repository)?;
     let directory = manifest
         .path
         .parent()
@@ -351,167 +372,6 @@ fn docker(worktree: &Worktree, project: &str) -> Command {
 
 fn checked(command: &mut Command, operation: &str) -> Result<Output> {
     output_within(command, operation, Duration::from_secs(30))
-}
-
-fn succeeded(output: Output, operation: &str) -> Result<Output> {
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
-            "{operation}: {}{}{}",
-            stderr.trim_end(),
-            if stderr.is_empty() { "" } else { "\n" },
-            stdout.trim_end()
-        );
-    }
-    Ok(output)
-}
-
-/// `checked` for commands that must answer promptly: a wedged Docker daemon never
-/// does. Past `deadline` the command and its whole process group (the Compose
-/// plugin is a child of `docker`) are killed.
-fn output_within(command: &mut Command, operation: &str, deadline: Duration) -> Result<Output> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
-    ensure!(
-        !deadline.is_zero(),
-        "{operation}: Docker command deadline expired"
-    );
-
-    // Nonblocking drains keep the deadline valid even when a plugin forks a
-    // descendant that inherits stdout. Never wait on unbounded reader threads.
-    fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
-        let mut buffer = [0; 8192];
-        loop {
-            match pipe.read(&mut buffer) {
-                Ok(0) => return Ok(true),
-                Ok(count) => {
-                    ensure!(
-                        bytes.len() + count <= 16 * 1024 * 1024,
-                        "Docker output exceeded the 16 MiB command limit"
-                    );
-                    bytes.extend_from_slice(&buffer[..count]);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    #[cfg(not(test))]
-    {
-        // This supervisor must outlive a killed operation/worker/guardian so
-        // detached Compose-plugin descendants cannot survive their owner.
-        let parent = std::process::id();
-        let mut supervised = Command::new(format!("/proc/{parent}/exe"));
-        supervised.args(["__pane", "--parent", &parent.to_string(), "--"]);
-        supervised
-            .arg(command.get_program())
-            .args(command.get_args());
-        if let Some(directory) = command.get_current_dir() {
-            supervised.current_dir(directory);
-        }
-        for (key, value) in command.get_envs() {
-            if let Some(value) = value {
-                supervised.env(key, value);
-            } else {
-                supervised.env_remove(key);
-            }
-        }
-        *command = supervised;
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("{operation}: could not run Docker Compose"))?;
-    let mut stdout = child.stdout.take().context("Docker stdout missing")?;
-    let mut stderr = child.stderr.take().context("Docker stderr missing")?;
-    let result = (|| -> Result<(Vec<u8>, Vec<u8>)> {
-        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            ensure!(
-                flags >= 0
-                    && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-                "could not make Docker output nonblocking"
-            );
-        }
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let started = Instant::now();
-        loop {
-            let out_done = drain(&mut stdout, &mut out)?;
-            let err_done = drain(&mut stderr, &mut err)?;
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let waited = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    child.id(),
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if waited < 0 {
-                return Err(std::io::Error::last_os_error()).context("wait for Docker command");
-            }
-            if unsafe { info.si_pid() } != 0 {
-                // Keep the leader unreaped until descendants are signalled:
-                // its process-group identity cannot be reused in this gap.
-                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                if out_done && err_done {
-                    return Ok((out, err));
-                }
-            }
-            ensure!(
-                started.elapsed() < deadline,
-                "{operation}: Docker did not answer within {}s",
-                deadline.as_secs_f64()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    })();
-    #[cfg(not(test))]
-    if result.is_err() {
-        // Let __pane terminate and reap its separately grouped descendants
-        // before escalating. Killing the supervisor first would orphan them.
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let closing = Instant::now();
-        loop {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let waited = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    child.id(),
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if waited < 0
-                || unsafe { info.si_pid() } != 0
-                || closing.elapsed() >= Duration::from_secs(4)
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    let status = child
-        .wait()
-        .with_context(|| format!("{operation}: reap Docker command"))?;
-    let (stdout, stderr) = result?;
-    succeeded(
-        Output {
-            status,
-            stdout,
-            stderr,
-        },
-        operation,
-    )
 }
 
 /// Prepare ignored Compose inputs using an explicit checkout of the same repository.
@@ -1474,7 +1334,7 @@ fn save(manifest: &Manifest, config: &Value) -> Result<()> {
     result
 }
 
-fn command(_worktree: &Worktree, manifest: &Manifest) -> Command {
+fn command(manifest: &Manifest) -> Command {
     let mut command = Command::new("docker");
     let directory = manifest.path.parent().expect("manifest parent");
     command
@@ -1487,9 +1347,9 @@ fn command(_worktree: &Worktree, manifest: &Manifest) -> Command {
     command
 }
 
-fn read_status(worktree: &Worktree, manifest: &Manifest) -> Result<Environment> {
+fn read_status(manifest: &Manifest) -> Result<Environment> {
     let output = output_within(
-        command(worktree, manifest).args(["ps", "--all", "--format", "json"]),
+        command(manifest).args(["ps", "--all", "--format", "json"]),
         "read Compose environment status",
         Duration::from_secs(30),
     )?;
@@ -1729,15 +1589,14 @@ fn verified(resource: &Value, manifest: &Manifest, config: &Value) -> bool {
 }
 
 /// Caller must hold project_lock_path exclusively through recovery and startup.
-pub fn preflight(worktree: &Worktree) -> Result<()> {
-    let repository = crate::worktree::discover(&worktree.path)?;
-    let project = identity(&repository.common_dir);
-    let trees = crate::worktree::list(&repository)?;
+pub fn preflight(repository: &crate::worktree::Repository) -> Result<()> {
+    let project = project_id(repository);
+    let trees = crate::worktree::list(repository)?;
     let legacy: BTreeSet<_> = trees
         .iter()
         .map(|tree| format!("crit-{}", tree.id))
         .collect();
-    let manifest = manifest(worktree)?;
+    let manifest = repository_manifest(repository)?;
     let config = if manifest.path.is_file() {
         Some(persisted(&manifest)?)
     } else {
@@ -1876,8 +1735,54 @@ pub fn recover(worktree: &Worktree) -> Result<()> {
     Ok(())
 }
 
+/// Compose's short bind syntax otherwise lets a rootful daemon create root-owned
+/// directories in the checkout. An omitted create_host_path also defaults to true.
+fn prepare_bind_mounts(config: &mut Value) -> Result<()> {
+    let services = object_mut(
+        config.get_mut("services").context("missing services")?,
+        "services",
+    )?;
+    for (name, service) in services {
+        let Some(volumes) = service.get_mut("volumes").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for volume in volumes {
+            if volume.get("type").and_then(Value::as_str) != Some("bind")
+                || volume.pointer("/bind/create_host_path") == Some(&Value::Bool(false))
+            {
+                continue;
+            }
+            let source = Path::new(
+                volume
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .context("bind mount has no source path")?,
+            );
+            match fs::metadata(source) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(source).with_context(|| {
+                        format!(
+                            "create bind directory {} for service {name} as the current user; \
+                         check the parent directory's ownership instead of running Crit with sudo",
+                            source.display()
+                        )
+                    })?;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect bind source {}", source.display()));
+                }
+            }
+            // Do not let a disappearance between preparation and startup recreate it as root.
+            volume["bind"]["create_host_path"] = Value::Bool(false);
+        }
+    }
+    Ok(())
+}
+
 pub fn up(worktree: &Worktree) -> Result<Environment> {
-    preflight(worktree)?;
+    preflight(&crate::worktree::discover(&worktree.path)?)?;
     let manifest = manifest(worktree)?;
     // Finish old ownership before replacing its manifest or building new code.
     if manifest.path.is_file() {
@@ -1886,12 +1791,13 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
     let settings = settings(worktree)?;
     let mut config = resolved(worktree, &settings, &manifest)?;
     let order = validate_links(&config, &settings.links)?;
+    prepare_bind_mounts(&mut config)?;
     save(&manifest, &config)?;
     let started = Instant::now();
     let start = (|| -> Result<Environment> {
         let remaining = || Duration::from_secs(600).saturating_sub(started.elapsed());
         output_within(
-            command(worktree, &manifest).arg("build"),
+            command(&manifest).arg("build"),
             "build checking images",
             remaining(),
         )?;
@@ -1905,16 +1811,11 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
                 continue;
             }
             if let Some(variables) = settings.links.get(&name).filter(|v| !v.is_empty()) {
-                wire(
-                    &mut config,
-                    &name,
-                    variables,
-                    &read_status(worktree, &manifest)?,
-                )?;
+                wire(&mut config, &name, variables, &read_status(&manifest)?)?;
                 save(&manifest, &config)?;
             }
             output_within(
-                command(worktree, &manifest).args([
+                command(&manifest).args([
                     "up",
                     "--detach",
                     "--no-build",
@@ -1930,7 +1831,7 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
             )?;
         }
         output_within(
-            command(worktree, &manifest).args([
+            command(&manifest).args([
                 "up",
                 "--detach",
                 "--no-build",
@@ -1941,7 +1842,7 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
             "start healthy checking runtime",
             remaining(),
         )?;
-        let environment = read_status(worktree, &manifest)?;
+        let environment = read_status(&manifest)?;
         let completed: BTreeSet<_> = services(&config)?
             .values()
             .filter_map(|service| service.get("depends_on").and_then(Value::as_object))
@@ -1980,7 +1881,14 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
 }
 
 pub fn status(worktree: &Worktree) -> Result<Environment> {
-    let manifest = manifest(worktree)?;
+    status_manifest(manifest(worktree)?)
+}
+
+pub fn project_status(repository: &crate::worktree::Repository) -> Result<Environment> {
+    status_manifest(repository_manifest(repository)?)
+}
+
+fn status_manifest(manifest: Manifest) -> Result<Environment> {
     if !manifest.path.is_file() {
         return Ok(Environment {
             project: manifest.project,
@@ -1988,7 +1896,7 @@ pub fn status(worktree: &Worktree) -> Result<Environment> {
         });
     }
     persisted(&manifest)?;
-    read_status(worktree, &manifest)
+    read_status(&manifest)
 }
 
 pub fn down(worktree: &Worktree) -> Result<Environment> {
@@ -2514,10 +2422,15 @@ mod tests {
     #[test]
     fn repository_identity_and_stopped_status_are_shared_without_docker() {
         let (_directory, source, target) = local_fixture();
-        assert_eq!(project_id(&source).unwrap(), project_id(&target).unwrap());
+        let source_repository = crate::worktree::discover(&source.path).unwrap();
+        let target_repository = crate::worktree::discover(&target.path).unwrap();
         assert_eq!(
-            project_lock_path(&source).unwrap(),
-            project_lock_path(&target).unwrap()
+            project_id(&source_repository),
+            project_id(&target_repository)
+        );
+        assert_eq!(
+            project_lock_path(&source_repository).unwrap(),
+            project_lock_path(&target_repository).unwrap()
         );
         assert!(status(&source).unwrap().services.is_empty());
         assert!(status(&target).unwrap().services.is_empty());
@@ -2612,10 +2525,6 @@ mod tests {
         save(&manifest, &config).unwrap();
         fs::remove_dir_all(&target.path).unwrap();
         assert_eq!(persisted(&manifest).unwrap()["x-crit"], config["x-crit"]);
-        assert_eq!(
-            command(&target, &manifest).get_current_dir(),
-            manifest.path.parent()
-        );
         let dollars = Manifest {
             project: identity(Path::new("/repo/$name/.git")),
             path: directory.path().join("dollars/compose.json"),
@@ -2691,5 +2600,26 @@ mod tests {
         .unwrap();
         assert_eq!(output.stdout, b"ok\n");
         assert_eq!(output.stderr, b"warn\n");
+    }
+
+    #[test]
+    fn missing_bind_directories_are_owned_by_the_host_user_without_relaxing_explicit_policy() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let created = temp.path().join("data");
+        let refused = temp.path().join("must-exist");
+        let mut config = json!({"services": {"app": {"volumes": [
+            {"type": "bind", "source": created, "target": "/data", "bind": {}},
+            {"type": "bind", "source": refused, "target": "/existing", "bind": {"create_host_path": false}}
+        ]}}});
+        prepare_bind_mounts(&mut config).unwrap();
+        assert_eq!(fs::metadata(created).unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        assert!(!refused.exists());
+        assert_eq!(
+            config["services"]["app"]["volumes"][0]["bind"]["create_host_path"],
+            false
+        );
     }
 }

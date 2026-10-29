@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createCheckClient } from "./checks.js";
+import { createCheckClient, CHECK_INSTRUCTIONS } from "./checks.js";
 
 // Stateful subprocess boundary: requests persist until cancellation/release, and
 // manual ownership deliberately survives automatic release. No Docker/model calls.
@@ -65,6 +65,16 @@ function ready() {
   return { promise, progress: resolve };
 }
 
+test("unused optional client never invokes the checker, even when its executable is unavailable", async (t) => {
+  const f = await fixture(t);
+  const client = createCheckClient({ ...f.env, CRIT_BIN: path.join(f.directory, "missing-crit") });
+  await client.finish(f.directory);
+  await client.execute("release", { cwd: f.directory });
+  await assert.rejects(client.execute("acquire", { signal: AbortSignal.abort(new Error("not requested")) }), /not requested/);
+  await client.finish(f.directory);
+  assert.equal((await f.state()).releases, 0);
+});
+
 test("queued native acquisition abort kills its client and removes pending ownership", async (t) => {
   const f = await fixture(t, { wait: true, manual: true });
   const controller = new AbortController();
@@ -109,6 +119,9 @@ test("exact argument boundaries and owner identity survive acquisition, manual t
   state = await f.state();
   assert.equal(state.active, false);
   assert.equal(state.manual, true);
+  assert.equal(state.releases, 1);
+  await f.client.finish(f.directory);
+  assert.equal((await f.state()).releases, 1, "already-released turns need no lifecycle CLI request");
 });
 
 test("already-aborted acquisition creates no queued client; errors and progress stay bounded", async (t) => {
@@ -128,8 +141,8 @@ async function loadHook(name) {
   source = source.replace('"./reporter.js"', JSON.stringify(`data:text/javascript,${encodeURIComponent(reporter)}`));
   source = source.replace('"./checks.js"', JSON.stringify(new URL("./checks.js", import.meta.url).href));
   // API-shaped registration fixture only; subprocess/ownership behavior is real.
-  const sdk = `export const tool = Object.assign(x => x, { schema: { enum: values => ({ values }) } });`;
-  source = source.replace('import.meta.resolve("@opencode-ai/plugin/tool",\n      pathToFileURL(join(config, "package.json")).href)', JSON.stringify(`data:text/javascript,${encodeURIComponent(sdk)}`));
+  const sdk = `export const Plugin = { define: value => value };`;
+  source = source.replace('"@opencode/plugin"', JSON.stringify(`data:text/javascript,${encodeURIComponent(sdk)}`));
   return import(`data:text/javascript,${encodeURIComponent(source)}#${Math.random()}`);
 }
 
@@ -146,6 +159,41 @@ async function launchEnv(t, env) {
   });
 }
 
+async function openCodeHost(f) {
+  const directory = f.directory;
+  const hooks = new Map();
+  const tools = new Map();
+  let next, accepted;
+  const dispose = await (await loadHook("opencode.js")).default.setup({
+    location: { directory },
+    shell: { hook: async (name, fn) => hooks.set(`shell:${name}`, fn) },
+    session: {
+      get: async ({ sessionID }) => sessionID === "unknown" ? undefined
+        : { id: sessionID, location: { directory }, ...(sessionID === "child" ? { parentID: "root" } : {}) },
+      hook: async (name, fn) => hooks.set(name, fn),
+    },
+    tool: { transform: async (fn) => {
+      assert.equal(fn({ add: (tool) => { tools.set(tool.name, tool); } }), undefined);
+    } },
+    event: { subscribe: ({ signal }) => ({
+      [Symbol.asyncIterator]() { return this; },
+      next() {
+        accepted?.(); accepted = undefined;
+        return new Promise((resolve) => {
+          next = resolve;
+          if (signal.aborted) resolve({ done: true });
+          else signal.addEventListener("abort", () => resolve({ done: true }), { once: true });
+        });
+      },
+    }) },
+  });
+  f.cleanup.push(dispose);
+  return { hooks, tool: tools.get("crit_check"), dispose,
+    async emit(type, data) {
+      await new Promise((resolve) => { accepted = resolve; next({ value: { type, data }, done: false }); });
+    } };
+}
+
 test("OMP continuation retains automatic turn; final/abort and shutdown drain it", async (t) => {
   const f = await fixture(t, { manual: true });
   await launchEnv(t, f.env);
@@ -157,10 +205,13 @@ test("OMP continuation retains automatic turn; final/abort and shutdown drain it
   const ctx = { cwd: f.directory, hasUI: true, isIdle: () => true,
     sessionManager: { getSessionId: () => "root", getSessionFile: () => undefined } };
   await handlers.get("session_start")({}, ctx);
+  assert.equal((await f.state()).releases, 0);
   f.cleanup.push(() => handlers.get("session_shutdown")({}, ctx));
   const prompt = handlers.get("before_agent_start")({ systemPrompt: ["user instruction"] }, ctx);
   assert.equal(prompt.systemPrompt[0], "user instruction");
   await handlers.get("agent_start")({}, ctx);
+  await handlers.get("agent_end")({ messages: [] }, ctx);
+  assert.equal((await f.state()).releases, 0, "ordinary turns never contact the optional checker");
   await tool.execute("call", { action: "acquire" }, undefined, undefined, ctx);
   await handlers.get("agent_end")({ willContinue: true }, ctx);
   assert.equal((await f.state()).active, true);
@@ -175,30 +226,44 @@ test("OMP continuation retains automatic turn; final/abort and shutdown drain it
 test("OpenCode root idle/error, cancellation, selection switch and disposal release automatic ownership", async (t) => {
   const f = await fixture(t, { manual: true });
   await launchEnv(t, f.env);
-  const hook = await loadHook("opencode.js");
-  const handlers = await hook.default.server({ directory: f.directory,
-    client: { session: { get: async ({ path: { id } }) => id === "unknown" ? { error: "not found" } : ({ data: { id, ...(id === "child" ? { parentID: "root" } : {}) } }) } } });
-  const ctx = { sessionID: "root", directory: f.directory, abort: new AbortController().signal, metadata() {} };
-  f.cleanup.push(() => handlers.dispose());
-  const acquire = () => handlers.tool.crit_check.execute({ action: "acquire" }, ctx);
-  const event = (type, data = {}) => handlers.event({ event: { type, properties: { sessionID: "root", ...data } } });
-  await handlers["chat.message"]({ sessionID: "root" });
+  const host = await openCodeHost(f);
+  const ctx = { sessionID: "root", signal: new AbortController().signal, progress: async () => {} };
+  assert.deepEqual(host.tool.input, { type: "object",
+    properties: { action: { type: "string", enum: ["acquire", "release", "status"] } },
+    required: ["action"], additionalProperties: false });
+  const system = { system: [] };
+  await host.hooks.get("context")(system);
+  await host.hooks.get("context")(system);
+  assert.equal(system.system.filter((part) => part.type === "text" && part.text === CHECK_INSTRUCTIONS).length, 1);
+  const acquire = async () => {
+    const result = await host.tool.execute({ action: "acquire" }, ctx);
+    assert.equal(JSON.parse(result.content).phase, "active");
+  };
+  const event = (type, data = {}) => host.emit(type, { sessionID: "root", ...data });
+  await host.hooks.get("prompt")({ sessionID: "root" });
+  await event("session.status", { status: { type: "idle" } });
+  assert.equal((await f.state()).releases, 0, "ordinary turns never contact the optional checker");
   await acquire();
-  await handlers["chat.message"]({ sessionID: "child" });
-  await event("session.idle", { sessionID: "child" });
+  await host.hooks.get("prompt")({ sessionID: "child" });
+  await event("session.execution.succeeded", { sessionID: "child" });
   assert.equal((await f.state()).active, true, "child activity cannot release the root turn");
-  await assert.rejects(handlers.tool.crit_check.execute({ action: "acquire" }, { ...ctx, sessionID: "child" }), /root session/);
-  await assert.rejects(handlers.tool.crit_check.execute({ action: "status" }, { ...ctx, sessionID: "unknown" }), /root session/);
+  await assert.rejects(host.tool.execute({ action: "acquire" }, { ...ctx, sessionID: "child" }), /root session/);
+  await assert.rejects(host.tool.execute({ action: "status" }, { ...ctx, sessionID: "unknown" }), /root session/);
   await event("session.status", { status: { type: "idle" } });
   assert.equal((await f.state()).active, false);
   await acquire();
-  await event("session.error", { error: { name: "MessageAbortedError" } });
+  await event("session.execution.interrupted", { reason: "user" });
   assert.equal((await f.state()).active, false);
   await acquire();
-  await handlers["chat.message"]({ sessionID: "other" });
+  await host.hooks.get("prompt")({ sessionID: "other" });
   assert.equal((await f.state()).active, false);
+  for (const type of ["session.execution.succeeded", "session.execution.failed", "session.deleted"]) {
+    await acquire();
+    await event(type, type.endsWith("failed") ? { error: { type: "provider", message: "Failed" } } : {});
+    assert.equal((await f.state()).active, false, `${type} releases automatic ownership`);
+  }
   await acquire();
-  await handlers.dispose();
+  await host.dispose();
   assert.equal((await f.state()).active, false);
   assert.equal((await f.state()).manual, true);
 });
@@ -206,15 +271,12 @@ test("OpenCode root idle/error, cancellation, selection switch and disposal rele
 test("OpenCode abort signal interrupts a native tool queued on the CLI", async (t) => {
   const f = await fixture(t, { wait: true });
   await launchEnv(t, f.env);
-  const hook = await loadHook("opencode.js");
-  const handlers = await hook.default.server({ directory: f.directory,
-    client: { session: { get: async ({ path: { id } }) => ({ data: { id } }) } } });
-  f.cleanup.push(() => handlers.dispose());
+  const host = await openCodeHost(f);
   const controller = new AbortController();
   const waiting = ready();
-  const acquisition = handlers.tool.crit_check.execute({ action: "acquire" }, {
-    sessionID: "root", directory: f.directory, abort: controller.signal,
-    metadata: waiting.progress,
+  const acquisition = host.tool.execute({ action: "acquire" }, {
+    sessionID: "root", signal: controller.signal,
+    progress: waiting.progress,
   });
   const rejected = assert.rejects(acquisition, /native abort/);
   await waiting.promise;
@@ -222,7 +284,7 @@ test("OpenCode abort signal interrupts a native tool queued on the CLI", async (
   await rejected;
   assert.equal((await f.state()).cancelled, true);
   assert.equal((await f.state()).queued, false);
-  await handlers.dispose();
+  await host.dispose();
 });
 
 test("OMP session shutdown cancels an outstanding queued native tool", async (t) => {
@@ -245,4 +307,20 @@ test("OMP session shutdown cancels an outstanding queued native tool", async (t)
   await rejected;
   assert.equal((await f.state()).cancelled, true);
   assert.equal((await f.state()).queued, false);
+});
+
+test("OpenCode private server accepts an unclaimed TUI owner snapshot but excludes nested processes", async (t) => {
+  const f = await fixture(t);
+  await launchEnv(t, { ...f.env, CRIT_AGENT_PID: "" });
+  const root = await openCodeHost(f);
+  assert.ok(root.tool, "a private server loads before the TUI claims its PID");
+  await root.tool.execute({ action: "acquire" }, {
+    sessionID: "root", signal: new AbortController().signal, progress: async () => {},
+  });
+  assert.equal((await f.state()).owner[2], String(process.pid));
+  await root.dispose();
+  process.env.CRIT_AGENT_PID = String(process.pid + 1);
+  const nested = await openCodeHost(f);
+  assert.equal(nested.tool, undefined, "inherited ownership cannot be claimed by a nested OpenCode");
+  await nested.dispose();
 });

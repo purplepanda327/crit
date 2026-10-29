@@ -52,6 +52,7 @@ pub enum Confirm {
     },
     CloseSession,
     StopEnvironment,
+    StopCompose,
     /// Delete a checkout: `None` is the focused worktree, `Some` the one a worktree pane row names.
     RemoveWorktree {
         tree: Option<Worktree>,
@@ -255,6 +256,17 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Split top and bottom", IntentCommand::SplitHorizontal),
     ("Full width", IntentCommand::FullWidth),
     ("Toggle global resources", IntentCommand::Worktrees),
+    ("Start project services (Compose)", IntentCommand::ComposeUp),
+    (
+        "Stop project services (Compose)",
+        IntentCommand::ComposeDown,
+    ),
+    (
+        "Project service status (Compose)",
+        IntentCommand::ComposeStatus,
+    ),
+    ("Project service logs (Compose)", IntentCommand::ComposeLogs),
+    ("Show Crit artifact locations", IntentCommand::Artifacts),
     ("Request check environment", IntentCommand::RequestCheck),
     ("Release check environment", IntentCommand::ReleaseCheck),
     ("Rebuild check environment", IntentCommand::RebuildCheck),
@@ -377,17 +389,6 @@ impl Workspace {
     pub fn label(&self) -> &str {
         self.tree.label()
     }
-    pub fn state(&self) -> AgentState {
-        if self.sessions.iter().any(|s| s.state == AgentState::Blocked) {
-            AgentState::Blocked
-        } else if self.sessions.iter().any(|s| s.state == AgentState::Working) {
-            AgentState::Working
-        } else if self.sessions.iter().any(|s| s.state == AgentState::Unknown) {
-            AgentState::Unknown
-        } else {
-            AgentState::Idle
-        }
-    }
 }
 
 pub struct Pane {
@@ -450,12 +451,13 @@ impl SplitDivider {
 }
 
 /// A clickable cell in the tab bar: a project name (`workspace: None`) or one
-/// of its worktrees. `project: None` is the current project; `Some(i)` indexes
-/// `App::saved_projects`.
+/// session in a worktree. `project: None` is the current project; `Some(i)` indexes
+/// `App::saved_projects`. An empty workspace has `session: None`.
 pub struct TabHit {
     pub area: Rect,
     pub project: Option<usize>,
     pub workspace: Option<usize>,
+    pub session: Option<usize>,
 }
 
 /// The F2 sidebar listing resources across the workspace. It is driven by the mouse;
@@ -1474,10 +1476,19 @@ impl App {
         })
     }
 
-    /// Worktree tabs across all open projects, in tab-bar order.
-    fn tabs(&self) -> impl Iterator<Item = (Option<usize>, usize)> + '_ {
-        project_slots(&self.project, &self.saved_projects)
-            .flat_map(|(slot, project)| (0..project.workspaces.len()).map(move |w| (slot, w)))
+    /// Session tabs across all open projects, in opening, workspace, and session order.
+    fn tabs(&self) -> impl Iterator<Item = (Option<usize>, usize, Option<usize>)> + '_ {
+        project_slots(&self.project, &self.saved_projects).flat_map(|(slot, project)| {
+            project
+                .workspaces
+                .iter()
+                .enumerate()
+                .flat_map(move |(w, workspace)| {
+                    (0..workspace.sessions.len().max(1)).map(move |session| {
+                        (slot, w, (!workspace.sessions.is_empty()).then_some(session))
+                    })
+                })
+        })
     }
 
     fn swap_project(&mut self, index: usize) {
@@ -1494,10 +1505,32 @@ impl App {
         self.select_workspace(workspace, None)
     }
 
-    fn focus_tab(&mut self, slot: Option<usize>, workspace: usize) -> Result<()> {
-        match slot {
-            Some(index) => self.switch_project(index, Some(workspace)),
-            None => self.select_workspace(workspace, None),
+    fn focus_tab(
+        &mut self,
+        slot: Option<usize>,
+        workspace: usize,
+        session: Option<usize>,
+    ) -> Result<()> {
+        let project = match slot {
+            Some(index) => self.saved_projects.get(index),
+            None => Some(&self.project),
+        };
+        let Some(open) = project.and_then(|project| project.workspaces.get(workspace)) else {
+            return Ok(());
+        };
+        if session.is_some_and(|index| index >= open.sessions.len()) {
+            return Ok(());
+        }
+        if let Some(index) = slot {
+            self.swap_project(index);
+            self.modal = None;
+        }
+        if let Some(session) = session {
+            self.focus_workspace(workspace);
+            self.select_session(session);
+            Ok(())
+        } else {
+            self.select_workspace(workspace, None)
         }
     }
 
@@ -1956,10 +1989,10 @@ impl App {
         }
         // A confirmation for what had the focus must not go on to act on what has it now.
         let stale = match &self.modal {
-            Some(Modal::Confirm(Confirm::CloseSession)) => focused,
+            Some(Modal::Confirm(Confirm::CloseSession | Confirm::CloseWorktree { .. })) => focused,
             Some(Modal::Confirm(
-                Confirm::CloseWorktree { .. }
-                | Confirm::StopEnvironment
+                Confirm::StopEnvironment
+                | Confirm::StopCompose
                 | Confirm::RemoveWorktree { tree: None },
             )) => focused && emptied,
             _ => false,
@@ -2238,6 +2271,34 @@ impl App {
             SplitHorizontal => self.split(LayoutMode::Horizontal)?,
             FullWidth => self.full_width(),
             Worktrees => self.action(Action::Worktrees)?,
+            ComposeUp | ComposeStatus | ComposeLogs => {
+                let args: &[&str] = match command {
+                    ComposeUp => &["compose", "up", "--detach"],
+                    ComposeStatus => &["compose", "ps", "--all"],
+                    ComposeLogs => &["compose", "logs", "--follow", "--tail", "512"],
+                    _ => unreachable!(),
+                };
+                self.spawn(
+                    index,
+                    "compose",
+                    Some((
+                        "docker".into(),
+                        args.iter().map(|arg| (*arg).into()).collect(),
+                    )),
+                )?;
+            }
+            ComposeDown => self.modal = Some(Modal::Confirm(Confirm::StopCompose)),
+            Artifacts => {
+                let executable = std::env::current_exe()?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Crit executable path is not UTF-8"))?;
+                self.spawn(
+                    index,
+                    "artifacts",
+                    Some((executable, vec!["artifacts".into()])),
+                )?;
+            }
             RequestCheck => self.check(index, CheckOperation::Request)?,
             ReleaseCheck => self.modal = Some(Modal::Confirm(Confirm::StopEnvironment)),
             RebuildCheck => self.check(index, CheckOperation::Rebuild)?,
@@ -2359,8 +2420,15 @@ impl App {
             }
             Action::CloseSession => self.modal = Some(Modal::Confirm(Confirm::CloseSession)),
             Action::NextWorktree | Action::PreviousWorktree => {
-                let current = (None, self.focused_index());
+                let current = (
+                    None,
+                    self.focused_index(),
+                    self.focused_session().map(|_| self.focused_session_index()),
+                );
                 let count = self.tabs().count();
+                if count == 0 {
+                    return Ok(());
+                }
                 let position = self.tabs().position(|tab| tab == current).unwrap_or(0);
                 let target = if action == Action::NextWorktree {
                     (position + 1) % count
@@ -2368,8 +2436,8 @@ impl App {
                     (position + count - 1) % count
                 };
                 let target = self.tabs().nth(target);
-                if let Some((slot, workspace)) = target {
-                    self.focus_tab(slot, workspace)?;
+                if let Some((slot, workspace, session)) = target {
+                    self.focus_tab(slot, workspace, session)?;
                 }
             }
             Action::NextSession | Action::PreviousSession => {
@@ -2598,9 +2666,13 @@ impl App {
                             Confirm::Quit => self.should_quit = true,
                             Confirm::CloseWorktree { .. } if choice == 0 => {
                                 retain = false;
-                                self.close_workspace();
-                                if !self.should_quit {
-                                    self.ensure_session(self.focused_index())?;
+                                if self.focused_session().is_some() {
+                                    self.close_session(None, index, self.focused_session_index())?;
+                                } else {
+                                    self.close_workspace();
+                                    if !self.should_quit {
+                                        self.ensure_session(self.focused_index())?;
+                                    }
                                 }
                             }
                             Confirm::CloseSession => {
@@ -2610,6 +2682,13 @@ impl App {
                             }
                             Confirm::StopEnvironment => {
                                 self.check(index, CheckOperation::Release)?
+                            }
+                            Confirm::StopCompose => {
+                                self.spawn(
+                                    index,
+                                    "compose",
+                                    Some(("docker".into(), vec!["compose".into(), "down".into()])),
+                                )?;
                             }
                             Confirm::CloseWorktree { .. } | Confirm::RemoveWorktree { .. } => {
                                 // The worktree pane names the checkout it deletes, which need
@@ -2976,10 +3055,12 @@ impl App {
                     .find(|hit| hit.area.contains((mouse.column, mouse.row).into()))
                 {
                     if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
-                        match (hit.project, hit.workspace) {
-                            (slot, Some(workspace)) => self.focus_tab(slot, workspace)?,
-                            (Some(index), None) => self.switch_project(index, None)?,
-                            (None, None) => {}
+                        match (hit.project, hit.workspace, hit.session) {
+                            (slot, Some(workspace), session) => {
+                                self.focus_tab(slot, workspace, session)?
+                            }
+                            (Some(index), None, _) => self.switch_project(index, None)?,
+                            (None, None, _) => {}
                         }
                     }
                 } else if let Some(pane) = self.panes.iter().find(|p| {
@@ -3855,7 +3936,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                     }
                     Job::Remove { repository, tree } => {
                         let result = (|| -> Result<()> {
-                            let _guard = checks::removal_guard(&tree.path)?;
+                            let _guard = checks::removal_guard(&repository, &tree)?;
                             worktree::remove(&repository, &tree)
                         })();
                         // The checkout's scratch has nothing left to serve. One that stays only
@@ -3951,6 +4032,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
 /// exactly once: a second `?1049l` would move the cursor back over the panic message, and a
 /// second `PopKeyboardEnhancementFlags` would pop the shell's own keyboard mode.
 static TERMINAL_OWNED: AtomicBool = AtomicBool::new(false);
+static TMUX_KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 struct TerminalGuard {
     use_kitty: bool,
@@ -3958,6 +4040,7 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter(use_kitty: bool) -> Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
+        TMUX_KEYBOARD.store(std::env::var_os("TMUX").is_some(), Ordering::Release);
         TERMINAL_OWNED.store(true, Ordering::Release);
         let guard = Self { use_kitty };
         execute!(
@@ -3969,6 +4052,12 @@ impl TerminalGuard {
             EnableFocusChange,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
+        if TMUX_KEYBOARD.load(Ordering::Acquire) {
+            // tmux uses modifyOtherKeys mode 2 to preserve Ctrl+Shift and Ctrl+Tab.
+            // Its extended-keys-format must be csi-u for crossterm to decode the keys.
+            io::stdout().write_all(b"\x1b[>4;2m")?;
+            io::stdout().flush()?;
+        }
         if use_kitty {
             kitty::enter(&mut io::stdout())?;
         }
@@ -3982,6 +4071,9 @@ impl TerminalGuard {
         }
         if use_kitty {
             let _ = kitty::leave(&mut io::stdout());
+        }
+        if TMUX_KEYBOARD.swap(false, Ordering::AcqRel) {
+            let _ = io::stdout().write_all(b"\x1b[>4m");
         }
         let _ = execute!(
             io::stdout(),
@@ -4279,8 +4371,8 @@ fn restore_projects(
     size: ratatui::layout::Size,
     next_session: &mut u64,
 ) -> (Option<(Project, Vec<Project>)>, Vec<String>) {
-    // One `opencode db` call covers every saved OpenCode chat and the newest chat of each
-    // folder whose OpenCode pane remembers none; OMP chats are read per file.
+    // One read-only V2 session query covers saved OpenCode chats and the newest unclaimed
+    // root chat in each folder whose pane remembers none; OMP chats are read per file.
     let mut opencode_ids = Vec::new();
     let mut opencode_folders = Vec::new();
     for workspace in snapshot
@@ -4296,7 +4388,7 @@ fn restore_projects(
             }
         }
     }
-    let opencode_chats = integration::opencode_chats(&opencode_ids, &opencode_folders)
+    let mut opencode_chats = integration::opencode_chats(&opencode_ids, &opencode_folders)
         .map_err(|error| format!("{error:#}"));
     // Every pane reopens as the next session, sized for the window, under the agent CPU limit,
     // with its scratch in the sandbox.
@@ -4321,7 +4413,8 @@ fn restore_projects(
     let mut projects = Vec::with_capacity(snapshot.projects.len());
     let mut current = None;
     for (index, saved) in snapshot.projects.iter().enumerate() {
-        let Some(mut project) = restore_project(saved, &opencode_chats, &mut spawn, &mut skipped)
+        let Some(mut project) =
+            restore_project(saved, &mut opencode_chats, &mut spawn, &mut skipped)
         else {
             continue;
         };
@@ -4343,7 +4436,7 @@ fn restore_projects(
 /// `spawn`. Every item that cannot be reopened adds a line to `skipped`.
 fn restore_project(
     saved: &restore::SavedProject,
-    opencode_chats: &Result<integration::OpencodeChats, String>,
+    opencode_chats: &mut Result<integration::OpencodeChats, String>,
     spawn: &mut impl FnMut(&str, Option<integration::Resume<'_>>, &Path) -> Result<Session>,
     skipped: &mut Vec<String>,
 ) -> Option<Project> {
@@ -4393,6 +4486,13 @@ fn restore_project(
                 .and_then(|()| spawn(&saved_session.kind, resume, &workspace.tree.path));
             match spawned {
                 Ok(session) => {
+                    if saved_session.kind == "opencode"
+                        && saved_session.resume.is_none()
+                        && let Ok(chats) = opencode_chats.as_mut()
+                        && let Some(folder) = path.to_str()
+                    {
+                        chats.latest.remove(folder);
+                    }
                     sessions.push(Some(workspace.sessions.len()));
                     workspace.sessions.push(session);
                 }
@@ -5985,10 +6085,10 @@ mod tests {
         app.modal = Some(Modal::Confirm(Confirm::CloseSession));
         app.handle(exited(1, true)).unwrap();
         assert!(app.modal.is_none());
-        // The next focused session goes too, but its tab stays: Close tab still means that tab.
+        // A top tab now identifies a session even while its workspace keeps a sibling.
         app.modal = Some(Modal::Confirm(Confirm::CloseWorktree { selected: 2 }));
         app.handle(exited(2, true)).unwrap();
-        assert!(asks(&app, true));
+        assert!(app.modal.is_none());
         // A session of another tab goes: the focused session is still the one to close.
         app.modal = Some(Modal::Confirm(Confirm::CloseSession));
         app.handle(exited(4, true)).unwrap();
@@ -5998,6 +6098,52 @@ mod tests {
         app.handle(exited(3, true)).unwrap();
         assert!(app.modal.is_none());
         assert_eq!(app.focused_session().unwrap().id, 5);
+    }
+
+    #[test]
+    fn close_tab_only_closes_its_instance_and_keeps_the_sibling_pty() {
+        let directory = tempfile::tempdir().unwrap();
+        for split in [false, true] {
+            let (mut app, _queued, _events) = interaction_app();
+            app.project.workspaces.truncate(1);
+            for id in 1..=2 {
+                let session = sleeping_session(&app, directory.path(), id);
+                app.project.workspaces[0].sessions.push(session);
+            }
+            let survivor = &app.project.workspaces[0].sessions[0];
+            let pid = survivor.pid();
+            let parser = survivor.parser.clone();
+            parser.lock().process(b"preserved sibling output");
+            if split {
+                app.project.layout = LayoutMode::Vertical;
+                app.project.secondary = Some(0);
+                app.project.secondary_session = Some(1);
+                app.project.focus_secondary = true;
+            } else {
+                app.project.workspaces[0].selected = 1;
+            }
+            app.action(Action::CloseWorktree).unwrap();
+            app.modal_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap();
+            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert!(!app.should_quit);
+            assert!(app.modal.is_none());
+            assert_eq!(app.project.workspaces.len(), 1);
+            assert_eq!(app.focused().sessions.len(), 1);
+            let survivor = app.focused_session().unwrap();
+            assert_eq!(survivor.id, 1);
+            assert_eq!(survivor.pid(), pid);
+            assert!(Arc::ptr_eq(&survivor.parser, &parser));
+            assert!(survivor.alive.load(Ordering::Acquire));
+            assert!(
+                parser
+                    .lock()
+                    .screen()
+                    .contents()
+                    .contains("preserved sibling output")
+            );
+        }
     }
 
     #[test]
@@ -6356,17 +6502,6 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .collect();
         assert_eq!(made, [sandbox.workspace(&kept).unwrap().dir]);
-        let pid = current.workspaces[0].sessions[0].pid().unwrap();
-        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-        for name in ["TMPDIR", "TMP", "TEMP"] {
-            let entry = format!("{name}={}", made[0].display());
-            assert!(
-                environment
-                    .split(|&byte| byte == 0)
-                    .any(|variable| variable == entry.as_bytes()),
-                "{name}"
-            );
-        }
 
         // What is left is a state that can be saved again.
         let (mut app, _queued, _app_events) = interaction_app();
@@ -6392,6 +6527,184 @@ mod tests {
         assert!(restored.is_none());
         assert_eq!(skipped.len(), 1);
         assert_eq!(next_session, before);
+    }
+
+    #[test]
+    fn opencode_restore_validates_exact_saved_identities() {
+        let session = |resume: Option<&str>| restore::SavedSession {
+            kind: "opencode".into(),
+            resume: resume.map(str::to_owned),
+        };
+        let mut chats = integration::OpencodeChats::default();
+        chats.existing.insert("ses_saved".into());
+        chats.latest.insert("/w/a".into(), "ses_newest".into());
+        let chats = Ok(chats);
+        assert!(check_resume(&session(Some("ses_saved")), &chats).is_ok());
+        assert!(check_resume(&session(Some("ses_newest")), &chats).is_err());
+        assert!(check_resume(&session(Some("")), &chats).is_err());
+        let missing = check_resume(&session(Some("ses_gone")), &chats).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "saved OpenCode chat does not exist: ses_gone"
+        );
+        let unavailable = Err("OpenCode server unavailable".into());
+        assert_eq!(
+            check_resume(&session(Some("ses_saved")), &unavailable)
+                .unwrap_err()
+                .to_string(),
+            "OpenCode server unavailable"
+        );
+        // A pane with no remembered identity starts fresh if discovery has no answer.
+        assert!(check_resume(&session(None), &chats).is_ok());
+        assert!(check_resume(&session(None), &unavailable).is_ok());
+    }
+
+    #[test]
+    fn opencode_restore_passes_the_exact_folder_chat_and_never_continue() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = restore::SavedProject {
+            workspaces: vec![restore::SavedWorkspace {
+                path: directory.path().to_path_buf(),
+                source: None,
+                sessions: vec![
+                    restore::SavedSession {
+                        kind: "opencode".into(),
+                        resume: Some("ses_saved".into()),
+                    },
+                    restore::SavedSession {
+                        kind: "opencode".into(),
+                        resume: None,
+                    },
+                    restore::SavedSession {
+                        kind: "opencode".into(),
+                        resume: Some("ses_gone".into()),
+                    },
+                ],
+                selected: 0,
+            }],
+            active: 0,
+            secondary: None,
+            secondary_session: None,
+            focus_secondary: false,
+            layout: restore::SavedLayout::Full,
+            split_ratio: restore::default_split_ratio(),
+        };
+        for (mut discovery, expected) in [
+            (
+                Ok(integration::OpencodeChats {
+                    existing: ["ses_saved".into()].into_iter().collect(),
+                    latest: [(
+                        directory.path().to_str().unwrap().into(),
+                        "ses_newest".into(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+                vec![Some("ses_saved"), Some("ses_newest")],
+            ),
+            (Ok(integration::OpencodeChats::default()), vec![None]),
+            (Err("OpenCode server unavailable".into()), vec![None]),
+        ] {
+            let mut resumed = Vec::new();
+            let mut skipped = Vec::new();
+            restore_project(
+                &saved,
+                &mut discovery,
+                &mut |kind, resume, cwd| {
+                    assert_eq!(kind, "opencode");
+                    assert_eq!(cwd, directory.path());
+                    resumed.push(match resume {
+                        Some(integration::Resume::Chat(identity)) => Some(identity.to_owned()),
+                        None => None,
+                        Some(integration::Resume::Continue) => {
+                            panic!("project-wide continue is unsafe")
+                        }
+                    });
+                    anyhow::bail!("recorded spawn")
+                },
+                &mut skipped,
+            )
+            .unwrap();
+            assert_eq!(
+                resumed,
+                expected
+                    .into_iter()
+                    .map(|id| id.map(str::to_owned))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(skipped.len(), 3);
+        }
+    }
+
+    #[test]
+    fn restored_fallback_chat_is_claimed_once_and_only_after_a_successful_spawn() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = restore::SavedProject {
+            workspaces: vec![restore::SavedWorkspace {
+                path: directory.path().to_path_buf(),
+                source: None,
+                sessions: vec![restore::SavedSession {
+                    kind: "opencode".into(),
+                    resume: None,
+                }],
+                selected: 0,
+            }],
+            active: 0,
+            secondary: None,
+            secondary_session: None,
+            focus_secondary: false,
+            layout: restore::SavedLayout::Full,
+            split_ratio: restore::default_split_ratio(),
+        };
+        let mut chats = Ok(integration::OpencodeChats {
+            existing: Default::default(),
+            latest: [(
+                directory.path().to_str().unwrap().into(),
+                "ses_newest".into(),
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let (tx, _events) = mpsc::sync_channel(32);
+        let mut resumed = Vec::new();
+        let mut skipped = Vec::new();
+        for fail in [true, false, false] {
+            let project = restore_project(
+                &saved,
+                &mut chats,
+                &mut |_, resume, cwd| {
+                    resumed.push(match resume {
+                        Some(integration::Resume::Chat(identity)) => Some(identity.to_owned()),
+                        None => None,
+                        _ => unreachable!(),
+                    });
+                    if fail {
+                        anyhow::bail!("launch failed");
+                    }
+                    Session::spawn(
+                        1,
+                        "shell",
+                        None,
+                        cwd,
+                        &directory.path().join("socket"),
+                        tx.clone(),
+                        10,
+                        40,
+                        Some(("/bin/true".into(), vec![])),
+                        None,
+                        None,
+                    )
+                },
+                &mut skipped,
+            )
+            .unwrap();
+            assert_eq!(project.workspaces[0].sessions.len(), usize::from(!fail));
+        }
+        assert_eq!(
+            resumed,
+            [Some("ses_newest".into()), Some("ses_newest".into()), None]
+        );
+        assert_eq!(skipped.len(), 1);
     }
 
     /// The child half of `panic_message_survives_leaving_the_alternate_screen`. It holds the
@@ -8067,7 +8380,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let scratch = sandbox.workspace(folder.path()).unwrap();
         std::fs::write(scratch.dir.join("clone"), vec![1; 8192]).unwrap();
-        // Its folder is gone, so its scratch goes whatever its age.
+        // A recently used missing folder can still have live panes in another window.
         drop(folder);
         let open = tempfile::tempdir().unwrap();
         let kept = sandbox.workspace(open.path()).unwrap();
@@ -8082,9 +8395,8 @@ mod tests {
         else {
             panic!("the pass did not report");
         };
-        assert_eq!((report.removed_workspaces, report.removed_entries), (1, 0));
-        assert!(report.removed_bytes >= 8192, "{report:?}");
-        assert!(!scratch.dir.exists() && kept.dir.exists());
+        assert_eq!(report, sandbox::CleanReport::default());
+        assert!(scratch.dir.exists() && kept.dir.exists());
         // A worker without a sandbox still ends every pass it is given with a report.
         let (tx, events) = mpsc::sync_channel(4);
         let jobs = start_worker(tx, None).unwrap();
@@ -8616,6 +8928,107 @@ mod tests {
     }
 
     #[test]
+    fn instance_tabs_cycle_and_click_exact_sessions_without_restarting() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, queued, _events) = interaction_app();
+        app.project.workspaces.truncate(1);
+        let mut other = Project::terminal(directory.path()).unwrap();
+        other.order = 1;
+        other.name = "second".into();
+        for id in 1..=4 {
+            let session = sleeping_session(&app, directory.path(), id);
+            if id <= 2 {
+                app.project.workspaces[0].sessions.push(session);
+            } else {
+                other.workspaces[0].sessions.push(session);
+            }
+        }
+        app.saved_projects.push(other);
+        assert_eq!(
+            app.tabs().collect::<Vec<_>>(),
+            [
+                (None, 0, Some(0)),
+                (None, 0, Some(1)),
+                (Some(0), 0, Some(0)),
+                (Some(0), 0, Some(1))
+            ]
+        );
+        let identities: Vec<_> = (1..=4)
+            .map(|id| {
+                let (slot, workspace, session) = app.find_session(id).unwrap();
+                let session = &app.project_mut(slot).workspaces[workspace].sessions[session];
+                (id, session.pid(), session.parser.clone())
+            })
+            .collect();
+        let next_session = app.next_session;
+        app.project.layout = LayoutMode::Vertical;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.focus_secondary = true;
+        // Start at the exact secondary session, not Workspace::selected.
+        for (action, id) in [
+            (Action::NextWorktree, 3),
+            (Action::NextWorktree, 4),
+            (Action::NextWorktree, 1),
+            (Action::NextWorktree, 2),
+            (Action::PreviousWorktree, 1),
+            (Action::PreviousWorktree, 4),
+        ] {
+            app.action(action).unwrap();
+            assert_eq!(app.focused_session().unwrap().id, id);
+            assert_eq!(
+                project_slots(&app.project, &app.saved_projects)
+                    .map(|(_, project)| project.order)
+                    .collect::<Vec<_>>(),
+                [0, 1]
+            );
+        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 24)).unwrap();
+        for id in [2, 1, 4, 3] {
+            draw_frame(&mut app, &mut terminal);
+            let (slot, workspace, session) = app.find_session(id).unwrap();
+            let hit = app
+                .tab_hits
+                .iter()
+                .find(|hit| {
+                    hit.project == slot
+                        && hit.workspace == Some(workspace)
+                        && hit.session == Some(session)
+                })
+                .expect("each instance has a directly clickable top tab")
+                .area;
+            app.handle(mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.x,
+                hit.y,
+            ))
+            .unwrap();
+            assert_eq!(app.focused_session().unwrap().id, id);
+            if id <= 2 {
+                assert!(app.project.layout == LayoutMode::Vertical);
+                assert_eq!(app.project.focus_secondary, id == 2);
+                assert_eq!(app.project.secondary_session, Some(1));
+            }
+        }
+        for (slot, workspace, session) in [
+            (Some(99), 0, Some(0)),
+            (Some(0), 99, Some(0)),
+            (None, 0, Some(99)),
+        ] {
+            app.focus_tab(slot, workspace, session).unwrap();
+            assert_eq!(app.focused_session().unwrap().id, 3);
+        }
+        for (id, pid, parser) in identities {
+            let (slot, workspace, session) = app.find_session(id).unwrap();
+            let session = &app.project_mut(slot).workspaces[workspace].sessions[session];
+            assert_eq!(session.pid(), pid);
+            assert!(Arc::ptr_eq(&session.parser, &parser));
+        }
+        assert_eq!(app.next_session, next_session);
+        assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
     fn tab_bar_lists_every_open_project_in_opening_order_and_tabs_wrap_across_them() {
         let (tx, _events) = mpsc::sync_channel(8);
         let (jobs, queued) = mpsc::sync_channel(8);
@@ -8692,7 +9105,7 @@ mod tests {
         assert_eq!(names(&app), ["alpha", "beta"]);
         assert_eq!(
             app.tabs().collect::<Vec<_>>(),
-            [(None, 0), (None, 1), (Some(0), 0)]
+            [(None, 0, None), (None, 1, None), (Some(0), 0, None)]
         );
 
         // Ctrl+Tab from alpha's last tab lands on beta without reordering the bar.
@@ -8703,7 +9116,7 @@ mod tests {
         assert_eq!(names(&app), ["alpha", "beta"]);
         assert_eq!(
             app.tabs().collect::<Vec<_>>(),
-            [(Some(0), 0), (Some(0), 1), (None, 0)]
+            [(Some(0), 0, None), (Some(0), 1, None), (None, 0, Some(0))]
         );
         app.action(Action::NextWorktree).unwrap();
         assert_eq!(
@@ -9175,6 +9588,61 @@ mod tests {
     }
 
     #[test]
+    fn resources_omit_dormant_checkouts_but_keep_home_and_live_instances() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _queued, _events) = worktree_pane_app(directory.path());
+        let live = sleeping_session(&app, directory.path(), 1);
+        app.project.workspaces[0].sessions.push(live);
+        let exited = sleeping_session(&app, directory.path(), 2);
+        exited.alive.store(false, Ordering::Release);
+        app.project.workspaces[1].sessions.push(exited);
+        let mut home = Project::terminal(directory.path()).unwrap();
+        home.order = 1;
+        home.name = "Home".into();
+        home.workspaces[0].tree.branch = "Home".into();
+        home.workspaces[0]
+            .sessions
+            .push(sleeping_session(&app, directory.path(), 101));
+        let mut dormant = Workspace::new(home.workspaces[0].tree.clone());
+        dormant.tree.id = "dormant-home".into();
+        dormant.tree.branch = "dormant-home".into();
+        home.workspaces.push(dormant);
+        app.saved_projects.push(home);
+        app.worktree_pane = Some(WorktreePane::default());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        assert!(
+            app.worktree_hits
+                .iter()
+                .any(|hit| hit.action == WorktreeHitAction::Session(1))
+        );
+        assert!(
+            app.worktree_hits
+                .iter()
+                .any(|hit| hit.action == WorktreeHitAction::Session(101))
+        );
+        assert!(!app.worktree_hits.iter().any(|hit| {
+            matches!(
+                hit.action,
+                WorktreeHitAction::Open {
+                    project: 0,
+                    tree: 1..=3
+                }
+            ) || hit.action == WorktreeHitAction::Session(2)
+        }));
+        let sidebar = app.worktree_area.unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (sidebar.y..sidebar.bottom())
+            .flat_map(|row| (sidebar.x..sidebar.right()).map(move |column| (column, row)))
+            .map(|position| buffer[position].symbol())
+            .collect();
+        assert!(text.contains("Home"), "{text}");
+        for dormant in ["feature/login", "frozen", "dormant-home"] {
+            assert!(!text.contains(dormant), "{dormant} leaked into {text}");
+        }
+    }
+
+    #[test]
     fn worktree_pane_toggles_and_lists_the_project_trees() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = worktree_pane_app(directory.path());
@@ -9277,21 +9745,13 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         draw_frame(&mut app, &mut terminal);
 
-        // An unopened checkout asks for its program before adding a tab or starting it.
-        assert!(press_worktree_cell(
-            &mut app,
-            WorktreeHitAction::Open {
-                project: 0,
-                tree: 2
-            }
-        ));
-        assert_eq!(app.project.workspaces.len(), 2);
-        assert!(matches!(app.modal, Some(Modal::ChooseAgent { .. })));
-        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.project.workspaces.len(), 3);
-        assert_eq!(app.focused().tree.id, "feature/login");
-        assert_eq!(app.focused().sessions.len(), 1);
+        // A checkout becomes a resource only once it has a live instance.
+        let mut feature = Workspace::new(app.project.trees[2].clone());
+        feature
+            .sessions
+            .push(sleeping_session(&app, directory.path(), 3));
+        app.project.workspaces.push(feature);
+        app.focus_tab(None, 2, Some(0)).unwrap();
         assert!(
             app.worktree_hits.is_empty(),
             "the old frame's cells are gone"
@@ -9310,18 +9770,6 @@ mod tests {
         assert_eq!(app.focused().tree.id, "main");
         assert_eq!(app.project.workspaces[0].sessions.len(), 1);
 
-        // A checkout missing on disk cannot open; it says so.
-        app.project.trees[3].prunable = true;
-        draw_frame(&mut app, &mut terminal);
-        press_worktree_cell(
-            &mut app,
-            WorktreeHitAction::Open {
-                project: 0,
-                tree: 3,
-            },
-        );
-        assert_eq!(app.project.workspaces.len(), 3);
-
         // The listing can change between frames: a click on a row that is gone does nothing.
         draw_frame(&mut app, &mut terminal);
         let stale = app
@@ -9331,7 +9779,7 @@ mod tests {
                 hit.action
                     == WorktreeHitAction::Open {
                         project: 0,
-                        tree: 3,
+                        tree: 2,
                     }
             })
             .unwrap()
@@ -9352,18 +9800,26 @@ mod tests {
     fn trash_asks_for_confirmation_then_queues_removal_for_that_tree() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, queued, _events) = worktree_pane_app(directory.path());
+        // Only live resources expose sidebar controls.
+        for workspace in 0..2 {
+            let session = sleeping_session(&app, directory.path(), workspace as u64 + 1);
+            app.project.workspaces[workspace].sessions.push(session);
+        }
+        let mut frozen = Workspace::new(app.project.trees[3].clone());
+        frozen
+            .sessions
+            .push(sleeping_session(&app, directory.path(), 3));
+        app.project.workspaces.push(frozen);
         app.worktree_pane = Some(WorktreePane::default());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         draw_frame(&mut app, &mut terminal);
 
-        // A checkout with no tab: the dialog names its branch, and nothing runs before `y`.
-        assert!(press_worktree_cell(
-            &mut app,
-            WorktreeHitAction::Remove {
-                project: 0,
-                tree: 2
-            }
-        ));
+        // Removal remains available programmatically for an unopened checkout.
+        app.worktree_click(WorktreeHitAction::Remove {
+            project: 0,
+            tree: 2,
+        })
+        .unwrap();
         assert!(matches!(
             &app.modal,
             Some(Modal::Confirm(Confirm::RemoveWorktree { tree: Some(tree) })) if tree.id == "feature/login"
@@ -9425,7 +9881,7 @@ mod tests {
                 .iter()
                 .all(|tree| tree.id != "feature/login")
         );
-        assert_eq!(app.project.workspaces.len(), 2);
+        assert_eq!(app.project.workspaces.len(), 3);
 
         // An open tab that is not focused: the row picks the checkout, not the focus.
         draw_frame(&mut app, &mut terminal);
@@ -9461,7 +9917,7 @@ mod tests {
         })
         .unwrap();
         assert!(app.modal.is_none(), "the dialog was this removal's");
-        assert_eq!(app.project.workspaces.len(), 1);
+        assert_eq!(app.project.workspaces.len(), 2);
         assert_eq!(app.focused().tree.id, "main");
 
         // The main and locked rows only explain why they stay.
@@ -9516,6 +9972,13 @@ mod tests {
             tree.branch = format!("extra-{number}");
             app.project.trees.push(tree);
         }
+        for (index, tree) in app.project.trees.clone().into_iter().enumerate() {
+            let mut workspace = Workspace::new(tree);
+            workspace
+                .sessions
+                .push(sleeping_session(&app, directory.path(), index as u64 + 1));
+            app.project.workspaces.push(workspace);
+        }
         app.worktree_pane = Some(WorktreePane::default());
         // The check summary shares the sidebar, so measure visible worktree targets.
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
@@ -9543,7 +10006,7 @@ mod tests {
         assert!(scrolled.last() > initial.last());
 
         // Scrolling past the end stops at the last row, and one notch back moves at once.
-        for _ in 0..20 {
+        for _ in 0..app.project.trees.len() * 2 {
             wheel(&mut app, MouseEventKind::ScrollDown);
         }
         draw_frame(&mut app, &mut terminal);
@@ -9704,6 +10167,14 @@ mod tests {
             tree.id = format!("background-{number}");
             tree.branch = tree.id.clone();
             reordered.push(tree);
+        }
+        background.workspaces.clear();
+        for (index, tree) in reordered.iter().enumerate() {
+            let mut workspace = Workspace::new(tree.clone());
+            workspace
+                .sessions
+                .push(sleeping_session(&app, directory.path(), index as u64 + 1));
+            background.workspaces.push(workspace);
         }
         app.saved_projects.push(background);
         app.worktree_pane = Some(WorktreePane::default());

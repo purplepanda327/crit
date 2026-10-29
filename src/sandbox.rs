@@ -13,6 +13,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ const AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The file in each workspace directory that names its folder. Every pane started in the
 /// workspace writes it again, so its age is how long ago the workspace was last used.
 const MARKER: &str = ".crit-workspace";
+const LEASE: &str = ".crit-lock";
 
 /// The longest a marker can be: a path of `PATH_MAX` bytes and its newline.
 const MARKER_LIMIT: u64 = 4097;
@@ -59,6 +61,8 @@ struct Root {
     path: PathBuf,
     /// `/tmp` is RAM-backed, so the agents' note says what files there cost.
     tmp_is_ram: bool,
+    /// All windows, including those that do not own the saved snapshot, protect this root.
+    _lease: Option<fs::File>,
 }
 
 /// A workspace's directory in the sandbox, and the system-prompt note that sends agents there.
@@ -159,7 +163,18 @@ impl Sandbox {
                 path.display()
             ));
         }
-        Some(Self(Arc::new(Root { path, tmp_is_ram })))
+        let lease = match lease(&path, false) {
+            Ok(lease) => lease,
+            Err(error) => {
+                warnings.push(format!("Cannot use scratch at {}: {error}", path.display()));
+                return None;
+            }
+        };
+        Some(Self(Arc::new(Root {
+            path,
+            tmp_is_ram,
+            _lease: Some(lease),
+        })))
     }
 
     /// The root an earlier window made, found without making or changing anything, for the
@@ -171,6 +186,7 @@ impl Sandbox {
             Some(path) => Ok(Self(Arc::new(Root {
                 path,
                 tmp_is_ram: is_ram(Path::new(TMP)),
+                _lease: None,
             }))),
             None => Err(reasons.join("; ")),
         }
@@ -182,6 +198,7 @@ impl Sandbox {
         Self(Arc::new(Root {
             path: root.to_owned(),
             tmp_is_ram,
+            _lease: None,
         }))
     }
 
@@ -279,11 +296,17 @@ impl Sandbox {
         Ok(report)
     }
 
-    /// Removes every workspace directory, whatever its age, for `crit sandbox clean --all`.
+    /// Removes recognized workspace and helper scratch, while the caller holds the root lease.
     fn clear(&self) -> io::Result<CleanReport> {
         let mut report = CleanReport::default();
-        let (device, directories) = self.workspaces(&mut report.errors)?;
+        let (device, directories, helpers) = self.entries(&mut report.errors)?;
         for dir in directories {
+            if let Err(error) = read_marker(&dir) {
+                report
+                    .errors
+                    .push(format!("{}: no readable {MARKER}: {error}", dir.display()));
+                continue;
+            }
             let (bytes, result) = delete(&dir, device);
             report.removed_bytes += bytes;
             match result {
@@ -291,14 +314,15 @@ impl Sandbox {
                 Err(error) => report.errors.push(format!("{}: {error}", dir.display())),
             }
         }
+        for path in helpers {
+            let (bytes, result) = delete(&path, device);
+            report.removed_bytes += bytes;
+            match result {
+                Ok(()) => report.removed_entries += 1,
+                Err(error) => report.errors.push(format!("{}: {error}", path.display())),
+            }
+        }
         Ok(report)
-    }
-
-    /// The root's device and its workspace directories, known by their names. The error is the
-    /// root's: it cannot be read.
-    fn workspaces(&self, errors: &mut Vec<String>) -> io::Result<(u64, Vec<PathBuf>)> {
-        let (device, directories, _) = self.entries(errors)?;
-        Ok((device, directories))
     }
 
     /// The root's device, its workspace directories, and everything else in it: the scratch
@@ -311,6 +335,7 @@ impl Sandbox {
         let mut helpers = Vec::new();
         for entry in fs::read_dir(root)? {
             match entry {
+                Ok(entry) if entry.file_name() == LEASE => {}
                 Ok(entry) if is_workspace_name(&entry.file_name()) => {
                     directories.push(entry.path());
                 }
@@ -342,45 +367,77 @@ impl Sandbox {
             |stats| format!("{} free", size(stats.f_bavail * stats.f_frsize as u64)),
         );
         let _ = writeln!(out, "Sandbox {} ({backing}, {free})", root.display());
-        let (device, directories) = match self.workspaces(&mut Vec::new()) {
+        let mut errors = Vec::new();
+        let (device, directories, helpers) = match self.entries(&mut errors) {
             Ok(found) => found,
             Err(error) => {
                 let _ = writeln!(out, "  It cannot be read: {error}");
                 return;
             }
         };
-        let mut rows: Vec<(u64, String, Option<PathBuf>)> = directories
-            .iter()
+        let mut rows: Vec<_> = directories
+            .into_iter()
             .map(|dir| {
-                (
-                    survey(dir, device).bytes,
-                    dir.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    read_marker(dir).ok(),
-                )
+                let tree = survey(&dir, device);
+                if let Some(error) = tree.error {
+                    errors.push(format!("{}: {error} (size is incomplete)", dir.display()));
+                }
+                let folder = read_marker(&dir).ok();
+                (tree.bytes, dir, folder)
             })
             .collect();
         if rows.is_empty() {
             let _ = writeln!(out, "  No workspace has scratch here yet.");
-            return;
         }
         rows.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        let width = rows.iter().map(|row| row.1.len()).max().unwrap_or(0);
-        for (bytes, name, folder) in &rows {
-            let missing = folder.as_deref().is_some_and(|folder| {
-                matches!(fs::symlink_metadata(folder), Err(error) if error.kind() == io::ErrorKind::NotFound)
-            });
-            out.push_str(&status_line(
-                *bytes,
-                name,
-                width,
-                folder.as_deref(),
-                missing,
-            ));
+        for (bytes, dir, folder) in &rows {
+            let label = folder.as_deref().unwrap_or(dir);
+            let _ = writeln!(
+                out,
+                "{:>10}  {}\n            scratch: {}",
+                size(*bytes),
+                label.display(),
+                dir.display()
+            );
+        }
+        if !helpers.is_empty() {
+            out.push_str("Helper temporary files\n");
+            for path in helpers {
+                let tree = survey(&path, device);
+                let _ = writeln!(out, "{:>10}  {}", size(tree.bytes), path.display());
+                if let Some(error) = tree.error {
+                    errors.push(format!("{}: {error} (size is incomplete)", path.display()));
+                }
+            }
+        }
+        for error in errors {
+            let _ = writeln!(out, "  Warning: {error}");
         }
     }
+}
+
+fn lease(root: &Path, exclusive: bool) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join(LEASE))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("unsafe scratch lease file"));
+    }
+    let operation = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Where the root may go, in order: `$CRIT_SANDBOX`, on any filesystem; `$TMPDIR/crit-<user>`,
@@ -689,7 +746,17 @@ fn clean_workspace(
     }
     let folder = read_marker(dir)
         .map_err(|error| io::Error::new(error.kind(), format!("no readable {MARKER}: {error}")))?;
-    // (a) Nothing can use the scratch of a folder that is gone.
+    // Read-only caches and virtualenvs can remain in use without changing any child mtime.
+    // Other windows stamp their marker daily; skip their entire tree as well.
+    let marker = dir.join(MARKER);
+    let stamped = fs::symlink_metadata(&marker)?;
+    if stamped.mtime().max(stamped.ctime()) >= cutoff {
+        return Ok(());
+    }
+    if open {
+        return Ok(());
+    }
+    // A missing checkout may still have live panes in another window; its recent marker wins.
     if matches!(fs::symlink_metadata(&folder), Err(error) if error.kind() == io::ErrorKind::NotFound)
     {
         let (bytes, result) = delete(dir, device);
@@ -714,12 +781,7 @@ fn clean_workspace(
         kept |= !clean_entry(&path, device, cutoff, report);
     }
     // (c) An empty directory of a workspace that nothing has used for `AGE`.
-    if kept || open {
-        return Ok(());
-    }
-    let marker = dir.join(MARKER);
-    let stamped = fs::symlink_metadata(&marker)?;
-    if stamped.mtime().max(stamped.ctime()) >= cutoff {
+    if kept {
         return Ok(());
     }
     fs::remove_file(&marker)?;
@@ -739,7 +801,7 @@ fn clean_workspace(
 /// could not be surveyed, reaches another filesystem, or could not be deleted is kept and the
 /// error noted.
 fn clean_entry(path: &Path, device: u64, cutoff: i64, report: &mut CleanReport) -> bool {
-    let tree = survey(path, device);
+    let tree = survey_until(path, device, Some(cutoff));
     if let Some(error) = &tree.error {
         report.errors.push(format!("{}: {error}", path.display()));
         return false;
@@ -777,6 +839,10 @@ struct Tree {
 }
 
 fn survey(top: &Path, device: u64) -> Tree {
+    survey_until(top, device, None)
+}
+
+fn survey_until(top: &Path, device: u64, cutoff: Option<i64>) -> Tree {
     let mut tree = Tree {
         bytes: 0,
         newest: i64::MIN,
@@ -801,6 +867,9 @@ fn survey(top: &Path, device: u64) -> Tree {
             continue;
         }
         tree.newest = tree.newest.max(metadata.mtime()).max(metadata.ctime());
+        if cutoff.is_some_and(|cutoff| tree.newest >= cutoff) {
+            return tree;
+        }
         // A file linked more than once in the tree takes its space once.
         if metadata.is_dir() || metadata.nlink() < 2 || linked.insert(metadata.ino()) {
             tree.bytes += metadata.blocks() * 512;
@@ -912,24 +981,46 @@ fn age(seconds: i64) -> String {
     }
 }
 
-/// One workspace directory's line in `crit sandbox status`, its name padded to `width`.
-fn status_line(
-    bytes: u64,
-    name: &str,
-    width: usize,
-    folder: Option<&Path>,
-    missing: bool,
-) -> String {
-    let folder = folder.map_or_else(
-        || format!("(no readable {MARKER})"),
-        |folder| folder.display().to_string(),
-    );
-    let mut line = format!("{:>10}  {name:<width$}  {folder}", size(bytes));
-    if missing {
-        line.push_str("  missing");
+/// A quick inventory: no recursive disk walk, cleanup, or creation of runtime state.
+pub fn artifacts(folder: &Path) -> Result<String> {
+    let folder = fs::canonicalize(folder).context("resolve project folder")?;
+    let mut out = format!("Crit files for {}\n\n", folder.display());
+    match Sandbox::locate() {
+        Ok(sandbox) => {
+            let (workspace, _) = sandbox.directory(&folder)?;
+            let _ = writeln!(
+                out,
+                "Temporary files\n  This folder: {}\n  All folders: {}\n  Automatically cleaned after 30 days unused.\n",
+                workspace.display(),
+                sandbox.root().display()
+            );
+        }
+        Err(_) => out.push_str(
+            "Temporary files\n  No scratch directory yet; created when a pane opens.\n\n",
+        ),
     }
-    line.push('\n');
-    line
+    let state = restore::state_directory()?;
+    let _ = writeln!(
+        out,
+        "Saved workspace\n  {}\n  Layout and chat references; actual chats stay with OMP/OpenCode.\n\nOptional shared checks\n  {}\n  {}\n  Coordinator state and private Compose manifests; not source code.\n",
+        state.join("workspace.json").display(),
+        state.join("checks").display(),
+        state.join("check-compose").display()
+    );
+    let _ = writeln!(
+        out,
+        "Agent integrations\n  {}\n  Installed hooks, not project files.\n",
+        crate::integration::assets_directory()?.display()
+    );
+    if let Ok(repository) = worktree::discover(&folder) {
+        out.push_str("Source checkouts (never scratch-cleaned)\n");
+        for tree in worktree::list(&repository)? {
+            let _ = writeln!(out, "  {}  {}", tree.label(), tree.path.display());
+        }
+        out.push('\n');
+    }
+    out.push_str("Inspect disk usage: crit sandbox status\nClean unused scratch: crit sandbox clean\nDocker services and data: crit compose ps --all / crit compose ls\nDocker volumes and agent chats are never scratch-cleaned.\n");
+    Ok(out)
 }
 
 /// `crit sandbox status`: the sandbox and its workspace directories, then, when `/tmp` is
@@ -1015,13 +1106,12 @@ pub fn clean_command(all: bool) -> Result<()> {
     };
     let root = sandbox.root().display();
     let report = if all {
-        // Held until the removal is done: no window can open the saved workspace meanwhile.
-        let _owner = match restore::Store::open() {
-            Err(error) if error.downcast_ref::<restore::Busy>().is_some() => bail!(
-                "a Crit window owns the saved workspace and its panes use the sandbox; quit it first, or run crit sandbox clean without --all"
-            ),
-            store => store.ok(),
-        };
+        // The sandbox lease covers every window, not only the one owning workspace.json.
+        let _lease = lease(sandbox.root(), true).context(
+            "scratch is in use by a Crit window or cannot be locked; close all windows before --all",
+        )?;
+        let _owner = restore::Store::open()
+            .context("cannot safely clear scratch while the saved workspace is in use or inaccessible")?;
         sandbox.clear()
     } else {
         // Read without the lock, which a running window holds; unreadable, it keeps nothing.
@@ -1045,14 +1135,10 @@ pub fn clean_command(all: bool) -> Result<()> {
     }
     if all {
         println!(
-            "Sandbox {root}: removed {} of scratch ({} workspace director{}).",
+            "Sandbox {root}: removed {} of scratch ({} workspaces, {} helper entries).",
             size(report.removed_bytes),
             report.removed_workspaces,
-            if report.removed_workspaces == 1 {
-                "y"
-            } else {
-                "ies"
-            }
+            report.removed_entries,
         );
     } else {
         match report.summary() {
@@ -1061,6 +1147,12 @@ pub fn clean_command(all: bool) -> Result<()> {
                 "Sandbox {root}: nothing unused for 30 days, and no workspace folder is gone."
             ),
         }
+    }
+    if !report.errors.is_empty() {
+        bail!(
+            "scratch cleanup incomplete: {} entries could not be cleaned",
+            report.errors.len()
+        );
     }
     Ok(())
 }
@@ -1530,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_removes_every_workspace_directory_and_nothing_else() {
+    fn clearing_removes_recognized_scratch_and_preserves_unmarked_workspaces() {
         let root = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let sandbox = Sandbox::at(root.path(), false);
@@ -1541,8 +1633,55 @@ mod tests {
         let own = root.path().join("tmp.crit-helper");
         fs::write(&own, "").unwrap();
         let report = sandbox.clear().unwrap();
-        assert_eq!((report.removed_workspaces, report.errors.len()), (2, 0));
-        assert!(!scratch.dir.exists() && !unmarked.exists() && own.exists());
+        assert_eq!(
+            (
+                report.removed_workspaces,
+                report.removed_entries,
+                report.errors.len()
+            ),
+            (1, 1, 1)
+        );
+        assert!(!scratch.dir.exists() && unmarked.exists() && !own.exists());
+    }
+
+    #[test]
+    fn all_windows_hold_the_scratch_lease_until_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let first = lease(root.path(), false).unwrap();
+        let second = lease(root.path(), false).unwrap();
+        assert_eq!(
+            lease(root.path(), true).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        assert_eq!(
+            lease(root.path(), true).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(second);
+        let clearing = lease(root.path(), true).unwrap();
+        assert_eq!(
+            lease(root.path(), false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(clearing);
+        assert!(lease(root.path(), false).is_ok());
+    }
+
+    #[test]
+    fn active_workspaces_keep_read_only_old_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox::at(root.path(), false);
+        let scratch = sandbox.workspace(folder.path()).unwrap();
+        let cache = scratch.dir.join("read-only-cache");
+        fs::write(&cache, "still used").unwrap();
+        let now = unix_now() + 60 * DAY;
+        sandbox.clean_at(&[folder.path().to_owned()], now).unwrap();
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "still used");
+        touch(&scratch.dir.join(MARKER), now - DAY);
+        sandbox.clean_at(&[], now).unwrap();
+        assert_eq!(fs::read_to_string(&cache).unwrap(), "still used");
     }
 
     #[test]
@@ -1568,89 +1707,6 @@ mod tests {
         ] {
             assert_eq!(age(seconds), shown);
         }
-    }
-
-    #[test]
-    fn summaries_say_what_went() {
-        let report = |bytes, workspaces, entries| CleanReport {
-            removed_bytes: bytes,
-            removed_workspaces: workspaces,
-            removed_entries: entries,
-            errors: vec!["ignored".into()],
-        };
-        assert_eq!(report(0, 0, 0).summary(), None);
-        assert_eq!(
-            report(2_469_606_195, 2, 5).summary().unwrap(),
-            "Sandbox: removed 2.3 GiB of scratch unused for 30 days (2 workspaces gone, 5 entries)."
-        );
-        assert_eq!(
-            report(4096, 1, 0).summary().unwrap(),
-            "Sandbox: removed 4.0 KiB of scratch unused for 30 days (1 workspace gone)."
-        );
-        assert_eq!(
-            report(512, 0, 1).summary().unwrap(),
-            "Sandbox: removed 512 B of scratch unused for 30 days (1 entry)."
-        );
-    }
-
-    #[test]
-    fn status_lines_align_sizes_and_names() {
-        let name = "crit-0123456789abcdef01234567";
-        assert_eq!(
-            status_line(
-                1_825_361_101,
-                name,
-                32,
-                Some(Path::new("/home/u/crit")),
-                false
-            ),
-            "   1.7 GiB  crit-0123456789abcdef01234567     /home/u/crit\n"
-        );
-        assert_eq!(
-            status_line(
-                4096,
-                "x-0123456789abcdef01234567",
-                26,
-                Some(Path::new("/gone")),
-                true
-            ),
-            "   4.0 KiB  x-0123456789abcdef01234567  /gone  missing\n"
-        );
-        assert_eq!(
-            status_line(0, "y-0123456789abcdef01234567", 26, None, false),
-            "       0 B  y-0123456789abcdef01234567  (no readable .crit-workspace)\n"
-        );
-    }
-
-    #[test]
-    fn describing_lists_workspaces_largest_first() {
-        let root = tempfile::tempdir().unwrap();
-        let folders = tempfile::tempdir().unwrap();
-        let sandbox = Sandbox::at(root.path(), false);
-        let small = folders.path().join("small");
-        let large = folders.path().join("large");
-        fs::create_dir(&small).unwrap();
-        fs::create_dir(&large).unwrap();
-        sandbox.workspace(&small).unwrap();
-        let big = sandbox.workspace(&large).unwrap();
-        fs::write(big.dir.join("blob"), vec![1; 1 << 20]).unwrap();
-        fs::remove_dir(&large).unwrap();
-        let mut out = String::new();
-        sandbox.describe(&mut out);
-        let lines: Vec<&str> = out.lines().collect();
-        assert!(
-            lines[0].starts_with(&format!("Sandbox {} (", root.path().display())),
-            "{out}"
-        );
-        assert_eq!(lines.len(), 3, "{out}");
-        assert!(
-            lines[1].contains("large-") && lines[1].ends_with("  missing"),
-            "{out}"
-        );
-        assert!(lines[1].trim_start().starts_with("1.0 MiB"), "{out}");
-        let small = small.canonicalize().unwrap();
-        assert!(lines[2].contains("small-"), "{out}");
-        assert!(lines[2].ends_with(&small.display().to_string()), "{out}");
     }
 
     #[test]

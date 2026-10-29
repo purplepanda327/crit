@@ -38,6 +38,9 @@ const DIAGNOSTIC_BYTES: u64 = 4096;
 /// A version lookup must not leave a runtime or network request hanging.
 const CHECK_DEADLINE: Duration = Duration::from_secs(15);
 
+const OPENCODE_PACKAGE: &str = "@opencode/cli";
+const OPENCODE_PLATFORM_PACKAGE: &str = "@opencode/cli-linux-x64";
+
 // A private, automatically removed file captures both streams without pipe
 // backpressure, updater banners, or unbounded in-memory output buffers.
 struct UpdateProcess {
@@ -319,47 +322,53 @@ fn check_and_update(program: &str, argument: &str) -> Result<Check> {
         return UpdateProcess::spawn_at(&path, &[argument], UPDATE_DEADLINE).map(Check::Running);
     }
     let installed = installed_version(&path)?;
-    let Some(tag) = opencode_tag(&installed) else {
-        // Other majors and custom builds carry channel information that `--version` cannot
-        // reveal. Preserve their native release check rather than guessing another feed.
+    if installed.major != 2 || !installed.pre.is_empty() {
+        // Custom builds and preview versions do not identify an npm dist-tag. Let the native
+        // updater resolve their channel rather than guessing or moving them to stable.
         return UpdateProcess::spawn_at(&path, &[argument], UPDATE_DEADLINE).map(Check::Running);
-    };
-    let metadata = release_json(&format!("https://registry.npmjs.org/opencode-ai/{tag}"))?;
-    let published = parse_version(
-        metadata["version"]
-            .as_str()
-            .context("release metadata has no version")?,
-    )?;
+    }
+    let metadata = release_json("https://registry.npmjs.org/@opencode%2Fcli/latest")?;
+    let published = opencode_release_version(&metadata)?;
+    if published.major == installed.major && published.cmp_precedence(&installed).is_gt() {
+        // The launcher can be published before its native binary. Do not start an installer
+        // until the exact Linux x64 dependency advertised by that launcher is available.
+        let platform = release_json(&format!(
+            "https://registry.npmjs.org/@opencode%2Fcli-linux-x64/{published}"
+        ))?;
+        anyhow::ensure!(
+            release_version(&platform, OPENCODE_PLATFORM_PACKAGE)? == published,
+            "OpenCode platform release does not match launcher version {published}"
+        );
+    }
     update_if_newer(&path, argument, &installed, &published)
         .map(|process| process.map_or(Check::Ready, Check::Running))
 }
 
-fn opencode_tag(version: &Version) -> Option<&str> {
-    if version.major > 1 {
-        return None;
-    }
-    if version.pre.is_empty() {
-        return Some("latest");
-    }
-    // Official previews encode the complete channel before the final UTC YYYYMMDDHHmm suffix.
-    // A custom version need not identify its channel: never silently move it to stable.
-    if let Some((channel, timestamp)) = version.pre.as_str().rsplit_once('-')
-        && (version.major, version.minor, version.patch) == (0, 0, 0)
-        && !channel.is_empty()
-        && timestamp.len() == 12
-        && timestamp.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Some(if channel == "local" {
-            "latest"
-        } else {
-            channel
-        });
-    }
-    None
+fn release_version(metadata: &serde_json::Value, package: &str) -> Result<Version> {
+    anyhow::ensure!(
+        metadata["name"] == package,
+        "release metadata is not {package}"
+    );
+    parse_version(
+        metadata["version"]
+            .as_str()
+            .context("release metadata has no version")?,
+    )
+}
+
+fn opencode_release_version(metadata: &serde_json::Value) -> Result<Version> {
+    let version = release_version(metadata, OPENCODE_PACKAGE)?;
+    anyhow::ensure!(
+        metadata["optionalDependencies"][OPENCODE_PLATFORM_PACKAGE].as_str()
+            == metadata["version"].as_str(),
+        "OpenCode release has no matching {OPENCODE_PLATFORM_PACKAGE} dependency"
+    );
+    Ok(version)
 }
 
 fn parse_version(text: &str) -> Result<Version> {
     let text = text.trim();
+    let text = text.strip_prefix("opencode ").unwrap_or(text);
     Version::parse(text.strip_prefix('v').unwrap_or(text))
         .with_context(|| format!("invalid tool version {text:?}"))
 }
@@ -371,7 +380,7 @@ fn package_version(path: &Path) -> Option<Version> {
     let root = binary.parent()?.parent()?;
     let package: serde_json::Value =
         serde_json::from_reader(File::open(root.join("package.json")).ok()?).ok()?;
-    if package["name"] != "opencode-ai" {
+    if package["name"] != OPENCODE_PACKAGE {
         return None;
     }
     let entry = package["bin"]["opencode"].as_str()?;
@@ -391,6 +400,9 @@ fn installed_version(path: &Path) -> Result<Version> {
 }
 
 fn release_json(url: &str) -> Result<serde_json::Value> {
+    // Keep ureq's environment proxy and NO_PROXY handling. Workbox sets ALL_PROXY to
+    // socks5h, which ureq selects before HTTPS_PROXY/HTTP_PROXY: socks-proxy must stay
+    // enabled so this path performs the SOCKS handshake and leaves DNS to the proxy.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(CHECK_DEADLINE))
         .user_agent(concat!("crit/", env!("CARGO_PKG_VERSION")))
@@ -669,10 +681,14 @@ exit 9"#,
     fn current_newer_installed_or_other_major_never_starts_an_upgrade() {
         let directory = tempfile::tempdir().unwrap();
         let updater = directory.path().join("updater");
-        fs::write(&updater, "#!/bin/sh\nprintf upgraded > \"$0.installed\"\n").unwrap();
+        fs::write(
+            &updater,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.installed\"\n",
+        )
+        .unwrap();
         fs::set_permissions(&updater, fs::Permissions::from_mode(0o755)).unwrap();
-        let installed = Version::parse("1.19.1+local").unwrap();
-        for candidate in ["1.19.1", "1.19.1+rebuilt", "1.18.9", "2.0.0"] {
+        let installed = Version::parse("2.2.0+local").unwrap();
+        for candidate in ["2.2.0", "2.2.0+rebuilt", "2.1.9", "3.0.0"] {
             assert!(
                 update_if_newer(
                     &updater,
@@ -691,22 +707,101 @@ exit 9"#,
             &updater,
             "upgrade",
             &installed,
-            &Version::parse("1.19.2").unwrap(),
+            &Version::parse("2.2.1").unwrap(),
         )
         .unwrap()
         .unwrap();
         upgrade.wait().unwrap();
         assert_eq!(
             fs::read(updater.with_extension("installed")).unwrap(),
-            b"upgraded"
+            b"upgrade\n2.2.1\n"
         );
     }
 
     #[test]
-    fn preview_channels_keep_hyphens_and_custom_versions_are_not_assumed_stable() {
-        let preview = Version::parse("0.0.0-snapshot-opentui-upgrade-202610161232").unwrap();
-        assert_eq!(opencode_tag(&preview).unwrap(), "snapshot-opentui-upgrade");
-        assert!(opencode_tag(&Version::parse("0.0.0-custom").unwrap()).is_none());
-        assert!(parse_version("1.19.1\nunexpected output").is_err());
+    fn npm_release_metadata_requires_matching_v2_launcher_and_platform_versions() {
+        let mut metadata = serde_json::json!({
+            "name": "@opencode/cli",
+            "version": "2.2.0",
+            "optionalDependencies": { "@opencode/cli-linux-x64": "2.2.0" }
+        });
+        assert_eq!(
+            opencode_release_version(&metadata).unwrap(),
+            Version::parse("2.2.0").unwrap()
+        );
+        metadata["optionalDependencies"]["@opencode/cli-linux-x64"] = "2.1.0".into();
+        assert!(opencode_release_version(&metadata).is_err());
+        metadata["optionalDependencies"] = serde_json::json!({});
+        assert!(opencode_release_version(&metadata).is_err());
+        metadata["name"] = "unrelated-package".into();
+        assert!(release_version(&metadata, OPENCODE_PACKAGE).is_err());
+
+        let mut platform = serde_json::json!({
+            "name": "@opencode/cli-linux-x64",
+            "version": "2.2.0"
+        });
+        assert_eq!(
+            release_version(&platform, OPENCODE_PLATFORM_PACKAGE).unwrap(),
+            Version::parse("2.2.0").unwrap()
+        );
+        platform["version"] = serde_json::Value::Null;
+        assert!(release_version(&platform, OPENCODE_PLATFORM_PACKAGE).is_err());
+        platform["version"] = "2.2.0\nunexpected output".into();
+        assert!(release_version(&platform, OPENCODE_PLATFORM_PACKAGE).is_err());
+    }
+
+    #[test]
+    fn installed_npm_manifest_reads_symlinked_exe_without_starting_runtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory
+            .path()
+            .join(".local/lib/node_modules/@opencode/cli");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let binary = root.join("bin/opencode.exe");
+        fs::write(
+            &binary,
+            "not an executable: version lookup must not run this",
+        )
+        .unwrap();
+        let manifest = root.join("package.json");
+        let mut package = serde_json::json!({
+            "name": "@opencode/cli",
+            "version": "2.2.0",
+            "bin": {
+                "opencode": "./bin/opencode.exe",
+                "opencode2": "./bin/opencode.exe"
+            },
+            "optionalDependencies": { "@opencode/cli-linux-x64": "2.2.0" }
+        });
+        fs::write(&manifest, package.to_string()).unwrap();
+        let link = directory.path().join(".local/bin/opencode");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        assert_eq!(
+            installed_version(&link).unwrap(),
+            Version::parse("2.2.0").unwrap()
+        );
+
+        fs::write(root.join("bin/other.exe"), "").unwrap();
+        package["bin"]["opencode"] = "./bin/other.exe".into();
+        fs::write(&manifest, package.to_string()).unwrap();
+        assert!(package_version(&link).is_none());
+        package["bin"]["opencode"] = "./bin/opencode.exe".into();
+        package["name"] = "unrelated-package".into();
+        fs::write(&manifest, package.to_string()).unwrap();
+        assert!(package_version(&link).is_none());
+        package["name"] = "@opencode/cli".into();
+        package["version"] = "2.2.0\nunexpected output".into();
+        fs::write(&manifest, package.to_string()).unwrap();
+        assert!(package_version(&link).is_none());
+    }
+
+    #[test]
+    fn standalone_v2_version_output_is_understood() {
+        assert_eq!(
+            parse_version("opencode v2.2.0\n").unwrap(),
+            Version::new(2, 2, 0)
+        );
+        assert!(parse_version("opencode v2.2.0\nunexpected output").is_err());
     }
 }

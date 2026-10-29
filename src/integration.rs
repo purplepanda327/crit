@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -62,6 +61,10 @@ const MAX_FRAME: usize = 8192;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
 const ASSETS: &[(&str, &str)] = &[
     ("omp.ts", include_str!("../integrations/omp.ts")),
+    (
+        "package.json",
+        r#"{"name":"crit-opencode","private":true,"type":"module","exports":{".":"./opencode.js","./tui":"./opencode-tui.js"}}"#,
+    ),
     ("opencode.js", include_str!("../integrations/opencode.js")),
     (
         "opencode-tui.js",
@@ -277,7 +280,7 @@ impl Drop for IntegrationServer {
     }
 }
 
-fn assets_directory() -> Result<PathBuf> {
+pub(crate) fn assets_directory() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
         None => {
@@ -357,11 +360,11 @@ fn add_plugin(config: &mut Value, plugin: &str) -> Result<()> {
     let plugins = config
         .as_object_mut()
         .context("plugin config object")?
-        .entry("plugin")
+        .entry("plugins")
         .or_insert_with(|| json!([]));
     let plugins = plugins
         .as_array_mut()
-        .context("OpenCode plugin must be an array")?;
+        .context("OpenCode plugins must be an array")?;
     if !plugins.iter().any(|entry| entry.as_str() == Some(plugin)) {
         plugins.push(Value::String(plugin.to_owned()));
     }
@@ -380,50 +383,6 @@ fn file_url(path: &Path) -> Result<String> {
         }
     }
     Ok(result)
-}
-
-fn relocate_tui_config(config: &mut Value, original: &Path) -> Result<()> {
-    let base = original.parent().context("TUI config parent")?;
-    // OpenCode resolves file plugin specs relative to the declaring config.
-    for object in [config.pointer_mut("/tui")].into_iter().flatten() {
-        if let Some(plugins) = object.get_mut("plugin").and_then(Value::as_array_mut) {
-            relocate_plugins(plugins, base)?;
-        }
-    }
-    if let Some(plugins) = config.get_mut("plugin").and_then(Value::as_array_mut) {
-        relocate_plugins(plugins, base)?;
-    }
-    for pointer in ["/attention/sounds", "/tui/attention/sounds"] {
-        if let Some(sounds) = config.pointer_mut(pointer).and_then(Value::as_object_mut) {
-            for value in sounds.values_mut() {
-                if let Some(sound) = value.as_str()
-                    && !sound.is_empty()
-                    && !Path::new(sound).is_absolute()
-                    && !sound.starts_with("~/")
-                {
-                    *value = Value::String(base.join(sound).to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn relocate_plugins(plugins: &mut [Value], base: &Path) -> Result<()> {
-    for plugin in plugins {
-        let spec = if plugin.is_array() {
-            plugin.get_mut(0)
-        } else {
-            Some(plugin)
-        };
-        if let Some(spec) = spec
-            && let Some(text) = spec.as_str()
-            && text.starts_with('.')
-        {
-            *spec = Value::String(file_url(&base.join(text))?);
-        }
-    }
-    Ok(())
 }
 
 /// The chat a launched agent opens; no `Resume` starts a new one.
@@ -516,6 +475,9 @@ fn launch(
         // Written before `PI_CONFIG_FILES` names it: OMP refuses to start without the file.
         managed_write(&directory.join(OMP_OVERLAY_FILE), OMP_OVERLAY.as_bytes())?;
     } else {
+        // V2 otherwise reuses a background service that cannot inherit this pane's
+        // launch-scoped plugin configuration, sandbox note or checking identity.
+        args.push("--standalone".into());
         match resume {
             Some(Resume::Chat(identity)) => args.extend(["--session".into(), identity.into()]),
             Some(Resume::Continue) => args.push("--continue".into()),
@@ -525,49 +487,11 @@ fn launch(
             &std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_else(|_| "{}".into()),
             "OPENCODE_CONFIG_CONTENT",
         )?;
-        add_plugin(&mut config, &file_url(&directory.join("opencode.js"))?)?;
+        // One V2 package loads both the server and terminal plugin parts.
+        add_plugin(&mut config, &file_url(directory)?)?;
         env.push((
             "OPENCODE_CONFIG_CONTENT".into(),
             serde_json::to_string(&config)?,
-        ));
-        let mut tui = if let Some(path) =
-            std::env::var_os("OPENCODE_TUI_CONFIG").filter(|value| !value.is_empty())
-        {
-            let path = std::path::absolute(path)?;
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("reading inherited TUI config {}", path.display()))?;
-            let text = substitute_tui_config(&text, path.parent().context("TUI config parent")?)?;
-            let mut value = parse_config(&text, "OPENCODE_TUI_CONFIG")?;
-            relocate_tui_config(&mut value, &path)?;
-            value
-        } else {
-            json!({})
-        };
-        // Flatten exactly as OpenCode does before appending our plugin, preserving nested plugin entries.
-        if let Some(Value::Object(nested)) = tui
-            .as_object_mut()
-            .context("TUI config object")?
-            .remove("tui")
-        {
-            for (key, value) in nested {
-                tui.as_object_mut().unwrap().entry(key).or_insert(value);
-            }
-        }
-        add_plugin(&mut tui, &file_url(&directory.join("opencode-tui.js"))?)?;
-        // The source was already expanded once; protect literal tokens in resolved
-        // values from a second substitution when OpenCode reads the managed file.
-        let text = serde_json::to_string(&tui)?
-            .replace("{env:", "\\u007benv:")
-            .replace("{file:", "\\u007bfile:")
-            .into_bytes();
-        let hash = Sha256::digest(&text);
-        let path = directory.join(format!("tui-{:x}.json", hash));
-        managed_write(&path, &text)?;
-        env.push((
-            "OPENCODE_TUI_CONFIG".into(),
-            path.to_str()
-                .context("TUI config path is not UTF-8")?
-                .into(),
         ));
     }
     env.extend(runtime_env(
@@ -753,8 +677,11 @@ pub fn validate_resume(kind: &str, identity: &str) -> Result<()> {
         if !path.is_absolute() {
             bail!("OMP resume target must be an absolute session file path");
         }
-        let file =
-            fs::File::open(path).with_context(|| format!("opening saved OMP chat {identity}"))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("opening saved OMP chat {identity}"))?;
         if !file.metadata()?.is_file() {
             bail!("saved OMP chat is not a regular file: {identity}");
         }
@@ -793,8 +720,7 @@ fn valid_identity(identity: &str) -> bool {
     !identity.is_empty() && identity.len() <= 4096 && !identity.contains('\0')
 }
 
-/// What a restore needs from OpenCode's database. One query answers all of it: the `opencode db`
-/// CLI takes about 0.6 s to start, so one call per chat would freeze a restore for seconds.
+/// What a restore needs from OpenCode V2. One read-only query handles the usual local case.
 #[derive(Debug, Default)]
 pub struct OpencodeChats {
     /// The saved chat identities that still exist.
@@ -820,13 +746,11 @@ impl OpencodeChats {
 /// Looks up which saved chats `ids` exist, and the newest chat of each of `folders`, whose
 /// panes remember none. A value that cannot be an identity or folder is never asked about.
 ///
-/// The query runs against OpenCode's SQLite file directly: the `opencode db` CLI boots the
-/// whole app (0.6 s warm) to run a query that takes 0.3 ms, and a restore draws nothing until
-/// this returns. The CLI stays as the fallback for whatever the direct read cannot answer: no
-/// database at the expected path, one that is locked, malformed or lacks what the query
-/// names, or one that `OPENCODE_DB` moves.
+/// V2 stores active chats in `session_v2`, alongside the obsolete V1 `session` table.
+/// Read SQLite directly to avoid starting the CLI during ordinary restores. If the database
+/// cannot be read, ask the V2 API, which also resolves nonstandard server/database locations.
 pub fn opencode_chats(ids: &[&str], folders: &[&str]) -> Result<OpencodeChats> {
-    let mut chats = OpencodeChats::default();
+    let chats = OpencodeChats::default();
     let Some(query) = opencode_chat_query(ids, folders) else {
         return Ok(chats);
     };
@@ -835,25 +759,92 @@ pub fn opencode_chats(ids: &[&str], folders: &[&str]) -> Result<OpencodeChats> {
     {
         return Ok(found);
     }
-    // OpenCode's missing-session TUI route falls back to Home, so a missing chat must be
-    // caught here. The query returns only the IDs that exist.
-    let output = std::process::Command::new("opencode")
-        .args(["db", "--format", "json", &query])
-        .output()
-        .context("checking saved OpenCode chats")?;
-    if !output.status.success() {
-        bail!("could not check saved OpenCode chats");
-    }
-    let rows: Value =
-        serde_json::from_slice(&output.stdout).context("reading OpenCode chat existence result")?;
-    for row in rows
-        .as_array()
-        .context("OpenCode chat existence result is not a list")?
-    {
-        let Some(id) = row["id"].as_str() else {
-            continue;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    opencode_chats_api(ids, folders, |cursor| {
+        let mut command = std::process::Command::new("opencode");
+        command.args([
+            "api",
+            "session.list",
+            "--param",
+            "limit=100",
+            "--param",
+            "order=desc",
+        ]);
+        if let Some(cursor) = cursor {
+            command.arg("--param").arg(format!("cursor={cursor}"));
+        }
+        let output = crate::terminal::output_within(
+            &mut command,
+            "checking saved OpenCode chats",
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        serde_json::from_slice(&output.stdout).context("reading OpenCode session list")
+    })
+}
+
+/// The global API list includes children and archived sessions, which may be explicitly
+/// saved. Only unclaimed, unarchived roots in the exact folder qualify as implicit resumes.
+fn opencode_chats_api(
+    ids: &[&str],
+    folders: &[&str],
+    mut page: impl FnMut(Option<&str>) -> Result<Value>,
+) -> Result<OpencodeChats> {
+    let ids: HashSet<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| valid_identity(id))
+        .collect();
+    let folders: HashSet<_> = folders
+        .iter()
+        .copied()
+        .filter(|folder| valid_identity(folder))
+        .collect();
+    let mut chats = OpencodeChats::default();
+    let mut newest = HashMap::new();
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    loop {
+        let response = page(cursor.as_deref())?;
+        for session in response["data"]
+            .as_array()
+            .context("OpenCode session list has no data list")?
+        {
+            let id = session["id"]
+                .as_str()
+                .context("OpenCode session has no identity")?;
+            if ids.contains(id) {
+                chats.existing.insert(id.to_owned());
+                continue;
+            }
+            if !session["parentID"].is_null() || !session["time"]["archived"].is_null() {
+                continue;
+            }
+            let folder = session["location"]["directory"]
+                .as_str()
+                .context("OpenCode session has no directory")?;
+            if !folders.contains(folder) {
+                continue;
+            }
+            let updated = session["time"]["updated"]
+                .as_i64()
+                .context("OpenCode session has no update time")?;
+            if newest
+                .get(folder)
+                .is_none_or(|previous| updated > *previous)
+            {
+                newest.insert(folder.to_owned(), updated);
+                chats.latest.insert(folder.to_owned(), id.to_owned());
+            }
+        }
+        cursor = match &response["cursor"]["next"] {
+            Value::Null => break,
+            Value::String(next) => Some(next.clone()),
+            _ => bail!("OpenCode session list has an invalid cursor"),
         };
-        chats.record(id.to_owned(), row["folder"].as_str().map(str::to_owned));
+        anyhow::ensure!(
+            seen.insert(cursor.clone()),
+            "OpenCode session list repeated a cursor"
+        );
     }
     Ok(chats)
 }
@@ -899,7 +890,7 @@ fn opencode_chat_query(ids: &[&str], folders: &[&str]) -> Option<String> {
     let ids = sql_list(ids);
     let folders = sql_list(folders);
     let saved = (!ids.is_empty())
-        .then(|| format!("SELECT id, NULL AS folder FROM session WHERE id IN ({ids})"));
+        .then(|| format!("SELECT id, NULL AS folder FROM session_v2 WHERE id IN ({ids})"));
     if folders.is_empty() {
         return saved;
     }
@@ -910,7 +901,7 @@ fn opencode_chat_query(ids: &[&str], folders: &[&str]) -> Option<String> {
     };
     let latest = format!(
         "SELECT id, directory AS folder FROM (SELECT id, directory, row_number() OVER \
-         (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session \
+         (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session_v2 \
          WHERE directory IN ({folders}) AND parent_id IS NULL AND time_archived IS NULL\
          {unclaimed}) WHERE position = 1"
     );
@@ -932,31 +923,25 @@ fn sql_list(values: &[&str]) -> String {
         .join(",")
 }
 
-/// OpenCode's subcommands; with one, `opencode` is not running its interactive TUI.
+/// Installed V2 subcommands other than `mini`, which is also an interactive TUI.
 const OPENCODE_COMMANDS: &[&str] = &[
     "acp",
-    "agent",
-    "attach",
+    "api",
     "auth",
-    "completion",
-    "db",
     "debug",
-    "export",
-    "github",
-    "import",
     "mcp",
     "models",
-    "plug",
+    "pair",
     "plugin",
-    "pr",
-    "providers",
+    "reload",
     "run",
     "serve",
+    "service",
     "session",
     "stats",
     "uninstall",
+    "update",
     "upgrade",
-    "web",
 ];
 
 /// The agent whose interactive TUI runs in process group `group`, so the shell pane running
@@ -984,12 +969,11 @@ pub fn adopted_agent(group: libc::pid_t) -> Option<&'static str> {
     })
 }
 
-/// `"opencode"` or `"omp"` when `argv` starts that agent's interactive TUI: OpenCode without a
-/// subcommand or `--mini`, OMP without positional arguments such as a prompt.
+/// `"opencode"` or `"omp"` when `argv` starts that agent's interactive TUI, including V2 mini.
 fn agent_tui(argv: &[&str]) -> Option<&'static str> {
     let (program, args) = argv.split_first()?;
     match program.rsplit('/').next() {
-        Some("opencode")
+        Some("opencode" | "opencode.exe" | "opencode2")
             if !args
                 .iter()
                 .any(|arg| *arg == "--mini" || OPENCODE_COMMANDS.contains(arg)) =>
@@ -999,52 +983,6 @@ fn agent_tui(argv: &[&str]) -> Option<&'static str> {
         Some("omp") if args.iter().all(|arg| arg.starts_with('-')) => Some("omp"),
         _ => None,
     }
-}
-
-fn substitute_tui_config(text: &str, base: &Path) -> Result<String> {
-    // Match OpenCode's pre-JSONC expansion while retaining the original config's
-    // directory. Serializing afterwards safely embeds the resolved TUI values.
-    let mut expanded = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find("{env:") {
-        let token = &remaining[start + 5..];
-        let Some(end) = token.find('}') else { break };
-        expanded.push_str(&remaining[..start]);
-        expanded.push_str(&std::env::var(&token[..end]).unwrap_or_default());
-        remaining = &token[end + 1..];
-    }
-    expanded.push_str(remaining);
-    let mut result = String::with_capacity(expanded.len());
-    let mut offset = 0;
-    while let Some(relative) = expanded[offset..].find("{file:") {
-        let start = offset + relative;
-        result.push_str(&expanded[offset..start]);
-        let Some(end) = expanded[start..].find('}').map(|end| start + end) else {
-            result.push_str(&expanded[start..]);
-            return Ok(result);
-        };
-        let line_start = expanded[..start].rfind('\n').map_or(0, |index| index + 1);
-        if expanded[line_start..start].trim_start().starts_with("//") {
-            result.push_str(&expanded[start..=end]);
-        } else {
-            let name = &expanded[start + 6..end];
-            let path = if let Some(name) = name.strip_prefix("~/") {
-                PathBuf::from(
-                    std::env::var_os("HOME").context("HOME is required by TUI file reference")?,
-                )
-                .join(name)
-            } else {
-                base.join(name)
-            };
-            // OpenCode's TUI config loader treats unavailable file references as empty.
-            let content = fs::read_to_string(path).unwrap_or_default();
-            let escaped = serde_json::to_string(content.trim())?;
-            result.push_str(&escaped[1..escaped.len() - 1]);
-        }
-        offset = end + 1;
-    }
-    result.push_str(&expanded[offset..]);
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -1337,15 +1275,15 @@ mod tests {
     fn opencode_batch_query_escapes_and_dedupes() {
         assert_eq!(
             opencode_chat_query(&["ses_a", "it's", "ses_a", "", "nul\0", "ses_b"], &[]).as_deref(),
-            Some("SELECT id, NULL AS folder FROM session WHERE id IN ('ses_a','it''s','ses_b')")
+            Some("SELECT id, NULL AS folder FROM session_v2 WHERE id IN ('ses_a','it''s','ses_b')")
         );
         // Folders without a remembered chat ask for their newest chat no saved pane names.
         assert_eq!(
             opencode_chat_query(&["ses_a"], &["/w/it's", "/w/b", "/w/it's", ""]).as_deref(),
             Some(
-                "SELECT id, NULL AS folder FROM session WHERE id IN ('ses_a') UNION ALL \
+                "SELECT id, NULL AS folder FROM session_v2 WHERE id IN ('ses_a') UNION ALL \
                  SELECT id, directory AS folder FROM (SELECT id, directory, row_number() OVER \
-                 (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session \
+                 (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session_v2 \
                  WHERE directory IN ('/w/it''s','/w/b') AND parent_id IS NULL AND \
                  time_archived IS NULL AND id NOT IN ('ses_a')) WHERE position = 1"
             )
@@ -1354,7 +1292,7 @@ mod tests {
             opencode_chat_query(&[], &["/w/b"]).as_deref(),
             Some(
                 "SELECT id, directory AS folder FROM (SELECT id, directory, row_number() OVER \
-                 (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session \
+                 (PARTITION BY directory ORDER BY time_updated DESC) AS position FROM session_v2 \
                  WHERE directory IN ('/w/b') AND parent_id IS NULL AND time_archived IS NULL) \
                  WHERE position = 1"
             )
@@ -1373,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_chats_sqlite_reads_a_session_table() {
+    fn opencode_chats_sqlite_reads_only_the_v2_session_table() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("opencode.db");
         // OpenCode keeps the file in WAL mode and commits while crit restores. This writer
@@ -1384,16 +1322,21 @@ mod tests {
                 "PRAGMA journal_mode = WAL; \
                  CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, \
                  time_archived INTEGER, time_updated INTEGER); \
-                 INSERT INTO session VALUES \
+                 INSERT INTO session VALUES ('ses_legacy', '/w/a', NULL, NULL, 9999); \
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, \
+                 time_archived INTEGER, time_updated INTEGER); \
+                 INSERT INTO session_v2 VALUES \
                  ('ses_saved', '/w/a', NULL, NULL, 300), \
                  ('ses_old', '/w/a', NULL, NULL, 100), \
                  ('ses_new', '/w/a', NULL, NULL, 200), \
                  ('ses_archived', '/w/a', NULL, 1, 400), \
                  ('ses_child', '/w/a', 'ses_new', NULL, 500), \
-                 ('ses_elsewhere', '/w/b', NULL, NULL, 600)",
+                 ('ses_elsewhere', '/w/b', NULL, NULL, 600), \
+                 ('ses_nested', '/w/a/child', NULL, NULL, 900)",
             )
             .unwrap();
-        let query = opencode_chat_query(&["ses_saved", "ses_gone"], &["/w/a"]).unwrap();
+        let query =
+            opencode_chat_query(&["ses_saved", "ses_gone", "ses_legacy"], &["/w/a"]).unwrap();
         let chats = opencode_chats_sqlite(&database, &query).unwrap();
         // Only the saved chat that exists is reported. The folder's newest chat is neither
         // that one (its own pane reopens it) nor an archived, child or other folder's chat.
@@ -1403,7 +1346,7 @@ mod tests {
             HashMap::from([("/w/a".to_owned(), "ses_new".to_owned())])
         );
         writer
-            .execute_batch("INSERT INTO session VALUES ('ses_next', '/w/a', NULL, NULL, 700)")
+            .execute_batch("INSERT INTO session_v2 VALUES ('ses_next', '/w/a', NULL, NULL, 700)")
             .unwrap();
         let chats = opencode_chats_sqlite(&database, &query).unwrap();
         assert_eq!(chats.latest["/w/a"], "ses_next");
@@ -1427,8 +1370,7 @@ mod tests {
         )
         .unwrap();
         assert!(read("garbage.db").is_none());
-        // A database that is not OpenCode's, and one whose `session` lacks a column the query
-        // names.
+        // A database that is not OpenCode's, and one with only the obsolete V1 session table.
         Connection::open(temp.path().join("other.db"))
             .unwrap()
             .execute_batch("CREATE TABLE project (id TEXT)")
@@ -1442,8 +1384,82 @@ mod tests {
     }
 
     #[test]
+    fn opencode_api_discovery_pages_and_preserves_exact_resume_rules() {
+        let row = |id, directory, updated, parent, archived| {
+            serde_json::json!({
+                "id": id, "location": {"directory": directory},
+                "time": {"updated": updated, "archived": archived}, "parentID": parent
+            })
+        };
+        let mut calls = Vec::new();
+        let chats = opencode_chats_api(
+            &["ses_saved", "ses_child", "ses_gone"],
+            &["/w/a"],
+            |cursor| {
+                calls.push(cursor.map(str::to_owned));
+                Ok(match cursor {
+                    None => serde_json::json!({
+                        "data": [
+                            row("ses_nested", "/w/a/nested", 900, None::<&str>, None::<i64>),
+                            row("ses_archived", "/w/a", 800, None, Some(1)),
+                            row("ses_child", "/w/a", 700, Some("ses_saved"), None),
+                            row("ses_saved", "/w/a", 600, None, None),
+                            row("ses_new", "/w/a", 500, None, None)
+                        ], "cursor": {"next": "page2"}
+                    }),
+                    Some("page2") => serde_json::json!({
+                        "data": [row("ses_old", "/w/a", 100, None, None)]
+                    }),
+                    _ => panic!("unexpected cursor"),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, [None, Some("page2".to_owned())]);
+        assert_eq!(
+            chats.existing,
+            HashSet::from(["ses_saved".to_owned(), "ses_child".to_owned()])
+        );
+        assert_eq!(
+            chats.latest,
+            HashMap::from([("/w/a".to_owned(), "ses_new".to_owned())])
+        );
+        let empty = opencode_chats_api(&["ses_missing"], &["/empty"], |_| {
+            Ok(serde_json::json!({"data": []}))
+        })
+        .unwrap();
+        assert!(empty.existing.is_empty() && empty.latest.is_empty());
+    }
+
+    #[test]
+    fn opencode_api_discovery_reports_errors_instead_of_missing_chats() {
+        assert!(
+            opencode_chats_api(&["ses_saved"], &[], |_| { bail!("server unavailable") })
+                .unwrap_err()
+                .to_string()
+                .contains("server unavailable")
+        );
+        for response in [
+            serde_json::json!({}),
+            serde_json::json!({"data": [{}]}),
+            serde_json::json!({"data": [], "cursor": {"next": 1}}),
+            serde_json::json!({"data": [], "cursor": {"next": "same"}}),
+        ] {
+            assert!(opencode_chats_api(&["ses_saved"], &[], |_| Ok(response.clone())).is_err());
+        }
+    }
+
+    #[test]
     fn only_interactive_agent_tuis_are_adopted() {
         assert_eq!(agent_tui(&["opencode"]), Some("opencode"));
+        assert_eq!(agent_tui(&["/bin/opencode.exe", "mini"]), Some("opencode"));
+        assert_eq!(
+            agent_tui(&["/bin/opencode2", "--session", "ses_a"]),
+            Some("opencode")
+        );
+        for subcommand in ["api", "pair", "reload", "service", "update"] {
+            assert_eq!(agent_tui(&["opencode", subcommand]), None);
+        }
         assert_eq!(
             agent_tui(&["/bin/opencode", "-s", "ses_a", "-m", "p/m", "."]),
             Some("opencode")
@@ -1618,28 +1634,246 @@ mod tests {
     }
 
     #[test]
-    fn explicit_tui_overlay_preserves_jsonc_plugins_and_relative_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("tui.jsonc");
+    fn v2_package_injection_preserves_existing_plugins_and_options() {
         let mut config = parse_config(
             r#"{
-            // The user plugin and options must survive injection.
-            "plugin": [["./mine.js", {"token":"unchanged"}], "package-name",],
-            "attention": {"sounds": {"done": "sounds/done.wav"}},
-            "theme": "custom",
-        }"#,
+                // V2 plugin options and all unrelated configuration survive.
+                "plugins": [{"package":"./mine","options":{"token":"unchanged"}}, "package-name",],
+                "model": "provider/model",
+            }"#,
             "test",
         )
         .unwrap();
-        relocate_tui_config(&mut config, &source).unwrap();
-        add_plugin(&mut config, "file:///managed/crit.js").unwrap();
-        assert_eq!(config["plugin"][0][1]["token"], "unchanged");
-        assert_eq!(config["plugin"][1], "package-name");
-        assert_eq!(config["plugin"][2], "file:///managed/crit.js");
-        assert_eq!(config["theme"], "custom");
-        assert_eq!(
-            config["attention"]["sounds"]["done"],
-            temp.path().join("sounds/done.wav").to_str().unwrap()
+        add_plugin(&mut config, "file:///managed/crit").unwrap();
+        add_plugin(&mut config, "file:///managed/crit").unwrap();
+        assert_eq!(config["plugins"][0]["options"]["token"], "unchanged");
+        assert_eq!(config["plugins"][1], "package-name");
+        assert_eq!(config["plugins"][2], "file:///managed/crit");
+        assert_eq!(config["plugins"].as_array().unwrap().len(), 3);
+        assert_eq!(config["model"], "provider/model");
+    }
+
+    #[test]
+    fn launch_uses_server_package_without_overriding_native_cli_settings() {
+        let assets = tempfile::tempdir().unwrap();
+        let (_, args, env) = launch(
+            "opencode",
+            1,
+            Path::new("/socket"),
+            None,
+            None,
+            assets.path(),
+        )
+        .unwrap();
+        assert!(args.iter().any(|arg| arg == "--standalone"));
+        let config: Value = serde_json::from_str(
+            &env.iter()
+                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(
+            config["plugins"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(file_url(assets.path()).unwrap()))
         );
+        assert!(!env.iter().any(
+            |(name, _)| name == "OPENCODE_TUI_CONFIG" || name == "OPENCODE_CLI_CONFIG_CONTENT"
+        ));
+        let manifest: Value = serde_json::from_str(
+            ASSETS
+                .iter()
+                .find(|(name, _)| *name == "package.json")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(manifest["exports"]["."], "./opencode.js");
+        assert_eq!(manifest["exports"]["./tui"], "./opencode-tui.js");
+    }
+
+    /// Explicit smoke test against an installed V2 binary; no credentials or live workspace.
+    #[test]
+    #[ignore = "requires installed OpenCode 2 and launches its private runtime"]
+    fn opencode_v2_real_launch() {
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+        let temp = tempfile::tempdir().unwrap();
+        let assets = temp.path().join("plugin");
+        fs::create_dir(&assets).unwrap();
+        for (name, content) in ASSETS {
+            fs::write(assets.join(name), content).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0; 8192];
+                let body = loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0, "incomplete model request");
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]);
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().unwrap())
+                            })
+                            .expect("model request content length");
+                        if bytes.len() >= end + 4 + length {
+                            break serde_json::from_slice::<Value>(
+                                &bytes[end + 4..end + 4 + length],
+                            )
+                            .unwrap();
+                        }
+                    }
+                };
+                tx.send(body).unwrap();
+                let event = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":{"role":"assistant","content":"Crit V2 smoke passed"},"finish_reason":null}]});
+                let finish = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let (_, _, env) = launch(
+            "opencode",
+            1,
+            &temp.path().join("agent.sock"),
+            None,
+            None,
+            &assets,
+        )
+        .unwrap();
+        let mut config: Value = serde_json::from_str(
+            &env.iter()
+                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        config["model"] = json!("crit-smoke/smoke");
+        config["providers"] = json!({"crit-smoke":{"name":"Crit smoke","env":["CRIT_SMOKE_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":format!("http://{address}/v1")},"models":{"smoke":{"name":"Smoke"}}}});
+        let log = fs::File::create(temp.path().join("opencode.log")).unwrap();
+        let mut command = Command::new("opencode");
+        command
+            .args([
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--model",
+                "crit-smoke/smoke",
+                "Reply briefly.",
+            ])
+            .current_dir(temp.path())
+            .envs(env)
+            .env(
+                "CRIT_BIN",
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("crit"),
+            )
+            .env("PWD", temp.path())
+            .env("OPENCODE_CONFIG_CONTENT", config.to_string())
+            .env(
+                "CRIT_SANDBOX_NOTE",
+                "CRIT_REAL_SMOKE_SANDBOX: keep scratch on disk, never /tmp",
+            )
+            .env("CRIT_SMOKE_KEY", "local-only")
+            .env("CRIT_SANDBOX", temp.path().join("sandbox"))
+            .env_remove("OPENCODE_SERVER_PASSWORD")
+            .env_remove("OPENCODE_PASSWORD")
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        for name in [
+            "XDG_STATE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env(name, temp.path().join(name));
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                panic!(
+                    "OpenCode smoke timeout: {}",
+                    fs::read_to_string(temp.path().join("opencode.log")).unwrap()
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        stopping.store(true, Ordering::Release);
+        worker.join().unwrap();
+        let output = fs::read_to_string(temp.path().join("opencode.log")).unwrap();
+        assert!(status.success(), "{output}");
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert!(
+            requests.iter().any(|body| body["messages"]
+                .to_string()
+                .contains("CRIT_REAL_SMOKE_SANDBOX")),
+            "sandbox note missing: {output}"
+        );
+        assert!(
+            requests.iter().any(|body| {
+                let direct = body["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "crit_check")
+                });
+                let code_mode = body["messages"].to_string().contains("tools.crit_check({")
+                    && body["tools"].as_array().is_some_and(|tools| {
+                        tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "execute")
+                    });
+                direct || code_mode
+            }),
+            "crit_check absent from direct tools and Code Mode catalog: {output}"
+        );
+        assert!(!output.contains("plugin.error"), "{output}");
+        println!(
+            "Real V2 launch succeeded; captured {} model requests with sandbox note and crit_check",
+            requests.len()
+        );
+    }
+
+    #[test]
+    fn saved_omp_fifo_is_rejected_without_waiting_for_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        let error = validate_resume("omp", path.to_str().unwrap()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 }

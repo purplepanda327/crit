@@ -1,11 +1,8 @@
-// Adapted from Herdr src/integration/assets/opencode/herdr-agent-state.js
-// (Apache-2.0). Crit uses this only for local `run`/Mini; the full TUI owns its
-// lifecycle through opencode-tui.js, including attached servers and selection.
+// Adapted from Herdr's Apache-2.0 OpenCode lifecycle integration.
+// Full TUI panes (including attached servers) report selection from the TUI part.
+import { Plugin } from "@opencode/plugin";
 import { createReporter } from "./reporter.js";
 import { createCheckClient, CHECK_INSTRUCTIONS, CHECK_DESCRIPTION } from "./checks.js";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
 function ownsLocalLifecycle() {
   const args = process.argv.slice(2);
@@ -19,164 +16,168 @@ function ownsLocalLifecycle() {
 }
 
 let claimed = false;
-// OpenCode's TUI copies process.env into its server Worker before the TUI plugin
-// claims the pane, so tool, `!` shell and PTY children would inherit an empty
-// owner. Pin it to this process so a nested `opencode run` or `omp` cannot claim.
-const pinOwner = {
-  "shell.env": async (_input, output) => {
-    if (process.env.CRIT_ENV === "1") output.env.CRIT_AGENT_PID = String(process.pid);
-  },
-  // Crit's note on where scratch goes: its sandbox, not a RAM-backed /tmp. OMP takes it as
-  // --append-system-prompt; OpenCode has no such flag, so every request's system prompt gets it.
-  "experimental.chat.system.transform": async (_input, output) => {
-    const note = process.env.CRIT_SANDBOX_NOTE;
-    if (process.env.CRIT_ENV === "1" && process.env.CRIT_BIN && !output.system.includes(CHECK_INSTRUCTIONS)) output.system.push(CHECK_INSTRUCTIONS);
-    if (note && !output.system.includes(note)) output.system.push(note);
-  },
-};
-async function server(input) {
-  const checks = createCheckClient();
-  const base = { ...pinOwner };
-  let checkSession;
-  if (checks) {
-    // OpenCode installs its version-matched SDK in the global config directory
-    // before loading plugins. Crit's assets live elsewhere, so resolve from there.
-    // SDK exports are import-only; createRequire().resolve cannot resolve them.
-    const config = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
-    const { tool } = await import(import.meta.resolve("@opencode-ai/plugin/tool",
-      pathToFileURL(join(config, "package.json")).href));
-    base.tool = {
-      crit_check: tool({
-        description: CHECK_DESCRIPTION,
-        args: { action: tool.schema.enum(["acquire", "release", "status"]) },
-        async execute({ action }, ctx) {
-          const session = await input?.client?.session.get({ path: { id: ctx.sessionID } });
-          if (!session?.data || session.data.parentID) throw new Error("crit_check belongs to the pane's root session");
-          checkSession = ctx.sessionID;
-          return checks.execute(action, {
-            cwd: ctx.directory || input?.directory, signal: ctx.abort,
-            progress: (text) => ctx.metadata({ title: "Crit check", metadata: { progress: text } }),
-          });
-        },
-      }),
-    };
-    base["chat.message"] = async ({ sessionID }) => {
-      const result = await input?.client?.session.get({ path: { id: sessionID } });
-      if (result?.data && !result.data.parentID) {
-        if (sessionID !== checkSession && checkSession) await checks.finish(input?.directory);
-        checkSession = sessionID;
+export default Plugin.define({
+  id: "crit.opencode.server",
+  async setup(ctx) {
+    const directory = ctx.location.directory;
+    let checkSession;
+    // A TUI server snapshots the environment before the UI claims ownership.
+    // Only that unclaimed root or this process may create a check client; a
+    // nested OpenCode inherits a different nonempty PID and stays excluded.
+    const checks = !process.env.CRIT_AGENT_PID || process.env.CRIT_AGENT_PID === String(process.pid)
+      ? createCheckClient({ ...process.env, CRIT_AGENT_PID: String(process.pid) }) : undefined;
+    let checkDirectory = directory;
+    let disposed = false;
+    const controller = new AbortController();
+    // The TUI server may have inherited an unclaimed owner. Shell children must
+    // inherit this process's PID even when this plugin cannot claim the pane.
+    await ctx.shell.hook("create.before", (event) => {
+      if (process.env.CRIT_ENV === "1") event.env.CRIT_AGENT_PID = String(process.pid);
+    });
+    const system = (event) => {
+      const notes = [process.env.CRIT_ENV === "1" && process.env.CRIT_BIN && CHECK_INSTRUCTIONS,
+        process.env.CRIT_SANDBOX_NOTE];
+      for (const note of notes) {
+        if (note && !event.system.some((part) => part.type === "text" && part.text === note)) {
+          event.system.push({ type: "text", text: note });
+        }
       }
     };
-    base.event = async ({ event }) => {
-      const data = event?.properties ?? {};
-      const id = data.sessionID ?? data.info?.id;
-      if (event.type === "server.instance.disposed" ||
-          (id === checkSession && (["session.idle", "session.error", "session.deleted"].includes(event.type) ||
-            (event.type === "session.status" && data.status?.type === "idle")))) {
-        await checks.finish(input?.directory);
-      }
-    };
-    base.dispose = () => checks.finish(input?.directory);
-  }
-  if (claimed || !ownsLocalLifecycle()) return base;
-  const reporter = createReporter();
-  if (!reporter) return base;
-  claimed = true;
-  let selected = process.env.CRIT_RESUME_ID || undefined;
-  let state = "unknown";
-  let error;
-  const parents = new Map();
-  const blockers = new Map();
-  let epoch = 0;
+    for (const kind of ["context", "compaction", "generate", "title"]) await ctx.session.hook(kind, system);
 
-  function root(id) {
-    const seen = new Set();
-    while (typeof id === "string" && !seen.has(id)) {
-      if (id === selected) return id;
-      seen.add(id);
-      id = parents.get(id);
+    async function selectCheckSession(sessionID, session) {
+      if (!checks || session.parentID) return;
+      if (checkSession && checkSession !== sessionID) await checks.finish(checkDirectory);
+      checkSession = sessionID;
+      checkDirectory = session.location?.directory || directory;
     }
-  }
-  function publish() {
-    const generation = epoch;
-    const request = selected && [...blockers.values()].find((request) => root(request.sessionID) === selected);
-    return reporter.report(request ? "blocked" : state,
-      request ? request.questions?.[0]?.question || request.permission || "Waiting for user input" : error,
-      () => generation === epoch, selected ?? null);
-  }
-  await publish();
-  return {
-    ...base,
-    "chat.message": async ({ sessionID }) => {
-      await base["chat.message"]?.({ sessionID });
-      if (!sessionID || parents.has(sessionID)) return;
-      if (selected !== sessionID) { epoch += 1; blockers.clear(); }
+    if (checks) {
+      await ctx.tool.transform((editor) => editor.add({
+        name: "crit_check",
+        description: CHECK_DESCRIPTION,
+        input: { type: "object", properties: { action: { type: "string", enum: ["acquire", "release", "status"] } },
+          required: ["action"], additionalProperties: false },
+        async execute({ action }, tool) {
+          const session = await ctx.session.get({ sessionID: tool.sessionID });
+          if (!session || session.parentID) throw new Error("crit_check belongs to the pane's root session");
+          await selectCheckSession(tool.sessionID, session);
+          return { content: await checks.execute(action, {
+            cwd: checkDirectory, signal: tool.signal,
+            progress: (text) => tool.progress({ title: "Crit check", progress: text }),
+          }) };
+        },
+      }));
+    }
+    const reporter = !claimed && ownsLocalLifecycle() ? createReporter() : undefined;
+    if (reporter) claimed = true;
+    let selected = process.env.CRIT_RESUME_ID || undefined;
+    let state = "unknown";
+    let error;
+    const parents = new Map();
+    const blockers = new Map();
+    const running = new Set();
+    let epoch = 0;
+    function root(id) {
+      const seen = new Set();
+      while (typeof id === "string" && !seen.has(id)) {
+        if (id === selected) return id;
+        seen.add(id);
+        id = parents.get(id);
+      }
+    }
+    function publish() {
+      if (!reporter) return;
+      const generation = epoch;
+      const request = selected && [...blockers.values()].find((request) => root(request.sessionID) === selected);
+      const working = [...running].some((id) => root(id) === selected);
+      return reporter.report(request ? "blocked" : error ? "blocked" : working ? "working" : state,
+        request ? request.title || request.message || request.action || "Waiting for user input" : error,
+        () => !disposed && generation === epoch, selected ?? null);
+    }
+    await publish();
+    await ctx.session.hook("prompt", async ({ sessionID }) => {
+      const session = await ctx.session.get({ sessionID });
+      if (!session) return;
+      if (session.parentID) { parents.set(sessionID, session.parentID); return; }
+      await selectCheckSession(sessionID, session);
+      if (!reporter) return;
+      if (selected !== sessionID) { epoch += 1; blockers.clear(); running.clear(); }
       selected = sessionID;
       state = "working";
       error = undefined;
       await publish();
-    },
-    event: async ({ event }) => {
-      await base.event?.({ event });
-      const data = event?.properties ?? {};
-      if (data.info?.id && data.info.parentID) parents.set(data.info.id, data.info.parentID);
-      const id = data.sessionID ?? data.info?.id;
-      if (event.type === "session.created" && data.info?.id && !data.info.parentID) {
-        epoch += 1;
-        selected = data.info.id;
-        blockers.clear();
-        state = "idle";
-        error = undefined;
-        await publish();
+    });
+    async function event(event) {
+      const data = event.data;
+      const id = data.sessionID ?? data.form?.sessionID;
+      if (checks && ((event.type === "location.shutdown" && event.location?.directory === directory) ||
+          (id === checkSession && ["session.execution.succeeded", "session.execution.failed",
+            "session.execution.interrupted", "session.deleted", "session.idle"].includes(event.type)) ||
+          (id === checkSession && event.type === "session.status" && data.status.type === "idle"))) {
+        await checks.finish(checkDirectory);
+      }
+      if (!reporter) return;
+      if (event.type === "session.created") {
+        if (data.parentID) parents.set(id, data.parentID);
+        else if (!event.location || event.location.directory === directory) {
+          epoch += 1;
+          selected = id;
+          blockers.clear(); running.clear(); state = "idle"; error = undefined;
+          await publish();
+        }
         return;
       }
       if (!selected || root(id) !== selected) return;
       switch (event.type) {
-        case "permission.asked":
-        case "question.asked":
-          if (typeof data.id === "string") blockers.set(`${event.type.split(".")[0]}:${data.id}`, data);
-          break;
-        case "permission.replied":
-        case "question.replied":
-        case "question.rejected":
-          blockers.delete(`${event.type.split(".")[0]}:${data.requestID}`);
-          break;
+        case "permission.asked": blockers.set(`permission:${data.id}`, data); break;
+        case "form.created": blockers.set(`form:${data.form.id}`, data.form); break;
+        case "permission.replied": blockers.delete(`permission:${data.requestID}`); break;
+        case "form.replied":
+        case "form.cancelled": blockers.delete(`form:${data.id}`); break;
+        case "session.execution.started": running.add(id); if (id === selected) { error = undefined; state = "working"; } break;
         case "session.status":
-          if (id !== selected) return;
-          if (data.status?.type === "busy" || data.status?.type === "retry") {
-            state = "working";
-            error = undefined;
-          } else if (data.status?.type === "idle") {
-            // OpenCode publishes idle right after session.error; keep the error until the next turn.
-            if (error) return;
-            state = "idle";
-          } else return;
+          if (["busy", "retry"].includes(data.status.type)) {
+            running.add(id);
+            if (id === selected) { error = undefined; state = "working"; }
+          } else {
+            running.delete(id);
+            if (id === selected && !error) state = "idle";
+          }
           break;
+        case "session.execution.failed":
+          if (id === selected) { error = data.error.message || "Agent error"; state = "blocked"; }
+          running.delete(id);
+          break;
+        case "session.execution.succeeded":
+        case "session.execution.interrupted":
         case "session.idle":
-          if (id !== selected || error) return;
-          state = "idle";
-          break;
-        case "session.error":
-          if (id !== selected || data.error?.name === "MessageAbortedError") return;
-          state = "blocked";
-          error = data.error?.data?.message || "Agent error";
+          running.delete(id);
+          if (id === selected && !error) state = "idle";
           break;
         case "session.deleted":
           for (const [key, request] of blockers) if (request.sessionID === id) blockers.delete(key);
-          parents.delete(id);
-          if (id === selected) {
-            epoch += 1;
-            selected = undefined;
-            state = "unknown";
-            error = undefined;
-          }
+          parents.delete(id); running.delete(id);
+          if (id === selected) { epoch += 1; selected = undefined; state = "unknown"; error = undefined; }
           break;
-        default:
-          return;
+        default: return;
       }
       await publish();
-    },
-  };
-}
-
-export default { id: "crit.opencode.server", server };
+    }
+    const events = (async () => {
+      for await (const value of ctx.event.subscribe({ signal: controller.signal })) await event(value);
+    })().catch(async (cause) => {
+      if (controller.signal.aborted) return;
+      console.error("Crit OpenCode event stream failed", cause);
+      await checks?.finish(checkDirectory);
+      state = "unknown"; running.clear(); blockers.clear(); error = undefined;
+      await publish();
+    });
+    return async () => {
+      disposed = true;
+      controller.abort();
+      await events;
+      await checks?.finish(checkDirectory);
+      if (reporter) { claimed = false; await reporter.report("unknown"); }
+    };
+  },
+});

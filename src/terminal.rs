@@ -5,7 +5,7 @@ use crate::{
     limits::Limiter,
     sandbox::Sandbox,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
@@ -17,6 +17,7 @@ use std::{
         unix::process::CommandExt,
     },
     path::Path,
+    process::{Command, Output},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,6 +25,169 @@ use std::{
     },
     time::{Duration, Instant},
 };
+fn succeeded(output: Output, operation: &str) -> Result<Output> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "{operation}: {}{}{}",
+            stderr.trim_end(),
+            if stderr.is_empty() { "" } else { "\n" },
+            stdout.trim_end()
+        );
+    }
+    Ok(output)
+}
+
+/// Bounded, supervised capture for startup helpers. Descendants are stopped on failure.
+pub(crate) fn output_within(
+    command: &mut Command,
+    operation: &str,
+    deadline: Duration,
+) -> Result<Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    ensure!(!deadline.is_zero(), "{operation}: command deadline expired");
+
+    // Nonblocking drains keep the deadline valid even when a plugin forks a
+    // descendant that inherits stdout. Never wait on unbounded reader threads.
+    fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
+        let mut buffer = [0; 8192];
+        for _ in 0..4 {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return Ok(true),
+                Ok(count) => {
+                    ensure!(
+                        bytes.len() + count <= 16 * 1024 * 1024,
+                        "output exceeded the 16 MiB command limit"
+                    );
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(test))]
+    {
+        // This supervisor must outlive a killed operation/worker/guardian so
+        // detached Compose-plugin descendants cannot survive their owner.
+        let parent = std::process::id();
+        let mut supervised = Command::new(format!("/proc/{parent}/exe"));
+        supervised.args(["__pane", "--parent", &parent.to_string(), "--"]);
+        supervised
+            .arg(command.get_program())
+            .args(command.get_args());
+        if let Some(directory) = command.get_current_dir() {
+            supervised.current_dir(directory);
+        }
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                supervised.env(key, value);
+            } else {
+                supervised.env_remove(key);
+            }
+        }
+        *command = supervised;
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("{operation}: could not launch command"))?;
+    let mut stdout = child.stdout.take().context("command stdout missing")?;
+    let mut stderr = child.stderr.take().context("command stderr missing")?;
+    let result = (|| -> Result<(Vec<u8>, Vec<u8>)> {
+        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            ensure!(
+                flags >= 0
+                    && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+                "could not make command output nonblocking"
+            );
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let started = Instant::now();
+        loop {
+            let previous = (out.len(), err.len());
+            let out_done = drain(&mut stdout, &mut out)?;
+            let err_done = drain(&mut stderr, &mut err)?;
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if waited < 0 {
+                return Err(std::io::Error::last_os_error()).context("wait for captured command");
+            }
+            if unsafe { info.si_pid() } != 0 {
+                // Keep the leader unreaped until descendants are signalled:
+                // its process-group identity cannot be reused in this gap.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                if out_done && err_done {
+                    return Ok((out, err));
+                }
+            }
+            ensure!(
+                started.elapsed() < deadline,
+                "{operation}: command did not answer within {}s",
+                deadline.as_secs_f64()
+            );
+            if previous == (out.len(), err.len()) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    })();
+    #[cfg(not(test))]
+    if result.is_err() {
+        // Let __pane terminate and reap its separately grouped descendants
+        // before escalating. Killing the supervisor first would orphan them.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let closing = Instant::now();
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if waited < 0
+                || unsafe { info.si_pid() } != 0
+                || closing.elapsed() >= Duration::from_secs(4)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let status = child
+        .wait()
+        .with_context(|| format!("{operation}: reap captured command"))?;
+    let (stdout, stderr) = result?;
+    succeeded(
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        operation,
+    )
+}
 
 /// Chunks queued for one pane's PTY before further input is refused. A keystroke
 /// is one chunk and a scripted burst can outrun the writer thread, so this
@@ -1272,6 +1436,23 @@ mod tests {
         }
         FIXTURE_THREAD.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
         unsafe {
+            let mut mask = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut mask);
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+            ] {
+                libc::sigaddset(&mut mask, signal);
+            }
+            // A termination can arrive immediately after the PTY is spawned.
+            // Block before installing the relay, or it can signal itself forever.
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                0
+            );
             for signal in [
                 libc::SIGCHLD,
                 libc::SIGTERM,

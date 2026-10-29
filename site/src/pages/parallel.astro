@@ -48,6 +48,10 @@ const manualControls = [
   'Split side by side',
   'Split top and bottom',
   'Full width',
+  'Start project services (Compose)',
+  'Stop project services (Compose)',
+  'Project service status / logs (Compose)',
+  'Show Crit artifact locations',
   'Request checking turn',
   'Release / cancel checking turn',
   'Restart checking runtime',
@@ -120,7 +124,7 @@ const steps = [
 const needs = [
   ['Rust with Cargo, and Git', 'To build Crit and to make worktrees.'],
   ['OMP or OpenCode', 'For agent sessions. Ask Crit needs an authenticated OMP.'],
-  ['Docker Compose', 'Optional, for the project’s shared checking runtime.'],
+  ['Docker Compose', 'Optional, for ordinary project services or shared checks.'],
   ['Kitty', 'Optional, for the shortcut integration.'],
 ];
 ---
@@ -285,7 +289,7 @@ const needs = [
             <p class="pl-num" aria-hidden="true">04</p>
             <p class="pl-kicker">Stacks · optional</p>
             <h2 id="stacks-title" class="pl-h2">Parallel coding. Exclusive checks.</h2>
-            <p class="pl-lead">One project-owned Compose runtime serves interactive checking turns in FIFO order. Agents and shells keep coding independently in their own worktrees; only an explicit checking request starts containers. Preview follows the active owner’s checkout, not the focused tab.</p>
+            <p class="pl-lead">Run ordinary services with <code>crit compose up -d --build</code>, then <code>ps</code>, <code>logs --follow</code>, <code>exec SERVICE sh</code> or <code>down</code>. No shared checker or Git repository is required. For explicitly coordinated checks, one project-owned runtime serves turns in FIFO order; preview follows its active owner.</p>
           </header>
           <div class="pl-stacks">
             <div class="pl-stack-main">
@@ -329,6 +333,9 @@ const needs = [
           <div class="pl-life-notes">
             <p><code>[checks].cpus</code> defaults to half the available CPUs, clamped to 1–4; <code>memory_mib</code> defaults to half physical RAM, clamped to 1024–8192 MiB. Overrides accept 0.1–64 CPUs and 128–262144 MiB. These are aggregate running-service budgets; stricter configured per-service limits remain. The Docker build daemon is not capped.</p>
             <p>Checks use the owner’s mutable checkout and observe HEAD; neither observation nor acquiring a turn is an automatic check pass. Crit does not auto-merge, reset, make an extra validation worktree, or use an LLM coordinator.</p>
+            <p>F1 then F2 offers Compose start, stop, status and logs. Stop requires confirmation and retains data volumes; detached services survive closing Crit. Native Compose keeps your configuration, service users and Docker permissions unchanged. Managed checks create permitted missing bind directories as your host user, preserve <code>create_host_path: false</code>, and never change existing ownership. Retained anonymous volumes are not automatically reused; choose named volumes for persistent data.</p>
+            <p><code>crit artifacts</code> maps temporary files, the saved workspace, check state and integrations without a disk scan. <code>crit sandbox status</code> measures usage; <code>crit sandbox clean</code> protects open and recently used workspace scratch. <code>clean --all</code> requires every window using that sandbox to close, preserves unmarked directories and reports failures. Chats, source checkouts and Docker data are not scratch-cleaned.</p>
+            <p>Projects without Compose configuration use the same exclusive FIFO turn, guardian cleanup and supervised <code>crit check exec</code>, with an empty service list and no Docker dependency. Native checks still use the real project lock. Malformed configuration fails closed rather than opting into native mode; removing Compose configuration does not skip cleanup of previously managed resources.</p>
           </div>
         </div>
       </section>
@@ -398,7 +405,7 @@ const needs = [
                   </ul>
                   <h3 class="pl-mini">Good to know</h3>
                   <ul>
-                    <li>Every startup, the window owning the saved workspace checks for updates in parallel and waits for any necessary installs before restoring or launching agents. The first panes use the updated tools. OMP installs only newer builds; Crit checks OpenCode 1 release metadata before <code>opencode upgrade VERSION</code>, skipping current versions and major-version changes. Failed checks or updates show a diagnostic and startup continues with the installed version.</li>
+                    <li>Every startup, the window owning the saved workspace checks for updates in parallel and waits for any necessary installs before restoring or launching agents. The first panes use the updated tools. OMP installs only newer builds; Crit checks official <code>@opencode/cli</code> and platform-package release metadata before <code>opencode upgrade VERSION</code>, skipping current versions and major-version changes. Failed checks or updates show a diagnostic and startup continues with the installed version.</li>
                     <li><code>crit --help</code> carries the full notes on projects, restore, Ask Crit and Docker.</li>
                   </ul>
                 </div>

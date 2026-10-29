@@ -30,10 +30,14 @@ impl PartialEq<Self> for Cell {
 
 impl Cell {
     pub(crate) fn new() -> Self {
+        Self::blank(crate::attrs::Attrs::default())
+    }
+
+    pub(crate) fn blank(attrs: crate::attrs::Attrs) -> Self {
         Self {
             contents: Default::default(),
             len: 0,
-            attrs: crate::attrs::Attrs::default(),
+            attrs: attrs.without_hyperlink(),
         }
     }
 
@@ -140,10 +144,7 @@ impl Cell {
         self.attrs.hyperlink.as_deref().map(String::as_str)
     }
 
-    pub(crate) fn set_hyperlink(
-        &mut self,
-        uri: Option<std::sync::Arc<String>>,
-    ) {
+    pub(crate) fn set_hyperlink(&mut self, uri: Option<std::sync::Arc<String>>) {
         self.attrs.hyperlink = uri;
     }
 

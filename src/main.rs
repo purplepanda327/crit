@@ -28,6 +28,8 @@ USAGE
   crit worktree list [--repo PATH]
   crit worktree create BRANCH [--base REF] [--repo PATH]
   crit worktree remove PATH [--repo PATH]
+  crit compose [--repo PATH] [--] COMPOSE_ARGS...
+  crit artifacts [--repo PATH]
   crit check acquire|request|release|cancel|status|restart|logs [--repo PATH]
   crit check release --automatic [--repo PATH]
   crit check exec [--repo PATH] -- PROGRAM [ARGS...]
@@ -48,10 +50,10 @@ OpenCode / Terminal. Nothing launches before the program choice. Esc cancels.
 Switch projects from the tab bar, F1, or F1 then F2.
 F2 opens global resources on the right: live sessions and checking runtimes
 grouped by project, independent of the selected tab. Click a session to focus
-it without restarting it; registered checkout rows retain open/delete controls.
+it without restarting it. Only checkouts with live panes or checking ownership appear.
 Ctrl+Shift+, or . opens a split picker:
 New worktree creates a separate checkout; Split terminal opens a shell in the
-same folder. Open or manage existing checkouts with F2.
+same folder. Open inactive checkouts through the existing-worktree picker.
 F12 persistently toggles Crit/native Kitty shortcuts. Run `crit setup kitty` once
 to enable the window-scoped mappings.
 
@@ -93,10 +95,12 @@ APPEARANCE
   Enter or Esc dismisses them; ordinary input is blocked until then, while
   F12 remains available. Dialogs never resize the embedded terminal.
   Routine closes, limit toggles, cleanup and creation successes are silent.
-  Selected sessions stay visible in the workspace header even when other
-  session labels overflow.
-  Worktree tabs fit their labels without padding short names. Longer labels
-  scroll through an 18-column slot. A compact status column follows the name:
+  Every agent or shell instance has its own top-level tab, including sessions
+  sharing a folder and Home. Tabs show the program and unique instance number;
+  Ctrl+Tab cycles instances across projects. A pane header shows only its instance.
+  Closing a tab without deleting its worktree leaves sibling instances running.
+  Tab labels fit without padding short names. Longer folder labels
+  scroll through an 18-column slot. A compact status column follows the instance:
   a baseline-aligned braille spinner while working, a blinking ◆ for a
   decision, ○ while starting, and × when exited. A green ✓ means an unread completed
   turn, not merely idle. Viewing the tab in the focused window clears it
@@ -192,16 +196,19 @@ SCRATCH SPACE
   symlink, and Crit makes it private. Each workspace has SANDBOX/FOLDER-ID
   there: its folder's name, then an ID of its path.
   Crit cleans the sandbox by itself. A checkout deleted from Crit, or with
-  crit worktree remove, takes its scratch with it at once. A pass at startup
-  and then daily, in the background at idle CPU and I/O priority, removes the
-  scratch of folders that no longer exist, anything inside a workspace's
-  scratch or left by Crit's own helpers untouched for 30 days, and the empty
-  folders of workspaces unused for 30 days; successful cleanup is silent. A
-  sandbox under /var/tmp is also aged by the system (systemd-tmpfiles).
-  crit sandbox status (or just crit sandbox) shows the sandbox, the space each
-  workspace's scratch takes, and your largest entries in a RAM-backed /tmp.
-  crit sandbox clean runs a pass now; with --all it deletes all scratch, but
-  only while no window owns the saved workspace.
+  crit worktree remove, takes its scratch with it at once. Startup and daily
+  passes run at idle CPU and I/O priority. Open or recently used workspaces
+  are protected, including other windows; unused scratch and helper files
+  are eligible after 30 days. Fresh trees are skipped without a full walk.
+  Successful cleanup is silent. A sandbox under /var/tmp is also aged by
+  the system (systemd-tmpfiles).
+  crit artifacts gives a quick map of temporary files, saved workspace,
+  check state and installed integrations, without scanning their contents.
+  F1 then F2 also offers Show Crit artifact locations.
+  crit sandbox status shows readable workspace paths and disk usage.
+  crit sandbox clean runs a pass now; --all requires every Crit window
+  using the sandbox to be closed. Unmarked workspace-like directories are
+  preserved, not guessed to be disposable. Cleanup failures return nonzero.
   A startup warning says when a RAM-backed /tmp holds over 1 GiB. Files an
   agent writes to a literal /tmp/... path despite the note still land in RAM,
   and Crit never deletes them: it did not make them. Without a usable
@@ -229,6 +236,12 @@ AGENT RUNTIME
   A BUN_GC_TIMER_INTERVAL or BUN_JSC_numberOfGCMarkers already set in Crit's
   environment wins: the panes inherit it as it is. Shell panes get none of
   these.
+  OpenCode 2 panes use --standalone so their private server inherits Crit's
+  launch-scoped plugin, checking identity and sandbox note, rather than a shared
+  background service's environment. One managed package loads the server and
+  terminal plugin parts. Terminal settings stay in global cli.json and inherited
+  OPENCODE_CLI_CONFIG_CONTENT; Crit does not rewrite them. V1 tui.json(c) and
+  OPENCODE_TUI_CONFIG overlays are no longer used.
 
 UPDATES
   Every startup, the window owning the saved workspace (see RESTORE) checks
@@ -239,12 +252,11 @@ UPDATES
   launching agents, so those panes use the updated executables immediately.
   There is no daily throttle. OMP's native updater checks release metadata
   and installs only a newer build, respecting its stable/canary setting.
-  For OpenCode 1, Crit checks the official npm release metadata first and
-  runs opencode upgrade VERSION only for a newer version of the same major.
-  An npm-installed OpenCode's version is read from its package manifest,
-  without starting its runtime; other installs use --version. Timestamped
-  preview builds follow their own npm tag. Other majors and custom builds
-  keep their native upgrade check rather than guessing their release channel.
+  For OpenCode 2, Crit checks official @opencode/cli npm release metadata and
+  its platform package before running opencode upgrade VERSION for a newer
+  version of the same major. An npm-installed OpenCode's version is read from
+  its package manifest without starting its runtime; other installs use
+  --version. Custom and prerelease builds keep their native upgrade check.
   OpenCode metadata requests have 15 seconds. Updater banners stay out of the
   UI. A failed check or update shows an error dialog and startup continues
   with the installed version. A missing tool is not a failure.
@@ -265,8 +277,8 @@ PROJECTS
   for research.
   Interactive new tabs choose a destination option, then OMP, OpenCode or
   Terminal; --agent may preselect that choice but does not skip it.
-  Opening an already-running tab keeps its sessions; an unopened checkout
-  selected from F2 asks which agent or shell to launch.
+  Opening an already-running instance keeps its process; an unopened checkout
+  selected from the existing-worktree picker asks which agent or shell to launch.
   Crit passes --allow-home to OMP so a home-folder workspace stays in home,
   rather than being automatically relocated to /tmp.
   The picker finds Git projects near the launch folder and under your home.
@@ -283,8 +295,7 @@ PROJECTS
   open when no detected project matches; paths use the displayed base folder.
   A folder outside Git opens as a workspace named after the folder and can run
   OMP, OpenCode, or shells. Home (~) is first and preselected in the new-tab menu.
-  Each Enter opens a new ~ tab with a fresh session (a fresh session in the
-  existing tab if ~ is a Git checkout).
+  Each Enter opens a new ~ instance tab with a fresh session, even in a Git checkout.
   Opening a Git folder opens only its checkout, not every branch/worktree.
   Ask to open an existing worktree or switch to a named project.
   Already open projects and shell/agent sessions stay alive when switching.
@@ -304,8 +315,8 @@ PROJECTS
   beside the agent. Ctrl+D in the agent then leaves the terminal at full
   width. It also works in non-Git folders. Mouse clicks or Ctrl+Shift+[ / ]
   switch panes. Ctrl+Shift+W closes the focused session; its peer stays running.
-  F2 lists registered checkouts, not local branches without checkouts. Click a
-  checkout to open its tab or focus it if already open; use 🗑 to delete it.
+  F2 shows only checkouts with live panes or check owners/queue entries.
+  Use the existing-worktree picker for inactive checkouts; 🗑 deletes a shown checkout.
   Returning a split to full width keeps the focused session. Saved terminal
   splits reopen both sessions in the same workspace, with their focus and ratio.
   Saved projects, worktrees, splits, focused panes and selected sessions reopen.
@@ -316,7 +327,8 @@ RESOURCES AND WORKTREES (F2)
   project and worktree, in project opening order. Idle processes still count;
   exited panes do not. Terminal-only folders are included.
   Click a session to focus its existing process, a project to return to it,
-  or a registered checkout to open/focus its tab. Click × or press F2 to close
+  or an active checkout to focus it. Dormant registered checkouts are omitted;
+  open them through the existing-worktree picker. Click × or press F2 to close
   the pane. Keyboard focus stays in the terminal while it is open.
   In native Kitty mode F2 goes to the terminal like every key except F12;
   Ask Crit keeps F2 for manual controls.
@@ -341,7 +353,7 @@ RESOURCES AND WORKTREES (F2)
   🗑 at the end of a row asks for confirmation, then deletes the checkout under
   the same rules as Close tab, Yes, delete worktree: it must be clean, unlocked
   and not the main checkout, with no active/uncertain checking use. The branch
-  stays, ignored files go with the checkout, and an open tab closes. Dimmed 🗑
+  stays, ignored files go with the checkout, and all its instance tabs close. Dimmed 🗑
   cells (main, locked) only explain why that checkout cannot be deleted.
 
 RESTORE
@@ -353,6 +365,8 @@ RESTORE
   An agent with no remembered chat continues its folder's newest one: OMP with
   its own --continue, OpenCode with the newest chat started in that exact folder
   that no other saved pane names (a new chat if there is none).
+  OpenCode discovery reads V2's active session store, with its paginated global
+  session API as fallback; legacy V1 session rows are not used.
   A pane whose agent has not drawn yet says what it is starting; a large saved
   OMP chat can take seconds to load before OMP draws, and OMP then repaints its
   last page until the whole chat is in.
@@ -373,7 +387,26 @@ RESTORE
   Only one Crit window owns the snapshot. Additional windows do not restore or
   overwrite it while the owner is running, and display that limitation.
 
+PROJECT SERVICES
+  crit compose forwards arguments directly to docker compose in this folder,
+  or in --repo PATH. Git and Crit's shared checker are not required:
+    crit compose up -d --build
+    crit compose ps --all
+    crit compose logs --follow
+    crit compose exec SERVICE sh
+    crit compose down
+  Docker's environment, project configuration, terminal and exit status stay
+  intact. F1 then F2 provides start, stop, status and logs for the focused folder.
+  Stop asks for confirmation; it does not add --volumes. Detached services
+  remain running when Crit closes until you stop them.
+  Crit does not elevate privileges, change Docker socket permissions, or
+  override image users. Existing root-owned paths need a project-specific
+  ownership fix; do not run Crit with sudo or apply recursive chmod 777.
+
 CHECKING RUNTIME
+  Shared checking is optional. Run ordinary project commands, including Docker
+  Compose, directly unless the user or project explicitly requests coordination.
+  An unavailable optional checker does not block ordinary project workflows.
   Opening, creating or restoring a worktree never starts containers.
   Required Git-ignored local Compose configuration, .env and service env_file
   inputs are copied from the source as private files; existing targets remain.
@@ -392,8 +425,13 @@ CHECKING RUNTIME
   A turn observes the checkout's HEAD; it does not freeze mutable files, mark
   tests passed, commit, merge, reset main, or create another validation checkout.
   Existing unmanaged/legacy stacks block startup; Crit never silently stops them.
-  External networks/volumes, host networking and shared writable bind mounts
-  are refused. Dynamic host ports bind loopback only.
+  External networks/volumes and host networking are refused. Bind mounts
+  still share their configured paths; another registered checkout is refused.
+  Dynamic host ports bind loopback only. Missing bind directories allowed by
+  Compose are created as the current host user before managed startup;
+  create_host_path: false and existing ownership are preserved.
+  Named and anonymous data volumes are retained on release. Anonymous volumes
+  are not automatically reused; declare named volumes for persistent data.
   If all coordinators are externally killed, status reports blocked, not stopped.
   The next acquire/request reconciles owned resources under the lifecycle lock
   before granting another turn; uncertain cleanup never permits overlap.
@@ -459,6 +497,7 @@ fn run() -> Result<()> {
     match raw.first().and_then(|arg| arg.to_str()) {
         Some("__checks") => return checks::internal(&raw[1..]),
         Some("__pane") => return terminal::supervise(&raw[1..]),
+        Some("compose") => return compose::native_cli(&raw[1..]),
         Some("check") => {
             return checks::cli(&raw[1..], &std::env::current_dir().unwrap_or_default());
         }
@@ -609,7 +648,7 @@ fn run() -> Result<()> {
                         .into_iter()
                         .find(|t| t.path == path)
                         .context("path is not a worktree in this repository")?;
-                    let _checks_guard = checks::removal_guard(&tree.path)?;
+                    let _checks_guard = checks::removal_guard(&repository, &tree)?;
                     worktree::remove(&repository, &tree)?;
                     println!("Removed checkout {}; branch retained.", path.display());
                     // Its scratch has nothing left to serve. One that stays only warns: the
@@ -625,6 +664,10 @@ fn run() -> Result<()> {
                 }
                 _ => bail!("use crit worktree list|create BRANCH|remove PATH [--repo PATH]"),
             }
+            Ok(())
+        }
+        Some("artifacts") if positionals.len() == 1 => {
+            print!("{}", sandbox::artifacts(&repo()?)?);
             Ok(())
         }
         Some("sandbox") => {

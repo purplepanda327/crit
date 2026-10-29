@@ -106,9 +106,7 @@ fn shrinking_keeps_a_scrolled_back_view_in_place() {
 fn filled(rows: u16, cols: u16) -> Parser {
     let mut parser = Parser::new(rows, cols, 0);
     let lines: Vec<String> = (0..rows)
-        .map(|row| {
-            format!("row-{row:02} {}", "x".repeat(usize::from(cols) - 7))
-        })
+        .map(|row| format!("row-{row:02} {}", "x".repeat(usize::from(cols) - 7)))
         .collect();
     parser.process(lines.join("\r\n").as_bytes());
     parser
@@ -200,8 +198,7 @@ fn decstbm_homes_the_cursor_like_cup() {
 #[test]
 fn decsc_attributes_are_saved_per_buffer() {
     let mut parser = Parser::new(5, 40, 0);
-    parser
-        .process(b"$ tui\r\n\x1b[?1049h\x1b[31;1m\x1b7\x1b[0mTUI\x1b[?1049l");
+    parser.process(b"$ tui\r\n\x1b[?1049h\x1b[31;1m\x1b7\x1b[0mTUI\x1b[?1049l");
     parser.process(b"$ ls\r\nfile.txt\r\n");
     for row in [1, 2] {
         let cell = parser.screen().cell(row, 0).unwrap();
@@ -257,8 +254,6 @@ fn reused_rows_are_blank_and_match_the_current_width() {
         for col in 0..6 {
             let cell = parser.screen().cell(row, col).unwrap();
             assert_eq!(cell.hyperlink(), None, "cell({row}, {col})");
-            assert_eq!(cell.fgcolor(), Color::Default);
-            assert!(!cell.bold());
         }
         assert!(parser.screen().cell(row, 6).is_none());
     }
@@ -344,8 +339,7 @@ fn oversized_osc_strings_are_dropped_without_dispatch() {
         let mut input = osc52(introducer, MAX_OSC_LEN);
         input.extend_from_slice(end);
         input.extend_from_slice(b"ok\x1b]2;t\x07");
-        let mut parser =
-            Parser::new_with_callbacks(3, 20, 0, Recorder::default());
+        let mut parser = Parser::new_with_callbacks(3, 20, 0, Recorder::default());
         for chunk in input.chunks(piece) {
             parser.process(chunk);
         }
@@ -371,8 +365,7 @@ fn osc_introducers_follow_vtes_escape_state() {
         (b"\x1b(", false),
         (b"\x1b[", false),
     ] {
-        let mut parser =
-            Parser::new_with_callbacks(3, 20, 0, Recorder::default());
+        let mut parser = Parser::new_with_callbacks(3, 20, 0, Recorder::default());
         parser.process(prefix);
         parser.process(b"]2;t\x07");
         let titles = parser.callbacks().titles.len();
@@ -483,4 +476,65 @@ fn has_text_agrees_with_contents() {
     assert!(!shows(&parser));
     parser.screen_mut().set_scrollback(4);
     assert!(shows(&parser));
+}
+
+#[test]
+fn height_only_resizes_preserve_wrapped_text() {
+    let mut parser = Parser::new(3, 4, 10);
+    parser.process(b"abcdef");
+    for rows in [4, 2, 5] {
+        parser.screen_mut().set_size(rows, 4);
+        assert!(parser.screen().row_wrapped(0));
+        assert_eq!(parser.screen().contents(), "abcdef");
+    }
+}
+
+#[test]
+fn disabled_autowrap_overwrites_the_margin_and_restores_with_the_cursor() {
+    let mut parser = Parser::new(3, 4, 0);
+    parser.process(b"\x1b[?7labcde");
+    assert_eq!(parser.screen().contents(), "abce");
+    assert!(!parser.screen().row_wrapped(0));
+    parser.process(b"\x1b7\x1b[?7h\x1b8f");
+    assert_eq!(parser.screen().contents(), "abcf");
+    parser.process(b"\x1b[?7hg");
+    assert_eq!(parser.screen().contents(), "abcfg");
+    assert!(parser.screen().row_wrapped(0));
+    parser.process(b"\x1bcabcde");
+    assert_eq!(parser.screen().contents(), "abcde");
+    assert!(parser.screen().row_wrapped(0));
+}
+
+#[test]
+fn disabled_autowrap_keeps_wide_characters_inside_the_grid() {
+    let mut parser = Parser::new(2, 4, 0);
+    parser.process("\x1b[?7lab界x".as_bytes());
+    assert_eq!(parser.screen().cell(0, 2).unwrap().contents(), "");
+    assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "x");
+    parser.process("界".as_bytes());
+    assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "");
+}
+
+#[test]
+fn inserted_deleted_and_scrolled_blanks_keep_the_erase_background_without_links() {
+    for (sequence, row, col) in [
+        ("\x1b[H\x1b[@", 0, 0),
+        ("\x1b[H\x1b[P", 0, 3),
+        ("\x1b[H\x1b[L", 0, 0),
+        ("\x1b[H\x1b[M", 2, 0),
+        ("\x1b[S", 2, 0),
+        ("\x1b[T", 0, 0),
+        ("\x1b[3;1H\n", 2, 0),
+        ("\x1b[H\x1bM", 0, 0),
+        ("\x1b[3;4Hxy", 2, 1),
+    ] {
+        for history in [0, 10] {
+            let mut parser = Parser::new(3, 4, history);
+            parser.process(b"\x1b[44m\x1b[2J\x1b]8;;https://example.com\x1b\\");
+            parser.process(sequence.as_bytes());
+            let cell = parser.screen().cell(row, col).unwrap();
+            assert_eq!(cell.bgcolor(), Color::Idx(4), "{sequence:?}");
+            assert!(cell.hyperlink().is_none(), "{sequence:?}");
+        }
+    }
 }

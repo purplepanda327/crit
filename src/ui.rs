@@ -318,8 +318,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
     tick
 }
 
-/// Every open project contributes a name cell and one cell per worktree, in
-/// opening order, so other projects stay visible and clickable. Cells are
+/// Every open project contributes a name cell and one cell per session instance, in
+/// opening order, so other projects and instances stay visible and clickable. Cells are
 /// staged in `tab_hits` (capacity reused across frames) and trimmed to the
 /// visible window around the focused tab. Labels take up to `LABEL_WIDTH` columns, with
 /// the status immediately after the name; a long label scrolls through its slot.
@@ -327,6 +327,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
 /// a window without focus.
 fn draw_tabs(frame: &mut Frame, app: &mut App, width: u16) -> Option<Duration> {
     let focused = app.focused_index();
+    let focused_session = app.focused_session_index();
     let App {
         project,
         saved_projects,
@@ -341,16 +342,29 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, width: u16) -> Option<Duration> {
             area: Rect::new(0, 0, (open.name.width() as u16 + 3).min(23) + separator, 1),
             project: slot,
             workspace: None,
+            session: None,
         });
-        for index in 0..open.workspaces.len() {
-            if slot.is_none() && index == focused {
-                focused_cell = tab_hits.len();
+        for (index, workspace) in open.workspaces.iter().enumerate() {
+            for session in 0..workspace.sessions.len().max(1) {
+                let instance = workspace.sessions.get(session);
+                if slot.is_none() && index == focused && session == focused_session {
+                    focused_cell = tab_hits.len();
+                }
+                let suffix_width = instance.map_or(0, |instance| {
+                    instance.kind.len() + instance.id.checked_ilog10().unwrap_or(0) as usize + 6
+                });
+                tab_hits.push(TabHit {
+                    area: Rect::new(
+                        0,
+                        0,
+                        tab_cell_width(workspace.label()) + suffix_width as u16,
+                        1,
+                    ),
+                    project: slot,
+                    workspace: Some(index),
+                    session: instance.map(|_| session),
+                });
             }
-            tab_hits.push(TabHit {
-                area: Rect::new(0, 0, tab_cell_width(open.workspaces[index].label()), 1),
-                project: slot,
-                workspace: Some(index),
-            });
         }
     }
     let mut start = focused_cell;
@@ -405,19 +419,22 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, width: u16) -> Option<Duration> {
             ),
             Some(index) => {
                 let workspace = &open.workspaces[index];
-                let state = workspace.state();
-                let completed = state == AgentState::Idle
-                    && workspace.sessions.iter().any(|session| session.completed);
+                let session = hit.session.and_then(|index| workspace.sessions.get(index));
+                let state = session.map_or(AgentState::Unknown, |session| session.state);
+                let completed =
+                    state == AgentState::Idle && session.is_some_and(|session| session.completed);
                 let (mark, color, mark_tick) = tab_mark(state, completed, clock);
                 let (label, label_tick) = ticker(workspace.label(), LABEL_WIDTH, clock);
                 tick = [tick, mark_tick, label_tick].into_iter().flatten().min();
-                let selected = current && index == focused;
+                let selected =
+                    current && index == focused && hit.session.unwrap_or(0) == focused_session;
+                let mut spans = vec![Span::raw(" "), Span::raw(label)];
+                if let Some(session) = session {
+                    spans.push(Span::raw(format!(" · {} #{}", session.kind, session.id)));
+                }
+                spans.push(Span::styled(format!(" {mark}"), Style::default().fg(color)));
                 (
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::raw(label),
-                        Span::styled(format!(" {mark}"), Style::default().fg(color)),
-                    ]),
+                    Line::from(spans),
                     Style::default()
                         .fg(if selected { ACCENT } else { MUTED })
                         .bg(BG),
@@ -630,6 +647,17 @@ fn visit_resource_rows<'a>(
             visit_check_rows(check, &mut visit);
         }
         for (index, tree) in project.trees.iter().enumerate() {
+            let live = project.workspaces.iter().any(|workspace| {
+                workspace.tree.id == tree.id
+                    && workspace
+                        .sessions
+                        .iter()
+                        .any(|session| session.alive.load(Ordering::Acquire))
+            });
+            let (owner, queued) = check_row(check, &tree.path);
+            if !live && owner.is_none() && queued.is_none() {
+                continue;
+            }
             visit(ResourceRow::Tree(project, index, check));
             for workspace in project
                 .workspaces
@@ -647,10 +675,14 @@ fn visit_resource_rows<'a>(
         }
         // Non-Git folders and workspaces missing from refreshed checkout metadata still own PTYs.
         for workspace in project.workspaces.iter().filter(|workspace| {
-            !project
-                .trees
+            workspace
+                .sessions
                 .iter()
-                .any(|tree| tree.id == workspace.tree.id)
+                .any(|session| session.alive.load(Ordering::Acquire))
+                && !project
+                    .trees
+                    .iter()
+                    .any(|tree| tree.id == workspace.tree.id)
         }) {
             visit(ResourceRow::Workspace(project, workspace));
             for session in workspace
@@ -1003,43 +1035,23 @@ fn draw_workspace(
             .fg(if focused { ACCENT } else { FG })
             .bold(),
     );
-    for (index, session) in workspace.sessions.iter().enumerate() {
-        let color = state_color(session.state);
-        let active = index == selected;
-        // An agent that has not drawn yet is starting, not in an unknown state.
+    if let Some(session) = workspace.sessions.get(selected) {
+        // Each instance owns a top-level tab; the pane header describes only this instance.
         let name = if session.state == AgentState::Unknown && !session.has_output() {
             "starting"
         } else {
             state_name(session.state)
         };
         header.push(Span::styled(
-            format!(
-                " {}{} {} · {}{} ",
-                if active { "[" } else { "" },
-                session.kind,
-                index + 1,
-                name,
-                if active { "]" } else { "" }
-            ),
-            Style::default().fg(if active { color } else { MUTED }),
+            format!(" {} #{} · {name} ", session.kind, session.id),
+            Style::default().fg(state_color(session.state)),
         ));
     }
-    let selected_width = header.get(selected).map_or(0, Span::width);
+    let selected_width = header.iter().map(Span::width).sum::<usize>();
     let label_width = label
         .width()
         .min(usize::from(area.width).saturating_sub(selected_width)) as u16;
     let session_width = area.width - label_width;
-    let mut start = selected.min(header.len());
-    let mut visible_width = selected_width;
-    while start > 0 && visible_width + header[start - 1].width() <= usize::from(session_width) {
-        start -= 1;
-        visible_width += header[start].width();
-    }
-    let scroll = header[..start]
-        .iter()
-        .map(Span::width)
-        .sum::<usize>()
-        .min(u16::MAX as usize) as u16;
     if let Some(session) = exited {
         header.push(Span::styled(
             format!(
@@ -1054,7 +1066,7 @@ fn draw_workspace(
         Rect::new(area.x, area.y, label_width, 1),
     );
     frame.render_widget(
-        Paragraph::new(Line::from(header)).scroll((0, scroll)),
+        Paragraph::new(Line::from(header)),
         Rect::new(area.x + label_width, area.y, session_width, 1),
     );
     if let Some(session) = workspace.sessions.get(selected) {
@@ -1770,7 +1782,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         ),
     };
     if let Modal::Confirm(Confirm::CloseWorktree { selected }) = modal {
-        let prompt = "End this tab's sessions?";
+        let prompt = "End this session instance?";
         let controls = "↑/↓ select · Enter · Esc";
         let choices = ["Yes", "Yes, delete worktree", "No"];
         let width = prompt.width().max(controls.width()).max(
@@ -2005,6 +2017,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 }
                 Confirm::StopEnvironment => {
                     "Release your project check turn?\nOwned checks stop before the next queued turn.\nCheckouts and volumes remain."
+                }
+                Confirm::StopCompose => {
+                    "Stop this folder's Docker Compose project?\nIts containers and networks are removed.\nNamed volumes and source files remain."
                 }
                 Confirm::RemoveWorktree { tree: None } => {
                     "Delete this checkout?\nIgnored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
@@ -2279,9 +2294,7 @@ mod tests {
             [
                 (0, 10),
                 (3, 1),
-                (1, 10),
                 (0, 20),
-                (2, 20),
                 (4, 0),
                 (3, 0),
                 (5, 71),
@@ -2321,6 +2334,60 @@ mod tests {
             assert_eq!(buffer[(0, 1)].symbol(), " ");
             assert_eq!(buffer[(bounds.right() - 1, 1)].symbol(), " ");
         }
+    }
+
+    #[test]
+    fn resource_checkouts_follow_check_ownership_even_without_live_panes() {
+        let mut owner = test_workspace().tree;
+        owner.path = "/repo/owner".into();
+        let mut queued = owner.clone();
+        queued.id = "queued".into();
+        queued.path = "/repo/queued".into();
+        let mut dormant = owner.clone();
+        dormant.id = "dormant".into();
+        dormant.path = "/repo/dormant".into();
+        let project = Project {
+            repository: Some(crate::worktree::Repository {
+                root: "/repo".into(),
+                common_dir: "/repo/.git".into(),
+            }),
+            name: "repo".into(),
+            workspaces: vec![test_workspace()],
+            trees: vec![owner, queued, dormant],
+            active: 0,
+            secondary: None,
+            secondary_session: None,
+            focus_secondary: false,
+            layout: LayoutMode::Full,
+            split_ratio: crate::restore::default_split_ratio(),
+            order: 0,
+        };
+        let mut view = View {
+            project: "/repo/.git".into(),
+            phase: Phase::Active,
+            active: Some(check_entry("/repo/owner", 1)),
+            queue: vec![check_entry("/repo/queued", 2)],
+            environment: None,
+            error: None,
+        };
+        let visible = |view: &View| {
+            let mut paths = Vec::new();
+            visit_resource_rows(&project, &[], std::slice::from_ref(view), |row| {
+                if let ResourceRow::Tree(project, index, _) = row {
+                    paths.push(project.trees[index].path.clone());
+                }
+            });
+            paths
+        };
+        assert_eq!(
+            visible(&view),
+            vec![Path::new("/repo/owner"), Path::new("/repo/queued")]
+        );
+        view.active = None;
+        assert_eq!(visible(&view), vec![Path::new("/repo/queued")]);
+        view.queue.clear();
+        view.phase = Phase::Stopped;
+        assert!(visible(&view).is_empty());
     }
 
     #[test]
@@ -2487,7 +2554,6 @@ mod tests {
             let buffer = terminal.backend().buffer();
             for (selected, pane) in panes.iter().enumerate() {
                 let header = row_text(buffer, *pane, pane.y);
-                assert!(header.contains(&format!("[shell {} ", selected + 1)));
                 assert_eq!(header.contains('›'), selected == focused);
                 assert!(!workspace.sessions[selected].dirty.load(Ordering::Acquire));
             }

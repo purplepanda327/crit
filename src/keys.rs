@@ -5,8 +5,8 @@ pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
   F12                    Toggle Crit / native Kitty shortcuts (persistent)
   Ctrl+Shift+T            New tab: destination, then OMP / OpenCode / Terminal
   Ctrl+Shift+Q            Close tab: Yes / Yes, delete worktree / No
-  Ctrl+Tab / Ctrl+Shift+Right  Next tab (wraps into the next open project)
-  Ctrl+Shift+Tab / Left   Previous tab
+  Ctrl+Tab / Ctrl+Shift+Right  Next instance tab (wraps into the next open project)
+  Ctrl+Shift+Tab / Left   Previous instance tab
   Ctrl+D                 Sent to the pane: quits OMP / OpenCode, EOF in a shell
   Ctrl+Shift+W            Close focused session
   Ctrl+Shift+[ / ]        Previous / next session or split pane
@@ -16,17 +16,21 @@ pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
   Ctrl+Shift+L            Cycle full / vertical / horizontal layout
   F1                     Ask Crit in natural language (Haiku 5.5)
   F1 then F2             Manual controls: Up/Down and Enter, no AI needed
-  F2                     Toggle global resources (projects, live sessions, worktrees, checks)
+  F2                     Toggle global resources (live sessions and checking runtimes)
   F3                     Toggle the agent CPU and memory limit (default 50%, persistent)
   F10                    Exit Crit (confirmation required)
 
-When a shell or agent ends, or Ctrl+Shift+W closes a pane, the pane closes like a
-Kitty window: a split's other pane goes full width, an emptied tab closes, and the
-last tab closes Crit. An agent that fails, or quits within a second of starting,
-stays open with its exit status (F1 to restart).
+Every agent or shell instance owns a top-level tab, including Home and sessions
+sharing a checkout. Tabs show the program and unique instance number.
+When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
+a split's other pane goes full width, and the last tab closes Crit.
+An agent that fails, or quits within a second of starting, stays open with its
+exit status (F1 to restart).
 Close-tab choices use Up/Down and Enter; No is selected by default. Esc cancels.
-Yes keeps the checkout; deletion requires a clean, unlocked, non-main worktree
-with no active or blocked check runtime using it, and keeps the branch. Ordinary folders stay.
+Yes closes only the focused instance and keeps its siblings and checkout.
+Deletion closes all instances of that checkout and requires a clean, unlocked,
+non-main worktree with no active or blocked check runtime using it; the branch stays.
+Ordinary folders stay.
 Deletion shows progress or a persistent refusal; Enter goes back and Esc dismisses.
 Branch labels follow external Git switches and renames without restarting sessions.
 Split offers New worktree and Split terminal.
@@ -38,8 +42,9 @@ F2 groups all this window's live agent/shell sessions and checking runtimes by
 project, independent of the selected tab. Idle live processes count; exited panes
 do not. Click a session to focus it without starting another; folders outside Git
 are included. The stable project order and scroll position survive tab switches.
-Registered checkouts retain open/focus and 🗑 delete controls; uncreated branches
-are not worktrees. Each project shows its check phase, owner and queue count (Q).
+Only checkouts with live panes or checking owners/queue entries appear, retaining
+focus and 🗑 delete controls. Open inactive checkouts through the existing-worktree
+picker. Each project shows its check phase, owner and queue count (Q).
 Rows mark the owner phase and FIFO position (Q1 is next), even without an open tab.
 Live/uncertain checks without a local project tab remain visible. This is an
 inventory, not sampled CPU/RAM usage.

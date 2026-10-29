@@ -1,8 +1,8 @@
 //! Keeps the agents from taking the CPU and memory that a game or other apps need.
 //!
 //! Every OMP and OpenCode pane of a Crit window runs in one transient systemd user scope,
-//! with everything it starts, so that one CPU quota and one memory share hold the agents back
-//! as a whole and a low CPU weight lets other apps go first whenever the CPUs are contended.
+//! or one child of Workbox's delegated cgroup root, with everything it starts. One CPU quota
+//! and memory share hold the agents back as a whole, with a low CPU weight under contention.
 //! The memory share is `MemoryHigh`: past it the kernel slows the agents down and reclaims
 //! their memory, so that their pages go to swap before a game's, where a hard cap
 //! (`MemoryMax`) would kill a build midway. The scope also keeps the agents on the machine's
@@ -135,9 +135,192 @@ enum Mechanism {
         memory_high: Option<u64>,
         cpus: Option<Vec<u32>>,
     },
+    /// Workbox exposes only this launch's delegated cgroup tree, not the host manager.
+    Direct {
+        directory: PathBuf,
+        cgroup: PathBuf,
+        memory_high: u64,
+    },
     /// No scope can hold the agents, for this reason: agents started while the limit is on run
     /// at a lower priority instead.
     Priority(String),
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Mechanism::Direct { cgroup, .. } = &self.mechanism {
+            if fs::remove_dir(cgroup).is_ok() {
+                return;
+            }
+            // Last descendants may still be shutting down. Never kill them here.
+            let cgroup = cgroup.clone();
+            let _ = std::thread::Builder::new()
+                .name("cpu-limit-cleanup".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + PLACEMENT_TIMEOUT;
+                    loop {
+                        let mut remaining = 128;
+                        remove_empty_groups(&cgroup, &mut remaining, 0);
+                        if !cgroup.exists() || Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+        }
+    }
+}
+
+/// Removes only empty kernel cgroups, with bounded traversal even if an agent made children.
+fn remove_empty_groups(group: &Path, remaining: &mut usize, depth: usize) {
+    if *remaining == 0 || depth >= 32 {
+        return;
+    }
+    *remaining -= 1;
+    if let Ok(entries) = fs::read_dir(group) {
+        for entry in entries.flatten() {
+            if *remaining == 0 {
+                break;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_empty_groups(&entry.path(), remaining, depth + 1);
+            }
+        }
+    }
+    // cgroupfs refuses populated groups; no files or processes are removed.
+    let _ = fs::remove_dir(group);
+}
+
+/// Workbox empties its delegated root into `payload` and enables both controllers first.
+fn delegated_root(root: &Path) -> Result<PathBuf, String> {
+    let invalid = |reason| format!("invalid CRIT_CGROUP_ROOT {}: {reason}", root.display());
+    if !root.is_absolute() {
+        return Err(invalid("the path must be absolute".into()));
+    }
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| invalid(error.to_string()))?;
+    if canonical != root {
+        return Err(invalid(
+            "the path must be canonical, without symlinks or parent components".into(),
+        ));
+    }
+    let name =
+        CString::new(root.as_os_str().as_bytes()).map_err(|error| invalid(error.to_string()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(invalid(io::Error::last_os_error().to_string()));
+    }
+    if unsafe { stat.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
+        return Err(invalid("the path is not on cgroup v2".into()));
+    }
+    let read = |file| {
+        fs::read_to_string(root.join(file))
+            .map_err(|error| invalid(format!("reading {file}: {error}")))
+    };
+    // The hierarchy root has neither file: it is not a safe delegation boundary.
+    read("cpu.max")?;
+    read("memory.high")?;
+    if read("cgroup.type")?.trim() != "domain" {
+        return Err(invalid("the delegated root must be a domain cgroup".into()));
+    }
+    if !read("cgroup.procs")?.trim().is_empty() {
+        return Err(invalid(
+            "the delegated root still contains processes".into(),
+        ));
+    }
+    for file in ["cgroup.controllers", "cgroup.subtree_control"] {
+        let controllers = read(file)?;
+        if !["cpu", "memory"]
+            .iter()
+            .all(|name| controllers.split_whitespace().any(|word| word == *name))
+        {
+            return Err(invalid(format!("{file} must provide cpu and memory")));
+        }
+    }
+    // Migration across sibling cgroups requires write access at their common ancestor.
+    OpenOptions::new()
+        .write(true)
+        .open(root.join("cgroup.procs"))
+        .map_err(|error| invalid(format!("opening cgroup.procs for migration: {error}")))?;
+    Ok(canonical)
+}
+
+fn delegated_group(
+    root: &Path,
+    directory: &Path,
+    percent: u8,
+    cores: u32,
+    memory: u64,
+    limited: bool,
+) -> Result<Mechanism, String> {
+    let root = delegated_root(root)?;
+    let memory_high = memory_high(percent, memory)
+        .ok_or_else(|| "CRIT_CGROUP_ROOT cannot enforce a memory share: total memory is unknown or the share is zero".to_owned())?;
+    let name = directory
+        .file_name()
+        .ok_or_else(|| "Crit's runtime folder has no name".to_owned())?;
+    let cgroup = root.join(name);
+    // Exclusive creation prevents reusing another window's group or a stale group.
+    fs::create_dir(&cgroup).map_err(|error| {
+        format!(
+            "creating delegated agent cgroup {}: {error}",
+            cgroup.display()
+        )
+    })?;
+    let result = (|| {
+        OpenOptions::new()
+            .write(true)
+            .open(cgroup.join("cgroup.procs"))
+            .map_err(|error| format!("opening delegated agent cgroup for migration: {error}"))?;
+        tune_direct(&cgroup, limited.then(|| quota(percent, cores)), memory_high)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir(&cgroup);
+        return Err(error);
+    }
+    Ok(Mechanism::Direct {
+        directory: directory.to_owned(),
+        cgroup,
+        memory_high,
+    })
+}
+
+fn write_control(cgroup: &Path, file: &str, value: &str) -> Result<(), String> {
+    let path = cgroup.join(file);
+    // Do not create/truncate a missing control file, even after a cgroup was removed.
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(value.as_bytes()))
+        .map_err(|error| format!("writing {}: {error}", path.display()))
+}
+
+/// systemd's quota is microseconds per second; cgroup v2's usual period is 100 ms.
+fn direct_cpu_max(quota: Option<u64>) -> String {
+    match quota {
+        Some(quota) => format!("{} 100000", quota / 10),
+        None => "max 100000".into(),
+    }
+}
+
+fn tune_direct(cgroup: &Path, quota: Option<u64>, memory_high: u64) -> Result<(), String> {
+    write_control(cgroup, "cpu.max", &direct_cpu_max(quota))?;
+    write_control(
+        cgroup,
+        "cpu.weight",
+        if quota.is_some() {
+            LIMITED_WEIGHT
+        } else {
+            DEFAULT_WEIGHT
+        },
+    )?;
+    let memory = if quota.is_some() {
+        memory_high.to_string()
+    } else {
+        "max".into()
+    };
+    write_control(cgroup, "memory.high", &memory)
 }
 
 /// How `Limiter::start` puts one agent pane under the limit once it runs.
@@ -191,6 +374,14 @@ impl Limiter {
         memory: u64,
         limited: bool,
     ) -> Self {
+        // An explicit delegation must work on its own: never try the host manager when it
+        // is invalid, nor report a quota that could not actually be installed.
+        if let Some(root) = std::env::var_os("CRIT_CGROUP_ROOT") {
+            let mechanism =
+                delegated_group(Path::new(&root), directory, percent, cores, memory, limited)
+                    .unwrap_or_else(Mechanism::Priority);
+            return Self::build(mechanism, percent, cores, limited);
+        }
         let mechanism = match probe() {
             Ok(controllers) => match directory.file_name().and_then(OsStr::to_str) {
                 // `crit-<pid>-<16 hex>` is unique to this run, so a scope left by an earlier
@@ -239,14 +430,17 @@ impl Limiter {
     /// Whether the agents are held by a scope, which `retune` changes for running agents too.
     /// Otherwise they run at a lower priority, which no process can undo.
     pub fn uses_scope(&self) -> bool {
-        matches!(self.0.mechanism, Mechanism::Scope { .. })
+        matches!(
+            self.0.mechanism,
+            Mechanism::Scope { .. } | Mechanism::Direct { .. }
+        )
     }
 
     /// The limit's state in the key hint: the share, LOW for the lower priority, or OFF.
     pub fn hint(&self) -> &str {
         match (&self.0.mechanism, self.limited()) {
             (_, false) => "OFF",
-            (Mechanism::Scope { .. }, true) => &self.0.label,
+            (Mechanism::Scope { .. } | Mechanism::Direct { .. }, true) => &self.0.label,
             (Mechanism::Priority(_), true) => "LOW",
         }
     }
@@ -275,6 +469,21 @@ impl Limiter {
     /// process can change another's only through `/proc/PID/timerslack_ns`, which takes
     /// CAP_SYS_NICE.
     pub fn retune(&self) -> Result<(), String> {
+        if let Mechanism::Direct {
+            cgroup,
+            memory_high,
+            ..
+        } = &self.0.mechanism
+        {
+            let _scope = self.0.scope.lock();
+            let limited = self.limited();
+            let result =
+                tune_direct(cgroup, limited.then(|| self.quota()), *memory_high).map_err(|error| {
+                    format!("The agent CPU limit could not be changed for running agents: {error}")
+                });
+            reclass(cgroup, limited);
+            return result;
+        }
         let Mechanism::Scope {
             unit,
             memory_high,
@@ -318,12 +527,14 @@ impl Limiter {
             }
             // A program that cannot be found is spawned as it is, so that the spawn fails with
             // the reason rather than the trampoline exiting in the pane.
-            Mechanism::Scope { .. } if !runnable(&program, cwd) => return (program, args, None),
-            Mechanism::Scope { .. } if !executable(Path::new(SHELL)) => {
+            Mechanism::Scope { .. } | Mechanism::Direct { .. } if !runnable(&program, cwd) => {
+                return (program, args, None);
+            }
+            Mechanism::Scope { .. } | Mechanism::Direct { .. } if !executable(Path::new(SHELL)) => {
                 let reason = format!("{SHELL} is missing");
                 return (program, args, Some(Gate::Unlimited(reason)));
             }
-            Mechanism::Scope { directory, .. } => directory,
+            Mechanism::Scope { directory, .. } | Mechanism::Direct { directory, .. } => directory,
         };
         let path = directory.join(format!("{GATE_PREFIX}{id}"));
         let Some(name) = path.to_str().map(str::to_owned) else {
@@ -406,8 +617,9 @@ impl Limiter {
     /// Removes the FIFOs of panes that are still starting. Their threads can outlive Crit,
     /// which removes the integration directory as it exits, and only an empty one can go.
     pub fn remove_gates(&self) {
-        let Mechanism::Scope { directory, .. } = &self.0.mechanism else {
-            return;
+        let directory = match &self.0.mechanism {
+            Mechanism::Scope { directory, .. } | Mechanism::Direct { directory, .. } => directory,
+            Mechanism::Priority(_) => return,
         };
         let Ok(entries) = fs::read_dir(directory) else {
             return;
@@ -426,6 +638,22 @@ impl Limiter {
     /// Moves `pid` into the scope, starting the scope if no agent holds it now, waits until
     /// systemd has moved it, and remembers the scope's cgroup, where `retune` finds the agents.
     fn place(&self, pid: u32, alive: &AtomicBool) -> Result<(), String> {
+        if let Mechanism::Direct {
+            cgroup,
+            memory_high,
+            ..
+        } = &self.0.mechanism
+        {
+            let mut scope = self.0.scope.lock();
+            let limited = self.limited();
+            // Apply the current setting before moving the gated supervisor. Its first fork
+            // then inherits membership, while Crit, shells and the broker stay outside.
+            tune_direct(cgroup, limited.then(|| self.quota()), *memory_high)?;
+            write_control(cgroup, "cgroup.procs", &pid.to_string())?;
+            set_class(pid as libc::pid_t, limited);
+            scope.cgroup = Some(cgroup.clone());
+            return Ok(());
+        }
         let Mechanism::Scope {
             unit,
             memory_high,
@@ -540,6 +768,7 @@ impl Limiter {
     pub fn unit(&self) -> Result<&str, &str> {
         match &self.0.mechanism {
             Mechanism::Scope { unit, .. } => Ok(unit),
+            Mechanism::Direct { .. } => Err("direct delegated cgroup, not a systemd unit"),
             Mechanism::Priority(reason) => Err(reason),
         }
     }
@@ -548,6 +777,7 @@ impl Limiter {
     pub fn memory_high(&self) -> Option<u64> {
         match &self.0.mechanism {
             Mechanism::Scope { memory_high, .. } => *memory_high,
+            Mechanism::Direct { memory_high, .. } => Some(*memory_high),
             Mechanism::Priority(_) => None,
         }
     }
@@ -556,7 +786,7 @@ impl Limiter {
     pub fn cpus(&self) -> Option<&[u32]> {
         match &self.0.mechanism {
             Mechanism::Scope { cpus, .. } => cpus.as_deref(),
-            Mechanism::Priority(_) => None,
+            Mechanism::Direct { .. } | Mechanism::Priority(_) => None,
         }
     }
 }
@@ -1121,6 +1351,172 @@ fn executable(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileTypeExt;
+
+    #[test]
+    fn delegated_roots_reject_relative_paths_and_ordinary_filesystems() {
+        assert!(
+            delegated_root(Path::new("relative"))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        let directory = tempfile::tempdir().unwrap();
+        // Lookalike control files must never make an ordinary directory a cgroup.
+        for (name, value) in [
+            ("cgroup.controllers", "cpu memory"),
+            ("cgroup.subtree_control", "cpu memory"),
+            ("cgroup.procs", ""),
+            ("cgroup.type", "domain"),
+            ("cpu.max", "max 100000"),
+            ("memory.high", "max"),
+        ] {
+            fs::write(directory.path().join(name), value).unwrap();
+        }
+        assert!(
+            delegated_root(directory.path())
+                .unwrap_err()
+                .contains("not on cgroup v2")
+        );
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+        assert!(delegated_root(&alias).unwrap_err().contains("canonical"));
+    }
+
+    #[test]
+    fn direct_quota_preserves_the_systemd_share_at_a_hundred_millisecond_period() {
+        assert_eq!(direct_cpu_max(Some(quota(50, 8))), "400000 100000");
+        assert_eq!(direct_cpu_max(Some(quota(1, 1))), "1000 100000");
+        assert_eq!(direct_cpu_max(Some(quota(100, 256))), "25600000 100000");
+        assert_eq!(direct_cpu_max(None), "max 100000");
+    }
+
+    #[test]
+    fn delegated_kernel_cgroup_gates_descendants_and_retunes_live() {
+        let Some(root) = std::env::var_os("CRIT_CGROUP_ROOT") else {
+            eprintln!("requires a Workbox delegated CRIT_CGROUP_ROOT");
+            return;
+        };
+        struct Process(std::process::Child);
+        impl Drop for Process {
+            fn drop(&mut self) {
+                unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("crit-direct-")
+            .tempdir()
+            .unwrap();
+        let mechanism =
+            delegated_group(Path::new(&root), directory.path(), 50, 2, 32 << 30, true).unwrap();
+        let group = match &mechanism {
+            Mechanism::Direct { cgroup, .. } => cgroup.clone(),
+            _ => unreachable!(),
+        };
+        let limiter = Limiter::build(mechanism, 50, 2, true);
+        assert!(limiter.uses_scope());
+        assert_eq!(limiter.hint(), "50%");
+        assert_eq!(limiter.startup_warning(), None);
+        // Neither another window nor a stale path may adopt this group's agents.
+        assert!(
+            delegated_group(Path::new(&root), directory.path(), 50, 2, 32 << 30, true).is_err()
+        );
+        let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let outsider = Process(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let (program, args, gate) = limiter.prepare(
+            1,
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 30 & wait".into()],
+            directory.path(),
+        );
+        let agent = Process(
+            Command::new(program)
+                .args(args)
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = agent.0.id();
+        // The supervisor is blocked before it can start its child.
+        assert!(
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        let Gate::Scope(fifo) = gate.unwrap() else {
+            panic!("agent was not gated")
+        };
+        Enrollment {
+            limiter: limiter.clone(),
+            fifo,
+            pid: Some(pid),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+        .run(|_| panic!("unexpected limit event"));
+        let read = |file| {
+            fs::read_to_string(group.join(file))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let members: Vec<u32> = read("cgroup.procs")
+                .lines()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            assert!(!members.contains(&std::process::id()));
+            assert!(!members.contains(&outsider.0.id()));
+            if members.contains(&pid) && members.len() >= 2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "agent descendants did not inherit membership"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read_to_string("/proc/self/cgroup").unwrap(), membership);
+        assert_eq!(read("cpu.max"), "100000 100000");
+        assert_eq!(read("cpu.weight"), "20");
+        assert_eq!(read("memory.high"), (16_u64 << 30).to_string());
+        limiter.set_limited(false);
+        limiter.retune().unwrap();
+        assert_eq!(limiter.hint(), "OFF");
+        assert_eq!(read("cpu.max"), "max 100000");
+        assert_eq!(read("cpu.weight"), "100");
+        assert_eq!(read("memory.high"), "max");
+        assert_eq!(
+            unsafe { libc::sched_getscheduler(pid as libc::pid_t) },
+            libc::SCHED_OTHER
+        );
+        limiter.set_limited(true);
+        limiter.retune().unwrap();
+        assert_eq!(read("cpu.max"), "100000 100000");
+        assert_eq!(read("cpu.weight"), "20");
+        assert_eq!(read("memory.high"), (16_u64 << 30).to_string());
+        assert_eq!(
+            unsafe { libc::sched_getscheduler(pid as libc::pid_t) },
+            libc::SCHED_BATCH
+        );
+        drop(agent);
+        drop(outsider);
+        drop(limiter);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while group.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "empty agent group was not collected"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn quota_is_the_share_of_every_cpu_in_microseconds_per_second() {
@@ -1850,24 +2246,35 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_finds_the_user_manager_from_files_alone() {
-        // Whatever this machine offers, the probe answers without starting a process, and a
-        // limiter it builds always has an answer for the hint.
+    fn the_probe_finds_the_available_backend_and_always_has_a_hint() {
+        // Probe without starting a process. Explicit delegation takes precedence over the
+        // host user manager and installs real controls before it promises a quota.
         let directory = tempfile::Builder::new()
             .prefix("crit-probe-")
             .tempdir()
             .unwrap();
         let limiter = Limiter::with_cores(directory.path(), 50, 2, Some(vec![1]), 32 << 30, true);
-        match limiter.unit() {
-            Ok(unit) => assert_eq!(
+        match &limiter.0.mechanism {
+            Mechanism::Scope { unit, .. } => assert_eq!(
                 unit,
-                format!(
+                &format!(
                     "{}.scope",
                     directory.path().file_name().unwrap().to_str().unwrap()
                 )
             ),
-            // The lower priority holds no memory, and no CPUs.
-            Err(reason) => assert!(
+            Mechanism::Direct {
+                cgroup,
+                memory_high,
+                ..
+            } => {
+                assert!(cgroup.starts_with(std::env::var_os("CRIT_CGROUP_ROOT").unwrap()));
+                assert_eq!(*memory_high, 16 << 30);
+                assert_eq!(
+                    fs::read_to_string(cgroup.join("cpu.max")).unwrap(),
+                    "100000 100000\n"
+                );
+            }
+            Mechanism::Priority(reason) => assert!(
                 !reason.is_empty() && limiter.memory_high().is_none() && limiter.cpus().is_none()
             ),
         }

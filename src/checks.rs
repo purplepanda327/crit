@@ -134,14 +134,7 @@ struct Reply {
     worker: u32,
 }
 fn root() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME") {
-        Some(p) => PathBuf::from(p),
-        None => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("HOME is unset")?
-            .join(".local/state"),
-    };
-    let path = base.join("crit/checks");
+    let path = crate::restore::state_directory()?.join("checks");
     fs::create_dir_all(&path)?;
     let m = fs::symlink_metadata(&path)?;
     ensure!(
@@ -158,7 +151,7 @@ fn tree(path: &Path) -> Result<(worktree::Repository, worktree::Worktree)> {
 }
 fn paths(path: &Path) -> Result<(PathBuf, PathBuf, worktree::Worktree)> {
     let (r, t) = tree(path)?;
-    let dir = root()?.join(compose::project_id(&t)?);
+    let dir = root()?.join(compose::project_id(&r));
     fs::create_dir_all(&dir)?;
     Ok((r.common_dir.canonicalize()?, dir, t))
 }
@@ -323,6 +316,17 @@ fn socket_address(dir: &Path) -> std::io::Result<std::os::unix::net::SocketAddr>
 fn connect_socket(dir: &Path) -> std::io::Result<UnixStream> {
     UnixStream::connect_addr(&socket_address(dir)?)
 }
+fn coordinator_error(dir: &Path, error: std::io::Error) -> anyhow::Error {
+    let detail = match load(dir) {
+        Ok(Some(v)) => format!(
+            "check coordinator unavailable (phase {:?}{}); inspect crit check status",
+            v.phase,
+            v.error.as_ref().map_or(String::new(), |e| format!("; {e}"))
+        ),
+        _ => "check coordinator unavailable; inspect crit check status".into(),
+    };
+    anyhow::Error::new(error).context(detail)
+}
 #[derive(Serialize, Deserialize)]
 struct Launch {
     owner: Owner,
@@ -464,7 +468,13 @@ fn call(
             exec,
         },
     )?;
-    let r: Reply = receive(&mut s)?;
+    let r: Reply = receive(&mut s).with_context(|| {
+        let detail = load(&dir).ok().flatten().and_then(|v| v.error);
+        format!(
+            "check {action} acknowledgment failed{}; inspect crit check status",
+            detail.map_or(String::new(), |e| format!(": {e}"))
+        )
+    })?;
     if let Some(e) = r.error {
         bail!("{e}")
     }
@@ -549,13 +559,13 @@ fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
                     Ok(s)
                 })();
                 match result {
-                    Ok(s) => pending.push(s),
+                    Ok(s) => pending.push((s, dir.clone())),
                     Err(e) => errors.push(format!("{e:#}")),
                 }
             }
         }
     }
-    for mut s in pending {
+    for (mut s, dir) in pending {
         let result = (|| -> Result<()> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(
@@ -563,9 +573,13 @@ fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
                 "shutdown cleanup deadline exceeded; worker retains lifecycle lock"
             );
             s.set_read_timeout(Some(remaining))?;
-            let r: Reply = receive(&mut s).context(
-                "cleanup acknowledgment timed out/closed; worker must finish before successor",
-            )?;
+            let r: Reply = receive(&mut s).with_context(|| {
+                let detail = load(&dir).ok().flatten().and_then(|v| v.error);
+                format!(
+                    "cleanup acknowledgment timed out/closed{}; worker must finish before successor",
+                    detail.map_or(String::new(), |e| format!(": {e}"))
+                )
+            })?;
             if let Some(e) = r.error {
                 bail!("{e}")
             }
@@ -587,9 +601,9 @@ pub fn finish_turn(window: u32, session: u64) -> Result<()> {
 pub fn close_window(window: u32) -> Result<()> {
     close(window, None, false)
 }
-pub fn removal_guard(path: &Path) -> Result<File> {
-    let (_, dir, t) = paths(path)?;
-    let lock_path = compose::project_lock_path(&t)?;
+pub fn removal_guard(repository: &worktree::Repository, t: &worktree::Worktree) -> Result<File> {
+    let dir = root()?.join(compose::project_id(repository));
+    let lock_path = compose::project_lock_path(repository)?;
     let guard = lock(&lock_path, true)?;
     if let Some(v) = load(&dir)? {
         ensure!(
@@ -606,17 +620,17 @@ pub fn removal_guard(path: &Path) -> Result<File> {
         .parent()
         .context("checks state parent missing")?
         .join("environments");
-    let trees = worktree::list(&worktree::discover(path)?)?;
+    let trees = worktree::list(repository)?;
     let manifest = lock_path.with_file_name("compose.json").is_file();
     if manifest
         || trees.iter().any(|tree| {
             compose::has_config(tree) || legacy.join(&tree.id).join("compose.json").is_file()
         })
     {
-        compose::preflight(&t)?;
+        compose::preflight(repository)?;
         if manifest {
             ensure!(
-                compose::status(&t)?.services.is_empty(),
+                compose::project_status(repository)?.services.is_empty(),
                 "managed checking resources still exist; reconcile/release them before deleting this checkout"
             );
         }
@@ -973,6 +987,7 @@ struct Monitor {
     child: Child,
     output: std::process::ChildStdout,
     pending: Vec<u8>,
+    startup_changed: bool,
 }
 impl Monitor {
     fn start(project: &Path) -> Result<Self> {
@@ -1025,6 +1040,7 @@ impl Monitor {
             child,
             output,
             pending: vec![],
+            startup_changed: false,
         })
     }
     fn failed(&mut self, active: bool) -> Option<String> {
@@ -1050,15 +1066,17 @@ impl Monitor {
                             .or_else(|| event.get("status"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        // During startup Compose --wait owns service health/error
-                        // reporting. A service event must not erase its real error.
-                        // Loss of the monitoring stream still fails closed in every phase.
-                        if active
-                            && matches!(
-                                action,
-                                "die" | "destroy" | "oom" | "health_status: unhealthy"
-                            )
-                        {
+                        // Startup events require a fresh status snapshot before a grant.
+                        // Completed one-shot services are validated against the successful
+                        // startup result, not mistaken for unhealthy long-running services.
+                        if matches!(
+                            action,
+                            "die" | "destroy" | "oom" | "health_status: unhealthy"
+                        ) {
+                            if !active {
+                                self.startup_changed = true;
+                                continue;
+                            }
                             let name = event
                                 .pointer("/Actor/Attributes/name")
                                 .or_else(|| event.pointer("/Actor/ID"))
@@ -1078,7 +1096,59 @@ impl Monitor {
         terminate_operation(&mut self.child)
     }
 }
+fn startup_health(expected: &compose::Environment, current: &compose::Environment) -> Result<()> {
+    for service in &expected.services {
+        ensure!(
+            current.services.iter().any(|now| now.name == service.name
+                && ((now.state == "running"
+                    && (now.health.is_empty() || now.health == "healthy"))
+                    || (service.state == "exited"
+                        && service.exit_code == 0
+                        && now.state == "exited"
+                        && now.exit_code == 0))),
+            "checking service {} changed or failed during startup",
+            service.name
+        );
+    }
+    Ok(())
+}
+
+fn retain_startup_error(dir: &Path, v: &mut View) {
+    if v.error.is_none() {
+        // Cancellation can race the operation's durable failure result. Successful
+        // teardown must not replace that cause with a generic cancellation.
+        v.error = fs::read(dir.join("operation.json"))
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<std::result::Result<compose::Environment, String>>(&bytes)
+                    .ok()
+            })
+            .and_then(|result| result.err())
+            .or_else(|| {
+                Some(
+                    "checking startup cancelled before readiness; partial runtime cleanup required"
+                        .into(),
+                )
+            });
+    }
+}
 fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()> {
+    let result = run_worker(dir, path, parent, parent_start);
+    if let Err(error) = &result {
+        // The guardian has no stderr consumer. Persist the actual failure before
+        // it reconciles resources, rather than retaining only an exit status.
+        if let Some(mut v) = load(dir)? {
+            v.phase = Phase::Blocked;
+            v.error = Some(match v.error {
+                Some(previous) => format!("{previous}; coordinator failed: {error:#}"),
+                None => format!("coordinator failed: {error:#}"),
+            });
+            save(dir, &v)?;
+        }
+    }
+    result
+}
+fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()> {
     if let Ok(fd) = std::env::var("CRIT_CHECK_LOCK_FD") {
         let fd: i32 = fd.parse()?;
         unsafe {
@@ -1094,12 +1164,14 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
     )?;
     let (repo, t) = tree(path)?;
     let mut v = load(dir)?.unwrap_or_else(|| empty(repo.common_dir));
+    let previous_error = v.error.clone();
     v.active = None;
     v.queue.clear();
     v.environment = None;
     // Every incarnation reconciles managed resources; never restore a previous turn.
     v.phase = Phase::Stopping;
-    v.error = Some("reconciling previous managed runtime".into());
+    v.error
+        .get_or_insert_with(|| "reconciling previous managed runtime".into());
     save(dir, &v)?;
     let mut old_execs = read_execs(dir)?;
     stop_exec(&mut old_execs)?;
@@ -1111,7 +1183,7 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
         return Err(e);
     }
     v.phase = Phase::Stopped;
-    v.error = None;
+    v.error = previous_error;
     save(dir, &v)?;
     let listener = UnixListener::bind_addr(&socket_address(dir)?)?;
     listener.set_nonblocking(true)?;
@@ -1233,6 +1305,7 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                     if is_active && v.phase == Phase::Active {
                         if let Some((pid, ticks)) = r.exec {
                             if start(pid).ok() == Some(ticks) {
+                                execs.retain(|&(pid, ticks)| start(pid).ok() == Some(ticks));
                                 execs.push((pid, ticks));
                                 save_execs(dir, &execs)?;
                                 respond(&mut s, &v, None);
@@ -1323,11 +1396,11 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                     })
             });
         if cancelled && v.phase == Phase::Starting {
-            if op.as_ref().is_some_and(|(_, action)| action == "up") {
-                let (mut child, _) = op.take().expect("operation exists");
+            if let Some((mut child, _)) = op.take() {
                 operation_identity = None;
                 terminate_operation(&mut child)?;
             }
+            retain_startup_error(dir, &mut v);
             v.phase = Phase::Stopping;
             rebuild = false;
             save(dir, &v)?;
@@ -1349,13 +1422,34 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                         Err(format!("runtime worker exited {exit} without a result"))
                     });
                 match (action.as_str(), result) {
-                    ("up", Ok(env)) => {
-                        v.environment = Some(env);
-                        v.phase = if cancelled {
-                            Phase::Stopping
+                    ("up" | "status", Ok(env)) => {
+                        let health_error = if action == "status" {
+                            v.environment.as_ref().and_then(|expected| {
+                                startup_health(expected, &env)
+                                    .err()
+                                    .map(|error| error.to_string())
+                            })
                         } else {
-                            Phase::Active
+                            None
                         };
+                        let monitor_error =
+                            monitor.as_mut().and_then(|monitor| monitor.failed(false));
+                        let changed = monitor
+                            .as_mut()
+                            .is_some_and(|monitor| std::mem::take(&mut monitor.startup_changed));
+                        v.environment = Some(env);
+                        if let Some(error) = health_error.or(monitor_error) {
+                            v.error = Some(error);
+                            v.phase = Phase::Stopping;
+                        } else if cancelled {
+                            v.phase = Phase::Stopping;
+                        } else if changed {
+                            let owner = v.active.as_ref().context("startup owner missing")?;
+                            op = Some((operation(dir, owner, "status")?, "status".into()));
+                            v.phase = Phase::Starting;
+                        } else {
+                            v.phase = Phase::Active;
+                        }
                     }
                     ("down", Ok(_)) => {
                         v.environment = None;
@@ -1370,7 +1464,10 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                     }
                     (_, Err(e)) => {
                         v.phase = Phase::Blocked;
-                        v.error = Some(e);
+                        v.error = Some(match v.error.take() {
+                            Some(previous) => format!("{previous}; {action} failed: {e}"),
+                            None => e,
+                        });
                     }
                     _ => {}
                 }
@@ -1394,14 +1491,17 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                 }
                 if let Err(e) = stop_exec(&mut execs) {
                     v.phase = Phase::Blocked;
-                    v.error = Some(format!("{e:#}"));
+                    v.error = Some(match v.error.take() {
+                        Some(previous) => format!("{previous}; command cleanup failed: {e:#}"),
+                        None => format!("{e:#}"),
+                    });
                     save(dir, &v)?;
                 } else if let Some(e) = &v.active {
                     op = Some((operation(dir, e, "down")?, "down".into()));
                 }
             } else if v.phase == Phase::Starting {
                 if let Some(e) = &v.active {
-                    if monitor.is_none() {
+                    if monitor.is_none() && compose::has_config(&entry_tree(e)) {
                         monitor = Some(Monitor::start(&v.project)?);
                     }
                     op = Some((operation(dir, e, "up")?, "up".into()));
@@ -1429,7 +1529,11 @@ fn worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result<()>
                 let err = if v.phase == Phase::Blocked {
                     v.error.clone()
                 } else if !ready {
-                    Some("checking request cancelled".into())
+                    Some(
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "checking request cancelled".into()),
+                    )
                 } else {
                     None
                 };
@@ -1548,8 +1652,8 @@ pub fn internal(args: &[OsString]) -> Result<()> {
         Some("guard") if args.len() == 3 => {
             let dir = Path::new(&args[1]);
             let path = Path::new(&args[2]);
-            let (_, t) = tree(path)?;
-            let lock = lock(&compose::project_lock_path(&t)?, false)?;
+            let (repository, t) = tree(path)?;
+            let lock = lock(&compose::project_lock_path(&repository)?, false)?;
             unsafe {
                 libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
                 libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0);
@@ -1631,10 +1735,16 @@ pub fn internal(args: &[OsString]) -> Result<()> {
             let e: Entry = serde_json::from_str(args[3].to_str().context("entry")?)?;
             let t = entry_tree(&e);
             let result: std::result::Result<compose::Environment, String> = match action {
-                "up" => (|| {
-                    compose::preflight(&t)?;
-                    compose::up(&t)
-                })(),
+                "up" => {
+                    if compose::has_config(&t) {
+                        compose::up(&t)
+                    } else {
+                        // A checkout can remove Compose configuration between
+                        // turns. Reconcile its durable resources before granting
+                        // a native turn; cleanup errors must still block ownership.
+                        compose::down(&t)
+                    }
+                }
                 "down" => compose::down(&t),
                 "status" => compose::status(&t),
                 _ => bail!("invalid runtime operation"),
@@ -1712,7 +1822,7 @@ pub fn cli(args: &[OsString], repo: &Path) -> Result<()> {
                 "use crit check exec [--repo PATH] -- PROGRAM [ARGS...]"
             );
             let (_, dir, _) = paths(&path)?;
-            let mut socket = connect_socket(&dir)?;
+            let mut socket = connect_socket(&dir).map_err(|e| coordinator_error(&dir, e))?;
             peer(&socket)?;
             // Get the worker identity without creating a new turn.
             let (_, _, t) = paths(&path)?;
@@ -1792,7 +1902,7 @@ pub fn cli(args: &[OsString], repo: &Path) -> Result<()> {
             drop(gate);
             let mut status = 0;
             let registration = (|| -> Result<File> {
-                let mut s = connect_socket(&dir)?;
+                let mut s = connect_socket(&dir).map_err(|e| coordinator_error(&dir, e))?;
                 peer(&s)?;
                 s.set_read_timeout(Some(Duration::from_secs(180)))?;
                 frame(
@@ -1954,5 +2064,51 @@ mod tests {
         assert!(processes.alive(pid, ticks));
         assert!(!processes.alive(pid, ticks + 1));
         assert!(processes.alive(pid, ticks));
+    }
+    #[test]
+    fn cancellation_retains_completed_startup_failure_and_monitor_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = empty(PathBuf::from("repo"));
+        fs::write(
+            dir.path().join("operation.json"),
+            serde_json::to_vec(&Err::<compose::Environment, _>("service failed readiness"))
+                .unwrap(),
+        )
+        .unwrap();
+        retain_startup_error(dir.path(), &mut v);
+        assert_eq!(v.error.as_deref(), Some("service failed readiness"));
+        v.error = Some("Docker event stream closed".into());
+        retain_startup_error(dir.path(), &mut v);
+        assert_eq!(v.error.as_deref(), Some("Docker event stream closed"));
+        fs::remove_file(dir.path().join("operation.json")).unwrap();
+        v.error = None;
+        retain_startup_error(dir.path(), &mut v);
+        assert!(
+            v.error
+                .as_deref()
+                .unwrap()
+                .contains("cancelled before readiness")
+        );
+    }
+
+    #[test]
+    fn startup_recheck_rejects_dead_services_but_keeps_successful_required_jobs() {
+        let expected: compose::Environment = serde_json::from_value(serde_json::json!({
+            "project": "test",
+            "services": [
+                {"name": "web", "state": "running", "health": "healthy", "exit_code": 0, "ports": []},
+                {"name": "migrate", "state": "exited", "health": "", "exit_code": 0, "ports": []}
+            ]
+        })).unwrap();
+        assert!(startup_health(&expected, &expected).is_ok());
+        let mut current = expected.clone();
+        current.services[0].state = "exited".into();
+        assert!(startup_health(&expected, &current).is_err());
+        current = expected.clone();
+        current.services[1].exit_code = 1;
+        assert!(startup_health(&expected, &current).is_err());
+        current = expected.clone();
+        current.services.remove(0);
+        assert!(startup_health(&expected, &current).is_err());
     }
 }

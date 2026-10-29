@@ -216,6 +216,10 @@ const manualItems = [
   'Split side by side',
   'Split top and bottom',
   'Full width',
+  'Start project services (Compose)',
+  'Stop project services (Compose)',
+  'Project service status / logs (Compose)',
+  'Show Crit artifact locations',
   'Request checking turn',
   'Release / cancel checking turn',
   'Checking status / queue',
@@ -270,7 +274,7 @@ const boundaries = [
 const guide = [
   {
     q: 'Which tools does Crit launch?',
-    a: 'OMP, OpenCode and plain shells. On every startup, the window owning the saved workspace checks for updates in parallel. Crit waits for checks and any necessary installs before restoring or launching agents, so the first panes use the updated tools. OMP installs only newer builds; Crit checks OpenCode 1 release metadata first and never crosses a major version. Failed checks or updates show a diagnostic and startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
+    a: 'OMP, OpenCode 2 and plain shells. On every startup, the window owning the saved workspace checks for updates in parallel. Crit waits for checks and any necessary installs before restoring or launching agents, so the first panes use the updated tools. OMP installs only newer builds; Crit checks official @opencode/cli and platform-package release metadata first and never crosses a major version. These metadata checks honor environment proxies (including SOCKS with proxy-side DNS) and NO_PROXY exclusions; a failed proxy connection is not retried directly. Failed checks or updates show a diagnostic and startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
   },
   {
     q: 'What does Ask Crit send, and where?',
@@ -290,11 +294,15 @@ const guide = [
   },
   {
     q: 'Do I need Kitty?',
-    a: 'Crit runs in your terminal. The Kitty integration is optional: crit setup kitty installs window-scoped mappings so Crit’s shortcuts and native Kitty shortcuts can coexist, and F12 toggles between them. Run crit --no-kitty to skip the integration.',
+    a: 'Crit runs in your terminal. The Kitty integration is optional: crit setup kitty installs window-scoped mappings so Crit’s shortcuts and native Kitty shortcuts can coexist, and F12 toggles between them. Run crit --no-kitty to skip the integration; keyboard disambiguation remains enabled. Inside tmux, Crit also requests modifyOtherKeys mode 2 and resets it on exit. Configure tmux with extended-keys on (or always), extended-keys-format csi-u, and extended-key support for the outer terminal so Ctrl+Shift shortcuts and Ctrl+Tab stay distinct from ordinary Ctrl keys.',
   },
   {
     q: 'Where do worktrees live?',
     a: 'Under a .crit-worktrees folder beside the repository, one directory per branch. Opening a Git folder opens only its checkout, never every branch at once.',
+  },
+  {
+    q: 'Where are Crit’s artifacts, and what is safe to clean?',
+    a: 'Run crit artifacts, or choose Show Crit artifact locations from F1 then F2, for the scratch, saved workspace, check-state and integration paths. This inventory does not scan file contents. crit sandbox status measures usage; crit sandbox clean removes unused scratch while protecting open and recently used workspaces. clean --all requires all windows using that sandbox to close, preserves unmarked directories, and reports failures. Agent chats and Docker data volumes are never scratch-cleaned.',
   },
 ];
 
@@ -323,7 +331,7 @@ const steps = [
 const prerequisites = [
   ['Rust toolchain with Cargo, and Git', 'to build from source'],
   ['OMP and/or OpenCode', 'when you use them; Ask Crit needs an authenticated OMP installation'],
-  ['Docker Compose', 'optional, only for the shared project checking runtime'],
+  ['Docker Compose', 'optional, for ordinary project services or coordinated shared checks'],
   ['Kitty', 'optional, only for the shortcut integration'],
 ];
 ---
@@ -396,6 +404,7 @@ const prerequisites = [
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
           <p>The terminal owns the bottom row. Routine closes, F3 toggles, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
+          <p><kbd>F3</kbd><br />Toggle the agents’ shared CPU and memory limits live. On the host, Crit uses a systemd user scope; inside Workbox, it uses a child of that launch’s delegated cgroup v2 root (<code>CRIT_CGROUP_ROOT=/run/workbox-cgroup</code>), without access to the host manager or cgroup tree. Agents and their descendants share the CPU quota, low CPU weight and soft memory ceiling; shells, the GUI and the broker stay outside. Turning limits off removes the quota and memory ceiling and restores normal CPU weight. An unavailable or invalid delegation is reported explicitly as a lower-priority fallback, not as an enforced CPU share.</p>
         </aside>
       </section>
 
@@ -490,9 +499,11 @@ const prerequisites = [
           <h2 id="compose-title" class="fn-h2">One runtime. <em>Take turns.</em></h2>
           <p class="fn-lead">Coding worktrees and agent sessions stay independent. Checking uses one project-owned Compose runtime, started only on demand, with exclusive interactive ownership in FIFO order.</p>
           <div class="fn-prose">
+            <p>For ordinary project services, use <code>crit compose up -d --build</code>, <code>ps</code>, <code>logs --follow</code>, <code>exec SERVICE sh</code> and <code>down</code>. These run the project’s unmodified Docker Compose workflow, even outside Git, with no shared-check acquisition. F1 then F2 exposes start, stop, status and logs; stopping asks for confirmation and retains data volumes. Detached services remain running after Crit exits.</p>
             <p>Creating, opening and restoring a checkout starts no runtime. Preview follows the active owner’s checkout, not the focused tab. F2 groups live sessions and check ownership across projects, with queued, starting, stopping, blocked and stopped states; live or uncertain checks without a local project tab remain visible. Manual turns stay pinned until explicit release; native <code>crit_check</code> automatic turns release on agent completion or abort.</p>
             <p>Checks use the mutable owner checkout and observe HEAD; this is not an automatic check pass. There is no auto-merge, reset, extra validation worktree or LLM coordinator. Existing or manually started same-repository stacks block checking until an explicit safe handoff—never a silent stop.</p>
             <p>Bind mounts still share whatever they point at. External networks, external volumes and host networking are refused. This is local development convenience, not a security boundary.</p>
+            <p>Managed checks create permitted missing bind directories as your host user, avoiding daemon-created root-owned directories. Explicit <code>create_host_path: false</code>, service users and existing ownership stay unchanged. Crit never fixes permissions by running itself with sudo or making project files world-writable. Release retains named and anonymous data volumes; use named volumes when data must be reused between turns.</p>
           </div>
           <div class="fn-twin">
             <figure class="fn-fig">

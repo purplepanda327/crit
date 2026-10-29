@@ -1,9 +1,10 @@
-// Launch-scoped native-tool client. The coordinator owns FIFO, liveness and cleanup.
+// Opt-in launch-scoped client. Unused lifecycle hooks never contact the checker;
+// the coordinator owns FIFO, liveness and automatic/manual ownership checks.
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 
-export const CHECK_INSTRUCTIONS = `Shared checking: keep coding worktrees independent. Before shared Compose, service or browser checks, acquire crit_check (action acquire); it waits FIFO and returns the owner's service endpoints. Use those endpoints, and run host check processes with "$CRIT_BIN" check exec -- PROGRAM ARGS. Release crit_check in finally, including failures/aborts. Never start an independent Docker/Compose stack. Coding alone needs no check turn. Manual/UI-pinned turns are not released by agent lifecycle cleanup.`;
-export const CHECK_DESCRIPTION = "Acquire the project's exclusive shared checking environment (FIFO, cancellable), release this agent's automatic turn, or inspect status and service endpoints. Actions: acquire, release, status.";
+export const CHECK_INSTRUCTIONS = `Shared checking is optional. Run normal project commands, including Docker/Compose commands, directly unless the user or project explicitly requires shared coordination; they do not depend on Crit's checker being available. When shared checking is requested, acquire crit_check (action acquire); it waits FIFO and returns the owner's service endpoints. Use those endpoints, and run coordinated host check processes with "$CRIT_BIN" check exec -- PROGRAM ARGS. Release an acquired turn in finally, including failures/aborts. Manual/UI-pinned turns are not released by agent lifecycle cleanup.`;
+export const CHECK_DESCRIPTION = "Opt into the project's exclusive shared checking environment (FIFO, cancellable), release this agent's automatic turn, or inspect status and service endpoints. Normal project commands do not require this tool. Actions: acquire, release, status.";
 const LIMIT = 32 * 1024;
 
 export function createCheckClient(env = process.env) {
@@ -13,6 +14,9 @@ export function createCheckClient(env = process.env) {
   const ownerEnv = { ...env };
   const pending = new Set();
   let finishing;
+  let needsRelease = false;
+  // Acquisition may race cancellation, so cleanup remains necessary until an
+  // automatic release succeeds. Ordinary turns never set this obligation.
 
   function run(action, { cwd, signal, progress } = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Check cancelled"));
@@ -53,15 +57,17 @@ export function createCheckClient(env = process.env) {
     if (action === "release") return finish(options.cwd);
     if (finishing) await finishing;
     if (action !== "acquire") return run(action, options);
+    if (options.signal?.aborted) throw options.signal.reason ?? new Error("Check cancelled");
     const controller = new AbortController();
     const abort = () => controller.abort(options.signal.reason);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     const entry = { controller, done: undefined };
     pending.add(entry);
+    needsRelease = true;
     entry.done = run(action, { ...options, signal: controller.signal }).catch(async (error) => {
       // A grant may race client cancellation; release only automatic ownership.
-      await run("release", { cwd: options.cwd });
+      await release(options.cwd);
       throw error;
     });
     try {
@@ -72,12 +78,19 @@ export function createCheckClient(env = process.env) {
     }
   }
 
+  async function release(cwd) {
+    if (!needsRelease) return "No automatic check turn to release";
+    const result = await run("release", { cwd });
+    needsRelease = false;
+    return result;
+  }
+
   function finish(cwd) {
     if (finishing) return finishing;
     for (const entry of pending) entry.controller.abort(new Error("Agent turn ended"));
     finishing = (async () => {
       await Promise.allSettled([...pending].map((entry) => entry.done));
-      return run("release", { cwd });
+      return release(cwd);
     })().finally(() => { finishing = undefined; });
     return finishing;
   }

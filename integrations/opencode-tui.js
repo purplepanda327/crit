@@ -1,11 +1,11 @@
 // Adapted from Herdr src/integration/assets/opencode/herdr-tui-session.js
 // (Apache-2.0), specifically its full-TUI lifecycle implementation.
-// Crit changes: current OpenCode TUI API only, Solid route subscriptions instead
-// of polling, launch-scoped transport, explicit Unknown and exact chat identity.
+// V2 data subscriptions and reactive router preserve attached-server selection.
 import { createEffect, createRoot, on, untrack } from "solid-js";
+import { Plugin } from "@opencode/plugin/tui";
 import { createReporter } from "./reporter.js";
 
-export default { id: "crit.opencode.tui", tui };
+export default Plugin.define({ id: "crit.opencode.tui", setup: tui });
 
 async function tui(api) {
   const reporter = createReporter();
@@ -17,10 +17,10 @@ async function tui(api) {
   let selectedBoundary = initial;
 
   function routeID() {
-    const route = api.route.current;
-    if (route?.name === "session") return route.params?.sessionID;
-    // Plugin routes (the built-in /diff viewer) overlay the current chat; only Home clears it.
-    return route?.name === "home" ? undefined : context?.route;
+    const route = api.ui.router.current();
+    if (route?.type === "session") return route.sessionID;
+    // Plugin routes overlay the current chat; only Home clears it.
+    return route?.type === "home" ? undefined : context?.route;
   }
   function current(ctx) {
     return !disposed && context === ctx && routeID() === ctx.route;
@@ -28,10 +28,9 @@ async function tui(api) {
   async function read(ctx, request) {
     const result = await request({
       signal: AbortSignal.any([ctx.controller.signal, AbortSignal.timeout(5000)]),
-      throwOnError: true,
     });
-    if (!current(ctx) || result?.data === undefined) throw new Error("Session data unavailable");
-    return result.data;
+    if (!current(ctx) || result === undefined) throw new Error("Session data unavailable");
+    return result;
   }
 
   // Browsing a descendant retains the originally selected root. A pane attached
@@ -41,7 +40,7 @@ async function tui(api) {
     while (typeof id === "string" && !seen.has(id) && !ctx.deleted.has(id)) {
       seen.add(id);
       if (id === ctx.boundary) return id;
-      const session = ctx.sessions.get(id) ?? api.state.session.get(id);
+      const session = ctx.sessions.get(id) ?? api.data.session.get(id);
       if (!session) return;
       if (!session.parentID) return id;
       id = session.parentID;
@@ -52,7 +51,7 @@ async function tui(api) {
     while (typeof id === "string" && !seen.has(id) && !ctx.deleted.has(id)) {
       seen.add(id);
       if (id === ctx.boundary) return id;
-      let session = ctx.sessions.get(id) ?? api.state.session.get(id);
+      let session = ctx.sessions.get(id) ?? api.data.session.get(id);
       if (!session) {
         if (!ctx.lookups.has(id)) {
           const requested = id;
@@ -76,7 +75,7 @@ async function tui(api) {
   function state(ctx) {
     for (const request of ctx.blockers.values()) {
       if (root(ctx, request.sessionID) === ctx.selected) {
-        return ["blocked", request.questions?.[0]?.question || request.permission || "Waiting for user input"];
+        return ["blocked", request.title || request.message || request.action || "Waiting for user input"];
       }
     }
     if (ctx.errors.has(ctx.selected)) return ["blocked", ctx.errors.get(ctx.selected)];
@@ -123,22 +122,18 @@ async function tui(api) {
     return part?.type === "tool" && ["completed", "error"].includes(part.state?.status);
   }
   function apply(ctx, event) {
-    const data = event.properties;
+    const data = event.data;
     if (!data) return;
-    if (event.type === "message.part.updated") {
-      const part = data.part;
-      if (terminalTool(part)) {
-        clearRequests(ctx, (r) => r.sessionID === part.sessionID &&
-          r.tool?.messageID === part.messageID && r.tool?.callID === part.callID);
-      }
+    if (["session.tool.success", "session.tool.failed"].includes(event.type)) {
+      clearRequests(ctx, (r) => r.sessionID === data.sessionID &&
+        r.source?.messageID === data.assistantMessageID && r.source?.id === data.id);
       return;
     }
-    const id = data.sessionID ?? data.info?.id;
+    const id = data.sessionID ?? data.form?.sessionID;
     if (typeof id !== "string" || ctx.deleted.has(id)) return;
     switch (event.type) {
       case "session.created":
-      case "session.updated":
-        if (data.info) ctx.sessions.set(id, data.info);
+        ctx.sessions.set(id, { id, parentID: data.parentID, location: data.location });
         break;
       case "session.deleted":
         ctx.deleted.add(id);
@@ -153,28 +148,37 @@ async function tui(api) {
           void reporter.report("unknown", undefined, () => !disposed && context === undefined, null);
         }
         break;
-      case "session.status":
-      case "session.idle": {
-        const status = event.type === "session.idle" ? "idle" : data.status?.type;
-        if (status === "busy" || status === "retry") {
-          ctx.statuses.set(id, status);
-          ctx.errors.delete(id);
-        } else if (status === "idle") {
-          ctx.statuses.delete(id);
-        }
+      case "session.execution.started":
+        ctx.statuses.set(id, "running");
+        ctx.errors.delete(id);
         break;
-      }
-      case "session.error":
-        if (data.error?.name !== "MessageAbortedError") ctx.errors.set(id, data.error?.data?.message || "Agent error");
+      case "session.execution.succeeded":
+      case "session.execution.interrupted":
+      case "session.idle":
+        ctx.statuses.delete(id);
+        break;
+      case "session.status":
+        if (["busy", "retry"].includes(data.status.type)) {
+          ctx.statuses.set(id, "running");
+          ctx.errors.delete(id);
+        } else ctx.statuses.delete(id);
+        break;
+      case "session.execution.failed":
+        ctx.errors.set(id, data.error.message || "Agent error");
+        ctx.statuses.delete(id);
         break;
       case "permission.asked":
-      case "question.asked":
-        if (typeof data.id === "string") ctx.blockers.set(`${event.type.split(".")[0]}:${data.id}`, data);
+        ctx.blockers.set(`permission:${data.id}`, data);
+        break;
+      case "form.created":
+        ctx.blockers.set(`form:${data.form.id}`, data.form);
         break;
       case "permission.replied":
-      case "question.replied":
-      case "question.rejected":
-        ctx.blockers.delete(`${event.type.split(".")[0]}:${data.requestID}`);
+        ctx.blockers.delete(`permission:${data.requestID}`);
+        break;
+      case "form.replied":
+      case "form.cancelled":
+        ctx.blockers.delete(`form:${data.id}`);
         break;
     }
   }
@@ -182,36 +186,36 @@ async function tui(api) {
     if (!current(ctx) || ctx.loading) return;
     ctx.loading = true;
     try {
-      const [statuses, permissions, questions] = await Promise.all([
-        read(ctx, (options) => api.client.session.status(undefined, options)),
-        read(ctx, (options) => api.client.permission.list(undefined, options)),
-        read(ctx, (options) => api.client.question.list(undefined, options)),
+      const [statuses, permissions, forms] = await Promise.all([
+        read(ctx, (options) => api.client.session.active(options)),
+        read(ctx, (options) => api.client.permission.request.list({ location: api.location }, options)).then((r) => r.data),
+        read(ctx, (options) => api.client.form.list({ location: api.location }, options)).then((r) => r.data),
       ]);
       if (!statuses || typeof statuses !== "object" || Array.isArray(statuses) ||
-          !Object.values(statuses).every((s) => ["busy", "retry", "idle"].includes(s?.type)) ||
-          !Array.isArray(permissions) || !Array.isArray(questions)) throw new Error("Incomplete session snapshot");
+          !Object.values(statuses).every((s) => s?.type === "running") ||
+          !Array.isArray(permissions) || !Array.isArray(forms)) throw new Error("Incomplete session snapshot");
       const messages = new Map();
       const blockers = new Map();
       let validated = true;
-      await Promise.all([["permission", permissions], ["question", questions]].flatMap(([kind, requests]) =>
+      await Promise.all([["permission", permissions], ["form", forms]].flatMap(([kind, requests]) =>
         requests.map(async (request) => {
           if (ctx.deleted.has(request.sessionID)) return;
-          if (request.tool) {
-            const { messageID, callID } = request.tool;
+          if (request.source?.type === "tool") {
+            const { messageID, id } = request.source;
             const key = `${request.sessionID}:${messageID}`;
-            if (!messages.has(key)) messages.set(key, read(ctx, (options) => api.client.session.message({
+            if (!messages.has(key)) messages.set(key, read(ctx, (options) => api.client.session.message.get({
               sessionID: request.sessionID, messageID,
             }, options)));
             try {
               const message = await messages.get(key);
-              if (terminalTool(message.parts?.find((p) => p.type === "tool" && p.callID === callID))) return;
+              if (terminalTool(message.content?.find((p) => p.type === "tool" && p.id === id))) return;
             } catch { validated = false; }
           }
           if (!ctx.deleted.has(request.sessionID)) blockers.set(`${kind}:${request.id}`, request);
         })));
       if (!current(ctx)) return;
       ctx.statuses = new Map(Object.entries(statuses)
-        .filter(([id, status]) => !ctx.deleted.has(id) && ["busy", "retry"].includes(status.type)));
+        .filter(([id]) => !ctx.deleted.has(id)).map(([id]) => [id, "running"]));
       ctx.blockers = blockers;
       // Replay events received during the snapshot, so a late response cannot
       // resurrect a permission that the user has already answered.
@@ -252,15 +256,15 @@ async function tui(api) {
     void hydrate(ctx);
   }
   const subscriptions = [
-    "session.created", "session.updated", "session.deleted", "session.status", "session.idle", "session.error",
-    "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected",
-    "message.part.updated",
-  ].map((type) => api.event.on(type, (event) => {
-    if (type === "message.part.updated" && !terminalTool(event.properties?.part)) return;
+    "session.created", "session.deleted", "session.status", "session.idle",
+    "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+    "permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled",
+    "session.tool.success", "session.tool.failed",
+  ].map((type) => api.data.on(type, (event) => {
     syncSelection();
     const ctx = context;
     if (!ctx && type === "session.deleted" && selectedBoundary &&
-        (event.properties?.sessionID ?? event.properties?.info?.id) === selectedBoundary) {
+        event.data.sessionID === selectedBoundary) {
       selectedBoundary = undefined;
       observedSelection = true;
       void reporter.report("unknown", undefined, () => !disposed && !context, null);
@@ -275,8 +279,8 @@ async function tui(api) {
     reconcile(ctx);
     if (!ctx.hydrated && !ctx.loading) void hydrate(ctx);
   }));
-  for (const type of ["server.connected", "server.instance.disposed", "global.disposed"]) {
-    subscriptions.push(api.event.on(type, () => syncSelection(true)));
+  for (const type of ["server.connected", "location.shutdown"]) {
+    subscriptions.push(api.data.on(type, () => syncSelection(true)));
   }
   // OpenCode's plugin loader shares its own Solid runtime, so this tracks the
   // route getter without a timer or dependency installed into the user's config.
@@ -284,12 +288,12 @@ async function tui(api) {
     createEffect(on(routeID, () => untrack(() => syncSelection())));
     return dispose;
   });
-  api.lifecycle.onDispose(async () => {
+  syncSelection();
+  return async () => {
     disposed = true;
     context?.controller.abort();
     disposeRoute();
     for (const unsubscribe of subscriptions) unsubscribe();
     await reporter.report("unknown");
-  });
-  syncSelection();
+  };
 }

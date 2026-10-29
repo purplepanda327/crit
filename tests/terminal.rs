@@ -274,7 +274,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 s.contains("Split terminal")
             });
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[B\r", |s| {
-                !s.contains("Split terminal") && s.contains("[shell 2")
+                !s.contains("Split terminal")
             });
             let destination = home.path().join("shared-split-cwd");
             let command = format!(
@@ -303,8 +303,13 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &mut screen,
                 b"\x1b[93;6u\x1b[119;6uy",
                 |s| {
-                    !s.contains("shell 2")
-                        && s.lines().nth(1).is_some_and(|h| h.contains("[shell 1"))
+                    !s.contains("Close session")
+                        && s.lines().nth(1).is_some_and(|h| h.contains("shell #"))
+                        && s.lines()
+                            .skip(1)
+                            .filter(|line| line.contains("shell #"))
+                            .count()
+                            == 1
                 },
             );
             let command = format!("printf 'kept-%s:%s\\n' '{direction}' \"$SHARED_FIRST\"\r");
@@ -422,8 +427,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 format!("kept\nmain\n{original_head}\n"),
             );
 
-            // F2 opens registered checkouts through real mouse clicks. Clicking an
-            // already-open checkout focuses its existing session instead of replacing it.
+            // Dormant checkouts open through the picker. F2 then focuses live sessions
+            // through real mouse clicks without replacing their processes.
             assert!(
                 !screen
                     .screen()
@@ -435,9 +440,24 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 "linked checkout must be unopened before F2 is used",
             );
             drive_until(&mut writer, &rx, &mut screen, b"\x1bOQ", |contents| {
-                contents.contains("feature/other")
+                contents.contains("Resources")
             });
-            for (opening, (branch, marker, command)) in [
+            assert!(!screen.screen().contents().contains("feature/other"));
+            drive_until(
+                &mut writer,
+                &rx,
+                &mut screen,
+                b"\x1bOP\x1bOQ\x1b[H\x1b[B\r",
+                |contents| contents.contains("open existing worktree"),
+            );
+            drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", agent_picker);
+            drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |contents| {
+                contents
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|header| header.trim_start().starts_with("› feature/other"))
+            });
+            for (branch, marker, command) in [
                 (
                     "feature/other",
                     "reuse-target",
@@ -456,10 +476,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     "linked-session:retained",
                     "printf 'linked-%s:%s\\n' session \"$LINKED_TOKEN\"\r".into(),
                 ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let row = (2..24)
                     .find(|&row| {
                         let label: String = (68..97)
@@ -476,24 +493,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                         header.trim_start().starts_with(&format!("› {branch}"))
                     })
                 };
-                if opening == 0 {
-                    drive_until(
-                        &mut writer,
-                        &rx,
-                        &mut screen,
-                        click.as_bytes(),
-                        agent_picker,
-                    );
-                    drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", focused);
-                } else {
-                    drive_until(
-                        &mut writer,
-                        &rx,
-                        &mut screen,
-                        click.as_bytes(),
-                        focused,
-                    );
-                }
+                drive_until(&mut writer, &rx, &mut screen, click.as_bytes(), focused);
                 drive_until(
                     &mut writer,
                     &rx,
@@ -570,7 +570,14 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     })
                 },
             );
-            for number in 2..=10 {
+            for _ in 2..=10 {
+                let previous_header = screen
+                    .screen()
+                    .contents()
+                    .lines()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
                 drive_until(&mut writer, &rx, &mut screen, b"\x1bOP\x1bOQ", |contents| {
                     contents.contains("manual controls")
                 });
@@ -581,12 +588,12 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     b"\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\r",
                     agent_picker,
                 );
-                let selected = format!("[shell {number}");
                 drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |contents| {
                     contents
                         .lines()
                         .nth(1)
-                        .is_some_and(|row| row.contains(&selected))
+                        .is_some_and(|row| row.contains("shell #") && row != previous_header)
+                        && !agent_picker(contents)
                 });
             }
             pair.master
@@ -673,15 +680,32 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             );
             std::fs::remove_file(local_file).unwrap();
 
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", close_menu);
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |contents| {
-                !close_menu(contents)
-                    && !contents
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .contains("integration-split")
-            });
+            // Close-only closes one instance, not every shell sharing this checkout.
+            for remaining in (0..10).rev() {
+                drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", close_menu);
+                drive_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |contents| {
+                    !close_menu(contents)
+                });
+                if remaining > 0 {
+                    assert!(
+                        screen
+                            .screen()
+                            .contents()
+                            .lines()
+                            .nth(1)
+                            .is_some_and(|header| header.contains("integration-split"))
+                    );
+                }
+            }
+            assert!(
+                !screen
+                    .screen()
+                    .contents()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .contains("integration-split")
+            );
             assert!(split.is_dir(), "close-only deleted the checkout");
 
             // Reopen the retained checkout, then explicitly delete it.
@@ -1035,8 +1059,8 @@ fn startup_updates_finish_before_fresh_and_restored_agents_open_their_executable
     use std::os::unix::fs::PermissionsExt;
     let old = r#"#!/bin/sh
 case "$1" in
-  --version) echo 2.0.0; exit 0;;
-  db) printf '[]'; exit 0;;
+  --version) echo 2.0.0-test; exit 0;;
+  api) printf '{"data":[],"cursor":{"next":null}}'; exit 0;;
   update|upgrade)
     : > "$HOME/updater-started"
     remaining=500
@@ -1055,8 +1079,8 @@ esac
 "#;
     let new = r#"#!/bin/sh
 case "$1" in
-  --version) echo 2.0.1; exit 0;;
-  db) printf '[]'; exit 0;;
+  --version) echo 2.0.1-test; exit 0;;
+  api) printf '{"data":[],"cursor":{"next":null}}'; exit 0;;
 esac
 : > "$HOME/new-agent-started"
 printf 'AGENT-VERSION=updated\n'
@@ -1161,7 +1185,7 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
         screen
             .lines()
             .nth(1)
-            .is_some_and(|row| row.contains("[shell 1"))
+            .is_some_and(|row| row.contains("shell #"))
             && !screen.contains("bottom-f3-on")
     });
     crit.drive(b"\x1b[113;6u", |screen| {
@@ -1193,12 +1217,12 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
 }
 
 #[test]
-fn restore_checks_every_opencode_chat_with_one_query() {
+fn restore_checks_every_opencode_chat_with_one_api_page() {
     let home = tempfile::tempdir().unwrap();
     let home_path = home.path().canonicalize().unwrap();
     let project = home_path.join("restored-chats");
     std::fs::create_dir(&project).unwrap();
-    let log = home_path.join("opencode-db.log");
+    let log = home_path.join("opencode-api.log");
     let chats: Vec<_> = (1..=5).map(|number| format!("ses_{number}")).collect();
     seed_snapshot(
         &home_path,
@@ -1225,8 +1249,8 @@ fn restore_checks_every_opencode_chat_with_one_query() {
         }))
         .unwrap(),
     );
-    // `opencode db` lists every chat as existing and each call is logged; the upgrade check
-    // returns at once and the agent itself just stays alive.
+    // The V2 global session API lists every saved chat in one page. Log each call;
+    // the custom-build upgrade check returns at once and the agent stays alive.
     let rows = serde_json::to_string(
         &chats
             .iter()
@@ -1235,7 +1259,7 @@ fn restore_checks_every_opencode_chat_with_one_query() {
     )
     .unwrap();
     let opencode = format!(
-        "#!/bin/sh\ncase \"$1\" in\n  db) echo \"$*\" >> '{}'; printf '%s' '{rows}';;\n  --version) echo 999.0.0;;\n  upgrade) exit 0;;\n  *) exec /bin/sleep 30;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n  api) echo \"$*\" >> '{}'; printf '%s' '{{\"data\":{rows},\"cursor\":{{\"next\":null}}}}';;\n  --version) echo 999.0.0;;\n  upgrade) exit 0;;\n  *) exec /bin/sleep 30;;\nesac\n",
         log.display()
     );
     let mut crit = Crit::start(&home_path, &home_path, &[], &[("opencode", &opencode)]);
@@ -1243,7 +1267,7 @@ fn restore_checks_every_opencode_chat_with_one_query() {
     let queries = std::fs::read_to_string(&log).unwrap();
     assert_eq!(queries.lines().count(), 1, "{queries}");
     assert!(
-        queries.contains("WHERE id IN ('ses_1','ses_2','ses_3','ses_4','ses_5')"),
+        queries.contains("api session.list --param limit=100 --param order=desc"),
         "{queries}"
     );
 }

@@ -315,10 +315,14 @@ PROJECTS
   beside the agent. Ctrl+D in the agent then leaves the terminal at full
   width. It also works in non-Git folders. Mouse clicks or Ctrl+Shift+[ / ]
   switch panes. Ctrl+Shift+W closes the focused session; its peer stays running.
+  Terminal splits stay attached to their original session pair. Ctrl+Tab and
+  tab clicks never replace either peer: unrelated tabs show their own layout,
+  and returning to either member restores the pair, orientation, and ratio.
   F2 shows only checkouts with live panes or check owners/queue entries.
   Use the existing-worktree picker for inactive checkouts; 🗑 deletes a shown checkout.
-  Returning a split to full width keeps the focused session. Saved terminal
-  splits reopen both sessions in the same workspace, with their focus and ratio.
+  Returning a split to full width keeps the focused session and unpairs it.
+  Saved terminal splits, including inactive ones, reopen both sessions in the
+  same workspace; the visible split also restores its focus and ratio.
   Saved projects, worktrees, splits, focused panes and selected sessions reopen.
 
 RESOURCES AND WORKTREES (F2)
@@ -421,6 +425,8 @@ CHECKING RUNTIME
   until release or pane/window closure. Owner death and cancellation clean up
   before the next grant. Drained queues stop containers and coordinator workers;
   named data volumes remain. Restoration never revives checking turns.
+  Cleanup matches the window PID and process start time; a reused PID after a
+  sandbox restart cannot claim an earlier window's persisted checking turns.
   Native OMP/OpenCode tools expose crit_check actions acquire/release/status.
   A turn observes the checkout's HEAD; it does not freeze mutable files, mark
   tests passed, commit, merge, reset main, or create another validation checkout.

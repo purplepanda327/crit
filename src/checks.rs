@@ -529,6 +529,7 @@ fn observed(dir: &Path) -> Result<Option<View>> {
     Ok(view)
 }
 fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
+    let window_start = start(window).context("identify checking cleanup window")?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut errors = vec![];
     let mut pending = vec![];
@@ -538,6 +539,8 @@ fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
         let Some(v) = load(&dir)? else { continue };
         for e in v.active.iter().chain(v.queue.iter()) {
             if e.owner.window == window
+                // Workbox restarts can reuse PIDs while old check state survives.
+                && e.owner.window_start == window_start
                 && session.is_none_or(|s| s == e.owner.session)
                 && (!automatic || e.automatic)
             {

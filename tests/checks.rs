@@ -337,6 +337,79 @@ fn native_turns_supervise_exec_and_preserve_fifo_cancellation_and_owner_death_wi
 }
 
 #[test]
+fn automatic_release_ignores_reused_window_pid_but_reports_current_owner_cleanup_failure() {
+    let native = Native::new();
+    let window = std::process::id();
+    let stat = fs::read_to_string(format!("/proc/{window}/stat")).unwrap();
+    let window_start: u64 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let directory = native.directory.path().join("state/crit/checks/old-project");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("view.json");
+    let mut entry = serde_json::json!({
+        "owner": {
+            "window": window, "window_start": window_start + 1,
+            "session": 1, "pid": native.owners[0].0.id(), "start": 0
+        },
+        "worktree": native.repo, "branch": "main", "revision": "",
+        "automatic": true
+    });
+    for queued in [false, true] {
+        let view = serde_json::json!({
+            "project": native.repo.join(".git"), "phase": "blocked",
+            "active": if queued { Value::Null } else { entry.clone() },
+            "queue": if queued { vec![entry.clone()] } else { vec![] },
+            "environment": null, "error": "previous runtime cleanup failed"
+        });
+        let persisted = serde_json::to_vec(&view).unwrap();
+        fs::write(&path, &persisted).unwrap();
+        let output = native
+            .command(0, "release")
+            .arg("--automatic")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            persisted,
+            "old state must be preserved"
+        );
+    }
+
+    entry["owner"]["window_start"] = window_start.into();
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "project": native.repo.join(".git"), "phase": "blocked",
+            "active": entry, "queue": [], "environment": null, "error": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = native
+        .command(0, "release")
+        .arg("--automatic")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("check coordinator absent; runtime cleanup is uncertain")
+    );
+}
+
+#[test]
 fn malformed_configuration_cannot_become_a_native_turn() {
     let native = Native::new();
     fs::write(native.repo.join("crit.toml"), "[checks\n").unwrap();

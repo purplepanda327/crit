@@ -73,6 +73,20 @@ pub struct SavedWorkspace {
     pub source: Option<PathBuf>,
     pub sessions: Vec<SavedSession>,
     pub selected: usize,
+    /// Persistent terminal pairs, including those outside the visible layout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_splits: Vec<SavedTerminalSplit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTerminalSplit {
+    /// Index into the containing workspace's sessions.
+    pub primary: usize,
+    /// Index into the containing workspace's sessions.
+    pub secondary: usize,
+    pub layout: SavedLayout,
+    pub split_ratio: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +169,30 @@ impl Snapshot {
                     }
                     valid_selection(workspace.selected, workspace.sessions.len())
                         .context("invalid selected session index")?;
+                    if !workspace.terminal_splits.is_empty() {
+                        let mut paired_sessions = vec![false; workspace.sessions.len()];
+                        for (split_index, split) in workspace.terminal_splits.iter().enumerate() {
+                            if split.primary >= workspace.sessions.len()
+                                || split.secondary >= workspace.sessions.len()
+                                || split.primary == split.secondary
+                            {
+                                bail!("terminal split {split_index} has invalid session indices");
+                            }
+                            if paired_sessions[split.primary] || paired_sessions[split.secondary] {
+                                bail!(
+                                    "terminal split {split_index} reuses a session from another pair"
+                                );
+                            }
+                            if split.layout == SavedLayout::Full {
+                                bail!("terminal split {split_index} has a full layout");
+                            }
+                            if split.split_ratio > SPLIT_RATIO_SCALE {
+                                bail!("terminal split {split_index} has an out-of-range split ratio");
+                            }
+                            paired_sessions[split.primary] = true;
+                            paired_sessions[split.secondary] = true;
+                        }
+                    }
                     for (session_index, session) in workspace.sessions.iter().enumerate() {
                         match session.kind.as_str() {
                             "omp" | "opencode" => {}
@@ -464,6 +502,7 @@ mod tests {
                                 },
                             ],
                             selected: 1,
+                            terminal_splits: vec![],
                         },
                         SavedWorkspace {
                             path: "/missing/project/second".into(),
@@ -479,6 +518,7 @@ mod tests {
                                 },
                             ],
                             selected: 0,
+                            terminal_splits: vec![],
                         },
                     ],
                     active: 0,
@@ -494,6 +534,7 @@ mod tests {
                         source: None,
                         sessions: vec![],
                         selected: 0,
+                        terminal_splits: vec![],
                     }],
                     active: 0,
                     secondary: None,
@@ -581,6 +622,130 @@ mod tests {
                 .all(|project| project.split_ratio == 5_000)
         );
         assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn legacy_snapshots_load_without_terminal_splits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_in(directory.path()).unwrap();
+        let expected = snapshot();
+        let legacy = serde_json::to_value(&expected).unwrap();
+        for project in legacy["projects"].as_array().unwrap() {
+            for workspace in project["workspaces"].as_array().unwrap() {
+                assert!(workspace.get("terminal_splits").is_none());
+            }
+        }
+        fs::write(
+            directory.path().join(SNAPSHOT_FILE),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn inactive_terminal_splits_roundtrip_layouts_ratios_and_session_indices() {
+        let directory = tempfile::tempdir().unwrap();
+        for layout in [SavedLayout::Vertical, SavedLayout::Horizontal] {
+            for split_ratio in [3_750, 0, SPLIT_RATIO_SCALE] {
+                let store = Store::open_in(directory.path()).unwrap();
+                let mut expected = snapshot();
+                expected.active_project = 0;
+                let project = &mut expected.projects[0];
+                project.secondary = None;
+                project.focus_secondary = false;
+                project.layout = SavedLayout::Full;
+                let workspace = &mut project.workspaces[0];
+                for _ in 0..2 {
+                    workspace.sessions.push(SavedSession {
+                        kind: "shell".into(),
+                        resume: None,
+                    });
+                }
+                workspace.terminal_splits = vec![
+                    SavedTerminalSplit {
+                        primary: 2,
+                        secondary: 0,
+                        layout,
+                        split_ratio,
+                    },
+                    SavedTerminalSplit {
+                        primary: 4,
+                        secondary: 3,
+                        layout: SavedLayout::Horizontal,
+                        split_ratio: 6_250,
+                    },
+                ];
+                project.workspaces[1].terminal_splits = vec![SavedTerminalSplit {
+                    primary: 1,
+                    secondary: 0,
+                    layout: SavedLayout::Vertical,
+                    split_ratio: 4_250,
+                }];
+                store.save(&expected).unwrap();
+                drop(store);
+                let reopened = Store::open_in(directory.path()).unwrap();
+                assert_eq!(reopened.load().unwrap(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_terminal_splits_are_rejected_without_overwriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_in(directory.path()).unwrap();
+        let path = directory.path().join(SNAPSHOT_FILE);
+        let mut valid = snapshot();
+        let workspace = &mut valid.projects[0].workspaces[0];
+        for _ in 0..2 {
+            workspace.sessions.push(SavedSession {
+                kind: "shell".into(),
+                resume: None,
+            });
+        }
+        workspace.terminal_splits = vec![
+            SavedTerminalSplit {
+                primary: 0,
+                secondary: 2,
+                layout: SavedLayout::Vertical,
+                split_ratio: 3_750,
+            },
+            SavedTerminalSplit {
+                primary: 3,
+                secondary: 4,
+                layout: SavedLayout::Horizontal,
+                split_ratio: 6_250,
+            },
+        ];
+        let mutations: &[fn(&mut SavedWorkspace)] = &[
+            |w| w.terminal_splits[0].primary = w.sessions.len(),
+            |w| w.terminal_splits[0].secondary = w.sessions.len(),
+            |w| w.terminal_splits[0].secondary = w.terminal_splits[0].primary,
+            |w| {
+                w.sessions.clear();
+                w.selected = 0;
+            },
+            |w| w.terminal_splits[0].layout = SavedLayout::Full,
+            |w| w.terminal_splits[0].split_ratio = SPLIT_RATIO_SCALE + 1,
+            |w| w.terminal_splits[1].primary = w.terminal_splits[0].primary,
+            |w| w.terminal_splits[1].primary = w.terminal_splits[0].secondary,
+            |w| w.terminal_splits[1].secondary = w.terminal_splits[0].primary,
+            |w| w.terminal_splits[1].secondary = w.terminal_splits[0].secondary,
+        ];
+        for mutate in mutations {
+            store.save(&valid).unwrap();
+            let before = fs::read(&path).unwrap();
+            let mut invalid = valid.clone();
+            mutate(&mut invalid.projects[0].workspaces[0]);
+            assert!(store.save(&invalid).is_err(), "accepted {invalid:?}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(store.load().unwrap(), Some(valid.clone()));
+            let invalid_bytes = serde_json::to_vec(&invalid).unwrap();
+            fs::write(&path, &invalid_bytes).unwrap();
+            assert!(store.load().is_err(), "loaded {invalid:?}");
+            assert_eq!(fs::read(&path).unwrap(), invalid_bytes);
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     #[test]

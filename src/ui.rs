@@ -2432,6 +2432,7 @@ mod tests {
             },
             source: None,
             sessions: Vec::new(),
+            terminal_splits: Vec::new(),
             selected: 0,
             removing: false,
         }

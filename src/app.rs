@@ -369,10 +369,25 @@ pub enum Modal {
     },
 }
 
+/// A terminal split belongs to these sessions, not whichever tab is currently focused.
+#[derive(Clone, Copy)]
+pub struct TerminalSplit {
+    pub primary: u64,
+    pub secondary: u64,
+    pub layout: LayoutMode,
+    pub split_ratio: u16,
+}
+impl TerminalSplit {
+    fn contains(self, session: u64) -> bool {
+        self.primary == session || self.secondary == session
+    }
+}
+
 pub struct Workspace {
     pub tree: Worktree,
     pub source: Option<PathBuf>,
     pub sessions: Vec<Session>,
+    pub terminal_splits: Vec<TerminalSplit>,
     pub selected: usize,
     pub removing: bool,
 }
@@ -382,6 +397,7 @@ impl Workspace {
             tree,
             source: None,
             sessions: Vec::new(),
+            terminal_splits: Vec::new(),
             selected: 0,
             removing: false,
         }
@@ -599,6 +615,71 @@ impl Project {
         self.workspaces[self.active].selected
     }
 
+    fn terminal_split(&self) -> Option<TerminalSplit> {
+        if self.layout == LayoutMode::Full || self.secondary != Some(self.active) {
+            return None;
+        }
+        let workspace = self.workspaces.get(self.active)?;
+        Some(TerminalSplit {
+            primary: workspace.sessions.get(workspace.selected)?.id,
+            secondary: workspace.sessions.get(self.secondary_session?)?.id,
+            layout: self.layout,
+            split_ratio: self.split_ratio,
+        })
+    }
+
+    fn remember_terminal_split(&mut self) {
+        let Some(split) = self.terminal_split() else {
+            return;
+        };
+        let splits = &mut self.workspaces[self.active].terminal_splits;
+        if let Some(saved) = splits.iter_mut().find(|saved| {
+            saved.primary == split.primary && saved.secondary == split.secondary
+        }) {
+            *saved = split;
+        } else {
+            splits.retain(|saved| !saved.contains(split.primary) && !saved.contains(split.secondary));
+            splits.push(split);
+        }
+    }
+
+    fn restore_terminal_split(&mut self, workspace: usize, session: usize) -> bool {
+        let open = &self.workspaces[workspace];
+        let Some(session) = open.sessions.get(session) else {
+            return false;
+        };
+        let Some(split) = open
+            .terminal_splits
+            .iter()
+            .find(|split| split.contains(session.id))
+        else {
+            return false;
+        };
+        let Some(primary) = open.sessions.iter().position(|s| s.id == split.primary) else {
+            return false;
+        };
+        let Some(secondary) = open.sessions.iter().position(|s| s.id == split.secondary) else {
+            return false;
+        };
+        self.active = workspace;
+        self.secondary = Some(workspace);
+        self.secondary_session = Some(secondary);
+        self.focus_secondary = session.id == split.secondary;
+        self.layout = split.layout;
+        self.split_ratio = split.split_ratio;
+        self.workspaces[workspace].selected = primary;
+        true
+    }
+
+    fn show_full(&mut self, workspace: usize, session: usize) {
+        self.active = workspace;
+        self.workspaces[workspace].selected = session;
+        self.layout = LayoutMode::Full;
+        self.secondary = None;
+        self.secondary_session = None;
+        self.focus_secondary = false;
+    }
+
     fn close_workspace(&mut self, index: usize) {
         // Closing the focused primary leaves its visible peer, not the next tab in order.
         let promoted = self
@@ -654,6 +735,8 @@ impl Project {
             });
         let shift = |index: usize| index - usize::from(index > session);
         let open = &mut self.workspaces[workspace];
+        let id = open.sessions[session].id;
+        open.terminal_splits.retain(|split| !split.contains(id));
         open.sessions.remove(session);
         if let Some(peer) = peer {
             open.selected = shift(peer);
@@ -1250,6 +1333,42 @@ impl App {
                         {
                             selected = 1;
                         }
+                        let current_split = (workspace_index == project.active)
+                            .then(|| project.terminal_split())
+                            .flatten();
+                        let saved_index = |id| {
+                            workspace
+                                .sessions
+                                .iter()
+                                .filter(|session| {
+                                    matches!(session.kind.as_str(), "omp" | "opencode" | "shell")
+                                })
+                                .position(|session| session.id == id)
+                        };
+                        let terminal_splits = workspace
+                            .terminal_splits
+                            .iter()
+                            .copied()
+                            .filter(|split| {
+                                current_split.is_none_or(|current| {
+                                    !split.contains(current.primary)
+                                        && !split.contains(current.secondary)
+                                })
+                            })
+                            .chain(current_split)
+                            .filter_map(|split| {
+                                Some(restore::SavedTerminalSplit {
+                                    primary: saved_index(split.primary)?,
+                                    secondary: saved_index(split.secondary)?,
+                                    layout: match split.layout {
+                                        LayoutMode::Full => return None,
+                                        LayoutMode::Vertical => restore::SavedLayout::Vertical,
+                                        LayoutMode::Horizontal => restore::SavedLayout::Horizontal,
+                                    },
+                                    split_ratio: split.split_ratio,
+                                })
+                            })
+                            .collect();
                         restore::SavedWorkspace {
                             path: workspace.tree.path.clone(),
                             source: workspace
@@ -1258,6 +1377,7 @@ impl App {
                                 .filter(|source| source.to_str().is_some()),
                             sessions,
                             selected,
+                            terminal_splits,
                         }
                     })
                     .collect::<Vec<_>>();
@@ -1385,17 +1505,13 @@ impl App {
 
     fn select_session(&mut self, selected: usize) {
         let index = self.focused_index();
-        if self.project.secondary_session.is_some() {
-            let other = self.project.pane_session(!self.project.focus_secondary);
-            if selected == other {
-                self.project.focus_secondary = !self.project.focus_secondary;
-            } else if self.project.focus_secondary {
-                self.project.secondary_session = Some(selected);
+        self.project.remember_terminal_split();
+        if !self.project.restore_terminal_split(index, selected) {
+            if self.project.secondary_session.is_some() {
+                self.project.show_full(index, selected);
             } else {
                 self.project.workspaces[index].selected = selected;
             }
-        } else {
-            self.project.workspaces[index].selected = selected;
         }
         self.workspace_changed();
     }
@@ -1579,7 +1695,9 @@ impl App {
             self.project.workspaces.push(Workspace::new(tree));
             self.project.workspaces.len() - 1
         };
-        self.full_width();
+        self.project.remember_terminal_split();
+        self.project
+            .show_full(self.focused_index(), self.focused_session_index());
         self.modal = None;
         if fresh_tab && reused.is_some() {
             if let Some(agent) = agent {
@@ -1638,13 +1756,9 @@ impl App {
             return;
         }
         self.workspace_changed();
-        if let Some(selected) = self.project.secondary_session
-            && index != self.project.active
-        {
-            if !self.project.focus_secondary {
-                self.project.workspaces[self.project.active].selected = selected;
-            }
-            self.project.secondary_session = None;
+        if self.project.secondary_session.is_some() && index != self.project.active {
+            self.project.remember_terminal_split();
+            self.project.show_full(index, self.project.workspaces[index].selected);
         }
         if self.project.secondary_session.is_some() {
             // Selecting the shared tab keeps its currently focused terminal.
@@ -1656,6 +1770,10 @@ impl App {
             self.project.secondary = Some(index);
         } else {
             self.project.active = index;
+        }
+        if self.project.layout == LayoutMode::Full {
+            self.project
+                .restore_terminal_split(index, self.project.workspaces[index].selected);
         }
     }
 
@@ -1732,12 +1850,13 @@ impl App {
     fn full_width(&mut self) {
         let selected = self.focused_session_index();
         self.workspace_changed();
-        self.project.active = self.focused_index();
-        self.project.workspaces[self.project.active].selected = selected;
-        self.project.layout = LayoutMode::Full;
-        self.project.secondary = None;
-        self.project.secondary_session = None;
-        self.project.focus_secondary = false;
+        let workspace = self.focused_index();
+        if let Some(split) = self.project.terminal_split() {
+            self.project.workspaces[workspace]
+                .terminal_splits
+                .retain(|saved| !saved.contains(split.primary));
+        }
+        self.project.show_full(workspace, selected);
     }
 
     fn split(&mut self, layout: LayoutMode) -> Result<()> {
@@ -1768,6 +1887,7 @@ impl App {
         self.project.secondary_session = Some(secondary);
         self.project.focus_secondary = true;
         self.project.layout = layout;
+        self.project.remember_terminal_split();
         Ok(())
     }
     /// Shows `index` next to the focused worktree; `focus_new` moves focus into it.
@@ -2445,14 +2565,15 @@ impl App {
                 if self.project.layout != LayoutMode::Full {
                     self.project.focus_secondary = !self.project.focus_secondary;
                 } else {
-                    let workspace = &mut self.project.workspaces[self.project.active];
+                    let workspace = &self.project.workspaces[self.project.active];
                     let count = workspace.sessions.len();
                     if count > 0 {
-                        workspace.selected = if action == Action::NextSession {
+                        let selected = if action == Action::NextSession {
                             (workspace.selected + 1) % count
                         } else {
                             (workspace.selected + count - 1) % count
                         };
+                        self.select_session(selected);
                     }
                 }
             }
@@ -4511,6 +4632,22 @@ fn restore_project(
             .copied()
             .flatten()
             .unwrap_or(0);
+        workspace.terminal_splits = saved_workspace.terminal_splits.iter()
+            .filter_map(|split| {
+                let primary = sessions.get(split.primary).copied().flatten()?;
+                let secondary = sessions.get(split.secondary).copied().flatten()?;
+                Some(TerminalSplit {
+                    primary: workspace.sessions[primary].id,
+                    secondary: workspace.sessions[secondary].id,
+                    layout: match split.layout {
+                        restore::SavedLayout::Full => return None,
+                        restore::SavedLayout::Vertical => LayoutMode::Vertical,
+                        restore::SavedLayout::Horizontal => LayoutMode::Horizontal,
+                    },
+                    split_ratio: split.split_ratio,
+                })
+            })
+            .collect();
         workspaces.push(Some(project.workspaces.len()));
         project.workspaces.push(workspace);
         if index == saved.active {
@@ -4546,6 +4683,8 @@ fn restore_project(
         project.active = active.or(secondary.flatten()).unwrap_or(0);
     }
     project.split_ratio = saved.split_ratio;
+    // Older snapshots contain only the visible shared split.
+    project.remember_terminal_split();
     Some(project)
 }
 
@@ -5240,6 +5379,68 @@ mod tests {
         assert_eq!(snapshot.projects[0].secondary_session, Some(0));
         store.save(&snapshot).unwrap();
         assert_eq!(store.load().unwrap(), Some(snapshot));
+    }
+
+    #[test]
+    fn inactive_terminal_split_restores_remapped_sessions_and_drops_missing_peers() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _queued, _events) = interaction_app();
+        app.project = Project::terminal(directory.path()).unwrap();
+        for id in 1..=4 {
+            let session = sleeping_session(&app, directory.path(), id);
+            app.project.workspaces[0].sessions.push(session);
+        }
+        // Logs are not restorable, so every saved session index shifts.
+        app.project.workspaces[0].sessions[0].kind = "logs".into();
+        app.project.workspaces[0].selected = 1;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(2);
+        app.project.layout = LayoutMode::Horizontal;
+        app.project.split_ratio = 6_500;
+        app.focus_tab(None, 0, Some(3)).unwrap();
+        let snapshot = app.snapshot();
+        assert_eq!(snapshot.projects[0].layout, restore::SavedLayout::Full);
+        let saved = &snapshot.projects[0].workspaces[0].terminal_splits[0];
+        assert_eq!((saved.primary, saved.secondary), (0, 1));
+        for missing_primary in [false, true] {
+            let mut next = 100;
+            let mut skipped = Vec::new();
+            let restored = restore_project(
+                &snapshot.projects[0],
+                &mut Ok(integration::OpencodeChats::default()),
+                &mut |_, _, cwd| {
+                    next += 1;
+                    if missing_primary && next == 101 {
+                        anyhow::bail!("session unavailable");
+                    }
+                    Ok(sleeping_session(&app, cwd, next))
+                },
+                &mut skipped,
+            )
+            .unwrap();
+            app.project = restored;
+            assert_eq!(app.focused_session().unwrap().id, 103);
+            assert_eq!(app.project.layout, LayoutMode::Full);
+            app.focus_tab(None, 0, Some(0)).unwrap();
+            if missing_primary {
+                assert_eq!(skipped.len(), 1);
+                assert_eq!(app.focused_session().unwrap().id, 102);
+                assert_eq!(app.project.layout, LayoutMode::Full);
+                assert!(app.project.workspaces[0].terminal_splits.is_empty());
+            } else {
+                assert!(skipped.is_empty());
+                assert_eq!(app.project.layout, LayoutMode::Horizontal);
+                assert_eq!(app.project.split_ratio, 6_500);
+                assert_eq!(app.focused_session().unwrap().id, 101);
+                assert_eq!(app.project.pane_session(true), 1);
+                // A hidden peer exiting cannot reattach the surviving shell to a new tab.
+                app.focus_tab(None, 0, Some(2)).unwrap();
+                app.project.remove_session(0, 0);
+                app.focus_tab(None, 0, Some(0)).unwrap();
+                assert_eq!(app.focused_session().unwrap().id, 102);
+                assert_eq!(app.project.layout, LayoutMode::Full);
+            }
+        }
     }
 
     #[test]
@@ -6431,6 +6632,7 @@ mod tests {
                     })
                     .collect(),
                 selected: 0,
+                terminal_splits: Vec::new(),
             }],
             active: 0,
             secondary: split.then_some(0),
@@ -6581,6 +6783,7 @@ mod tests {
                     },
                 ],
                 selected: 0,
+                terminal_splits: Vec::new(),
             }],
             active: 0,
             secondary: None,
@@ -6648,6 +6851,7 @@ mod tests {
                     resume: None,
                 }],
                 selected: 0,
+                terminal_splits: Vec::new(),
             }],
             active: 0,
             secondary: None,
@@ -8925,6 +9129,41 @@ mod tests {
         // Focus brings the animations back.
         assert!(app.handle(focus_event(true)).unwrap());
         assert!(draw(&mut app).1.is_some());
+    }
+
+    #[test]
+    fn terminal_split_stays_with_its_sessions_across_tab_navigation() {
+        let directory = tempfile::tempdir().unwrap();
+        for layout in [LayoutMode::Vertical, LayoutMode::Horizontal] {
+            let (mut app, queued, _events) = interaction_app();
+            for id in 1..=4 {
+                let session = sleeping_session(&app, directory.path(), id);
+                app.project.workspaces[usize::from(id == 4)].sessions.push(session);
+            }
+            app.project.layout = layout;
+            app.project.secondary = Some(0);
+            app.project.secondary_session = Some(1);
+            app.project.split_ratio = 6_000;
+            for focused_secondary in [false, true] {
+                app.project.focus_secondary = focused_secondary;
+                for (workspace, session, id) in [(0, 2, 3), (1, 0, 4)] {
+                    app.focus_tab(None, workspace, Some(session)).unwrap();
+                    assert_eq!(app.project.layout, LayoutMode::Full);
+                    assert_eq!(app.focused_session().unwrap().id, id);
+                    for member in [0, 1] {
+                        app.focus_tab(None, 0, Some(member)).unwrap();
+                        assert_eq!(app.project.layout, layout);
+                        assert_eq!(app.project.active, 0);
+                        assert_eq!(app.project.secondary, Some(0));
+                        assert_eq!(app.project.workspaces[0].selected, 0);
+                        assert_eq!(app.project.secondary_session, Some(1));
+                        assert_eq!(app.project.focus_secondary, member == 1);
+                        assert_eq!(app.project.split_ratio, 6_000);
+                    }
+                }
+            }
+            assert!(queued.try_recv().is_err());
+        }
     }
 
     #[test]

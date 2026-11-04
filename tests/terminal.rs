@@ -867,6 +867,169 @@ fn seed_snapshot(home: &std::path::Path, bytes: &[u8]) {
 }
 
 #[test]
+fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
+    for origin in ["home", "folder", "git"] {
+        for (split_key, vertical) in [
+            (b"\x1b[44;6u".as_slice(), true),
+            (b"\x1b[46;6u".as_slice(), false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let home = directory.path().canonicalize().unwrap();
+            let cwd = if origin == "home" {
+                home.clone()
+            } else {
+                let folder = home.join(origin);
+                std::fs::create_dir(&folder).unwrap();
+                folder
+            };
+            if origin == "git" {
+                git_output(&cwd, &["init", "--initial-branch=main"]);
+                git_output(
+                    &cwd,
+                    &[
+                        "-c",
+                        "user.name=Crit Test",
+                        "-c",
+                        "user.email=test@localhost",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "test",
+                    ],
+                );
+            }
+            let mut crit = Crit::start(&home, &cwd, &["--fresh", "--agent", "shell"], &[]);
+            crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+            let tab_ids = |screen: &str| {
+                screen
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split("shell #")
+                    .skip(1)
+                    .map(|suffix| {
+                        suffix
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let initialize = |crit: &mut Crit, side: &str, expected_cwd: &std::path::Path| {
+                // Shell-local state and the real PID distinguish a resumed process from
+                // a replacement shell, even when both tabs opened the same Home folder.
+                let command = format!(
+                    "PAIR_TOKEN={side}-token; printf '%s\\n%s\\n%s\\n' \"$$\" \"$PWD\" \"$PAIR_TOKEN\" > \"$HOME/{side}.state\"; printf '\\033[2J\\033[Hpane-%s:%s\\n' {side} \"$PAIR_TOKEN\"\r"
+                );
+                let marker = format!("pane-{side}:{side}-token");
+                crit.drive(command.as_bytes(), |screen| screen.contains(&marker));
+                let state = std::fs::read_to_string(home.join(format!("{side}.state"))).unwrap();
+                let fields: Vec<_> = state.lines().collect();
+                assert_eq!(fields.len(), 3);
+                assert!(fields[0].parse::<u32>().unwrap() > 0);
+                assert_eq!(fields[1], expected_cwd.to_str().unwrap());
+                assert_eq!(fields[2], format!("{side}-token"));
+                state
+            };
+            let layout_ready = |screen: &str, paired: bool| {
+                screen.contains("pane-primary:primary-token") == paired
+                    && screen.contains("pane-secondary:secondary-token") == paired
+                    && screen.contains("pane-third:third-token") != paired
+                    && screen
+                        .lines()
+                        .skip(1)
+                        .map(|line| line.matches("shell #").count())
+                        .sum::<usize>()
+                        == if paired { 2 } else { 1 }
+            };
+            let assert_orientation = |screen: &str| {
+                let position = |marker: &str| {
+                    screen
+                        .lines()
+                        .enumerate()
+                        .find_map(|(row, line)| {
+                            line.find(marker)
+                                .map(|column| (row, line[..column].chars().count()))
+                        })
+                        .unwrap_or_else(|| panic!("missing {marker}, {origin}:\n{screen}"))
+                };
+                let primary = position("pane-primary:primary-token");
+                let secondary = position("pane-secondary:secondary-token");
+                if vertical {
+                    assert_eq!(primary.0, secondary.0, "{origin}:\n{screen}");
+                    assert!(primary.1 < secondary.1, "{origin}:\n{screen}");
+                } else {
+                    assert!(primary.0 < secondary.0, "{origin}:\n{screen}");
+                    assert_eq!(primary.1, secondary.1, "{origin}:\n{screen}");
+                }
+            };
+            let primary = initialize(&mut crit, "primary", &cwd);
+            assert_eq!(tab_ids(&crit.screen.screen().contents()).len(), 1);
+            crit.drive(split_key, |screen| screen.contains("Split terminal"));
+            crit.drive(b"\x1b[B\r", |screen| {
+                !screen.contains("Split terminal") && tab_ids(screen).len() == 2
+            });
+            let secondary = initialize(&mut crit, "secondary", &cwd);
+            assert_ne!(primary.lines().next(), secondary.lines().next());
+            crit.drive(b"", |screen| layout_ready(screen, true));
+            assert_orientation(&crit.screen.screen().contents());
+            let pair_tabs = tab_ids(&crit.screen.screen().contents());
+
+            // Home is a third independent instance, including when the pair also
+            // lives in Home. Other cases cross from a plain/Git folder into Home.
+            crit.drive(b"\x1b[116;6u", |screen| screen.contains("Home (~)"));
+            crit.drive(b"\x1b[H\r", agent_picker);
+            crit.drive(b"\x1b[F\r", |screen| {
+                !agent_picker(screen) && tab_ids(screen).len() == 3
+            });
+            let third = initialize(&mut crit, "third", &home);
+            assert_ne!(primary.lines().next(), third.lines().next());
+            assert_ne!(secondary.lines().next(), third.lines().next());
+            crit.drive(b"", |screen| layout_ready(screen, false));
+            let all_tabs = tab_ids(&crit.screen.screen().contents());
+            assert_eq!(&all_tabs[..2], pair_tabs.as_slice());
+            assert_eq!(all_tabs.len(), 3);
+
+            // Each member remains an independently selectable top tab. Traverse
+            // the entire tab ring in both directions, checking focused shell state
+            // as well as both visible peers, not merely the active tab's label.
+            for (visit, (key, side, expected)) in [
+                (b"\x1b[9;5u".as_slice(), "primary", &primary),
+                (b"\x1b[9;5u".as_slice(), "secondary", &secondary),
+                (b"\x1b[9;5u".as_slice(), "third", &third),
+                (b"\x1b[9;6u".as_slice(), "secondary", &secondary),
+                (b"\x1b[9;6u".as_slice(), "primary", &primary),
+                (b"\x1b[9;6u".as_slice(), "third", &third),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let paired = side != "third";
+                let command = format!(
+                    "printf '%s\\n%s\\n%s\\n' \"$$\" \"$PWD\" \"$PAIR_TOKEN\" > \"$HOME/probe.state\"; printf '\\033[2J\\033[Hpane-%s:%s\\nvisit-%s:done\\n' {side} \"$PAIR_TOKEN\" {visit}\r"
+                );
+                let mut input = key.to_vec();
+                input.extend_from_slice(command.as_bytes());
+                let marker = format!("visit-{visit}:done");
+                crit.drive(&input, |screen| {
+                    screen.contains(&marker) && layout_ready(screen, paired)
+                });
+                assert_eq!(
+                    &std::fs::read_to_string(home.join("probe.state")).unwrap(),
+                    expected,
+                    "{origin}, vertical={vertical}, visit={visit}, focused={side}",
+                );
+                let contents = crit.screen.screen().contents();
+                assert_eq!(tab_ids(&contents), all_tabs, "{origin}:\n{contents}");
+                if paired {
+                    assert_orientation(&contents);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn open_folder_selects_location_before_program_and_launches_there() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();

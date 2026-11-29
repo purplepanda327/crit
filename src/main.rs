@@ -366,6 +366,8 @@ RESTORE
   Metadata is owner-private; chat contents stay in the agents' own stores.
   All saved agent sessions reopen, including those in background tabs/projects.
   OMP resumes its exact session file; OpenCode resumes its exact session ID.
+  When restoring multiple OMP panes, Crit lets OMP initialize its credential
+  store once before starting them so they cannot race a database upgrade.
   An agent with no remembered chat continues its folder's newest one: OMP with
   its own --continue, OpenCode with the newest chat started in that exact folder
   that no other saved pane names (a new chat if there is none).

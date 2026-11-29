@@ -4496,6 +4496,7 @@ fn restore_projects(
     // root chat in each folder whose pane remembers none; OMP chats are read per file.
     let mut opencode_ids = Vec::new();
     let mut opencode_folders = Vec::new();
+    let mut omp_panes = 0;
     for workspace in snapshot
         .projects
         .iter()
@@ -4503,6 +4504,7 @@ fn restore_projects(
     {
         for session in &workspace.sessions {
             match (session.kind.as_str(), session.resume.as_deref()) {
+                ("omp", _) => omp_panes += 1,
                 ("opencode", Some(identity)) => opencode_ids.push(identity),
                 ("opencode", None) => opencode_folders.extend(workspace.path.to_str()),
                 _ => {}
@@ -4513,7 +4515,26 @@ fn restore_projects(
         .map_err(|error| format!("{error:#}"));
     // Every pane reopens as the next session, sized for the window, under the agent CPU limit,
     // with its scratch in the sandbox.
+    let mut omp_store = None;
     let mut spawn = |kind: &str, resume: Option<integration::Resume<'_>>, cwd: &Path| {
+        if kind == "omp" && omp_panes > 1 {
+            // OMP checks its auth schema before altering it. Let one local, noninteractive
+            // OMP finish any migration before the restored PTYs open the shared store.
+            let ready = omp_store.get_or_insert_with(|| {
+                crate::terminal::output_within(
+                    std::process::Command::new("omp")
+                        .args(["usage", "accounts", "--json", "--no-extensions"])
+                        .current_dir(cwd),
+                    "initialize OMP credential store",
+                    Duration::from_secs(15),
+                )
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"))
+            });
+            if let Err(error) = ready {
+                anyhow::bail!("{error}");
+            }
+        }
         let id = *next_session;
         *next_session += 1;
         Session::spawn(

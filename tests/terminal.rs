@@ -1434,3 +1434,41 @@ fn restore_checks_every_opencode_chat_with_one_api_page() {
         "{queries}"
     );
 }
+
+#[test]
+fn restored_omp_panes_open_an_initialized_store() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    seed_snapshot(
+        path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "projects": [{
+                "workspaces": [{
+                    "path": path, "source": null, "selected": 0,
+                    "sessions": [{"kind":"omp","resume":null}, {"kind":"omp","resume":null}]
+                }],
+                "active": 0, "secondary": 0, "secondary_session": 1,
+                "focus_secondary": false, "layout": "vertical", "split_ratio": 5000
+            }],
+            "active_project": 0, "native_keys": false
+        }))
+        .unwrap(),
+    );
+    let omp = r#"#!/bin/sh
+case "$1" in
+  update) exit 0;;
+  usage)
+    /bin/sleep 0.1
+    : > "$HOME/store-ready"
+    exit 0;;
+esac
+[ -f "$HOME/store-ready" ] || exit 1
+echo "OMP-ready-$CRIT_SESSION"
+exec /bin/sleep 30
+"#;
+    let mut crit = Crit::start(path, path, &[], &[("omp", omp)]);
+    crit.drive(b"", |screen| {
+        screen.contains("OMP-ready-1") && screen.contains("OMP-ready-2")
+    });
+}

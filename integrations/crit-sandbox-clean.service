@@ -1,0 +1,8 @@
+[Unit]
+Description=Clean unused Crit sandbox scratch
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env crit sandbox clean
+Nice=19
+IOSchedulingClass=idle

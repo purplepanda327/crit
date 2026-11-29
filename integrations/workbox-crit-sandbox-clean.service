@@ -1,0 +1,10 @@
+[Unit]
+Description=Clean unused Crit scratch inside the running Workbox
+ConditionPathIsMountPoint=/mnt/workbox
+ConditionPathExists=%t/workbox/ready
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env workbox crit sandbox clean
+Nice=19
+IOSchedulingClass=idle

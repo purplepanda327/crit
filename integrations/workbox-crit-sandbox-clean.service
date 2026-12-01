@@ -5,6 +5,6 @@ ConditionPathExists=%t/workbox/ready
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env workbox crit sandbox clean
+ExecStart=%h/.local/bin/workbox crit sandbox clean
 Nice=19
 IOSchedulingClass=idle

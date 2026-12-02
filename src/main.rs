@@ -136,9 +136,9 @@ APPEARANCE
   the colors again when the terminal regains focus.
   Crit removes Kitty padding/margins only in its own terminal and restores
   configured spacing on exit. Other terminals are unaffected.
-  A single pane uses every row below the workspace tabs. When the window is
-  split, a short header identifies each pane. The bottom row belongs to the
-  embedded terminal.
+  A single pane uses every row below the workspace tabs. Shells have a small
+  side margin that shrinks with the available width. Split panes have their
+  own headers. The bottom row belongs to the embedded terminal.
   Window shape, rounded corners, borders, shadows, and desktop gaps stay under
   your normal compositor configuration; Crit installs no desktop overrides.
   The minimum interactive size is 30x10. Below it, typing, paste, mouse input,

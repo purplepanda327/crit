@@ -2348,6 +2348,7 @@ impl App {
             ratatui::layout::Size::new(cols, rows),
             self.resource_columns(cols),
         );
+        let body = ui::single_pane_body(area, kind);
         let session = Session::spawn(
             self.next_session,
             kind,
@@ -2355,8 +2356,8 @@ impl App {
             &project.workspaces[index].tree.path,
             &self.socket,
             self.tx.clone(),
-            area.height,
-            area.width,
+            body.height,
+            body.width,
             command,
             Some(&self.limiter),
             self.sandbox.as_ref(),
@@ -5706,6 +5707,7 @@ fn restore_projects(
         }
         let id = *next_session;
         *next_session += 1;
+        let body = ui::single_pane_body(area, kind);
         Session::spawn(
             id,
             kind,
@@ -5713,8 +5715,8 @@ fn restore_projects(
             cwd,
             socket,
             tx.clone(),
-            area.height,
-            area.width,
+            body.height,
+            body.width,
             None,
             Some(limiter),
             sandbox,
@@ -6944,7 +6946,7 @@ mod tests {
             ui::resize_sessions(&mut app, ratatui::layout::Size::new(40, 10)).unwrap();
             assert_eq!(
                 app.focused_session().unwrap().parser.lock().screen().size(),
-                (9, 40)
+                (9, 38)
             );
             // Selecting a session already visible in the peer moves focus, not its PTY.
             app.action(Action::FocusSession(0)).unwrap();
@@ -7136,12 +7138,12 @@ mod tests {
         app.project.workspaces[0].sessions.push(session);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
         draw_frame(&mut app, &mut terminal);
-        assert_eq!(parser.lock().screen().size(), (22, 120));
+        assert_eq!(parser.lock().screen().size(), (22, 116));
 
         // A pane that has painted nothing shows a placeholder, so no resize holds its frame.
         app.handle(key_event(KeyCode::F(2))).unwrap();
         ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap();
-        assert_eq!(parser.lock().screen().size(), (22, 80));
+        assert_eq!(parser.lock().screen().size(), (22, 76));
         assert!(app.frame_hold(false).is_zero());
         draw_frame(&mut app, &mut terminal);
 
@@ -7150,7 +7152,7 @@ mod tests {
         app.handle(key_event(KeyCode::F(2))).unwrap();
         assert!(app.panes.is_empty());
         assert!(!ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap());
-        assert_eq!(parser.lock().screen().size(), (22, 120));
+        assert_eq!(parser.lock().screen().size(), (22, 116));
         assert_eq!(app.next_panes, [(0, 0)]);
         assert!(!app.frame_hold(false).is_zero());
         // The pointer resizes a dragged divider's panes with every move; they are not waited for.
@@ -8518,7 +8520,7 @@ mod tests {
                     ui::draw(frame, &mut app);
                 })
                 .unwrap();
-            assert_eq!(parser.lock().screen().size(), (22, 80));
+            assert_eq!(parser.lock().screen().size(), (22, 76));
             assert_eq!(parser.lock().screen().contents(), before);
             assert_eq!(app.panes[0].body.bottom(), 24);
             app.handle(key_event(KeyCode::Enter)).unwrap();
@@ -9125,7 +9127,7 @@ mod tests {
         let parser = session.parser.clone();
         app.project.workspaces[0].sessions.push(session);
         ui::resize_sessions(&mut app, Size::new(80, 24)).unwrap();
-        assert_eq!(parser.lock().screen().size(), (22, 80));
+        assert_eq!(parser.lock().screen().size(), (22, 76));
         // Nothing is drawn below 30x10, so the program keeps its last usable size.
         for tiny in [
             Size::new(3, 10),
@@ -9134,7 +9136,7 @@ mod tests {
             Size::new(30, 9),
         ] {
             ui::resize_sessions(&mut app, tiny).unwrap();
-            assert_eq!(parser.lock().screen().size(), (22, 80));
+            assert_eq!(parser.lock().screen().size(), (22, 76));
         }
         ui::resize_sessions(&mut app, Size::new(30, 10)).unwrap();
         assert_eq!(parser.lock().screen().size(), (9, 30));
@@ -9221,59 +9223,78 @@ mod tests {
     }
 
     #[test]
-    fn solo_terminal_owns_both_edges_and_keeps_an_actionable_exit_status() {
-        let directory = tempfile::tempdir().unwrap();
-        let output = directory.path().join("received");
-        let (mut app, _queued, _events) = interaction_app();
-        let session = recording_session(1, directory.path(), app.tx.clone(), &output);
-        let parser = session.parser.clone();
-        app.project.workspaces[0].sessions.push(session);
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
-        draw_frame(&mut app, &mut terminal);
-        {
-            let mut parser = parser.lock();
-            for _ in 0..30 {
-                parser.process(b"history\r\n");
+    fn solo_shell_and_agent_route_edges_relative_to_their_pty() {
+        for (kind, inset) in [("shell", 1), ("codex", 0)] {
+            let directory = tempfile::tempdir().unwrap();
+            let output = directory.path().join("received");
+            let (mut app, _queued, _events) = interaction_app();
+            let mut session = recording_session(1, directory.path(), app.tx.clone(), &output);
+            session.kind = kind.into();
+            let parser = session.parser.clone();
+            app.project.workspaces[0].sessions.push(session);
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+            draw_frame(&mut app, &mut terminal);
+            let width = 40 - 2 * inset;
+            let right = inset + width - 1;
+            {
+                let mut parser = parser.lock();
+                for _ in 0..30 {
+                    parser.process(b"history\r\n");
+                }
+                parser.process(format!("\x1b[2J\x1b[1;1HT\x1b[11;{width}HZ").as_bytes());
             }
-            parser.process(b"\x1b[2J\x1b[1;1HT\x1b[11;40HZ");
-        }
-        draw_frame(&mut app, &mut terminal);
-        assert_eq!(app.panes[0].body, Rect::new(0, 1, 40, 11));
-        assert!(app.panes[0].scrollbar.is_none());
-        assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "T");
-        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
-        for (column, row) in [(0, 1), (39, 11)] {
-            for kind in [
+            draw_frame(&mut app, &mut terminal);
+            assert_eq!(app.panes[0].body, Rect::new(inset, 1, width, 11));
+            // An inset puts the scrollbar outside the program. An edge-to-edge
+            // mouse-aware program owns its full width, including the last column.
+            assert_eq!(
+                app.panes[0].scrollbar.map(|bar| bar.track.x),
+                (inset > 0).then_some(39)
+            );
+            assert_eq!(terminal.backend().buffer()[(inset, 1)].symbol(), "T");
+            assert_eq!(terminal.backend().buffer()[(right, 11)].symbol(), "Z");
+            let click = |app: &mut App, column, row| {
+                for kind in [
+                    MouseEventKind::Down(MouseButton::Left),
+                    MouseEventKind::Up(MouseButton::Left),
+                ] {
+                    app.handle(mouse_event(kind, column, row)).unwrap();
+                }
+            };
+            if inset != 0 {
+                // Neither gutter reports its clicks to a mouse-aware program.
+                click(&mut app, 0, 1);
+                click(&mut app, 39, 11);
+            }
+            click(&mut app, inset, 1);
+            click(&mut app, right, 11);
+            let reports = format!("\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;{width};11M\x1b[<0;{width};11m");
+            wait_for_file(&output, reports.as_bytes());
+
+            parser.lock().process(b"\x1b[?1002l");
+            draw_frame(&mut app, &mut terminal);
+            assert_eq!(app.panes[0].scrollbar.unwrap().track.x, 39);
+            assert_eq!(terminal.backend().buffer()[(right, 11)].symbol(), "Z");
+            app.handle(mouse_event(
                 MouseEventKind::Down(MouseButton::Left),
-                MouseEventKind::Up(MouseButton::Left),
-            ] {
-                app.handle(mouse_event(kind, column, row)).unwrap();
-            }
-        }
-        wait_for_file(
-            &output,
-            b"\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;40;11M\x1b[<0;40;11m",
-        );
-
-        parser.lock().process(b"\x1b[?1002l");
-        draw_frame(&mut app, &mut terminal);
-        assert_eq!(app.panes[0].scrollbar.unwrap().track.x, 39);
-        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
-        app.handle(mouse_event(MouseEventKind::Down(MouseButton::Left), 39, 11))
+                right,
+                11,
+            ))
             .unwrap();
-        assert!(app.selection.is_some());
-        assert!(app.scroll_drag.is_none());
+            assert_eq!(app.selection.as_ref().unwrap().text(), "Z");
+            assert!(app.scroll_drag.is_none());
 
-        let session = &mut app.project.workspaces[0].sessions[0];
-        session.state = AgentState::Exited;
-        session.message = Some("status 1".into());
-        draw_frame(&mut app, &mut terminal);
-        assert_eq!(app.panes[0].body, Rect::new(0, 2, 40, 10));
-        let status: String = (0..40)
-            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
-            .collect();
-        assert!(status.contains("F1") && status.contains("Exited (status 1)"));
-        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
+            let session = &mut app.project.workspaces[0].sessions[0];
+            session.state = AgentState::Exited;
+            session.message = Some("status 1".into());
+            draw_frame(&mut app, &mut terminal);
+            assert_eq!(app.panes[0].body, Rect::new(inset, 2, width, 10));
+            let status: String = (0..40)
+                .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+                .collect();
+            assert!(status.contains("F1") && status.contains("Exited (status 1)"));
+            assert_eq!(terminal.backend().buffer()[(right, 11)].symbol(), "Z");
+        }
     }
 
     #[test]
@@ -12999,7 +13020,7 @@ mod tests {
 
         draw_frame(&mut app, &mut terminal);
         assert!(app.worktree_area.is_none() && app.worktree_hits.is_empty());
-        assert_eq!(parser.lock().screen().size(), (28, 100));
+        assert_eq!(parser.lock().screen().size(), (28, 96));
 
         app.state_dirty = false;
         assert!(app.handle(key_event(KeyCode::F(2))).unwrap());
@@ -13016,7 +13037,7 @@ mod tests {
         assert!(app.worktree_area.is_none() && app.worktree_hits.is_empty());
         draw_frame(&mut app, &mut terminal);
         assert!(app.worktree_hits.is_empty());
-        assert_eq!(parser.lock().screen().size(), (28, 100));
+        assert_eq!(parser.lock().screen().size(), (28, 96));
         assert_ne!(terminal.backend().buffer()[(67, 5)].symbol(), "│");
 
         // A resize drops the cells of the frame before it; the × cell closes the pane.
@@ -13043,11 +13064,11 @@ mod tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
             draw_frame(&mut app, &mut terminal);
-            // The flag stays set, but nothing is drawn and the terminal keeps its width.
+            // The sidebar stays hidden and the shell keeps only its usual side gutters.
             assert!(app.worktree_pane.is_some());
             assert!(app.worktree_area.is_none());
             assert!(app.worktree_hits.is_empty());
-            assert_eq!(parser.lock().screen().size(), (19, width));
+            assert_eq!(parser.lock().screen().size(), (19, width - 2));
         }
         // 60 columns is the first width that shows it, leaving 34 for the terminal.
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();

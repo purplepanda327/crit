@@ -96,7 +96,7 @@ pub(crate) fn resource_columns(width: u16, preferred: Option<u16>) -> u16 {
         .clamp(26, max)
 }
 
-/// Initial PTY geometry before any split is applied, also used for a full-width pane.
+/// Space available for panes below the tab strip and beside the optional sidebar.
 pub(crate) fn terminal_area(size: Size, sidebar: u16) -> Rect {
     // Short terminals fit the divider on the tab baseline instead of spending a PTY row.
     let top = 1 + u16::from(size.height >= 24);
@@ -156,25 +156,34 @@ fn split_body(area: Rect) -> Rect {
     )
 }
 
-fn pane_body(tile: &crate::tiles::Tile, count: usize, workspace: &Workspace) -> Rect {
-    let area = tile.area;
-    if count > 1 {
-        split_body(area)
-    } else if workspace
-        .sessions
-        .get(tile.session)
-        .is_some_and(|s| s.state == AgentState::Exited)
-    {
-        // Reserve a status row only after exit, keeping the last transcript visible below it.
-        Rect::new(
-            area.x,
-            area.y + area.height.min(1),
-            area.width,
-            area.height.saturating_sub(1),
-        )
-    } else {
-        area
+/// Give an ordinary shell prompt room at the window edge. Apply the same width
+/// to the PTY at launch so its first prompt wraps where it will be drawn.
+pub(crate) fn single_pane_body(area: Rect, kind: &str) -> Rect {
+    if kind != "shell" {
+        return area;
     }
+    let inset = match area.width {
+        0..40 => 0,
+        40..80 => 1,
+        _ => 2,
+    };
+    Rect::new(area.x + inset, area.y, area.width - 2 * inset, area.height)
+}
+
+fn pane_body(area: Rect, count: usize, session: Option<&crate::terminal::Session>) -> Rect {
+    if count > 1 {
+        return split_body(area);
+    }
+    let Some(session) = session else {
+        return area;
+    };
+    let mut body = single_pane_body(area, &session.kind);
+    if session.state == AgentState::Exited {
+        // Reserve a status row only after exit, keeping the last transcript visible below it.
+        body.y += body.height.min(1);
+        body.height = body.height.saturating_sub(1);
+    }
+    body
 }
 
 fn divider(cut: Cut, body: Rect, before: Rect) -> SplitDivider {
@@ -351,7 +360,7 @@ pub fn resize_sessions(app: &mut App, size: Size) -> Result<bool> {
     for (slot, tile) in panes.iter().enumerate() {
         let (index, selected) = (tile.workspace, tile.session);
         let workspace = &mut app.project.workspaces[index];
-        let rect = pane_body(tile, panes.len(), workspace);
+        let rect = pane_body(tile.area, panes.len(), workspace.sessions.get(selected));
         already_drawn = already_drawn
             && app.panes.get(slot).is_some_and(|last| {
                 last.workspace == index && last.session == selected && last.body == rect
@@ -458,13 +467,12 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         } else {
             panes.len() == 1 || secondary == app.project.focus_secondary
         };
-        let pane_body = pane_body(tile, panes.len(), &app.project.workspaces[index]);
-        let scrollbar = draw_workspace(
+        let (body, scrollbar) = draw_workspace(
             frame,
             &app.project.workspaces[index],
             selected,
             area,
-            pane_body,
+            panes.len(),
             focused,
             app.modal.is_none() && app.alert.is_none(),
             app.selection.as_ref(),
@@ -474,7 +482,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             session: selected,
             secondary,
             area,
-            body: pane_body,
+            body,
             scrollbar,
         });
     }
@@ -1840,32 +1848,31 @@ fn draw_workspace(
     workspace: &Workspace,
     selected: usize,
     area: Rect,
-    body: Rect,
+    pane_count: usize,
     focused: bool,
     show_cursor: bool,
     selection: Option<&crate::selection::Selection>,
-) -> Option<Scrollbar> {
+) -> (Rect, Option<Scrollbar>) {
+    let session = workspace.sessions.get(selected);
+    let body = pane_body(area, pane_count, session);
     if area.is_empty() {
-        return None;
+        return (body, None);
     }
     if area.y < body.y {
-        let session = workspace.sessions.get(selected);
-        if area.x == body.x {
-            if let Some(session) = session {
-                frame.render_widget(
-                    Paragraph::new(format!(
-                        " F1 new session  ·  Exited ({})",
-                        session.message.as_deref().unwrap_or("finished")
-                    ))
-                    .style(Style::default().fg(AMBER)),
-                    Rect::new(area.x, area.y, area.width, 1),
-                );
-            }
-        } else {
+        if pane_count > 1 {
             draw_pane_header(frame, session, area, focused);
+        } else if let Some(session) = session {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    " F1 new session  ·  Exited ({})",
+                    session.message.as_deref().unwrap_or("finished")
+                ))
+                .style(Style::default().fg(AMBER)),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
         }
     }
-    if let Some(session) = workspace.sessions.get(selected) {
+    if let Some(session) = session {
         let selection =
             selection.filter(|selection| selection.session == session.id && selection.body == body);
         let scrollbar = {
@@ -1924,7 +1931,7 @@ fn draw_workspace(
                 Style::default().fg(MUTED),
             );
         }
-        return scrollbar;
+        return (body, scrollbar);
     } else {
         frame.render_widget(
             Paragraph::new("No session open. Choose “New agent / shell session” from the ⋯ menu.")
@@ -1933,7 +1940,7 @@ fn draw_workspace(
             body,
         );
     }
-    None
+    (body, None)
 }
 
 fn draw_pane_header(
@@ -3743,19 +3750,18 @@ mod tests {
             terminal
                 .draw(|frame| {
                     for (selected, area) in panes.iter().copied().enumerate() {
-                        assert!(
-                            draw_workspace(
-                                frame,
-                                &workspace,
-                                selected,
-                                area,
-                                bodies[selected],
-                                selected == focused,
-                                true,
-                                None,
-                            )
-                            .is_none()
+                        let (body, scrollbar) = draw_workspace(
+                            frame,
+                            &workspace,
+                            selected,
+                            area,
+                            2,
+                            selected == focused,
+                            true,
+                            None,
                         );
+                        assert_eq!(body, bodies[selected]);
+                        assert!(scrollbar.is_none());
                     }
                 })
                 .unwrap();
@@ -3803,7 +3809,7 @@ mod tests {
                         &workspace,
                         selected,
                         area,
-                        bodies[selected],
+                        2,
                         selected == 0,
                         true,
                         Some(&selection),
@@ -3830,12 +3836,12 @@ mod tests {
         terminal
             .draw(|frame| {
                 for (selected, area) in panes.iter().copied().enumerate() {
-                    let bar = draw_workspace(
+                    let (_, bar) = draw_workspace(
                         frame,
                         &workspace,
                         selected,
                         area,
-                        bodies[selected],
+                        2,
                         selected == 1,
                         true,
                         None,
@@ -3893,7 +3899,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
         terminal
             .draw(|frame| {
-                draw_workspace(frame, &workspace, 0, area, content, true, true, None);
+                draw_workspace(frame, &workspace, 0, area, 2, true, true, None);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -3923,7 +3929,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(12, 7)).unwrap();
         terminal
             .draw(|frame| {
-                draw_workspace(frame, &workspace, 0, area, content, true, true, None);
+                draw_workspace(frame, &workspace, 0, area, 2, true, true, None);
             })
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
@@ -3998,16 +4004,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(100, 7)).unwrap();
             terminal
                 .draw(|frame| {
-                    draw_workspace(
-                        frame,
-                        workspace,
-                        0,
-                        area,
-                        split_body(area),
-                        true,
-                        true,
-                        None,
-                    );
+                    draw_workspace(frame, workspace, 0, area, 2, true, true, None);
                 })
                 .unwrap();
             terminal.backend().buffer().clone()
@@ -4068,6 +4065,19 @@ mod tests {
     }
 
     #[test]
+    fn shell_side_margins_follow_the_available_pane_width() {
+        for (width, inset) in [(30, 0), (39, 0), (40, 1), (79, 1), (80, 2), (160, 2)] {
+            let area = Rect::new(3, 2, width, 24);
+            assert_eq!(
+                single_pane_body(area, "shell"),
+                Rect::new(area.x + inset, area.y, width - 2 * inset, area.height)
+            );
+            assert_eq!(single_pane_body(area, "codex"), area);
+            assert_eq!(pane_body(area, 1, None), area);
+        }
+    }
+
+    #[test]
     fn pane_bodies_fill_available_height_without_covering_headers() {
         for size in [
             Size::new(30, 10),
@@ -4085,13 +4095,8 @@ mod tests {
                     pane_areas(layout, true, crate::restore::default_split_ratio(), size);
                 let top = if size.height < 24 { 1 } else { 2 };
                 assert_eq!(panes[0].y, top);
-                let workspace = test_workspace();
                 for area in panes.into_iter().take(count) {
-                    let tile = crate::tiles::Tile {
-                        area,
-                        ..Default::default()
-                    };
-                    let content = pane_body(&tile, count, &workspace);
+                    let content = pane_body(area, count, None);
                     if count == 1 {
                         assert_eq!(content, Rect::new(0, top, size.width, size.height - top));
                     } else {

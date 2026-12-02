@@ -1596,8 +1596,32 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
     let home_path = home.path().canonicalize().unwrap();
     let project = home_path.join("original-project");
     std::fs::create_dir(&project).unwrap();
-    let mut crit = Crit::start(&home_path, &project, &["--fresh", "--agent", "shell"], &[]);
+    // Record each interactive shell's viewport before it prints its first prompt.
+    let startup = home_path.join("shell-init");
+    std::fs::write(&startup, "/bin/stty size >> \"$HOME/startup-sizes\"\n").unwrap();
+    let mut crit = Crit::start_with_env(
+        &home_path,
+        &project,
+        &["--fresh", "--agent", "shell"],
+        &[],
+        &[("ENV", startup.to_str().unwrap())],
+    );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    // A program running in this shell uses the same width in its alternate screen.
+    // L lands in the last PTY column and R wraps to the first column on the next row.
+    drive_screen_until(
+        &mut crit.writer,
+        &crit.rx,
+        &mut crit.screen,
+        b"printf '\\033[?1049h\\033[2J\\033[H%156sR' L; read -r answer; printf '\\033[?1049l'\r",
+        |screen| screen.cell(3, 2).unwrap().contents() == "R" && screen.cursor_position() == (3, 3),
+    );
+    let screen = crit.screen.screen();
+    assert_eq!(screen.cell(2, 157).unwrap().contents(), "L");
+    for x in [0, 1, 158, 159] {
+        assert!(screen.cell(2, x).unwrap().contents().trim().is_empty());
+    }
+    crit.drive(b"\r", |screen| screen.contains("CRIT_TEST>"));
     let sizes = home_path.join("pane-sizes");
     let resized = home_path.join("pane-resized");
     let prepare = format!(
@@ -1608,13 +1632,13 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
     crit.drive(prepare.as_bytes(), |screen| {
         screen.contains("pane-prepared")
     });
-    assert_eq!(std::fs::read_to_string(&sizes).unwrap().trim(), "22 160");
+    assert_eq!(std::fs::read_to_string(&sizes).unwrap().trim(), "22 156");
     crit.drive(b"printf '\\033[1;1Htop-%s\\033[2;1H' content\r", |screen| {
         let mut lines = screen.lines().skip(1);
         lines.next().is_some_and(|rule| rule == "─".repeat(160))
             && lines
                 .next()
-                .is_some_and(|body| body.starts_with("top-content"))
+                .is_some_and(|body| body.starts_with("  top-content"))
     });
     for (input, marker) in [
         (b"".as_slice(), "initial"),
@@ -1634,9 +1658,13 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
                 .is_some_and(|row| row.contains(&format!("bottom-{marker}")))
         });
     }
-    crit.drive(b"\x1b[116;6u\x1b[H\r\x1b[F\r", |screen| {
+    crit.drive(b"\x1b[116;6u\r", |screen| {
         screen.contains("CRIT_TEST>") && !screen.contains("bottom-f3-on")
     });
+    assert_eq!(
+        std::fs::read_to_string(home_path.join("startup-sizes")).unwrap(),
+        "22 156\n22 156\n"
+    );
     crit.drive(b"\x1b[113;6u", |screen| {
         screen.contains("Yes, delete worktree")
     });
@@ -1656,7 +1684,7 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
         std::fs::read_to_string(&sizes)
             .unwrap()
             .lines()
-            .all(|size| size == "22 160"),
+            .all(|size| size == "22 156"),
         "a routine operation changed the full-height pane size"
     );
     assert!(

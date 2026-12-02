@@ -277,6 +277,10 @@ const guide = [
     a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. At startup, the window owning the saved workspace handles Codex updates and checks OpenCode according to its update policy. OMP, native Claude and the Gemini npm CLI handle their own checks. Crit reports available upgrades for supported system packages. Release metadata requests honor environment proxies and NO_PROXY. If an update fails, startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
   },
   {
+    q: 'Which agents run in YOLO mode?',
+    a: 'When Crit opens or resumes an interactive Codex, Claude Code or Gemini CLI session, Codex bypasses approvals and its own sandbox, Claude skips permission prompts, and Gemini automatically approves tool calls. In a Crit shell, the same launch defaults apply unless you pass a permission mode yourself. OMP and OpenCode use their own permission settings.',
+  },
+  {
     q: 'What does Ask Crit send, and where?',
     a: 'When OMP is enabled, F1 can use your authenticated OMP installation, currently with Haiku 5.5. Crit sends your request history plus project and worktree names and paths, never source files, with a 64 KiB cap on context plus conversation. No model runs while the launcher is idle, and each request has a 50-second local deadline. Prefer not to use a model at all? Press F1, then F2 for the same actions.',
   },

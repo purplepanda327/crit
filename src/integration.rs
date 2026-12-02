@@ -1162,6 +1162,17 @@ fn read_cli_kind(path: &Path, cmdline: &mut Vec<u8>) -> Option<Option<&'static s
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let (kind, args) = cli_program(&argv)?;
+    // Gemini also accepts positional prompts in pipelines. Only a pane's PTY is
+    // an interactive chat that may replace its saved session or report a hook.
+    if kind == "gemini"
+        && ["fd/0", "fd/1"].iter().any(|fd| {
+            !fs::read_link(path.join(fd)).is_ok_and(|target| {
+                target.starts_with("/dev/pts") || target == Path::new("/dev/tty")
+            })
+        })
+    {
+        return Some(None);
+    }
     Some(interactive(kind, args))
 }
 
@@ -1228,23 +1239,26 @@ fn native_interactive(kind: &str, args: &[&str]) -> bool {
         "codex" => (
             "agents exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help",
             "",
-            "-c --config -m --model -s --sandbox -a --ask-for-approval -C --cd --add-dir --enable --disable -p --profile --remote --remote-auth-token-env",
+            "-c --config -i --image -m --model --local-provider -s --sandbox -a --ask-for-approval -C --cd --add-dir --enable --disable -p --profile --remote --remote-auth-token-env",
         ),
         "claude" => (
-            "agents attach auth auto-mode brief channels commands config doctor extensions gateway install logs mcp plugin plugins project purge respawn rm setup-token stop kill update upgrade help",
+            "agents attach auth auto-mode brief channels commands config doctor extensions gateway import install logs mcp plugin plugins project purge respawn rm setup-token stop kill ultrareview update upgrade help",
             "-p --print --bg --background --cloud --output-format --input-format --sdk-url --init-only --tmux",
-            "-r --resume --session-id --model --settings --permission-mode --effort --agent",
+            "-r --resume --session-id --model --settings --permission-mode --effort --agent -n --name --system-prompt --append-system-prompt",
         ),
         "gemini" => (
-            "acp extensions hooks mcp skills help get-install-command",
-            "-p --prompt --list-sessions --delete-session --list-extensions -l --output-format --acp --experimental-acp",
-            "-r --resume -m --model --approval-mode --session-id --prompt-interactive -i",
+            "acp extension extensions gemma hook hooks mcp models skill skills help get-install-command",
+            "-p --prompt --list-sessions --delete-session --list-extensions --list-models -l -o --output-format --acp --experimental-acp",
+            "-r --resume -m --model --approval-mode --session-id --session-file --prompt-interactive -i -w --worktree -e --extensions --policy --admin-policy --include-directories --allowed-mcp-server-names --allowed-tools",
         ),
         _ => return false,
     };
     let mut args = args.iter().copied().peekable();
     let mut first_positional = true;
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
         let (flag, value) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
@@ -1260,10 +1274,9 @@ fn native_interactive(kind: &str, args: &[&str]) -> bool {
                 args.next_if(|next| !next.starts_with('-'));
             }
         } else if first_positional {
-            if kind == "gemini"
-                || commands
-                    .split_ascii_whitespace()
-                    .any(|command| command == arg)
+            if commands
+                .split_ascii_whitespace()
+                .any(|command| command == arg)
             {
                 return false;
             }

@@ -260,6 +260,16 @@ SCRATCH SPACE
   when that is in RAM.
 
 AGENT RUNTIME
+  Crit passes the following flags when it starts or resumes interactive
+  sessions, including enabled agents you start by name in a Crit shell.
+    Codex       --dangerously-bypass-approvals-and-sandbox
+    Claude Code --dangerously-skip-permissions
+    Gemini CLI  --approval-mode=yolo
+  These flags enable YOLO mode for that launch only. A permission mode you
+  specify in a Crit shell takes precedence. If you resume Codex on a custom
+  remote server, that server controls permissions. OMP and OpenCode use
+  their own permission settings.
+
   OMP and OpenCode run on Bun, whose garbage collector keeps waking the CPU
   while an agent works, and even while it waits on a command. So their panes
   get BUN_GC_TIMER_INTERVAL=10000: the collections Bun forces while memory

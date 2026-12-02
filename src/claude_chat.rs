@@ -12,13 +12,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const BYPASS: &str = "--dangerously-skip-permissions";
+
 pub fn args(resume: Option<&str>) -> Result<Vec<String>> {
-    let Some(id) = resume else {
-        // Claude assigns a fresh UUID and publishes it when the pane starts.
-        return Ok(Vec::new());
-    };
-    ensure!(is_uuid(id), "invalid Claude Code session UUID");
-    Ok(vec!["--resume".into(), id.into()])
+    let mut args = vec![BYPASS.into()];
+    if let Some(id) = resume {
+        ensure!(is_uuid(id), "invalid Claude Code session UUID");
+        args.extend(["--resume".into(), id.into()]);
+    }
+    Ok(args)
 }
 
 /// Inline settings are local to this launch. The fixed reporter executable belongs to
@@ -170,8 +172,11 @@ mod tests {
 
     #[test]
     fn claude_opens_only_the_requested_uuid() {
-        assert!(args(None).unwrap().is_empty());
-        assert_eq!(args(Some(B)).unwrap(), ["--resume", B]);
+        assert_eq!(args(None).unwrap(), ["--dangerously-skip-permissions"]);
+        assert_eq!(
+            args(Some(B)).unwrap(),
+            ["--dangerously-skip-permissions", "--resume", B]
+        );
         for bad in ["latest", "--continue", "/tmp/messages.jsonl", ""] {
             assert!(args(Some(bad)).is_err());
         }

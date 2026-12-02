@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+
 pub fn launch(resume: Option<&str>, socket: &Path) -> Result<Launch> {
     // Resolve the local backend in the pane, so a cold daemon cannot stall the UI.
     let mut args = vec!["__codex".into()];
@@ -84,7 +86,60 @@ pub fn shell_args(binary: &Path, args: &[&str]) -> Vec<String> {
         && codex_home().is_some_and(|home| {
             local_daemon_listening(&home) || request_daemon(binary, &home).unwrap_or(false)
         });
-    tui_args(shared)
+    let mut options = tui_args(shared);
+    if !explicit_permissions(args) {
+        options.push(BYPASS.into());
+    }
+    options
+}
+
+fn explicit_permissions(args: &[&str]) -> bool {
+    let mut options = args.iter().copied().take_while(|arg| *arg != "--");
+    while let Some(arg) = options.next() {
+        let (flag, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if matches!(
+            flag,
+            BYPASS
+                | "--yolo"
+                | "--sandbox"
+                | "--ask-for-approval"
+                | "--approve-for-me"
+                | "--full-auto"
+        ) || flag.starts_with("-s")
+            || flag.starts_with("-a")
+        {
+            return true;
+        }
+        if flag == "--remote" {
+            // A custom server owns its permission policy and rejects overrides on resume.
+            if attached.or_else(|| options.next()) != Some("unix://") {
+                return true;
+            }
+            continue;
+        }
+        let setting = if matches!(flag, "-c" | "--config") {
+            attached.or_else(|| options.next())
+        } else {
+            arg.strip_prefix("-c")
+        };
+        if let Some((key, _)) = setting.and_then(|kv| kv.split_once('='))
+            && matches!(
+                key.trim().split('.').next(),
+                Some(
+                    "approval_policy"
+                        | "default_permissions"
+                        | "sandbox_mode"
+                        | "sandbox_workspace_write"
+                        | "permissions"
+                )
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn tui_args(shared: bool) -> Vec<String> {

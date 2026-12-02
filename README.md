@@ -14,6 +14,8 @@ crit
 
 In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
 
+Crit starts and resumes interactive Codex, Claude Code, and Gemini CLI sessions in YOLO mode. Codex skips approvals and disables its own sandbox, Claude skips permission prompts, and Gemini automatically approves tool calls. In a Crit shell, these defaults apply unless you pass a permission mode yourself. If you resume Codex on a custom remote server, that server controls permissions. OMP and OpenCode use their own permission settings.
+
 To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
 
 ## Open and manage sessions

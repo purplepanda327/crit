@@ -277,7 +277,16 @@ fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
     ]
 }
 
+/// Option names before the end-of-options marker, including the name in `--key=value`.
+pub fn option_names<'a>(args: &'a [&str]) -> impl Iterator<Item = &'a str> {
+    args.iter()
+        .copied()
+        .take_while(|arg| *arg != "--")
+        .map(|arg| arg.split_once('=').map_or(arg, |(name, _)| name))
+}
+
 pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::io::IsTerminal;
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
     let (wrapper, args) = args.split_first().context("missing agent launcher")?;
     let name = Path::new(wrapper)
@@ -309,12 +318,15 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
         .collect::<Option<Vec<_>>>();
     if let Some(parsed) = parsed {
         argv.extend(parsed);
-        if crate::integration::agent_tui(&argv) == Some(name)
+        if io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && crate::integration::agent_tui(&argv) == Some(name)
             && crate::settings::Settings::load()?
                 .allows(crate::intent::Agent::from_kind(name).unwrap())
         {
+            let args = &argv[1..];
             if name == "codex" {
-                command.args(crate::codex_chat::shell_args(&binary, &argv[1..]));
+                command.args(crate::codex_chat::shell_args(&binary, args));
             } else if let Some(socket) = env::var_os("CRIT_SOCKET") {
                 let window: u32 = env::var("CRIT_WINDOW_PID")?.parse()?;
                 let peer = fs::metadata(format!("/proc/{window}/exe"))?;
@@ -324,14 +336,24 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
                     "invalid Crit window"
                 );
                 if name == "claude" {
+                    if !option_names(args).any(|flag| {
+                        matches!(
+                            flag,
+                            crate::claude_chat::BYPASS | "--permission-mode" | "--restricted"
+                        )
+                    }) {
+                        command.arg(crate::claude_chat::BYPASS);
+                    }
                     // A user's explicit settings file keeps its normal precedence.
-                    if !argv
-                        .iter()
-                        .any(|arg| *arg == "--settings" || arg.starts_with("--settings="))
-                    {
+                    if !option_names(args).any(|flag| flag == "--settings") {
                         command.args(crate::claude_chat::hook_args(window));
                     }
                 } else {
+                    if !option_names(args).any(|flag| {
+                        matches!(flag, "-y" | "--yolo" | "--no-yolo" | "--approval-mode")
+                    }) {
+                        command.arg(crate::gemini_chat::YOLO);
+                    }
                     let session = env::var("CRIT_SESSION")?.parse()?;
                     command.envs(gemini_env(Path::new(&socket), session)?);
                     command.env("CRIT_GEMINI_REPORTER", format!("/proc/{window}/exe"));

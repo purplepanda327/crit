@@ -1826,6 +1826,8 @@ fn gemini_exit_hooks_restore_chat_switches_in_two_panes_sharing_a_folder() {
     // Gemini's picker can switch chats silently until its SessionEnd hook.
     let gemini = format!(
         r#"#!/bin/sh
+[ "$1" = --approval-mode=yolo ] || exit 1
+shift
 [ "$1" = --resume ] || exit 1
 case "$2" in
     {first}) label=A; switched={second};;
@@ -1874,13 +1876,16 @@ set -eu
 /usr/bin/stty sane
 hook=''
 resumed=''
+bypass=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --settings) hook=$2; shift 2 ;;
         --resume) resumed=$2; shift 2 ;;
+        --dangerously-skip-permissions) bypass=$((bypass + 1)); shift ;;
         *) exit 1 ;;
     esac
 done
+[ "$bypass" = 1 ]
 case "$PWD" in
     "$HOME/project") id=019d1234-4321-7345-b001-a234567890ab; name=managed ;;
     "$HOME/project/shell folder") id=019d1234-4321-7345-b002-a234567890ab; name=shell ;;
@@ -1990,14 +1995,14 @@ done
 }
 
 #[test]
-fn profile_launches_plain_agents_and_skips_disabled_tools() {
+fn profile_launches_agents_with_unattended_permissions_and_skips_disabled_tools() {
     let plain = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "codex-cli 0.0.0-dev"; exit 0; fi
 [ -t 0 ] && [ -t 1 ] || exit 1
 case "${0##*/}" in
-    codex) [ "$#" = 2 ] && [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] || exit 1 ;;
-    claude) [ "$#" = 2 ] && [ "$1" = --settings ] || exit 1 ;;
-    gemini) [ "$#" = 2 ] && [ "$1" = --session-id ] && [ "${#2}" = 36 ] || exit 1 ;;
+    codex) [ "$#" = 3 ] && [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] && [ "$3" = --dangerously-bypass-approvals-and-sandbox ] || exit 1 ;;
+    claude) [ "$#" = 3 ] && [ "$1" = --dangerously-skip-permissions ] && [ "$2" = --settings ] || exit 1 ;;
+    gemini) [ "$#" = 3 ] && [ "$1" = --approval-mode=yolo ] && [ "$2" = --session-id ] && [ "${#3}" = 36 ] || exit 1 ;;
 esac
 printf '%s\n' "$PWD" > "$HOME/launched-in"
 echo "READY-${0##*/}"
@@ -2068,6 +2073,105 @@ exec /bin/sleep 30
 }
 
 #[test]
+fn shell_launchers_apply_unattended_permissions_once_and_only_for_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let config = root.join(".config/crit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"enabled":["codex","claude","gemini"]}"#,
+    )
+    .unwrap();
+    let fixture = r#"#!/bin/sh
+if [ -n "$CAPTURE_CASE" ]; then
+    printf '%s\n' "$@" > "$HOME/args-$CAPTURE_CASE"
+    printf 'captured-launch-%s\n' "$CAPTURE_CASE"
+elif [ "$1" = --version ]; then
+    echo "codex-cli 0.0.0-dev"
+fi
+"#;
+    let mut crit = Crit::start(
+        root,
+        root,
+        &["--fresh", "--agent", "shell"],
+        &[("codex", fixture), ("claude", fixture), ("gemini", fixture)],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    let id = "01a2344b-ab39-7823-be7c-63d86de42a86";
+    let cases = [
+        (
+            "codex",
+            vec!["resume", id],
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+        ),
+        (
+            "claude",
+            vec!["--resume", id],
+            Some("--dangerously-skip-permissions"),
+        ),
+        ("gemini", vec!["--resume", id], Some("--approval-mode=yolo")),
+        ("gemini", vec!["hello"], Some("--approval-mode=yolo")),
+        (
+            "codex",
+            vec!["--", "--yolo"],
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+        ),
+        ("codex", vec!["--yolo"], None),
+        ("codex", vec!["-a", "on-request"], None),
+        ("codex", vec!["--config=sandbox_mode=read-only"], None),
+        (
+            "codex",
+            vec!["--remote=wss://example.invalid", "resume", id],
+            None,
+        ),
+        (
+            "claude",
+            vec!["--permission-mode", "bypassPermissions"],
+            None,
+        ),
+        ("gemini", vec!["-y"], None),
+        ("claude", vec!["--permission-mode=plan"], None),
+        ("gemini", vec!["--approval-mode=plan"], None),
+        ("codex", vec!["exec", "example"], None),
+        ("claude", vec!["auth", "status"], None),
+        ("gemini", vec!["--list-sessions"], None),
+    ];
+    for (case, (provider, arguments, permissions)) in cases.into_iter().enumerate() {
+        let input = format!("CAPTURE_CASE={case} {provider} {}\r", arguments.join(" "));
+        let marker = format!("captured-launch-{case}");
+        crit.drive(input.as_bytes(), |screen| screen.contains(&marker));
+        let capture = std::fs::read_to_string(root.join(format!("args-{case}"))).unwrap();
+        let mut actual: Vec<_> = capture.lines().collect();
+        // Fresh/resumed clients can also get a title override or checkpoint hook.
+        if let Some(metadata) = actual
+            .iter()
+            .position(|arg| matches!(*arg, "-c" | "--settings"))
+        {
+            actual.drain(metadata..metadata + 2);
+        }
+        let expected: Vec<_> = permissions.into_iter().chain(arguments).collect();
+        assert_eq!(actual, expected, "{provider} launch {case}: {capture}");
+    }
+    for (case, (provider, redirect)) in [
+        ("codex", "</dev/null"),
+        ("claude", ">/dev/null"),
+        ("gemini", "</dev/null"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = format!(
+            "CAPTURE_CASE=io{case} {provider} --model example {redirect}; printf 'finished-io-%s\\n' {case}\r"
+        );
+        let marker = format!("finished-io-{case}");
+        crit.drive(input.as_bytes(), |screen| screen.contains(&marker));
+        let capture = std::fs::read_to_string(root.join(format!("args-io{case}"))).unwrap();
+        assert_eq!(capture, "--model\nexample\n", "{provider} {redirect}");
+    }
+}
+
+#[test]
 fn first_codex_in_a_pane_or_shell_starts_the_supported_window_daemon() {
     let fixture = r#"#!/bin/sh
 case "$1 $2 $3" in
@@ -2078,7 +2182,7 @@ case "$1 $2 $3" in
         while [ ! -S "$HOME/.codex/app-server-control/app-server-control.sock" ]; do /bin/sleep 0.01; done
         exit 0 ;;
 esac
-if [ "$1" = --remote ] && [ "$2" = unix:// ] && [ "$3" = -c ]; then
+if [ "$1" = --remote ] && [ "$2" = unix:// ] && [ "$3" = -c ] && [ "$5" = --dangerously-bypass-approvals-and-sandbox ]; then
     printf 'SHARED-CODEX-READY\n'
 fi
 while IFS= read -r _; do :; done
@@ -2147,6 +2251,8 @@ if [ -S "$HOME/.codex/app-server-control/app-server-control.sock" ]; then
 fi
 [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] || exit 1
 shift 2
+[ "$1" = --dangerously-bypass-approvals-and-sandbox ] || exit 1
+shift
 /usr/bin/stty sane
 locks="$HOME/.codex/thread-writer-locks"
 chats="$HOME/.codex/sessions/2026/12/01"

@@ -12,9 +12,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const YOLO: &str = "--approval-mode=yolo";
+
 pub fn arguments(id: &str, restore: bool) -> Result<Vec<String>> {
     ensure!(is_uuid(id), "invalid Gemini session UUID");
     Ok(vec![
+        YOLO.into(),
         if restore { "--resume" } else { "--session-id" }.into(),
         id.into(),
     ])
@@ -362,8 +365,14 @@ mod tests {
         .unwrap();
         fs::remove_file(state.join("projects.json")).unwrap();
         assert!(exists_in(&state, &cwd, spoken).unwrap());
-        assert_eq!(arguments(spoken, true).unwrap(), ["--resume", spoken]);
-        assert_eq!(arguments(empty, false).unwrap(), ["--session-id", empty]);
+        assert_eq!(
+            arguments(spoken, true).unwrap(),
+            ["--approval-mode=yolo", "--resume", spoken]
+        );
+        assert_eq!(
+            arguments(empty, false).unwrap(),
+            ["--approval-mode=yolo", "--session-id", empty]
+        );
         assert!(arguments("latest", true).is_err());
     }
 

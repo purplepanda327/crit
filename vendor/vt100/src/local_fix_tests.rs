@@ -3,13 +3,26 @@ use crate::parser::MAX_OSC_LEN;
 use crate::{Callbacks, Cell, Color, Parser, Screen};
 use std::time::{Duration, Instant};
 
-/// The number of rows in the scrollback, leaving the view where it was.
-fn history_rows(parser: &mut Parser) -> usize {
-    let offset = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(usize::MAX);
-    let rows = parser.screen().scrollback();
-    parser.screen_mut().set_scrollback(offset);
-    rows
+#[test]
+fn resizing_an_unused_grid_keeps_it_lazy_until_first_entry() {
+    use crate::grid::{Grid, Size};
+    let mut alternate = Grid::new(Size::new(4, 20), 0);
+    alternate.set_size(Size::new(8, 12));
+    assert_eq!(alternate.visible_rows().count(), 0);
+    alternate.allocate_rows();
+    assert_eq!(alternate.visible_rows().count(), 8);
+    assert!(alternate
+        .visible_rows()
+        .all(|row| row.cells().count() == 12));
+
+    let mut parser = Parser::new(4, 20, 10);
+    parser.screen_mut().set_size(8, 12);
+    parser.process(b"normal\x1b[?47h\x1b[8;12HX\x1b[?47l");
+    assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "n");
+    parser.screen_mut().set_size(9, 14);
+    parser.process(b"\x1b[?47h");
+    assert_eq!(parser.screen().cell(7, 11).unwrap().contents(), "X");
+    assert!(parser.screen().cell(8, 13).is_some());
 }
 
 #[test]
@@ -65,7 +78,7 @@ fn shrinking_moves_the_top_rows_into_scrollback() {
         "out2\nout3\nERROR: build failed\n$ "
     );
     assert_eq!(parser.screen().cursor_position(), (3, 2));
-    assert_eq!(history_rows(&mut parser), 1);
+    assert_eq!(parser.screen().history_rows(), 1);
     parser.screen_mut().set_scrollback(1);
     assert_eq!(
         parser.screen().contents(),
@@ -77,7 +90,7 @@ fn shrinking_moves_the_top_rows_into_scrollback() {
     parser.screen_mut().set_size(3, 20);
     assert_eq!(parser.screen().contents(), "d\ne\nf");
     assert_eq!(parser.screen().cursor_position(), (2, 1));
-    assert_eq!(history_rows(&mut parser), 3);
+    assert_eq!(parser.screen().history_rows(), 3);
     parser.screen_mut().set_scrollback(3);
     assert_eq!(parser.screen().contents(), "a\nb\nc");
 
@@ -87,7 +100,7 @@ fn shrinking_moves_the_top_rows_into_scrollback() {
     parser.screen_mut().set_size(2, 10);
     assert_eq!(parser.screen().contents(), "c\nd");
     assert_eq!(parser.screen().cursor_position(), (1, 1));
-    assert_eq!(history_rows(&mut parser), 0);
+    assert_eq!(parser.screen().history_rows(), 0);
 }
 
 #[test]
@@ -223,9 +236,9 @@ fn csi_3_j_clears_the_scrollback() {
         parser
     };
     let mut parser = fill();
-    assert!(history_rows(&mut parser) > 0);
+    assert!(parser.screen().history_rows() > 0);
     parser.process(b"\x1b[H\x1b[2J\x1b[3J");
-    assert_eq!(history_rows(&mut parser), 0);
+    assert_eq!(parser.screen().history_rows(), 0);
     parser.screen_mut().set_scrollback(usize::MAX);
     assert_eq!(parser.screen().contents(), "");
 
@@ -234,7 +247,7 @@ fn csi_3_j_clears_the_scrollback() {
     parser.screen_mut().set_scrollback(2);
     parser.process(b"\x1b[?3J");
     assert_eq!(parser.screen().scrollback(), 0);
-    assert_eq!(history_rows(&mut parser), 0);
+    assert_eq!(parser.screen().history_rows(), 0);
 }
 
 #[test]
@@ -487,6 +500,129 @@ fn height_only_resizes_preserve_wrapped_text() {
         assert!(parser.screen().row_wrapped(0));
         assert_eq!(parser.screen().contents(), "abcdef");
     }
+}
+
+#[test]
+fn height_only_resize_preserves_pending_wrap_and_saved_cursor() {
+    for save in [false, true] {
+        let mut parser = Parser::new(3, 4, 10);
+        parser.process(b"abcd");
+        if save {
+            parser.process(b"\x1b7\r");
+        }
+        parser.screen_mut().set_size(4, 4);
+        if save {
+            parser.process(b"\x1b8");
+        }
+        parser.process(b"e");
+        assert_eq!(parser.screen().contents(), "abcde");
+        assert!(parser.screen().row_wrapped(0));
+    }
+}
+
+#[test]
+fn history_and_subranges_respect_the_current_viewport() {
+    let mut parser = Parser::new(0, 4, 10);
+    parser.process(b"abcdef");
+    parser.screen_mut().set_scrollback(1);
+    assert!(parser.screen().row_wrapped(0));
+    parser.screen_mut().set_size(2, 0);
+    let screen = parser.screen();
+    assert_eq!(screen.size(), (2, 1));
+    assert_eq!(screen.rows(0, 10).next().unwrap(), "a");
+    assert!(screen.cell(0, 1).is_none());
+    assert!(screen.rows_formatted(5, 3).all(|row| row.is_empty()));
+    assert!(screen.rows_diff(screen, 5, 3).all(|row| row.is_empty()));
+    assert_eq!(screen.contents_between(0, 5, 1, 2), "e");
+}
+
+#[test]
+fn xterm_direct_sgr_accepts_the_default_colour_space() {
+    let mut parser = Parser::new(2, 10, 0);
+    parser.process(b"\x1b[38:2::17:34:51;48:2::68:85:102mx");
+    let cell = parser.screen().cell(0, 0).unwrap();
+    assert_eq!(cell.fgcolor(), Color::Rgb(17, 34, 51));
+    assert_eq!(cell.bgcolor(), Color::Rgb(68, 85, 102));
+}
+
+#[test]
+fn erasing_a_range_clears_wide_glyphs_that_cross_either_edge() {
+    let mut parser = Parser::new(2, 6, 0);
+    // The right glyph reaches the margin and wraps into the second row.
+    parser.process("\x1b[31m界bc界d".as_bytes());
+    assert!(parser.screen().row_wrapped(0));
+    parser.process(b"\x1b[1;2H\x1b[42m\x1b]8;;https://example.org\x07\x1b[4X");
+    let screen = parser.screen();
+    for col in 0..6 {
+        let cell = screen.cell(0, col).unwrap();
+        assert!(!cell.has_contents() && !cell.is_wide() && !cell.is_wide_continuation());
+        assert_eq!(cell.hyperlink(), None);
+        let expected = if (1..5).contains(&col) {
+            Color::Idx(2)
+        } else {
+            Color::Default
+        };
+        assert_eq!(cell.bgcolor(), expected);
+    }
+    assert!(!screen.row_wrapped(0));
+    assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), Color::Idx(1));
+    assert_eq!(screen.cell(1, 0).unwrap().contents(), "d");
+}
+
+#[test]
+fn formatted_subrange_erase_preserves_the_rest_of_the_row() {
+    let mut parser = Parser::new(2, 6, 0);
+    parser.process(b"abcdef");
+    let previous = parser.screen().clone();
+    parser.process(b"\x1b[3G\x1b[45m\x1b[2X");
+    for change in [
+        parser.screen().rows_formatted(2, 2).next().unwrap(),
+        parser.screen().rows_diff(&previous, 2, 2).next().unwrap(),
+    ] {
+        let mut display = Parser::new(2, 6, 0);
+        display.process(b"abcdef\x1b[3G");
+        display.process(&change);
+        assert_eq!(display.screen().contents(), "ab  ef");
+        assert_eq!(
+            display.screen().cell(0, 3).unwrap().bgcolor(),
+            Color::Idx(5)
+        );
+    }
+}
+
+#[test]
+fn formatting_a_subrange_clips_half_a_wide_character() {
+    let mut parser = Parser::new(2, 5, 3);
+    let before = parser.screen().clone();
+    parser.process("ab界".as_bytes());
+    assert_eq!(parser.screen().rows(0, 3).next().unwrap(), "ab");
+    for change in [
+        parser.screen().rows_formatted(0, 3).next().unwrap(),
+        parser.screen().rows_diff(&before, 0, 3).next().unwrap(),
+    ] {
+        let mut replay = Parser::new(2, 5, 0);
+        replay.process(b"   X\r");
+        replay.process(&change);
+        assert_eq!(replay.screen().contents(), "ab X");
+    }
+}
+
+#[test]
+fn subrange_diffs_include_cells_revealed_by_resizing() {
+    let mut parser = Parser::new(2, 3, 0);
+    parser.process(b"ab");
+    let before = parser.screen().clone();
+    parser.screen_mut().set_size(3, 6);
+    parser.process(b"\x1b[1;5Hx\x1b[3;5Hy");
+
+    let mut replay = Parser::new(2, 3, 0);
+    replay.process(&before.contents_formatted());
+    replay.screen_mut().set_size(3, 6);
+    for (row, update) in parser.screen().rows_diff(&before, 3, 3).enumerate() {
+        replay.process(format!("\x1b[{};4H", row + 1).as_bytes());
+        replay.process(&update);
+    }
+    assert_eq!(replay.screen().contents(), parser.screen().contents());
 }
 
 #[test]

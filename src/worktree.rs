@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -37,6 +38,16 @@ impl Worktree {
         } else {
             "terminal"
         }
+    }
+
+    /// A missing registration may only be cleaned while it is still missing. A live
+    /// checkout that disappears after review can safely release just its registration.
+    pub fn matches_removal(&self, reviewed: &Self) -> bool {
+        self.id == reviewed.id
+            && self.path == reviewed.path
+            && self.branch == reviewed.branch
+            && (!self.branch.is_empty() || self.head == reviewed.head)
+            && (!reviewed.prunable || self.prunable)
     }
 
     /// Bare repositories have no files and prunable entries (checkout deleted
@@ -96,6 +107,11 @@ pub(crate) fn canonical_path(path: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path.parent().context("worktree path has no parent")?;
             let name = path.file_name().context("worktree path has no file name")?;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
             Ok(canonical_path(parent)?.join(name))
         }
         Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
@@ -125,7 +141,7 @@ pub fn discover_optional(path: &Path) -> Result<Option<Repository>> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim_end();
         ensure!(
-            stderr.contains("not a git repository"),
+            stderr.starts_with("fatal: not a git repository"),
             "discover Git worktree: {stderr}"
         );
         return Ok(None);
@@ -255,15 +271,13 @@ pub fn list(repository: &Repository) -> Result<Vec<Worktree>> {
 /// checkout, configuration included from outside the repository.
 const LISTING_REFRESH: Duration = Duration::from_secs(30);
 
-/// Directory entries one fingerprint may visit, so a poll's cost stays bounded. A repository
-/// with more loose branch refs and linked worktrees is listed on every poll, as if it had no
-/// fingerprint.
+/// Maximum linked registrations inspected in one poll.
 const FINGERPRINT_ENTRIES: usize = 4096;
 
 /// One path in a fingerprint. A directory records its identity only: its mtime moves with
 /// every file created inside it (an index rewritten by `git status`, an editor's temporary
 /// file), none of which changes the listing.
-#[derive(Hash)]
+#[derive(Hash, PartialEq, Eq, Debug)]
 enum Stamp {
     Missing(std::io::ErrorKind),
     Directory(u64),
@@ -304,82 +318,133 @@ fn join_into<'a>(buffer: &'a mut PathBuf, directory: &Path, name: &str) -> &'a P
     buffer
 }
 
-/// Hashes what `git worktree list` reads from the common directory, without running Git: the
-/// main `HEAD`; the branches every `HEAD` resolves through (loose refs at any depth under
-/// `refs/heads`, `packed-refs`, or a reftable stack); the configuration (`core.bare`, a
-/// submodule's `core.worktree`); and per linked worktree its `HEAD`, the `gitdir` file naming
-/// its checkout, and its `locked` note. Indexes, logs and lock files are left out: Git rewrites
-/// them on every `git status` or commit without changing the listing. `None` once the walk
-/// passes `FINGERPRINT_ENTRIES`.
-fn metadata_fingerprint(common_dir: &Path) -> Option<u64> {
-    let mut budget = FINGERPRINT_ENTRIES;
+/// The common files and worktree registrations Git reads to list checkouts. During a full
+/// refresh, also discover the loose symbolic ref chain for each HEAD while recording its stamps.
+fn metadata_fingerprint(
+    common_dir: &Path,
+    mut refs: Option<&mut Vec<(PathBuf, Stamp)>>,
+) -> Option<u64> {
+    let common = admin_fingerprint(
+        common_dir,
+        common_dir,
+        &[
+            "packed-refs",
+            "config",
+            "config.worktree",
+            "reftable/tables.list",
+        ],
+        refs.as_deref_mut(),
+    )?;
+    Some(hash_one((common, linked_fingerprint(common_dir, refs)?)))
+}
+
+fn admin_fingerprint(
+    common_dir: &Path,
+    admin: &Path,
+    files: &[&str],
+    refs: Option<&mut Vec<(PathBuf, Stamp)>>,
+) -> Option<u64> {
+    let mut path = admin.join("HEAD");
     let mut hasher = DefaultHasher::new();
-    let mut path = PathBuf::new();
-    for name in [
-        "HEAD",
-        "packed-refs",
-        "config",
-        "config.worktree",
-        "reftable/tables.list",
-    ] {
-        Stamp::of(fs::metadata(join_into(&mut path, common_dir, name))).hash(&mut hasher);
+    Stamp::of(fs::symlink_metadata(&path)).hash(&mut hasher);
+    if let Some(refs) = refs {
+        watch_head_refs(common_dir, admin, &mut path, refs)?;
     }
-    refs_fingerprint(common_dir.join("refs/heads"), &mut budget)?.hash(&mut hasher);
-    linked_fingerprint(&common_dir.join("worktrees"), &mut budget)?.hash(&mut hasher);
+    for name in files {
+        Stamp::of(fs::metadata(join_into(&mut path, admin, name))).hash(&mut hasher);
+    }
     Some(hasher.finish())
 }
 
-/// Every loose branch ref, at any depth: `feature/x` lives in `refs/heads/feature`. Entries
-/// are combined regardless of order, which is the filesystem's.
-fn refs_fingerprint(root: PathBuf, budget: &mut usize) -> Option<u64> {
-    let mut sum = 0u64;
-    let mut pending = vec![root];
-    while let Some(directory) = pending.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            // A reftable repository keeps a placeholder file here.
-            Err(error) => {
-                sum = sum.wrapping_add(hash_one((&directory, Stamp::Missing(error.kind()))));
-                continue;
+/// Discover dependencies before asking Git to list. Stamp each ref before reading it so a
+/// concurrent update invalidates this snapshot on the next poll. A missing loose target
+/// remains watched: Git may create it over a packed ref or an unborn branch.
+fn watch_head_refs(
+    common_dir: &Path,
+    admin: &Path,
+    path: &mut PathBuf,
+    refs: &mut Vec<(PathBuf, Stamp)>,
+) -> Option<()> {
+    let mut contents = Vec::new();
+    // Git's symbolic-ref chains are bounded. Leave malformed or oversized refs to Git.
+    for depth in 0..16 {
+        let metadata = match fs::symlink_metadata(&*path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            // Git also handles legacy ref symlinks, whose meaning can differ from the OS's.
+            // Delegate those repositories to Git on every poll.
+            Ok(_) => return None,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                if depth > 0 {
+                    refs.push((path.clone(), Stamp::Missing(error.kind())));
+                }
+                return Some(());
             }
+            Err(_) => return None,
         };
-        for entry in entries {
-            *budget = budget.checked_sub(1)?;
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            // A ref being updated: the rename that completes the update changes the ref.
-            if name.as_bytes().ends_with(b".lock") {
-                continue;
-            }
-            // Not following symlinks keeps the walk inside `refs/heads`.
-            let metadata = entry.metadata();
-            if metadata.as_ref().is_ok_and(fs::Metadata::is_dir) {
-                pending.push(entry.path());
-            }
-            sum = sum.wrapping_add(hash_one((&directory, &name, Stamp::of(metadata))));
+        if depth > 0 {
+            refs.push((path.clone(), Stamp::of(Ok(metadata))));
         }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&*path)
+            .ok()?;
+        contents.clear();
+        file.take(4097).read_to_end(&mut contents).ok()?;
+        if contents.len() > 4096 {
+            return None;
+        }
+        let Some(target) = contents.strip_prefix(b"ref:") else {
+            return Some(());
+        };
+        let target = target.trim_ascii();
+        let name = Path::new(OsStr::from_bytes(target));
+        if !name.starts_with("refs")
+            || !name
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        // These namespaces are private to the worktree, including in the files ref backend.
+        let private = ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+            .iter()
+            .any(|prefix| target.starts_with(prefix.as_bytes()));
+        path.clear();
+        path.push(if private { admin } else { common_dir });
+        path.push(name);
     }
-    Some(sum)
+    None
 }
 
 /// Each linked worktree's registration, combined regardless of order. Git removes the
 /// directory along with the last one.
-fn linked_fingerprint(directory: &Path, budget: &mut usize) -> Option<u64> {
-    let entries = match fs::read_dir(directory) {
+fn linked_fingerprint(
+    common_dir: &Path,
+    mut refs: Option<&mut Vec<(PathBuf, Stamp)>>,
+) -> Option<u64> {
+    let entries = match fs::read_dir(common_dir.join("worktrees")) {
         Ok(entries) => entries,
         Err(error) => return Some(hash_one(Stamp::Missing(error.kind()))),
     };
     let mut sum = 0u64;
-    let mut path = PathBuf::new();
-    for entry in entries {
-        *budget = budget.checked_sub(1)?;
-        let registration = entry.ok()?.path();
-        let mut hasher = DefaultHasher::new();
-        registration.hash(&mut hasher);
-        for name in ["HEAD", "gitdir", "locked", "reftable/tables.list"] {
-            Stamp::of(fs::metadata(join_into(&mut path, &registration, name))).hash(&mut hasher);
+    for (index, entry) in entries.enumerate() {
+        if index == FINGERPRINT_ENTRIES {
+            return None;
         }
-        sum = sum.wrapping_add(hasher.finish());
+        let registration = entry.ok()?.path();
+        let stamp = admin_fingerprint(
+            common_dir,
+            &registration,
+            &["gitdir", "locked", "reftable/tables.list"],
+            refs.as_deref_mut(),
+        )?;
+        sum = sum.wrapping_add(hash_one((&registration, stamp)));
     }
     Some(sum)
 }
@@ -400,8 +465,9 @@ fn checkouts_fingerprint(paths: &[PathBuf]) -> u64 {
 /// A repository's last listing, as `ListingCache` remembers it.
 struct Listed {
     common_dir: PathBuf,
-    /// Taken before the listing ran; `None` when the repository was too large to fingerprint.
+    /// Taken before the listing ran; `None` when Git must resolve the repository on each poll.
     metadata: Option<u64>,
+    refs: Vec<(PathBuf, Stamp)>,
     checkouts: u64,
     /// The listed checkouts, which the next `checkouts_fingerprint` stamps.
     paths: Vec<PathBuf>,
@@ -409,7 +475,7 @@ struct Listed {
 }
 
 /// Lists a polled repository again only when something `list` reads may have changed, so an
-/// idle repository costs a `stat` per branch ref, worktree file and checkout per poll instead
+/// idle repository costs a `stat` per checked-out ref, worktree file and checkout per poll instead
 /// of a Git process.
 #[derive(Default)]
 pub struct ListingCache {
@@ -433,23 +499,28 @@ impl ListingCache {
             .listed
             .iter()
             .position(|listed| listed.common_dir == repository.common_dir);
-        // Taken before Git runs, so a change racing the listing differs from it next time.
-        let metadata = metadata_fingerprint(&repository.common_dir);
         let mut checkouts =
             checkouts_fingerprint(index.map_or(&[], |index| self.listed[index].paths.as_slice()));
         if let Some(listed) = index.map(|index| &self.listed[index])
-            && metadata.is_some()
-            && listed.metadata == metadata
-            && listed.checkouts == checkouts
             && now.saturating_duration_since(listed.at) < LISTING_REFRESH
+            && listed.metadata.is_some()
+            && listed.checkouts == checkouts
+            && listed.metadata == metadata_fingerprint(&repository.common_dir, None)
+            && listed
+                .refs
+                .iter()
+                .all(|(path, stamp)| Stamp::of(fs::symlink_metadata(path)) == *stamp)
         {
             return Ok(None);
         }
+        let mut refs = Vec::new();
+        let metadata = metadata_fingerprint(&repository.common_dir, Some(&mut refs));
         let trees = list(repository)?;
         let index = index.unwrap_or_else(|| {
             self.listed.push(Listed {
                 common_dir: repository.common_dir.clone(),
                 metadata: None,
+                refs: Vec::new(),
                 checkouts: 0,
                 paths: Vec::new(),
                 at: now,
@@ -467,6 +538,7 @@ impl ListingCache {
             checkouts = checkouts_fingerprint(&listed.paths);
         }
         listed.metadata = metadata;
+        listed.refs = refs;
         listed.checkouts = checkouts;
         listed.at = now;
         Ok(Some(trees))
@@ -538,15 +610,19 @@ fn parse_list(bytes: &[u8], separator: u8) -> Result<Vec<Worktree>> {
 /// Checking the index separately prevents copying a tracked file deleted locally.
 pub(crate) fn ignored_local_file(root: &Path, relative: &Path) -> Result<bool> {
     let tracked = checked(
-        git(root).args(["ls-files", "-z", "--"]).arg(relative),
+        git(root)
+            .args(["--literal-pathspecs", "ls-files", "-z", "--"])
+            .arg(relative),
         "inspect local configuration tracking",
     )?;
     if !tracked.stdout.is_empty() {
         return Ok(false);
     }
     let ignored = git(root)
-        .args(["check-ignore", "--quiet", "--"])
-        .arg(relative)
+        // The exact index entry was checked above. A wildcard in the filename
+        // must not match a different tracked entry, and a leading ':' is literal.
+        .args(["check-ignore", "--no-index", "--quiet", "--"])
+        .arg(Path::new(".").join(relative))
         .output()
         .context("inspect local configuration ignore rule")?;
     ensure!(
@@ -686,18 +762,56 @@ fn add_checkout(
 
 pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
     let path = canonical_path(&worktree.path)?;
-    let current = list(repository)?
-        .into_iter()
+    let trees = list(repository)?;
+    let current = trees
+        .iter()
         .find(|tree| tree.path == path && tree.id == worktree.id)
         .context("worktree is not registered in this repository")?;
     ensure!(!current.is_main, "refusing to remove the main worktree");
     ensure!(!current.locked, "refusing to remove a locked worktree");
+    ensure!(
+        current.matches_removal(worktree),
+        "the checkout changed after it was selected; review it again"
+    );
+    if current.branch.is_empty() && !current.head.is_empty() {
+        let reachable = checked(
+            git(&repository.common_dir).args([
+                "for-each-ref",
+                "--contains",
+                &current.head,
+                "--count=1",
+                "--format=%(refname)",
+            ]),
+            "check whether the detached commit is retained by a Git ref",
+        )?;
+        ensure!(
+            !reachable.stdout.is_empty(),
+            "this detached commit has no branch or tag; create one before removing the worktree"
+        );
+    }
+    if let Some(nested) = trees.iter().find(|tree| {
+        tree.path != current.path && tree.is_checkout() && tree.path.starts_with(&current.path)
+    }) {
+        bail!(
+            "refusing to remove a worktree containing another checkout: {}",
+            nested.path.display()
+        );
+    }
     // A checkout deleted outside Git leaves only its registration: nothing to inspect.
     let missing = matches!(
         fs::symlink_metadata(&current.path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
     );
     if !missing {
+        ensure!(
+            !worktree.prunable,
+            "the missing checkout has reappeared; review it again"
+        );
+        let checkout = discover(&current.path)?;
+        ensure!(
+            checkout.root == current.path && checkout.common_dir == repository.common_dir,
+            "the checkout directory now belongs to a different repository"
+        );
         let status = checked(
             git(&current.path).args([
                 "status",
@@ -731,21 +845,30 @@ pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
 /// fails midway, still drops the registration, leaving a half-deleted checkout.
 /// Refuse up front when a directory cannot be emptied.
 fn ensure_deletable(root: &Path) -> Result<()> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
+    let check_access = |directory: &Path, access| -> Result<()> {
         let name = std::ffi::CString::new(directory.as_os_str().as_bytes())
             .with_context(|| format!("inspect {}", directory.display()))?;
         ensure!(
-            unsafe { libc::access(name.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) } == 0,
+            unsafe { libc::access(name.as_ptr(), access) } == 0,
             "refusing to remove: {} is not writable by you (often created by a container); fix its ownership or delete it, then retry",
             directory.display()
         );
+        Ok(())
+    };
+    // Git must unlink the checkout itself after emptying its contents.
+    check_access(
+        root.parent().context("checkout has no parent")?,
+        libc::W_OK | libc::X_OK,
+    )?;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        check_access(&directory, libc::R_OK | libc::W_OK | libc::X_OK)?;
         let entries =
             fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", directory.display()))?;
             // Symlinks are never followed: Git removes the link itself.
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 pending.push(entry.path());
             }
         }
@@ -851,6 +974,22 @@ mod tests {
         .unwrap();
         fs::remove_file(repository.root.join(relative)).unwrap();
         assert!(!ignored_local_file(&repository.root, relative).unwrap());
+
+        for name in ["env/[k]eycloak.env", "env/ke*cloak.env"] {
+            assert!(ignored_local_file(&repository.root, Path::new(name)).unwrap());
+        }
+        fs::write(repository.root.join(".gitignore"), "*.env\n").unwrap();
+        assert!(ignored_local_file(&repository.root, Path::new(":(glob)key.env")).unwrap());
+    }
+
+    #[test]
+    fn canonical_missing_relative_checkout_starts_in_current_directory() {
+        let path = Path::new("crit-missing-relative-test-checkout");
+        assert!(!path.exists());
+        assert_eq!(
+            canonical_path(path).unwrap(),
+            fs::canonicalize(".").unwrap().join(path)
+        );
     }
 
     #[test]
@@ -948,6 +1087,26 @@ mod tests {
         let recreated = create(&repository, "feature/a", None).unwrap();
         assert_eq!(recreated.id, tree.id);
         assert_eq!(recreated.head, tree.head);
+    }
+
+    #[test]
+    fn removal_preserves_a_nested_checkout_even_when_git_ignores_it() {
+        let (_directory, repository) = repository();
+        let parent = create(&repository, "parent", None).unwrap();
+        let nested = parent.path.join("nested");
+        run(git(&repository.root)
+            .args(["worktree", "add", "-b", "inside", "--"])
+            .arg(&nested));
+        fs::write(repository.common_dir.join("info/exclude"), "nested/\n").unwrap();
+        fs::write(nested.join("unsaved"), "draft").unwrap();
+        assert!(
+            remove(&repository, &parent)
+                .unwrap_err()
+                .to_string()
+                .contains("another checkout")
+        );
+        assert!(nested.join("unsaved").exists());
+        assert_eq!(list(&repository).unwrap().len(), 3);
     }
 
     #[test]
@@ -1140,6 +1299,41 @@ mod tests {
     }
 
     #[test]
+    fn removal_rechecks_the_reviewed_checkout_and_protects_detached_work() {
+        let (_temp, repo) = repository();
+        let requested = create(&repo, "first", None).unwrap();
+        run(git(&requested.path).args(["switch", "-c", "second"]));
+        assert!(
+            remove(&repo, &requested)
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        run(git(&requested.path).args(["checkout", "--detach"]));
+        commit(&requested.path, "unreferenced");
+        let detached = list(&repo)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == requested.id)
+            .unwrap();
+        assert!(
+            remove(&repo, &detached)
+                .unwrap_err()
+                .to_string()
+                .contains("detached")
+        );
+        run(git(&requested.path).args(["tag", "keep-detached"]));
+        let stale_missing = Worktree {
+            prunable: true,
+            ..detached.clone()
+        };
+        assert!(remove(&repo, &stale_missing).is_err());
+        assert!(requested.path.exists());
+        remove(&repo, &detached).unwrap();
+        run(git(&repo.root).args(["rev-parse", "--verify", "keep-detached^{commit}"]));
+    }
+
+    #[test]
     fn removal_refuses_unwritable_directories_and_keeps_checkout() {
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
@@ -1164,6 +1358,13 @@ mod tests {
         assert!(error.contains("not writable"), "{error}");
         assert!(registered && tree.path.join(".git").exists());
         assert!(data.join("PG_VERSION").exists());
+        let parent = tree.path.parent().unwrap();
+        let permissions = fs::metadata(parent).unwrap().permissions();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = remove(&repository, &tree);
+        fs::set_permissions(parent, permissions).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("not writable"));
+        assert!(tree.path.join(".git").exists() && data.join("PG_VERSION").exists());
         remove(&repository, &tree).unwrap();
         assert!(!tree.path.exists());
     }
@@ -1215,21 +1416,20 @@ mod tests {
             .collect()
     }
 
-    /// What `ListingCache` compares: the common directory now, and the checkouts of the
-    /// listing taken before.
-    fn fingerprint(repository: &Repository, paths: &[PathBuf]) -> (Option<u64>, u64) {
-        (
-            metadata_fingerprint(&repository.common_dir),
-            checkouts_fingerprint(paths),
-        )
-    }
-
     fn assert_changes(repository: &Repository, label: &str, change: impl FnOnce()) {
-        let paths = listed_paths(repository);
-        let before = fingerprint(repository, &paths);
-        assert!(before.0.is_some(), "{label}: walk bound");
+        let mut cache = ListingCache::default();
+        assert!(cache.refresh(repository).unwrap().is_some(), "{label}");
+        assert_eq!(
+            cache.refresh(repository).unwrap(),
+            None,
+            "{label}: initially idle"
+        );
         change();
-        assert_ne!(fingerprint(repository, &paths), before, "{label}");
+        assert_eq!(
+            cache.refresh(repository).unwrap(),
+            Some(list(repository).unwrap()),
+            "{label}"
+        );
     }
 
     #[test]
@@ -1292,7 +1492,8 @@ mod tests {
             .args(["worktree", "add", "-b", "linked", "--"])
             .arg(&linked));
         let paths = listed_paths(&repository);
-        let before = fingerprint(&repository, &paths);
+        let mut cache = ListingCache::default();
+        assert!(cache.refresh(&repository).unwrap().is_some());
         // Agents and shell prompts do this all the time: it rewrites indexes and both roots.
         for checkout in [&repository.root, &linked] {
             fs::write(checkout.join("new file"), "contents").unwrap();
@@ -1300,7 +1501,7 @@ mod tests {
             run(git(checkout).args(["status", "--porcelain"]));
         }
         assert_eq!(listed_paths(&repository), paths);
-        assert_eq!(fingerprint(&repository, &paths), before);
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
     }
 
     #[test]
@@ -1395,7 +1596,60 @@ mod tests {
     }
 
     #[test]
-    fn listing_cache_lists_every_time_past_the_walk_bound() {
+    fn listing_cache_tracks_packed_refs_and_retargeted_symbolic_refs() {
+        let (_directory, repository) = repository();
+        let root = &repository.root;
+        let base = list(&repository).unwrap()[0].head.clone();
+        commit(root, "second");
+        let tip = list(&repository).unwrap()[0].head.clone();
+        run(git(root).args(["branch", "other", &base]));
+        run(git(root).args(["symbolic-ref", "refs/heads/alias", "refs/heads/main"]));
+        run(git(root).args(["symbolic-ref", "HEAD", "refs/heads/alias"]));
+        run(git(root).args(["pack-refs", "--all"]));
+        assert!(!repository.common_dir.join("refs/heads/main").exists());
+
+        let mut cache = ListingCache::default();
+        assert_eq!(cache.refresh(&repository).unwrap().unwrap()[0].head, tip);
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
+        // The packed target gets a loose override; the intermediate symbolic ref stays put.
+        run(git(root).args(["update-ref", "refs/heads/main", &base]));
+        assert_eq!(cache.refresh(&repository).unwrap().unwrap()[0].head, base);
+        run(git(root).args(["symbolic-ref", "refs/heads/alias", "refs/heads/other"]));
+        assert_eq!(
+            cache.refresh(&repository).unwrap().unwrap()[0].branch,
+            "other"
+        );
+        run(git(root).args(["update-ref", "refs/heads/main", &tip]));
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
+        run(git(root).args(["update-ref", "refs/heads/other", &tip]));
+        assert_eq!(cache.refresh(&repository).unwrap().unwrap()[0].head, tip);
+        run(git(root).args(["pack-refs", "--all"]));
+        assert_eq!(
+            cache.refresh(&repository).unwrap(),
+            Some(list(&repository).unwrap())
+        );
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
+    }
+
+    #[test]
+    fn listing_cache_delegates_legacy_symbolic_links_to_git() {
+        let (_directory, repository) = repository();
+        std::os::unix::fs::symlink(
+            "refs/heads/main",
+            repository.common_dir.join("refs/heads/alias"),
+        )
+        .unwrap();
+        run(git(&repository.root).args(["symbolic-ref", "HEAD", "refs/heads/alias"]));
+        let mut cache = ListingCache::default();
+        let first = cache.refresh(&repository).unwrap().unwrap().remove(0);
+        assert_eq!(first.branch, "main");
+        commit(&repository.root, "second");
+        let fresh = cache.refresh(&repository).unwrap().unwrap().remove(0);
+        assert_ne!(fresh.head, first.head);
+    }
+
+    #[test]
+    fn listing_cache_ignores_thousands_of_unrelated_loose_refs() {
         let (_directory, repository) = repository();
         let head = list(&repository).unwrap().remove(0).head;
         let bulk = repository.common_dir.join("refs/heads/bulk");
@@ -1403,9 +1657,15 @@ mod tests {
         for index in 0..FINGERPRINT_ENTRIES {
             fs::write(bulk.join(index.to_string()), format!("{head}\n")).unwrap();
         }
-        assert_eq!(metadata_fingerprint(&repository.common_dir), None);
         let mut cache = ListingCache::default();
         assert!(cache.refresh(&repository).unwrap().is_some());
-        assert!(cache.refresh(&repository).unwrap().is_some());
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
+        fs::remove_file(bulk.join("230")).unwrap();
+        assert_eq!(cache.refresh(&repository).unwrap(), None);
+        commit(&repository.root, "new checked-out head");
+        assert_eq!(
+            cache.refresh(&repository).unwrap(),
+            Some(list(&repository).unwrap())
+        );
     }
 }

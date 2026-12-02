@@ -14,6 +14,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[track_caller]
 fn drive_until(
     writer: &mut impl Write,
     rx: &mpsc::Receiver<Vec<u8>>,
@@ -21,18 +22,30 @@ fn drive_until(
     input: &[u8],
     ready: impl Fn(&str) -> bool,
 ) {
+    drive_screen_until(writer, rx, screen, input, |frame| ready(&frame.contents()));
+}
+
+#[track_caller]
+fn drive_screen_until(
+    writer: &mut impl Write,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    screen: &mut vt100::Parser,
+    input: &[u8],
+    ready: impl Fn(&vt100::Screen) -> bool,
+) {
+    let caller = std::panic::Location::caller();
     writer.write_all(input).unwrap();
     writer.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if ready(&screen.screen().contents()) {
+        if ready(screen.screen()) {
             return;
         }
         let bytes = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|error| {
                 panic!(
-                    "terminal interaction did not complete: {error}\n{}",
+                    "terminal interaction at {caller} did not complete: {error}\n{}",
                     screen.screen().contents()
                 )
             });
@@ -40,10 +53,21 @@ fn drive_until(
     }
 }
 
+fn selected_workspace(screen: &vt100::Screen, title: &str) -> bool {
+    screen.rows(0, screen.size().1).next().is_some_and(|tabs| {
+        tabs.split_once('▎')
+            .is_some_and(|(_, active)| active.trim_start().starts_with(title))
+    })
+}
+
 fn agent_picker(contents: &str) -> bool {
     ["OMP", "OpenCode", "Terminal"]
         .iter()
         .all(|program| contents.contains(program))
+}
+
+fn new_tab_launcher(contents: &str) -> bool {
+    contents.contains("New tab") && contents.contains("Home") && contents.contains("Open folder")
 }
 
 fn git_output(cwd: &std::path::Path, args: &[&str]) -> String {
@@ -66,7 +90,7 @@ fn git_output(cwd: &std::path::Path, args: &[&str]) -> String {
 #[test]
 fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_selection() {
     let home = tempfile::tempdir().unwrap();
-    let repo = home.path().join("project with spaces");
+    let repo = home.path().join("project space");
     std::fs::create_dir(&repo).unwrap();
     std::fs::write(repo.join("tracked.txt"), "committed contents\n").unwrap();
     for args in [
@@ -174,6 +198,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
         command.env("SHELL", "/bin/sh");
         command.env("TERM", "xterm-256color");
         command.env("HOME", home.path());
+        command.env_remove("XDG_CONFIG_HOME");
         command.env("PATH", &bin);
         command.env("PS1", "CRIT_TEST> ");
         command.env("XDG_RUNTIME_DIR", home.path());
@@ -246,8 +271,13 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
         }
         let contents = screen.screen().contents();
         let tabs = contents.lines().next().unwrap();
+        let workspace_title = match branch {
+            "main" => "project space",
+            "terminal" => checkout.file_name().unwrap().to_str().unwrap(),
+            branch => branch,
+        };
         assert!(
-            tabs.contains(branch),
+            selected_workspace(screen.screen(), workspace_title),
             "selected checkout is missing: {tabs}"
         );
         assert!(
@@ -304,12 +334,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 b"\x1b[93;6u\x1b[119;6uy",
                 |s| {
                     !s.contains("Close session")
-                        && s.lines().nth(1).is_some_and(|h| h.contains("shell #"))
-                        && s.lines()
-                            .skip(1)
-                            .filter(|line| line.contains("shell #"))
-                            .count()
-                            == 1
+                        && s.contains(&format!("left-{direction}:retained:unset"))
+                        && !s.lines().skip(1).any(|line| line.contains("shell #"))
                 },
             );
             let command = format!("printf 'kept-%s:%s\\n' '{direction}' \"$SHARED_FIRST\"\r");
@@ -324,24 +350,19 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             assert_eq!(cwd.join(".git").exists(), had_git_metadata);
         }
         if direct_start && cwd == repo {
-            // New tab chooses Home, then a program, without needing a path prompt.
-            let in_home = |contents: &str| {
-                contents
-                    .lines()
-                    .nth(1)
-                    .is_some_and(|header| header.trim_start().starts_with("› terminal"))
+            // Home launches the selected shell directly.
+            let in_home = |screen: &vt100::Screen| {
+                selected_workspace(screen, home.path().file_name().unwrap().to_str().unwrap())
             };
-            let in_repo = |contents: &str| {
-                contents
-                    .lines()
-                    .nth(1)
-                    .is_some_and(|header| header.trim_start().starts_with("› main"))
-            };
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[116;6u", |contents| {
-                contents.contains("Home (~)")
-            });
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", agent_picker);
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", in_home);
+            let in_repo = |screen: &vt100::Screen| selected_workspace(screen, "project space");
+            drive_until(
+                &mut writer,
+                &rx,
+                &mut screen,
+                b"\x1b[116;6u",
+                new_tab_launcher,
+            );
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\r", in_home);
             let home_marker = format!(
                 "home-ready:{}",
                 home.path().canonicalize().unwrap().display()
@@ -357,14 +378,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
 
             // Choosing home again opens another tab with a fresh session; the first tab
             // keeps its state.
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[9;6u", in_repo);
-            drive_until(
-                &mut writer,
-                &rx,
-                &mut screen,
-                b"\x1b[116;6u\x1b[H\r\x1b[F\r",
-                in_home,
-            );
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[9;6u", in_repo);
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[116;6u\r", in_home);
             drive_until(
                 &mut writer,
                 &rx,
@@ -375,8 +390,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", |contents| {
                 contents.contains("Yes, delete worktree")
             });
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |contents| {
-                in_home(contents) && !contents.contains("Yes, delete worktree")
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |screen| {
+                in_home(screen) && !screen.contents().contains("Yes, delete worktree")
             });
             drive_until(
                 &mut writer,
@@ -385,7 +400,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 b"printf 'home-resumed:%s\\n' \"$HOME_TAB_TOKEN\"\r",
                 |contents| contents.contains("home-resumed:kept"),
             );
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[9;6u", in_repo);
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[9;6u", in_repo);
 
             drive_until(
                 &mut writer,
@@ -451,11 +466,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 |contents| contents.contains("open existing worktree"),
             );
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", agent_picker);
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |contents| {
-                contents
-                    .lines()
-                    .nth(1)
-                    .is_some_and(|header| header.trim_start().starts_with("› feature/other"))
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |screen| {
+                selected_workspace(screen, "feature/other")
             });
             for (branch, marker, command) in [
                 (
@@ -488,12 +500,14 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     .map(|row| row + 1)
                     .expect("registered checkout must have a mouse row in F2");
                 let click = format!("\x1b[<0;75;{row}M\x1b[<0;75;{row}m");
-                let focused = |contents: &str| {
-                    contents.lines().nth(1).is_some_and(|header| {
-                        header.trim_start().starts_with(&format!("› {branch}"))
-                    })
+                let title = if branch == "main" {
+                    "project space"
+                } else {
+                    branch
                 };
-                drive_until(&mut writer, &rx, &mut screen, click.as_bytes(), focused);
+                drive_screen_until(&mut writer, &rx, &mut screen, click.as_bytes(), |screen| {
+                    selected_workspace(screen, title)
+                });
                 drive_until(
                     &mut writer,
                     &rx,
@@ -529,8 +543,9 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", |contents| {
                 contents.contains("Yes, delete worktree")
             });
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |contents| {
-                in_repo(contents)
+            drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[H\r", |screen| {
+                let contents = screen.contents();
+                in_repo(screen)
                     && !contents
                         .lines()
                         .next()
@@ -554,30 +569,36 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &mut screen,
                 b"integration-split\r\x1b[F\r",
                 |contents| {
-                    contents.lines().nth(1).is_some_and(|header| {
-                        header.contains("main") && header.contains("integration-split")
-                    })
+                    contents
+                        .lines()
+                        .nth(2)
+                        .is_some_and(|header| header.matches("shell #").count() == 2)
                 },
             );
-            drive_until(
+            drive_screen_until(
                 &mut writer,
                 &rx,
                 &mut screen,
                 b"\x1bOP\x1bOQ\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r",
-                |contents| {
-                    contents.lines().nth(1).is_some_and(|header| {
-                        header.trim_start().starts_with("› integration-split")
-                    })
+                |screen| {
+                    selected_workspace(screen, "integration-split")
+                        && !screen
+                            .contents()
+                            .lines()
+                            .skip(1)
+                            .any(|line| line.contains("shell #"))
                 },
             );
-            for _ in 2..=10 {
-                let previous_header = screen
-                    .screen()
-                    .contents()
-                    .lines()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_owned();
+            for index in 2..=10 {
+                let previous = format!("previous-session-{index}");
+                let command = format!("printf 'previous-session-%s\\n' {index}\r");
+                drive_until(
+                    &mut writer,
+                    &rx,
+                    &mut screen,
+                    command.as_bytes(),
+                    |contents| contents.contains(&previous),
+                );
                 drive_until(&mut writer, &rx, &mut screen, b"\x1bOP\x1bOQ", |contents| {
                     contents.contains("manual controls")
                 });
@@ -589,10 +610,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     agent_picker,
                 );
                 drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |contents| {
-                    contents
-                        .lines()
-                        .nth(1)
-                        .is_some_and(|row| row.contains("shell #") && row != previous_header)
+                    contents.contains("CRIT_TEST>")
+                        && !contents.contains(&previous)
                         && !agent_picker(contents)
                 });
             }
@@ -624,11 +643,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 })
                 .unwrap();
             screen.screen_mut().set_size(24, 100);
-            drive_until(&mut writer, &rx, &mut screen, b"", |contents| {
-                contents
-                    .lines()
-                    .nth(1)
-                    .is_some_and(|header| header.trim_start().starts_with("› integration-split"))
+            drive_screen_until(&mut writer, &rx, &mut screen, b"", |screen| {
+                selected_workspace(screen, "integration-split")
             });
             // Close-only and cancellation must never take the deletion path.
             let path_file = home.path().join("focused-checkout");
@@ -687,14 +703,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     !close_menu(contents)
                 });
                 if remaining > 0 {
-                    assert!(
-                        screen
-                            .screen()
-                            .contents()
-                            .lines()
-                            .nth(1)
-                            .is_some_and(|header| header.contains("integration-split"))
-                    );
+                    assert!(selected_workspace(screen.screen(), "integration-split"));
                 }
             }
             assert!(
@@ -710,17 +719,9 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
 
             // Reopen the retained checkout, then explicitly delete it.
             let reopen = format!("\x1b[116;6u\x1b[H\x1b[B\r{}\r\x1b[F\r", split.display());
-            drive_until(
-                &mut writer,
-                &rx,
-                &mut screen,
-                reopen.as_bytes(),
-                |contents| {
-                    contents.lines().nth(1).is_some_and(|header| {
-                        header.trim_start().starts_with("› integration-split")
-                    })
-                },
-            );
+            drive_screen_until(&mut writer, &rx, &mut screen, reopen.as_bytes(), |screen| {
+                selected_workspace(screen, "integration-split")
+            });
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", close_menu);
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[A\r", |contents| {
                 !close_menu(contents)
@@ -781,16 +782,28 @@ impl Crit {
         args: &[&str],
         programs: &[(&str, &str)],
     ) -> Self {
+        Self::start_with_env(home, cwd, args, programs, &[])
+    }
+
+    fn start_with_env(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        args: &[&str],
+        programs: &[(&str, &str)],
+        env: &[(&str, &str)],
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
         let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .map(|directory| directory.join("git"))
             .find(|path| path.is_file())
             .unwrap()
             .canonicalize()
             .unwrap();
-        std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+        if !bin.join("git").exists() {
+            std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+        }
         for (name, script) in programs {
             std::fs::write(bin.join(name), script).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
@@ -811,14 +824,22 @@ impl Crit {
         command.env("SHELL", "/bin/sh");
         command.env("TERM", "xterm-256color");
         command.env("HOME", home);
-        // Workspace state must land in the throwaway home, never in the user's.
+        // Profile configuration and workspace state belong to the throwaway home.
+        command.env_remove("XDG_CONFIG_HOME");
         command.env_remove("XDG_STATE_HOME");
         command.env_remove("XDG_DATA_HOME");
+        command.env_remove("CODEX_HOME");
+        command.env_remove("CODEX_SQLITE_HOME");
+        command.env_remove("CLAUDE_CONFIG_DIR");
+        command.env_remove("GEMINI_CLI_HOME");
         command.env("PATH", &bin);
         command.env("PS1", "CRIT_TEST> ");
         command.env("XDG_RUNTIME_DIR", home);
         // Scratch must land in the throwaway home, never in the user's sandbox.
         command.env("CRIT_SANDBOX", home.join("sandbox"));
+        for &(key, value) in env {
+            command.env(key, value);
+        }
         let child = ChildGuard(pair.slave.spawn_command(command).unwrap());
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -867,6 +888,113 @@ fn seed_snapshot(home: &std::path::Path, bytes: &[u8]) {
 }
 
 #[test]
+fn selected_tab_emphasizes_the_complete_project_and_agent_label() {
+    use unicode_width::UnicodeWidthStr;
+
+    for no_color in ["", "1"] {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let project = home.join("crit界");
+        std::fs::create_dir(&project).unwrap();
+        let config = home.join(".config/crit");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("settings.json"),
+            r#"{"enabled":["omp","codex"]}"#,
+        )
+        .unwrap();
+        seed_snapshot(
+            home,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1, "active_project": 0, "native_keys": false, "agent_cpu_limited": false,
+                "projects": [{
+                    "terminal_only": true, "active": 0, "secondary": null,
+                    "focus_secondary": false, "layout": "full",
+                    "workspaces": [{
+                        "path": project, "selected": 0,
+                        "sessions": [{"kind": "omp"}, {"kind": "codex"}]
+                    }]
+                }]
+            }))
+            .unwrap(),
+        );
+        let agent = r#"#!/bin/sh
+case "$1" in
+    --version) echo "codex-cli 0.0.0-test"; exit 0;;
+    usage) echo "[]"; exit 0;;
+    features) exit 0;;
+esac
+echo "pane ready"
+exec /bin/sleep 30
+"#;
+        let mut crit = Crit::start_with_env(
+            home,
+            home,
+            &[],
+            &[("omp", agent), ("codex", agent)],
+            &[
+                ("NO_COLOR", no_color),
+                ("CRIT_DESKTOP_FG", "#e9e0e4"),
+                ("CRIT_DESKTOP_BG", "#281e27"),
+            ],
+        );
+        crit.drive(b"", |screen| screen.contains("pane ready"));
+        for (input, active) in [
+            (b"".as_slice(), "crit界 · omp"),
+            (b"\x1b[9;5u", "crit界 · codex"),
+        ] {
+            drive_screen_until(
+                &mut crit.writer,
+                &crit.rx,
+                &mut crit.screen,
+                input,
+                |screen| selected_workspace(screen, active),
+            );
+            let screen = crit.screen.screen();
+            let row = screen.rows(0, screen.size().1).next().unwrap();
+            for title in ["crit界 · omp", "crit界 · codex"] {
+                let (before, _) = row.split_once(title).expect(&row);
+                let start = before.width();
+                for column in start..start + title.width() {
+                    let cell = screen.cell(0, column as u16).unwrap();
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    assert!(
+                        !cell.underline(),
+                        "unexpected underline at {column} in {row}"
+                    );
+                    assert_eq!(cell.bold(), title == active, "weight at {column} in {row}");
+                    if title != active || !no_color.is_empty() {
+                        assert_eq!(cell.bgcolor(), vt100::Color::Default);
+                    }
+                }
+            }
+            if no_color.is_empty() {
+                // Once the expanding fill reaches the trailing padding, the entire title is tinted.
+                let (before, _) = row.split_once(active).unwrap();
+                let start = before.width();
+                let end = start + active.width();
+                let tint = vt100::Color::Rgb(64, 54, 63);
+                drive_screen_until(
+                    &mut crit.writer,
+                    &crit.rx,
+                    &mut crit.screen,
+                    b"",
+                    |screen| screen.cell(0, end as u16).unwrap().bgcolor() == tint,
+                );
+                for column in start..=end {
+                    let cell = crit.screen.screen().cell(0, column as u16).unwrap();
+                    if !cell.is_wide_continuation() {
+                        assert_eq!(cell.bgcolor(), tint, "settled color at column {column}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
     for origin in ["home", "folder", "git"] {
         for (split_key, vertical) in [
@@ -900,21 +1028,9 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
             }
             let mut crit = Crit::start(&home, &cwd, &["--fresh", "--agent", "shell"], &[]);
             crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
-            let tab_ids = |screen: &str| {
-                screen
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .split("shell #")
-                    .skip(1)
-                    .map(|suffix| {
-                        suffix
-                            .chars()
-                            .take_while(char::is_ascii_digit)
-                            .collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-            };
+            // Compare the labels independently of which view is selected.
+            let tab_strip =
+                |screen: &str| screen.lines().next().unwrap_or_default().replace('▎', " ");
             let initialize = |crit: &mut Crit, side: &str, expected_cwd: &std::path::Path| {
                 // Shell-local state and the real PID distinguish a resumed process from
                 // a replacement shell, even when both tabs opened the same Home folder.
@@ -940,7 +1056,7 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
                         .skip(1)
                         .map(|line| line.matches("shell #").count())
                         .sum::<usize>()
-                        == if paired { 2 } else { 1 }
+                        == if paired { 2 } else { 0 }
             };
             let assert_orientation = |screen: &str| {
                 let position = |marker: &str| {
@@ -964,35 +1080,38 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
                 }
             };
             let primary = initialize(&mut crit, "primary", &cwd);
-            assert_eq!(tab_ids(&crit.screen.screen().contents()).len(), 1);
+            let pair_tab = tab_strip(&crit.screen.screen().contents());
+            assert!(pair_tab.contains(cwd.file_name().unwrap().to_str().unwrap()));
+            assert!(!pair_tab.contains("shell #"));
             crit.drive(split_key, |screen| screen.contains("Split terminal"));
             crit.drive(b"\x1b[B\r", |screen| {
-                !screen.contains("Split terminal") && tab_ids(screen).len() == 2
+                !screen.contains("Split terminal")
+                    && screen.lines().skip(1).any(|line| line.contains("shell #"))
             });
             let secondary = initialize(&mut crit, "secondary", &cwd);
             assert_ne!(primary.lines().next(), secondary.lines().next());
             crit.drive(b"", |screen| layout_ready(screen, true));
             assert_orientation(&crit.screen.screen().contents());
-            let pair_tabs = tab_ids(&crit.screen.screen().contents());
+            assert_eq!(tab_strip(&crit.screen.screen().contents()), pair_tab);
 
             // Home is a third independent instance, including when the pair also
             // lives in Home. Other cases cross from a plain/Git folder into Home.
-            crit.drive(b"\x1b[116;6u", |screen| screen.contains("Home (~)"));
-            crit.drive(b"\x1b[H\r", agent_picker);
-            crit.drive(b"\x1b[F\r", |screen| {
-                !agent_picker(screen) && tab_ids(screen).len() == 3
+            crit.drive(b"\x1b[116;6u", new_tab_launcher);
+            crit.drive(b"\r", |screen| {
+                !new_tab_launcher(screen) && screen.contains("CRIT_TEST>")
             });
             let third = initialize(&mut crit, "third", &home);
             assert_ne!(primary.lines().next(), third.lines().next());
             assert_ne!(secondary.lines().next(), third.lines().next());
             crit.drive(b"", |screen| layout_ready(screen, false));
-            let all_tabs = tab_ids(&crit.screen.screen().contents());
-            assert_eq!(&all_tabs[..2], pair_tabs.as_slice());
-            assert_eq!(all_tabs.len(), 3);
-
-            // Each member remains an independently selectable top tab. Traverse
-            // the entire tab ring in both directions, checking focused shell state
-            // as well as both visible peers, not merely the active tab's label.
+            let all_tabs = tab_strip(&crit.screen.screen().contents());
+            assert_ne!(all_tabs, pair_tab);
+            assert!(all_tabs.contains(cwd.file_name().unwrap().to_str().unwrap()));
+            assert!(all_tabs.contains(home.file_name().unwrap().to_str().unwrap()));
+            if cwd == home {
+                assert!(all_tabs.contains("· 2"), "{all_tabs}");
+            }
+            // Traverse all sessions and verify the actual shell state and both visible peers.
             for (visit, (key, side, expected)) in [
                 (b"\x1b[9;5u".as_slice(), "primary", &primary),
                 (b"\x1b[9;5u".as_slice(), "secondary", &secondary),
@@ -1020,7 +1139,7 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
                     "{origin}, vertical={vertical}, visit={visit}, focused={side}",
                 );
                 let contents = crit.screen.screen().contents();
-                assert_eq!(tab_ids(&contents), all_tabs, "{origin}:\n{contents}");
+                assert_eq!(tab_strip(&contents), all_tabs, "{origin}:\n{contents}");
                 if paired {
                     assert_orientation(&contents);
                 }
@@ -1030,7 +1149,7 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
 }
 
 #[test]
-fn open_folder_selects_location_before_program_and_launches_there() {
+fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
     let original = home.join("original-project");
@@ -1066,29 +1185,25 @@ fn open_folder_selects_location_before_program_and_launches_there() {
     // Restore a shell, but keep the default agent OMP: choosing Terminal must not start it.
     let mut crit = Crit::start(&home, &original, &[], &[]);
     let folder_picker = |screen: &str| screen.contains("enter any folder path:");
+    let launcher_folder = |screen: &str| screen.contains("Filter or enter a path");
     let terminal = |screen: &str| {
         screen.contains("CRIT_TEST> ")
             && !folder_picker(screen)
             && !agent_picker(screen)
-            && !screen.contains("new tab")
+            && !screen.contains("New tab")
             && !screen.contains("opening")
-    };
-    let open_folder = |crit: &mut Crit, new_tab: bool| {
-        if new_tab {
-            crit.drive(b"\x1b[116;6u", |screen| screen.contains("new tab"));
-            crit.drive(b"\x1b[B\r", folder_picker);
-        } else {
-            crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
-        }
     };
     crit.drive(b"", terminal);
     crit.drive(
         b"ORDER_KEEP=still-here; printf 'order-%s\\n' initialized\r",
         |screen| screen.contains("order-initialized"),
     );
-    open_folder(&mut crit, true);
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\x1b[D\x1b[B\r", launcher_folder);
+    crit.drive(b"\x1b", new_tab_launcher);
     crit.drive(b"\x1b", terminal);
-    open_folder(&mut crit, true);
+    // Directly opening a folder from the command palette still offers a program after the path.
+    crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
     crit.drive(format!("{}\r", absolute.display()).as_bytes(), agent_picker);
     crit.drive(b"\x1b", terminal);
     let kept = format!("folder-kept:still-here:{}", original.display());
@@ -1097,28 +1212,56 @@ fn open_folder_selects_location_before_program_and_launches_there() {
         |screen| screen.contains(&kept),
     );
 
-    for (new_tab, input, destination) in [
-        (true, absolute.to_str().unwrap(), &absolute),
-        (false, "../relative folder", &relative),
-    ] {
-        open_folder(&mut crit, new_tab);
-        crit.drive(format!("{input}\r").as_bytes(), agent_picker);
-        crit.drive(b"\x1b[F\r", terminal);
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\x1b[D\x1b[B\r", launcher_folder);
+    crit.drive(format!("{}\r", absolute.display()).as_bytes(), terminal);
+    let verify_folder = |crit: &mut Crit, destination: &std::path::Path| {
         let expected = format!("folder-opened:{}", destination.display());
         crit.drive(b"printf 'folder-opened:%s\\n' \"$PWD\"\r", |screen| {
             screen.contains(&expected)
         });
-    }
+    };
+    verify_folder(&mut crit, &absolute);
+    crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
+    crit.drive(b"../relative folder\r", agent_picker);
+    crit.drive(b"\x1b[F\r", terminal);
+    verify_folder(&mut crit, &relative);
+}
+
+#[test]
+fn empty_workspace_keeps_native_shortcuts_in_the_picker_and_new_shell() {
+    let home = tempfile::tempdir().unwrap();
+    seed_snapshot(
+        home.path(),
+        br#"{"version":1,"projects":[],"active_project":0,"native_keys":true}"#,
+    );
+    let mut crit = Crit::start(home.path(), home.path(), &[], &[]);
+    crit.drive(b"", |screen| {
+        screen.contains("New terminal") && screen.contains("Kitty keys")
+    });
+    crit.drive(b"\r", |screen| {
+        screen.contains("CRIT_TEST>") && screen.contains("Kitty keys")
+    });
 }
 
 #[test]
 fn restored_workspace_still_opens_explicit_repo() {
+    verify_explicit_repo_after_restore(false);
+    verify_explicit_repo_after_restore(true);
+}
+
+fn verify_explicit_repo_after_restore(already_open: bool) {
     let home = tempfile::tempdir().unwrap();
     let home_path = home.path().canonicalize().unwrap();
     let restored = home_path.join("alpha-restored");
-    let requested = home_path.join("bravo-requested");
     std::fs::create_dir(&restored).unwrap();
-    std::fs::create_dir(&requested).unwrap();
+    let requested = if already_open {
+        restored.clone()
+    } else {
+        let path = home_path.join("bravo-requested");
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
     seed_snapshot(
         &home_path,
         &serde_json::to_vec(&serde_json::json!({
@@ -1151,7 +1294,9 @@ fn restored_workspace_still_opens_explicit_repo() {
     let contents = crit.screen.screen().contents();
     let tabs = contents.lines().next().unwrap();
     assert!(
-        tabs.contains("alpha-restored") && tabs.contains("bravo-requested"),
+        tabs.contains("alpha-restored")
+            && (already_open || tabs.contains("bravo-requested"))
+            && !tabs.contains("shell #"),
         "the restored project and the requested folder must both be tabs: {tabs}"
     );
     // The requested folder is the one the visible shell runs in.
@@ -1196,10 +1341,12 @@ fn updater_error_requires_enter_before_shell_input_resumes() {
         &home_path,
         &home_path,
         &["--fresh", "--agent", "shell"],
-        &[("omp", "#!/bin/sh\necho refused >&2\nexit 1\n")],
+        &[("opencode", "#!/bin/sh\necho refused >&2\nexit 1\n")],
     );
     crit.drive(b"", |screen| {
-        screen.contains("OMP update failed") && screen.contains("Enter") && screen.contains("Esc")
+        screen.contains("OpenCode update failed")
+            && screen.contains("Enter")
+            && screen.contains("Esc")
     });
     let blocked = home_path.join("blocked-input");
     let command = format!("printf blocked > '{}'\r", blocked.display());
@@ -1210,7 +1357,7 @@ fn updater_error_requires_enter_before_shell_input_resumes() {
         !blocked.exists(),
         "error dialog forwarded input to the shell"
     );
-    crit.drive(b"\r", |screen| !screen.contains("OMP update failed"));
+    crit.drive(b"\r", |screen| !screen.contains("OpenCode update failed"));
     crit.drive(b"printf 'update-%s\\n' dismissed\r", |screen| {
         screen.contains("update-dismissed")
     });
@@ -1218,7 +1365,118 @@ fn updater_error_requires_enter_before_shell_input_resumes() {
 }
 
 #[test]
-fn startup_updates_finish_before_fresh_and_restored_agents_open_their_executable() {
+fn settings_editor_saves_or_cancels_without_starting_the_workspace() {
+    let marker = "#!/bin/sh\n: > \"$HOME/agent-started\"\nexit 1\n";
+    for (finish, save) in [(b"\r".as_slice(), true), (b"\x1b", false), (b"\x03", false)] {
+        let home = tempfile::tempdir().unwrap();
+        let mut crit = Crit::start(
+            home.path(),
+            home.path(),
+            &["settings"],
+            &[("omp", marker), ("opencode", marker)],
+        );
+        crit.drive(b"", |screen| {
+            ["OMP", "Codex", "Claude", "Gemini", "OpenCode"]
+                .iter()
+                .all(|agent| screen.contains(agent))
+        });
+        // Disable OMP, then make Codex the default. Both changes stay in the draft until saved.
+        crit.writer.write_all(b" \x1b[Bd").unwrap();
+        crit.writer.write_all(finish).unwrap();
+        crit.writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = crit._child.0.try_wait().unwrap() {
+                assert!(status.success(), "{status:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "settings editor did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settings = home.path().join(".config/crit/settings.json");
+        if save {
+            let profile: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+            assert_eq!(profile["enabled"], serde_json::json!(["codex", "opencode"]));
+        } else {
+            assert!(!settings.exists(), "cancel saved the draft");
+        }
+        assert!(!home.path().join("agent-started").exists());
+        assert!(
+            !home
+                .path()
+                .join(".local/state/crit/workspace.lock")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn slash_settings_applies_to_new_tabs_without_an_omp_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".config/crit");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("settings.json");
+    std::fs::write(&path, br#"{"enabled":["opencode"]}"#).unwrap();
+    let mut crit = Crit::start(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[("omp", "#!/bin/sh\n: > \"$HOME/omp-started\"\nexit 1\n")],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(b"\x1bOP/settings\r", |screen| {
+        screen.contains("Gemini") && screen.contains("Claude")
+    });
+    // From OpenCode, the previous row is Gemini. Make it the new default.
+    crit.drive(b"\x1b[Ad\r", |screen| !screen.contains("Gemini"));
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        settings["enabled"],
+        serde_json::json!(["gemini", "opencode"])
+    );
+    let program = |label: &'static str| {
+        move |screen: &str| {
+            new_tab_launcher(screen)
+                && screen
+                    .lines()
+                    .any(|line| line.contains("Program") && line.contains(label))
+        }
+    };
+    crit.drive(b"\x1b[116;6u", program("Gemini"));
+    for enabled in ["OpenCode", "Terminal", "Gemini"] {
+        crit.drive(b"\x1b[C", program(enabled));
+    }
+    // A standalone settings editor can also change the active profile while Crit is open.
+    crit.drive(b"\x1b", |screen| !new_tab_launcher(screen));
+    std::fs::write(&path, br#"{"enabled":["claude"]}"#).unwrap();
+    crit.drive(b"\x1b[116;6u", program("Claude"));
+    for enabled in ["Terminal", "Claude"] {
+        crit.drive(b"\x1b[C", program(enabled));
+    }
+    assert!(!home.path().join("omp-started").exists());
+}
+
+#[test]
+fn native_opencode_auto_update_never_launches_a_second_checker() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("opencode.json"), r#"{"update":"auto"}"#).unwrap();
+    let probe = "#!/bin/sh\n: > \"$HOME/check-ran\"\nexit 1\n";
+    let mut crit = Crit::start(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[("opencode", probe)],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    assert!(!home.path().join("check-ran").is_file());
+}
+
+#[test]
+fn fresh_and_restored_panes_use_each_agents_update_policy() {
     use std::os::unix::fs::PermissionsExt;
     let old = r#"#!/bin/sh
 case "$1" in
@@ -1286,6 +1544,11 @@ exec /bin/sleep 30
             let direct = ["--fresh", "--agent", kind];
             let args = if restore { &[][..] } else { &direct[..] };
             let mut crit = Crit::start(&home_path, &home_path, args, &[(kind, old)]);
+            if kind == "omp" {
+                crit.drive(b"", |screen| screen.contains("AGENT-VERSION=old"));
+                assert!(!home_path.join("updater-started").exists());
+                continue;
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             while !home_path.join("updater-started").exists() {
                 assert!(Instant::now() < deadline, "{kind}, restore={restore}");
@@ -1296,6 +1559,26 @@ exec /bin/sleep 30
                 "{kind} started before its update, restore={restore}"
             );
             assert!(!home_path.join("new-agent-started").exists());
+            let wave_head = |screen: &str| {
+                let (before, after) = screen.split_once("Checking for updates...")?;
+                let wave: Vec<_> = before
+                    .chars()
+                    .chain(after.chars())
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let head = wave.iter().position(|&c| c == '⣿')?;
+                let levels = ['⣿', '⣶', '⣤', '⣀', '·'];
+                (wave.len() == 12
+                    && wave.iter().enumerate().all(|(col, &glyph)| {
+                        glyph == levels[col.abs_diff(head).min(levels.len() - 1)]
+                    }))
+                .then_some(head)
+            };
+            crit.drive(b"", |screen| wave_head(screen).is_some());
+            let first = wave_head(&crit.screen.screen().contents()).unwrap();
+            crit.drive(b"", |screen| {
+                wave_head(screen).is_some_and(|head| head != first)
+            });
             std::fs::write(home_path.join("install-go"), "").unwrap();
             crit.drive(b"", |screen| screen.contains("AGENT-VERSION=updated"));
             assert!(home_path.join("new-agent-started").exists());
@@ -1325,7 +1608,14 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
     crit.drive(prepare.as_bytes(), |screen| {
         screen.contains("pane-prepared")
     });
-    assert_eq!(std::fs::read_to_string(&sizes).unwrap().trim(), "21 158");
+    assert_eq!(std::fs::read_to_string(&sizes).unwrap().trim(), "22 160");
+    crit.drive(b"printf '\\033[1;1Htop-%s\\033[2;1H' content\r", |screen| {
+        let mut lines = screen.lines().skip(1);
+        lines.next().is_some_and(|rule| rule == "─".repeat(160))
+            && lines
+                .next()
+                .is_some_and(|body| body.starts_with("top-content"))
+    });
     for (input, marker) in [
         (b"".as_slice(), "initial"),
         (b"\x1bOR".as_slice(), "f3-off"),
@@ -1345,11 +1635,7 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
         });
     }
     crit.drive(b"\x1b[116;6u\x1b[H\r\x1b[F\r", |screen| {
-        screen
-            .lines()
-            .nth(1)
-            .is_some_and(|row| row.contains("shell #"))
-            && !screen.contains("bottom-f3-on")
+        screen.contains("CRIT_TEST>") && !screen.contains("bottom-f3-on")
     });
     crit.drive(b"\x1b[113;6u", |screen| {
         screen.contains("Yes, delete worktree")
@@ -1370,7 +1656,7 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
         std::fs::read_to_string(&sizes)
             .unwrap()
             .lines()
-            .all(|size| size == "21 158"),
+            .all(|size| size == "22 160"),
         "a routine operation changed the full-height pane size"
     );
     assert!(
@@ -1470,5 +1756,750 @@ exec /bin/sleep 30
     let mut crit = Crit::start(path, path, &[], &[("omp", omp)]);
     crit.drive(b"", |screen| {
         screen.contains("OMP-ready-1") && screen.contains("OMP-ready-2")
+    });
+}
+
+#[test]
+fn gemini_exit_hooks_restore_chat_switches_in_two_panes_sharing_a_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let config = path.join(".config/crit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"enabled":["gemini"]}"#).unwrap();
+    let first = "aaaaaaaa-4321-4345-b001-a234567890ab";
+    let second = "bbbbbbbb-4321-4345-b002-a234567890ab";
+    let project_store = path.join(".gemini/tmp/project");
+    let chats = project_store.join("chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    std::fs::write(project_store.join(".project_root"), path.to_str().unwrap()).unwrap();
+    for id in [first, second] {
+        std::fs::write(
+            chats.join(format!("session-2026-01-01-{}.jsonl", &id[..8])),
+            format!("{{\"sessionId\":\"{id}\"}}\n{{\"type\":\"user\",\"content\":\"hello\"}}\n"),
+        )
+        .unwrap();
+    }
+    seed_snapshot(
+        &path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "projects": [{
+                "workspaces": [{
+                    "path": path, "source": null, "selected": 0,
+                    "sessions": [{"kind":"gemini","resume":first}, {"kind":"gemini","resume":second}]
+                }],
+                "active": 0, "secondary": 0, "secondary_session": 1,
+                "focus_secondary": false, "layout": "vertical", "split_ratio": 5000
+            }],
+            "active_project": 0, "native_keys": false, "agent_cpu_limited": false
+        }))
+        .unwrap(),
+    );
+    // Gemini's picker can switch chats silently until its SessionEnd hook.
+    let gemini = format!(
+        r#"#!/bin/sh
+[ "$1" = --resume ] || exit 1
+case "$2" in
+    {first}) label=A; switched={second};;
+    {second}) label=B; switched={first};;
+    *) exit 1;;
+esac
+report() {{ GEMINI_SESSION_ID="$1" "$CRIT_GEMINI_REPORTER" __chat-hook </dev/null >/dev/null; }}
+trap 'report "$switched"; exit' TERM
+report "$2"
+echo "RESUMED-$CRIT_SESSION-$label"
+while IFS= read -r line; do :; done
+"#
+    );
+    let mut crit = Crit::start(&path, &path, &[], &[("gemini", &gemini)]);
+    crit.drive(b"", |s| {
+        s.contains("RESUMED-1-A") && s.contains("RESUMED-2-B")
+    });
+    // Exercise the shutdown checkpoint directly, regardless of any asynchronous UI alert.
+    let pid = crit._child.0.process_id().unwrap() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crit._child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Crit did not finish saving");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(crit);
+    let mut reopened = Crit::start(&path, &path, &[], &[("gemini", &gemini)]);
+    reopened.drive(b"", |s| {
+        s.contains("RESUMED-1-B") && s.contains("RESUMED-2-A")
+    });
+}
+
+#[test]
+fn claude_managed_and_shell_chats_resume_in_their_own_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let project = path.join("project");
+    let nested = project.join("shell folder");
+    std::fs::create_dir_all(&nested).unwrap();
+    let config = path.join(".config/crit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"enabled":["claude"]}"#).unwrap();
+
+    let fixture = r#"#!/bin/sh
+set -eu
+/usr/bin/stty sane
+hook=''
+resumed=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --settings) hook=$2; shift 2 ;;
+        --resume) resumed=$2; shift 2 ;;
+        *) exit 1 ;;
+    esac
+done
+case "$PWD" in
+    "$HOME/project") id=019d1234-4321-7345-b001-a234567890ab; name=managed ;;
+    "$HOME/project/shell folder") id=019d1234-4321-7345-b002-a234567890ab; name=shell ;;
+    *) exit 1 ;;
+esac
+[ -z "$resumed" ] || [ "$resumed" = "$id" ]
+state="$HOME/.claude"
+chat="$state/projects/shared/$id.jsonl"
+/bin/mkdir -p "$state/sessions" "$state/projects/shared"
+/usr/bin/python3 - "$$" "$id" "$PWD" "$state" <<'PY'
+import json, pathlib, sys
+pid, session, cwd, state = sys.argv[1:]
+start = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19]
+(pathlib.Path(state)/'sessions'/f'{pid}.json').write_text(json.dumps({
+    'pid':int(pid),'procStart':start,'sessionId':session,'cwd':cwd}))
+PY
+notify() {
+    [ -n "$hook" ] || return 0
+    /usr/bin/python3 - "$hook" "$1" "$id" "$chat" <<'PY'
+import json, subprocess, sys
+settings, event, session, chat = sys.argv[1:]
+command=json.loads(settings)['hooks'][event][0]['hooks'][0]['command']
+subprocess.run(command,shell=True,input=json.dumps({
+    'session_id':session,'hook_event_name':event,'transcript_path':chat}),text=True,check=True)
+PY
+}
+if [ -n "$resumed" ]; then
+    [ -s "$chat" ]
+    printf 'CLAUDE-RESUMED-%s\n' "$name"
+else
+    printf 'CLAUDE-READY-%s\n' "$name"
+fi
+while IFS= read -r line; do
+    if [ "$line" = message ]; then
+        printf 'fixture conversation\n' > "$chat"
+        notify UserPromptSubmit
+        printf 'CLAUDE-SAVED-%s\n' "$name"
+    fi
+done
+"#;
+    let mut crit = Crit::start(
+        &path,
+        &project,
+        &["--fresh", "--agent", "claude"],
+        &[("claude", fixture)],
+    );
+    crit.drive(b"", |s| s.contains("CLAUDE-READY-managed"));
+    crit.settle();
+    // The isolated PATH has no systemd CPU controller.
+    if crit
+        .screen
+        .screen()
+        .contents()
+        .contains("Enter / Esc dismiss")
+    {
+        crit.drive(b"\x1b", |s| !s.contains("Enter / Esc dismiss"));
+    }
+    crit.drive(b"message\r", |s| s.contains("CLAUDE-SAVED-managed"));
+    let snapshot = path.join(".local/state/crit/workspace.json");
+    let sessions = || -> Option<Vec<serde_json::Value>> {
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot).ok()?).ok()?;
+        data["projects"][0]["workspaces"][0]["sessions"]
+            .as_array()
+            .cloned()
+    };
+    // The first prompt must checkpoint while this is still the only pane, without
+    // tab changes, other user activity, or waiting for shutdown.
+    let wait_for_resume = |index: usize, id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sessions().is_some_and(|list| list.get(index).is_some_and(|s| s["resume"] == id)) {
+            assert!(
+                Instant::now() < deadline,
+                "Claude pane {index} was not checkpointed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_resume(0, "019d1234-4321-7345-b001-a234567890ab");
+    crit.drive(b"\x1b[44;6u", |s| s.contains("Split terminal"));
+    crit.drive(b"\x1b[F\r", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"cd 'shell folder' && claude\r", |s| {
+        s.contains("CLAUDE-READY-shell")
+    });
+    crit.drive(b"message\r", |s| s.contains("CLAUDE-SAVED-shell"));
+    wait_for_resume(1, "019d1234-4321-7345-b002-a234567890ab");
+    crit.writer.write_all(b"\x1b[21~y").unwrap();
+    crit.writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crit._child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Crit did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(crit);
+    let selected = sessions().unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1]["kind"], "claude");
+    assert_eq!(
+        selected[1]["resume"],
+        "019d1234-4321-7345-b002-a234567890ab"
+    );
+    assert_eq!(selected[1]["cwd"], nested.to_str().unwrap());
+    let mut reopened = Crit::start(&path, &project, &[], &[("claude", fixture)]);
+    reopened.drive(b"", |s| {
+        s.contains("CLAUDE-RESUMED-managed") && s.contains("CLAUDE-RESUMED-shell")
+    });
+}
+
+#[test]
+fn profile_launches_plain_agents_and_skips_disabled_tools() {
+    let plain = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "codex-cli 0.0.0-dev"; exit 0; fi
+[ -t 0 ] && [ -t 1 ] || exit 1
+case "${0##*/}" in
+    codex) [ "$#" = 2 ] && [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] || exit 1 ;;
+    claude) [ "$#" = 2 ] && [ "$1" = --settings ] || exit 1 ;;
+    gemini) [ "$#" = 2 ] && [ "$1" = --session-id ] && [ "${#2}" = 36 ] || exit 1 ;;
+esac
+printf '%s\n' "$PWD" > "$HOME/launched-in"
+echo "READY-${0##*/}"
+exec /bin/sleep 30
+"#;
+    let disabled = "#!/bin/sh\necho \"$0 $*\" >> \"$HOME/disabled-ran\"\nexit 1\n";
+    for kind in ["codex", "claude", "gemini"] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().canonicalize().unwrap();
+        let folder = path.join("work folder");
+        std::fs::create_dir(&folder).unwrap();
+        let config = path.join(".config/crit");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("settings.json"),
+            r#"{"enabled":["codex","claude","gemini"]}"#,
+        )
+        .unwrap();
+        let args = match kind {
+            "codex" => vec!["--fresh", "--repo", folder.to_str().unwrap()],
+            "claude" => vec!["--fresh", "--agent", kind],
+            _ => {
+                seed_snapshot(
+                    &path,
+                    &serde_json::to_vec(&serde_json::json!({
+                        "version": 1,
+                        "projects": [{
+                            "workspaces": [{
+                                "path": folder, "source": null, "selected": 1,
+                                "sessions": [
+                                    {"kind":"opencode","resume":"ses_disabled"},
+                                    {"kind":"gemini","resume":null}
+                                ]
+                            }],
+                            "active": 0, "secondary": null, "focus_secondary": false, "layout": "full"
+                        }],
+                        "active_project": 0, "native_keys": false
+                    }))
+                    .unwrap(),
+                );
+                vec![]
+            }
+        };
+        let mut crit = Crit::start(
+            &path,
+            &folder,
+            &args,
+            &[(kind, plain), ("opencode", disabled), ("omp", disabled)],
+        );
+        let ready = format!("READY-{kind}");
+        if kind == "gemini" {
+            // Dismiss the warning about the disabled pane from the old snapshot.
+            crit.drive(b"", |screen| {
+                screen.contains("Reopened the saved workspace")
+            });
+            crit.drive(b"\r", |screen| screen.contains(&ready));
+        } else {
+            crit.drive(b"", |screen| screen.contains(&ready));
+        }
+        assert_eq!(
+            std::fs::read_to_string(path.join("launched-in"))
+                .unwrap()
+                .trim_end(),
+            folder.to_str().unwrap()
+        );
+        assert!(!path.join("disabled-ran").exists());
+    }
+}
+
+#[test]
+fn first_codex_in_a_pane_or_shell_starts_the_supported_window_daemon() {
+    let fixture = r#"#!/bin/sh
+case "$1 $2 $3" in
+    "--version  ") echo "codex-cli 0.0.0-dev"; exit 0 ;;
+    "features list ") printf 'daemon_auto_start stable true\n'; exit 0 ;;
+    "app-server daemon start")
+        : > "$HOME/start-requested"
+        while [ ! -S "$HOME/.codex/app-server-control/app-server-control.sock" ]; do /bin/sleep 0.01; done
+        exit 0 ;;
+esac
+if [ "$1" = --remote ] && [ "$2" = unix:// ] && [ "$3" = -c ]; then
+    printf 'SHARED-CODEX-READY\n'
+fi
+while IFS= read -r _; do :; done
+"#;
+    for kind in ["codex", "shell"] {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let config = root.join(".config/crit");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.json"), r#"{"enabled":["codex"]}"#).unwrap();
+        std::fs::write(root.join("codex-package.json"), "{}").unwrap();
+        let control = root.join(".codex/app-server-control");
+        std::fs::create_dir_all(&control).unwrap();
+        let mut crit = Crit::start(
+            root,
+            root,
+            &["--fresh", "--repo", root.to_str().unwrap(), "--agent", kind],
+            &[("codex", fixture)],
+        );
+        if kind == "shell" {
+            crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+            crit.writer.write_all(b"codex\r").unwrap();
+            crit.writer.flush().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("start-requested").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{kind} did not request a managed daemon"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _daemon =
+            std::os::unix::net::UnixListener::bind(control.join("app-server-control.sock"))
+                .unwrap();
+        crit.drive(b"", |screen| screen.contains("SHARED-CODEX-READY"));
+    }
+}
+
+#[test]
+fn concurrent_codex_panes_restore_their_own_chats_and_reopen_an_empty_pane() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    let config = path.join(".config/crit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"enabled":["codex"]}"#).unwrap();
+    seed_snapshot(
+        &path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version":1,"active_project":0,"native_keys":false,"agent_cpu_limited":false,
+            "projects":[{"active":0,"secondary":null,"focus_secondary":false,"layout":"full",
+                "workspaces":[{"path":path,"source":null,"selected":0,
+                    "sessions":[{"kind":"codex"},{"kind":"codex"},{"kind":"codex"}]}]}]
+        }))
+        .unwrap(),
+    );
+
+    // The native 0.172 TUI emits this abbreviated thread UUID in OSC 0. A writer lock
+    // identifies the whole UUID from first paint. Conversation history appears on first use.
+    let codex = r#"#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo "codex-cli 0.0.0-dev"; exit 0; fi
+if [ -S "$HOME/.codex/app-server-control/app-server-control.sock" ]; then
+    [ "$1" = --remote ] && [ "$2" = unix:// ] || exit 1
+    shift 2
+fi
+[ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] || exit 1
+shift 2
+/usr/bin/stty sane
+locks="$HOME/.codex/thread-writer-locks"
+chats="$HOME/.codex/sessions/2026/12/01"
+/bin/mkdir -p "$locks" "$chats"
+show() {
+    : > "$locks/$id.lock"
+    prefix=${id%???????}
+    printf '\033]0;codex | %s...\007\nPANE-%s-%s\n' "$prefix" "$CRIT_SESSION" "$1"
+}
+if [ "$#" = 2 ]; then
+    [ "$1" = resume ] && [ -f "$chats/rollout-2026-12-01T00-00-00-$2.jsonl" ] || exit 1
+    id=$2
+    show "resumed-$id"
+else
+    [ "$#" = 0 ] || exit 1
+    id="01a2344b-ab39-700$CRIT_SESSION-be7c-63d86de42a86"
+    show fresh
+fi
+while IFS= read -r action; do
+    if [ "$action" = switch ]; then
+        id="01a2344b-cd45-700$CRIT_SESSION-be7c-63d86de42a86"
+    fi
+    : > "$chats/rollout-2026-12-01T00-00-00-$id.jsonl"
+    show "saved-$id"
+done
+"#;
+    let a = "01a2344b-ab39-7001-be7c-63d86de42a86";
+    let b = "01a2344b-cd45-7002-be7c-63d86de42a86";
+    let mut crit = Crit::start(&path, &path, &[], &[("codex", codex)]);
+    crit.drive(b"", |screen| screen.contains("PANE-1-fresh"));
+    crit.drive(b"save\r", |screen| {
+        screen.contains(&format!("PANE-1-saved-{a}"))
+    });
+    crit.drive(b"\x1b[9;5u", |screen| screen.contains("PANE-2-fresh"));
+    crit.drive(b"switch\r", |screen| {
+        screen.contains(&format!("PANE-2-saved-{b}"))
+    });
+    crit.drive(b"\x1b[9;5u", |screen| screen.contains("PANE-3-fresh"));
+
+    crit.writer.write_all(b"\x1b[21~y").unwrap();
+    crit.writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crit._child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Crit did not checkpoint on exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(crit);
+
+    // The user's outside Codex client may have brought up a shared daemon before
+    // this restart. Joining it keeps the original conversations writable.
+    let control = path.join(".codex/app-server-control");
+    std::fs::create_dir_all(&control).unwrap();
+    let _daemon =
+        std::os::unix::net::UnixListener::bind(control.join("app-server-control.sock")).unwrap();
+    let mut restored = Crit::start(&path, &path, &[], &[("codex", codex)]);
+    restored.drive(b"", |screen| screen.contains("PANE-3-fresh"));
+    restored.drive(b"\x1b[9;5u", |screen| {
+        screen.contains(&format!("PANE-1-resumed-{a}"))
+    });
+    restored.drive(b"\x1b[9;5u", |screen| {
+        screen.contains(&format!("PANE-2-resumed-{b}"))
+    });
+}
+
+#[test]
+fn overview_previews_live_hidden_terminals_and_only_changes_focus_on_open() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    seed_snapshot(
+        &path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "active_project": 0, "native_keys": false, "agent_cpu_limited": false,
+            "projects": [{
+                "workspaces": [{
+                    "path": path, "source": null, "selected": 0,
+                    "sessions": [{"kind":"shell"}, {"kind":"shell"}]
+                }],
+                "active": 0, "secondary": null, "focus_secondary": false, "layout": "full"
+            }]
+        }))
+        .unwrap(),
+    );
+    let mut crit = Crit::start(&path, &path, &[], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(
+        b"side=first; printf '\\033[2J\\033[Hselected:%s\\n' \"$side\"\r",
+        |screen| screen.contains("selected:first"),
+    );
+    crit.drive(b"\x1b[9;5u", |screen| {
+        !screen.contains("selected:first") && screen.contains("CRIT_TEST>")
+    });
+    crit.drive(b"side=second; (for token in one two; do while [ ! -e \"$HOME/$token\" ]; do /bin/sleep .04; done; printf '\\033[2J\\033[Hbackground:%s\\n' \"$token\"; done) & printf '\\033[2J\\033[Hselected:%s\\n' \"$side\"\r", |screen| screen.contains("selected:second"));
+    crit.drive(b"\x1b[9;5u", |screen| screen.contains("selected:first"));
+    let overview =
+        |screen: &str| screen.contains("Workspace overview") && screen.contains("Live preview");
+    crit.drive(b"\x1bOS", |screen| {
+        overview(screen) && screen.contains("selected:first")
+    });
+    crit.drive(b"p", |screen| {
+        screen.contains("Workspace overview") && !screen.contains("Live preview")
+    });
+    crit.drive(b"p", |screen| {
+        overview(screen) && screen.contains("selected:first")
+    });
+    crit.drive(b"llj", |screen| {
+        overview(screen) && screen.contains("selected:second")
+    });
+    for token in ["one", "two"] {
+        std::fs::write(path.join(token), []).unwrap();
+        let marker = format!("background:{token}");
+        crit.drive(b"", |screen| overview(screen) && screen.contains(&marker));
+    }
+    crit.drive(b"?", |screen: &str| screen.contains("Keyboard shortcuts"));
+    crit.drive(b"\x1b", overview);
+    crit.drive(b"q", |screen| {
+        !overview(screen) && screen.contains("selected:first")
+    });
+    crit.drive(b"\x1bOS", |screen| {
+        overview(screen) && screen.contains("selected:first")
+    });
+    crit.drive(b"llj", |screen| {
+        overview(screen) && screen.contains("background:two")
+    });
+    crit.drive(b"\r", |screen| {
+        !overview(screen) && screen.contains("background:two")
+    });
+    crit.drive(
+        b"printf '\\033[2J\\033[Hopened:%s\\n' \"$side\"\r",
+        |screen| screen.contains("opened:second"),
+    );
+}
+
+#[test]
+fn find_shortcut_reads_scrollback_and_escape_returns_to_the_same_live_shell() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let mut crit = Crit::start(path, path, &["--fresh", "--agent", "shell"], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    // Suppress echo before outputting the query so the command line itself cannot match.
+    crit.drive(b"/usr/bin/stty -echo; printf '\\033[2J\\033[Hfirst %s\\n' hit; n=0; while [ \"$n\" -lt 36 ]; do echo spacer; n=$((n+1)); done; printf 'last %s\\n' hit\r", |screen| {
+        screen.contains("last hit") && !screen.contains("first hit")
+    });
+    crit.drive(b"\x1b[102;6uhit", |screen| {
+        screen.contains("2/2") && screen.contains("last hit")
+    });
+    crit.drive(b"\r", |screen| {
+        screen.contains("1/2") && screen.contains("first hit")
+    });
+    crit.drive(b"\x1b[13;2u", |screen| {
+        screen.contains("2/2") && screen.contains("last hit")
+    });
+    crit.drive(b"\x1b", |screen| {
+        screen.contains("last hit") && !screen.contains("2/2")
+    });
+    crit.drive(b"printf 'live-value=%d\\n' \"$n\"\r", |screen| {
+        screen.contains("live-value=36")
+    });
+}
+
+#[test]
+fn tiled_terminals_keep_their_processes_through_focus_zoom_resize_and_close() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    seed_snapshot(
+        &path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version":1,"active_project":0,"native_keys":false,"agent_cpu_limited":false,
+            "projects":[{"workspaces":[{"path":path,"selected":0,"sessions":[{"kind":"shell"},{"kind":"shell"},{"kind":"shell"}]}],"active":0,"focus_secondary":false,"layout":"full"}]
+        })).unwrap()
+    );
+    let mut crit = Crit::start(&path, &path, &[], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    let markers = ["tile:first", "tile:second", "tile:third"];
+    for (index, label) in ["first", "second", "third"].into_iter().enumerate() {
+        if index > 0 {
+            crit.drive(b"\x1b[9;5u", |screen| {
+                !screen.contains(markers[index - 1]) && screen.contains("CRIT_TEST>")
+            });
+        }
+        let command = format!("side={label}; printf '\\033[2J\\033[Htile:%s\\n' \"$side\"\r");
+        crit.drive(command.as_bytes(), |screen| screen.contains(markers[index]));
+    }
+
+    crit.drive(b"\x1b[112;6u", |screen| screen.contains("Search commands"));
+    crit.drive(b"tile open panes\r", |screen| {
+        markers.iter().all(|mark| screen.contains(mark))
+    });
+    let position = |screen: &str, mark: &str| {
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(y, line)| line.find(mark).map(|at| (line[..at].chars().count(), y)))
+            .unwrap()
+    };
+    let contents = crit.screen.screen().contents();
+    let (ax, ay) = position(&contents, markers[0]);
+    let (bx, by) = position(&contents, markers[1]);
+    let (cx, cy) = position(&contents, markers[2]);
+    assert_eq!((ax, ay), (bx, cy));
+    assert!(by > ay && cx > bx);
+    // The full-height rail stretches both left panes and the adjacent right pane.
+    let drag = format!(
+        "\x1b[<0;{cx};8M\x1b[<32;{};8M\x1b[<0;{};8m",
+        cx + 13,
+        cx + 13
+    );
+    crit.drive(drag.as_bytes(), |screen| {
+        markers.iter().all(|mark| screen.contains(mark)) && position(screen, markers[2]).0 > cx + 8
+    });
+    // Select the bottom-left pane with a real mouse click and confirm its live shell receives input.
+    let pointer = format!(
+        "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+        bx + 2,
+        by + 2,
+        bx + 2,
+        by + 2
+    );
+    crit.drive(pointer.as_bytes(), |_| true);
+    crit.drive(b"printf 'focused:%s\\n' \"$side\"\r", |screen| {
+        screen.contains("focused:second")
+    });
+    crit.drive(b"\x1b[17~", |screen| {
+        screen.contains("focused:second")
+            && !screen.contains("tile:first")
+            && !screen.contains("tile:third")
+    });
+    crit.drive(b"\x1b[17~", |screen| {
+        markers.iter().all(|mark| screen.contains(mark))
+    });
+    crit.drive(b"\x1b[93;6u", |_| true);
+    crit.drive(b"printf 'keyboard:%s\\n' \"$side\"\r", |screen| {
+        screen.contains("keyboard:third")
+    });
+
+    // A narrower window leaves every PTY alive and shows the currently selected terminal.
+    let resize = |crit: &mut Crit, cols| {
+        crit._master
+            .resize(PtySize {
+                rows: 24,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        crit.screen.screen_mut().set_size(24, cols);
+    };
+    resize(&mut crit, 50);
+    crit.drive(b"", |screen| {
+        screen.contains("keyboard:third")
+            && !screen.contains("tile:first")
+            && !screen.contains("tile:second")
+    });
+    resize(&mut crit, 160);
+    crit.drive(b"", |screen| {
+        markers.iter().all(|mark| screen.contains(mark))
+    });
+    crit.drive(b"exit\r", |screen| {
+        screen.contains("tile:first")
+            && screen.contains("tile:second")
+            && !screen.contains("tile:third")
+    });
+    let snapshot = path.join(".local/state/crit/workspace.json");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        let project = &state["projects"][0];
+        if project["tiled"] == true
+            && project["split_ratio"]
+                .as_u64()
+                .is_some_and(|ratio| ratio > 5500)
+            && project["workspaces"][0]["sessions"]
+                .as_array()
+                .is_some_and(|s| s.len() == 2)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "tiled layout and remaining sessions were not saved"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(crit);
+    let mut restored = Crit::start(&path, &path, &[], &[]);
+    restored.drive(b"", |screen| {
+        screen
+            .lines()
+            .skip(1)
+            .any(|row| row.matches("shell #").count() == 2)
+            && screen.matches("CRIT_TEST>").count() == 2
+    });
+}
+
+#[test]
+fn terminal_program_status_tracks_visible_and_unread_background_panes() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().canonicalize().unwrap();
+    seed_snapshot(
+        &path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "active_project": 0, "native_keys": false, "agent_cpu_limited": false,
+            "projects": [{"workspaces": [{"path": path, "source": null, "selected": 0,
+              "sessions": [{"kind":"shell"}, {"kind":"shell"}]}],
+              "active":0,"secondary":null,"focus_secondary":false,"layout":"full"}]
+        }))
+        .unwrap(),
+    );
+    let mut crit = Crit::start(&path, &path, &[], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(b"\x1b[112;6u", |screen| screen.contains("Search commands"));
+    crit.drive(b"tile open panes\r", |screen| {
+        screen
+            .lines()
+            .nth(2)
+            .is_some_and(|row| row.matches("shell #").count() == 2)
+    });
+    crit.drive(
+        b"/usr/bin/stty -echo; printf '\\033]7501;state=working:progress=37:app=cargo\\007'\r",
+        |screen| {
+            screen.lines().nth(2).is_some_and(|row| {
+                row.contains("working") && row.contains("37%") && row.contains("cargo")
+            })
+        },
+    );
+    crit.drive(
+        b"printf '\\033]7501;state=blocked:kind=permission:msg=QXBwcm92ZQ==\\033\\\\'\r",
+        |screen| {
+            screen
+                .lines()
+                .nth(2)
+                .is_some_and(|row| row.contains("blocked") && row.contains("Approve"))
+        },
+    );
+    crit.drive(b"(while [ ! -e \"$HOME/finish\" ]; do /bin/sleep .04; done; printf '\\033]7501;state=done\\007') & echo awaiting-signal\r", |screen| screen.contains("awaiting-signal"));
+    // Restore the single-pane layout before switching and completing the hidden session.
+    crit.drive(b"\x1b[112;6u", |screen| screen.contains("Search commands"));
+    crit.drive(b"tile open panes\r", |screen| {
+        screen.contains("awaiting-signal")
+            && !screen
+                .lines()
+                .nth(2)
+                .is_some_and(|row| row.contains("shell #"))
+    });
+    crit.drive(b"\x1bOS", |screen| {
+        screen.contains("Workspace overview") && screen.contains("Approve")
+    });
+    crit.drive(b"\x1b", |screen| {
+        screen.contains("awaiting-signal") && !screen.contains("Workspace overview")
+    });
+    crit.drive(b"\x1b[9;5u", |screen| {
+        !screen.contains("awaiting-signal") && screen.contains("CRIT_TEST>")
+    });
+    std::fs::write(path.join("finish"), []).unwrap();
+    crit.drive(b"", |screen| {
+        screen.lines().next().is_some_and(|row| row.contains('✓'))
+    });
+    crit.drive(b"\x1b[9;5u", |screen| {
+        screen.contains("awaiting-signal") && !screen.lines().next().unwrap_or("").contains('✓')
+    });
+    crit.drive(b"\x1b[112;6u", |screen| screen.contains("Search commands"));
+    crit.drive(b"tile open panes\r", |screen| {
+        screen
+            .lines()
+            .nth(2)
+            .is_some_and(|row| row.contains("done"))
+            && !screen.lines().next().unwrap_or("").contains('✓')
+    });
+    crit.drive(
+        b"printf '\\033]7501;state=error\\007\\033]133;A\\007'\r",
+        |screen| {
+            screen
+                .lines()
+                .nth(2)
+                .is_some_and(|row| row.contains("error"))
+        },
+    );
+    crit.drive(b"printf '\\033c'\r", |screen| {
+        screen
+            .lines()
+            .nth(2)
+            .is_some_and(|row| row.contains("shell #") && !row.contains("error"))
     });
 }

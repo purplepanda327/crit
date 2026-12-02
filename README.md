@@ -1,0 +1,29 @@
+# Crit
+
+Crit is a Linux terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
+
+## Get started
+
+From the root of this checkout, install with a current stable Rust toolchain. Make sure Cargo’s bin directory is on your `PATH`.
+
+```sh
+cargo install --locked --path .
+crit settings
+crit
+```
+
+In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
+
+To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
+
+## Open and manage sessions
+
+| Action | How |
+| --- | --- |
+| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** to choose a destination and **←/→** to change the program. **Enter** opens Home, or takes you to the folder, branch, or checkout you need to specify. **Esc** goes back. |
+| See what’s running | Press **F4** for projects, workspaces, and live pane previews. Open **Tools** to manage Compose services and checks. |
+| Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
+| Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
+| Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |
+
+For a graphical window, run `crit desktop`. It uses Python 3, PyGObject, GTK 3, and VTE 2.91. For details on session restoration, agent updates, check environments, and scratch cleanup, run `crit --help`.

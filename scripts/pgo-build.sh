@@ -35,10 +35,12 @@ work=$(mktemp -d "${TMPDIR:-/var/tmp}/crit-pgo.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 rm -rf "$generate/profiles"
 
-RUSTFLAGS="-Cprofile-generate=$generate/profiles" \
+CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$generate/profiles" \
     cargo build --release --target-dir "$generate"
 python3 scripts/pgo-workload.py "$generate/release/crit" "$work"
 "$profdata" merge -o "$work/crit.profdata" "$generate/profiles"
-RUSTFLAGS="-Cprofile-use=$work/crit.profdata -Cllvm-args=-pgo-warn-missing-function=false" \
+# Keep paths containing spaces in a single compiler argument.
+separator=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$work/crit.profdata${separator}-Cllvm-args=-pgo-warn-missing-function=false" \
     cargo build --release --target-dir "$root/target/pgo"
 echo "$root/target/pgo/release/crit"

@@ -8,9 +8,29 @@ use crate::{
 };
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardTarget {
+    Session(u64),
+    Dialog(u64),
+}
+
 pub enum Event {
     Input(crossterm::event::Event),
     Dirty(u64),
+    ProgramStatus(u64),
+    DesktopPalette(crate::desktop_frame::PaletteInput),
+    WindowColors(Option<crate::kitty::WindowColors>),
+    /// The active conversation changed in this pane.
+    ChatIdentity {
+        session: u64,
+        identity: Option<String>,
+    },
+    ClaudeChatChanged(u64),
+    GeminiChatChanged {
+        session: u64,
+        pid: u32,
+        identity: String,
+    },
     /// A pane's program ended; `code` says how, for the pane's header.
     Exited {
         session: u64,
@@ -26,12 +46,12 @@ pub enum Event {
         data: Vec<u8>,
     },
     /// The system clipboard, read off the UI thread: its text, or why it was unreadable.
-    /// `target` is the session that asked, or `None` for the dialog that was open then.
     ClipboardText {
-        target: Option<u64>,
+        target: ClipboardTarget,
         result: Result<String, String>,
     },
-    Agent(AgentUpdate),
+    /// Monotonic receipt time keeps delayed idle cleanup scoped to the completed turn.
+    Agent(AgentUpdate, u64),
     ProjectOpened {
         request: u64,
         result: Result<Project, String>,
@@ -75,6 +95,10 @@ pub enum Event {
         /// Why the removed checkout's scratch could not be removed from the sandbox, when it
         /// could not: only a warning, as the checkout itself is gone.
         scratch: Option<String>,
+    },
+    Services {
+        path: PathBuf,
+        result: Result<Vec<crate::compose::Service>, String>,
     },
     ChecksChanged(Vec<View>),
     CheckResult {

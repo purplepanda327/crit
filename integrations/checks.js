@@ -15,6 +15,7 @@ export function createCheckClient(env = process.env) {
   const pending = new Set();
   let finishing;
   let needsRelease = false;
+  let acquired = false;
   // Acquisition may race cancellation, so cleanup remains necessary until an
   // automatic release succeeds. Ordinary turns never set this obligation.
 
@@ -35,9 +36,8 @@ export function createCheckClient(env = process.env) {
       };
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
-      child.stdout.on("data", (data) => { output = (output + data.toString()).slice(-LIMIT); });
-      child.stderr.on("data", (data) => {
-        const text = data.toString();
+      child.stdout.setEncoding("utf8").on("data", (text) => { output = (output + text).slice(-LIMIT); });
+      child.stderr.setEncoding("utf8").on("data", (text) => {
         errors = (errors + text).slice(-LIMIT);
         progress?.(text.slice(-2048));
       });
@@ -62,16 +62,19 @@ export function createCheckClient(env = process.env) {
     const abort = () => controller.abort(options.signal.reason);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
-    const entry = { controller, done: undefined };
+    const entry = { controller, done: run(action, { ...options, signal: controller.signal }) };
     pending.add(entry);
     needsRelease = true;
-    entry.done = run(action, { ...options, signal: controller.signal }).catch(async (error) => {
-      // A grant may race client cancellation; release only automatic ownership.
-      await release(options.cwd);
-      throw error;
-    });
     try {
-      return await entry.done;
+      const result = await entry.done;
+      acquired = true;
+      return result;
+    } catch (error) {
+      pending.delete(entry);
+      // The coordinator grants ownership to the pane, so releasing for a
+      // failed duplicate would also revoke another tool call's held turn.
+      if (!pending.size && !acquired && !finishing) await finish(options.cwd);
+      throw error;
     } finally {
       pending.delete(entry);
       options.signal?.removeEventListener("abort", abort);
@@ -82,11 +85,13 @@ export function createCheckClient(env = process.env) {
     if (!needsRelease) return "No automatic check turn to release";
     const result = await run("release", { cwd });
     needsRelease = false;
+    acquired = false;
     return result;
   }
 
   function finish(cwd) {
     if (finishing) return finishing;
+    if (!needsRelease) return Promise.resolve("No automatic check turn to release");
     for (const entry of pending) entry.controller.abort(new Error("Agent turn ended"));
     finishing = (async () => {
       await Promise.allSettled([...pending].map((entry) => entry.done));
@@ -94,5 +99,16 @@ export function createCheckClient(env = process.env) {
     })().finally(() => { finishing = undefined; });
     return finishing;
   }
-  return { execute, finish };
+  // Lifecycle notifications must still reach Crit when optional check cleanup
+  // fails. Keep the obligation for the next notification or explicit release.
+  async function finishLifecycle(cwd) {
+    try {
+      await finish(cwd);
+      return true;
+    } catch (error) {
+      console.warn("Crit check cleanup failed:", error.message);
+      return false;
+    }
+  }
+  return { execute, finish, finishLifecycle };
 }

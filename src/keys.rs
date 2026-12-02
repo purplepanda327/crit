@@ -3,10 +3,10 @@ use std::io::{self, Write};
 
 pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
   F12                    Toggle Crit / native Kitty shortcuts (persistent)
-  Ctrl+Shift+T            New tab: destination, then OMP / OpenCode / Terminal
+  Ctrl+Shift+T            New tab (↑/↓ destination, ←/→ program, Enter open)
   Ctrl+Shift+Q            Close tab: Yes / Yes, delete worktree / No
-  Ctrl+Tab / Ctrl+Shift+Right  Next instance tab (wraps into the next open project)
-  Ctrl+Shift+Tab / Left   Previous instance tab
+  Ctrl+Tab / Ctrl+Shift+Right  Next session (wraps into the next open project)
+  Ctrl+Shift+Tab / Ctrl+Shift+Left  Previous session
   Ctrl+D                 Sent to the pane: quits OMP / OpenCode, EOF in a shell
   Ctrl+Shift+W            Close focused session
   Ctrl+Shift+[ / ]        Previous / next session or split pane
@@ -14,18 +14,25 @@ pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
   Ctrl+Shift+,            Split side by side
   Ctrl+Shift+.            Split top and bottom
   Ctrl+Shift+L            Cycle full / vertical / horizontal layout
-  F1                     Ask Crit in natural language (Haiku 5.5)
-  F1 then F2             Manual controls: Up/Down and Enter, no AI needed
+  F1                     Ask Crit in natural language when OMP is enabled
+  F1 then /setting       Edit the agents for this profile (also: crit settings)
+  Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
+  Ctrl+Shift+P or F1, F2  Search manual controls, then Up/Down and Enter
   F2                     Toggle global resources (live sessions and checking runtimes)
   F3                     Toggle the agent CPU and memory limit (default 50%, persistent)
+  F4                     Workspace dashboard, live previews and tools
+  F6                     Zoom the focused split or tiled pane, or restore the layout
+  Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
   F10                    Exit Crit (confirmation required)
 
-Every agent or shell instance owns a top-level tab, including Home and sessions
-sharing a checkout. Tabs show the program and unique instance number.
+Independent sessions in a workspace have tabs labeled with their agent or pane name.
+Paired terminals share a tab. Click a tab to return to that view.
+A single pane fills the terminal below the tabs. Split panes show their names.
+The ⋯ menu opens commands, and + opens a new tab.
 When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
 a split's other pane goes full width, and the last tab closes Crit.
-An agent that fails, or quits within a second of starting, stays open with its
-exit status (F1 to restart).
+An agent that fails, or quits within a second of starting, stays open for
+inspection. Choose New agent / shell session in the command palette to try again.
 Close-tab choices use Up/Down and Enter; No is selected by default. Esc cancels.
 Yes closes only the focused instance and keeps its siblings and checkout.
 Deletion closes all instances of that checkout and requires a clean, unlocked,
@@ -65,8 +72,12 @@ ordinary typing go to the focused terminal.
 Typing or pasting returns a scrolled terminal to its live output.
 Wheel scrolls history unless the app captures it; Shift+wheel scrolls Crit history.
 Click or drag the right-edge scrollbar; its bottom returns to live output.
-Drag the thin rail or its highlighted center to resize side-by-side panes.
-Split widths keep their proportion on window resize and restore with the project.
+Drag a divider to resize split or tiled terminals. Balance resets their proportions.
+Drag the left edge of Resources to change its width. F4 dividers resize too.
+In F4, t focuses Tools. Left/Right selects Workspace, Services, Checks or Crit.
+Press p to toggle the preview, ? for help or F4 to return to your terminal.
+In F4, z selects dividers. Tab cycles, arrows resize, 0 resets the selected divider.
+Drag a dialog's lower-right corner or use Alt+Shift+arrows to resize it.
 Esc cancels a pending project open or worktree listing without switching tabs.
 Below 30x10, UI input pauses except Esc and F12; enlarge the terminal to resume.
 F12 switches routing, not a one-shot prefix. Setup: crit setup kitty
@@ -78,8 +89,12 @@ Answer follow-up questions in the same box; ordinary terminal input is unchanged
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Overview,
+    Zoom,
     ToggleNative,
     Launcher,
+    Palette,
+    Find,
     Worktrees,
     ToggleAgentCpu,
     Quit,
@@ -111,12 +126,16 @@ pub fn action(key: KeyEvent) -> Option<Action> {
         F(1) if key.modifiers.is_empty() => Some(Action::Launcher),
         F(2) if key.modifiers.is_empty() => Some(Worktrees),
         F(3) if key.modifiers.is_empty() => Some(ToggleAgentCpu),
+        F(4) if key.modifiers.is_empty() => Some(Overview),
+        F(6) if key.modifiers.is_empty() => Some(Zoom),
         F(10) if key.modifiers.is_empty() => Some(Quit),
         Tab if ctrl && !shift => Some(NextWorktree),
         Tab | BackTab if ctrl && shift => Some(PreviousWorktree),
         Right if ctrl && shift => Some(NextWorktree),
         Left if ctrl && shift => Some(PreviousWorktree),
         Char(c) if ctrl && shift => match c.to_ascii_lowercase() {
+            'p' => Some(Palette),
+            'f' => Some(Find),
             't' => Some(NewTab),
             'q' => Some(CloseWorktree),
             'w' => Some(CloseSession),

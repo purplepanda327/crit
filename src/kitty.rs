@@ -4,6 +4,7 @@
 //! Protocol: https://sw.kovidgoyal.net/kitty/mapping/#conditional-mappings-depending-on-the-state-of-the-focused-window
 //! Key encoding: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -56,15 +57,132 @@ fn spacing(writer: &mut impl Write, restore: bool) -> io::Result<()> {
     )
 }
 
-/// Read this window's live default background without consuming terminal input.
-/// Missing remote control means the color is unknown, not a fabricated RGB.
-pub fn background() -> Option<[u8; 3]> {
-    let socket = env::var("KITTY_LISTEN_ON").ok()?;
-    let window = env::var("KITTY_WINDOW_ID").ok()?.parse::<u64>().ok()?;
-    window_background(&socket, window).ok()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WindowColors {
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
 }
 
-fn window_background(socket: &str, window: u64) -> Result<[u8; 3]> {
+fn rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([red, green, blue])
+}
+
+/// Use the colors of the outer renderer without consuming keyboard input from its TTY.
+pub fn window_colors() -> Option<WindowColors> {
+    if let (Ok(fg), Ok(bg)) = (env::var("CRIT_DESKTOP_FG"), env::var("CRIT_DESKTOP_BG")) {
+        return Some(WindowColors {
+            foreground: rgb(&fg)?,
+            background: rgb(&bg)?,
+        });
+    }
+    if let (Ok(id), Ok(socket)) = (env::var("KITTY_WINDOW_ID"), env::var("KITTY_LISTEN_ON"))
+        && let Ok(id) = id.parse()
+        && let Ok(colors) = query_window_colors(&socket, id)
+    {
+        return Some(colors);
+    }
+    let term = env::var("TERM").unwrap_or_default();
+    if (env::var_os("KITTY_WINDOW_ID").is_some() || term == "xterm-kitty")
+        && let Ok(directory) = config_directory(
+            env::var_os("KITTY_CONFIG_DIRECTORY").as_deref(),
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::var_os("HOME").as_deref(),
+        )
+        && let Some(colors) = configured_colors(&directory.join("kitty.conf"))
+    {
+        return Some(colors);
+    }
+    // Workbox launches Alacritty outside the work home and puts tmux between
+    // it and Crit. Its installed terminal profile mirrors the renderer's colors.
+    if !term.starts_with("alacritty") && !term.starts_with("tmux") {
+        return None;
+    }
+    let path = crate::settings::Settings::path()
+        .ok()?
+        .with_file_name("alacritty.toml");
+    let bytes = read_optional(&path).ok()??;
+    let config: toml::Value = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let primary = config.get("colors")?.get("primary")?;
+    Some(WindowColors {
+        foreground: rgb(primary.get("foreground")?.as_str()?)?,
+        background: rgb(primary.get("background")?.as_str()?)?,
+    })
+}
+
+/// Remote control may be unavailable across an attached session. Follow ordinary
+/// Kitty theme includes in declaration order without running config generators.
+fn configured_colors(path: &Path) -> Option<WindowColors> {
+    let mut colors = [None; 2];
+    let mut seen = HashSet::new();
+    let mut remaining = 2 * 1024 * 1024;
+    read_theme(path, &mut colors, &mut seen, &mut remaining).ok()?;
+    Some(WindowColors {
+        foreground: colors[0]?,
+        background: colors[1]?,
+    })
+}
+
+fn read_theme(
+    path: &Path,
+    colors: &mut [Option<[u8; 3]>; 2],
+    seen: &mut HashSet<PathBuf>,
+    remaining: &mut u64,
+) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let real = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !seen.insert(real) {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if seen.len() > 32 || !file.metadata()?.is_file() {
+        return Err(io::Error::other("unsupported theme include"));
+    }
+    let mut contents = String::new();
+    let n = file.take(*remaining + 1).read_to_string(&mut contents)?;
+    *remaining = remaining
+        .checked_sub(n as u64)
+        .ok_or_else(|| io::Error::other("theme too large"))?;
+    for line in contents.lines() {
+        let Some((key, value)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "foreground" => colors[0] = rgb(value),
+            "background" => colors[1] = rgb(value),
+            "include" if !value.contains('$') => {
+                let include = if let Some(suffix) = value.strip_prefix("~/") {
+                    env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .map(|home| home.join(suffix))
+                } else {
+                    path.parent().map(|parent| parent.join(value))
+                };
+                if let Some(include) = include {
+                    read_theme(&include, colors, seen, remaining)?;
+                }
+            }
+            // These can override either color. Later explicit colors remain usable.
+            "include" | "globinclude" | "envinclude" | "geninclude" => *colors = [None; 2],
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn query_window_colors(socket: &str, window: u64) -> Result<WindowColors> {
     let socket = socket
         .strip_prefix("unix:")
         .context("not a Unix Kitty socket")?;
@@ -107,22 +225,23 @@ fn window_background(socket: &str, window: u64) -> Result<[u8; 3]> {
         data: String,
     }
     let colors: Colors = serde_json::from_slice(json)?;
-    let value = colors
-        .data
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            (fields.next() == Some("background"))
-                .then(|| fields.next())
-                .flatten()
-        })
-        .context("Kitty did not report its background")?;
-    let hex = value
-        .strip_prefix('#')
-        .filter(|hex| hex.len() == 6)
-        .context("invalid Kitty background")?;
-    let rgb = u32::from_str_radix(hex, 16)?;
-    Ok([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
+    let mut foreground = None;
+    let mut background = None;
+    for line in colors.data.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("foreground") => foreground = fields.next().and_then(rgb),
+            Some("background") => background = fields.next().and_then(rgb),
+            _ => {}
+        }
+        if let (Some(foreground), Some(background)) = (foreground, background) {
+            return Ok(WindowColors {
+                foreground,
+                background,
+            });
+        }
+    }
+    bail!("Kitty did not report valid default colors")
 }
 
 /// Install the managed include, preserving the user's other configuration.
@@ -178,11 +297,25 @@ fn config_directory(
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+    };
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Kitty configuration {} must be a regular file",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Reading {}", path.display()))?;
+    Ok(Some(bytes))
 }
 
 fn has_include(config: &[u8]) -> bool {
@@ -210,6 +343,11 @@ fn has_include(config: &[u8]) -> bool {
 fn install_in(directory: &Path) -> Result<PathBuf> {
     let managed_path = directory.join("crit.conf");
     let config_path = directory.join("kitty.conf");
+    fs::create_dir_all(directory).with_context(|| format!("Creating {}", directory.display()))?;
+    let config_directory = fs::File::open(directory)?;
+    config_directory
+        .lock()
+        .context("Locking Kitty configuration directory")?;
 
     // Refuse symlinks as well as non-managed files: installing Crit must never
     // replace or follow a user's unrelated crit.conf to some other location.
@@ -236,10 +374,15 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
     let config = read_optional(&config_path)?.unwrap_or_default();
     let needs_include = !has_include(&config);
 
-    fs::create_dir_all(directory).with_context(|| format!("Creating {}", directory.display()))?;
     if previous.as_deref() != Some(INTEGRATION) {
-        fs::write(&managed_path, INTEGRATION)
-            .with_context(|| format!("Writing {}", managed_path.display()))?;
+        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+        pending.write_all(INTEGRATION)?;
+        if previous.is_none() {
+            pending.persist_noclobber(&managed_path)
+        } else {
+            pending.persist(&managed_path)
+        }
+        .with_context(|| format!("Writing {}", managed_path.display()))?;
     }
     if needs_include {
         // Append, rather than rewriting, so existing bytes, permissions and
@@ -249,6 +392,14 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
             .append(true)
             .open(&config_path)
             .with_context(|| format!("Opening {} for the Crit include", config_path.display()))?;
+        use std::os::unix::fs::MetadataExt;
+        let config_meta = file.metadata()?;
+        let managed_meta = fs::metadata(&managed_path)?;
+        anyhow::ensure!(
+            (config_meta.dev(), config_meta.ino()) != (managed_meta.dev(), managed_meta.ino()),
+            "Kitty configuration {} would include itself",
+            config_path.display()
+        );
         let newline: &[u8] = if config.windows(2).any(|pair| pair == b"\r\n") {
             b"\r\n"
         } else {
@@ -267,6 +418,27 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_palette_follows_theme_changes_and_local_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("kitty.conf");
+        let theme = directory.path().join("current-theme.conf");
+        fs::write(&config, "include current-theme.conf\nforeground #c0caf5\n").unwrap();
+        fs::write(
+            &theme,
+            "include kitty.conf\nforeground #ffffff\nbackground #281e27\n",
+        )
+        .unwrap();
+        let colors = configured_colors(&config).unwrap();
+        assert_eq!(colors.background, [40, 30, 39]);
+        assert_eq!(colors.foreground, [192, 202, 245]);
+        fs::write(&theme, "background #f5f2ef\n").unwrap();
+        assert_eq!(
+            configured_colors(&config).unwrap().background,
+            [245, 242, 239]
+        );
+    }
 
     #[test]
     fn config_location_honors_xdg_and_empty_fallback_without_mutating_environment() {
@@ -352,6 +524,40 @@ mod tests {
         assert!(fs::read(&installed).unwrap().starts_with(MANAGED_HEADER));
         assert_eq!(install_in(temporary.path()).unwrap(), installed);
         assert_eq!(fs::read(&config_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn concurrent_installs_append_the_include_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let ready = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    ready.wait();
+                    install_in(directory.path()).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            fs::read(directory.path().join("kitty.conf")).unwrap(),
+            b"include crit.conf\n"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("crit.conf")).unwrap(),
+            INTEGRATION
+        );
+    }
+
+    #[test]
+    fn kitty_config_cannot_include_itself_through_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("crit.conf"), INTEGRATION).unwrap();
+        std::os::unix::fs::symlink("crit.conf", directory.path().join("kitty.conf")).unwrap();
+        assert!(install_in(directory.path()).is_err());
+        assert_eq!(
+            fs::read(directory.path().join("crit.conf")).unwrap(),
+            INTEGRATION
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::sandbox::Scratch;
+use crate::{intent::Agent, sandbox::Scratch};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -160,11 +160,12 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
     );
     fs::set_permissions(&server.socket_path, fs::Permissions::from_mode(0o600))?;
     let stop = Arc::clone(&server.stopping);
+    let chat_socket = server.socket_path.clone();
     server.worker = Some(
         thread::Builder::new()
             .name("crit-integrations".into())
             .spawn(move || {
-                let mut previous = HashMap::<u64, AgentUpdate>::new();
+                let mut previous = HashMap::<u64, PaneUpdate>::new();
                 while !stop.load(Ordering::Acquire) {
                     let mut stream = match listener.accept() {
                         Ok((stream, _)) => stream,
@@ -189,11 +190,57 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
                     let Ok(update) = read_update(&mut stream) else {
                         continue;
                     };
-                    let duplicate = previous.get(&update.session) == Some(&update);
+                    let session = match &update {
+                        PaneUpdate::CodexDaemon {
+                            codex_daemon,
+                            binary,
+                        } => {
+                            let _ = crate::codex_chat::start_daemon_for_pane(
+                                stream,
+                                codex_daemon.clone(),
+                                binary.clone(),
+                            );
+                            continue;
+                        }
+                        PaneUpdate::Lifecycle(update) => update.session,
+                        PaneUpdate::Chat { session, .. }
+                        | PaneUpdate::ClaudeRefresh { session, .. } => *session,
+                    };
+                    let duplicate = matches!(&update, PaneUpdate::Lifecycle(_))
+                        && previous.get(&session) == Some(&update);
                     if !duplicate {
-                        let session = update.session;
                         let last = update.clone();
-                        let mut event = crate::event::Event::Agent(update);
+                        let mut event = match update {
+                            PaneUpdate::CodexDaemon { .. } => unreachable!(),
+                            PaneUpdate::Lifecycle(update) => {
+                                crate::event::Event::Agent(update, crate::checks::monotonic_nanos())
+                            }
+                            PaneUpdate::ClaudeRefresh { session, .. } => {
+                                crate::event::Event::ClaudeChatChanged(session)
+                            }
+                            PaneUpdate::Chat {
+                                session,
+                                pid,
+                                start,
+                                identity,
+                            } => {
+                                if crate::native_chat::store_gemini(
+                                    &chat_socket,
+                                    pid,
+                                    start,
+                                    &identity,
+                                )
+                                .is_err()
+                                {
+                                    continue;
+                                }
+                                crate::event::Event::GeminiChatChanged {
+                                    session,
+                                    pid,
+                                    identity,
+                                }
+                            }
+                        };
                         loop {
                             if stop.load(Ordering::Acquire) {
                                 return;
@@ -222,7 +269,27 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
     Ok(server)
 }
 
-fn read_update(stream: &mut UnixStream) -> Result<AgentUpdate> {
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PaneUpdate {
+    Lifecycle(AgentUpdate),
+    CodexDaemon {
+        codex_daemon: PathBuf,
+        binary: PathBuf,
+    },
+    ClaudeRefresh {
+        session: u64,
+        claude_refresh: bool,
+    },
+    Chat {
+        session: u64,
+        pid: u32,
+        start: u64,
+        identity: String,
+    },
+}
+
+fn read_update(stream: &mut UnixStream) -> Result<PaneUpdate> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut frame = [0u8; MAX_FRAME];
     let mut length = 0;
@@ -243,7 +310,19 @@ fn read_update(stream: &mut UnixStream) -> Result<AgentUpdate> {
             if end + 1 != length {
                 bail!("one lifecycle frame is allowed per connection");
             }
-            let update: AgentUpdate = serde_json::from_slice(&frame[..end])?;
+            let packet: PaneUpdate = serde_json::from_slice(&frame[..end])?;
+            let update = match &packet {
+                PaneUpdate::CodexDaemon { .. } => return Ok(packet),
+                PaneUpdate::ClaudeRefresh { claude_refresh, .. } => {
+                    anyhow::ensure!(*claude_refresh, "invalid Claude checkpoint notification");
+                    return Ok(packet);
+                }
+                PaneUpdate::Chat { identity, .. } => {
+                    anyhow::ensure!(crate::native_chat::is_uuid(identity), "invalid chat UUID");
+                    return Ok(packet);
+                }
+                PaneUpdate::Lifecycle(update) => update,
+            };
             if update
                 .message
                 .as_ref()
@@ -256,7 +335,7 @@ fn read_update(stream: &mut UnixStream) -> Result<AgentUpdate> {
             {
                 bail!("invalid resume identity");
             }
-            return Ok(update);
+            return Ok(packet);
         }
     }
 }
@@ -276,6 +355,8 @@ impl Drop for IntegrationServer {
             let _ = worker.join();
         }
         let _ = fs::remove_file(&self.socket_path);
+        let _ = fs::remove_dir_all(self.directory.join("gemini-chats"));
+        let _ = fs::remove_dir_all(self.directory.join("shell-bin"));
         let _ = fs::remove_dir(&self.directory);
     }
 }
@@ -295,34 +376,17 @@ pub(crate) fn assets_directory() -> Result<PathBuf> {
 }
 
 fn managed_write(path: &Path, content: &[u8]) -> Result<()> {
-    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         && fs::read(path).is_ok_and(|existing| existing == content)
     {
         return Ok(());
     }
-    let temporary = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(path.parent().context("integration parent")?)
             .with_context(|| format!("writing managed integration {}", path.display()))?;
-        file.write_all(content)?;
-        // Concurrent pane launches must never observe a partially written hook/config.
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    temporary.write_all(content)?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 /// Install only Crit-owned assets. Never register hooks in user agent configuration.
@@ -409,8 +473,45 @@ pub fn command(
     resume: Option<Resume<'_>>,
     scratch: Option<&Scratch>,
 ) -> Result<Launch> {
-    if !matches!(kind, "omp" | "opencode") {
-        bail!("unsupported agent {kind:?}; expected omp or opencode");
+    match Agent::from_kind(kind) {
+        Some(agent @ (Agent::Codex | Agent::Claude | Agent::Gemini)) => {
+            let id = match resume {
+                Some(Resume::Chat(id)) if crate::native_chat::is_uuid(id) => Some(id),
+                None => None,
+                _ => bail!("expected an exact {kind} chat UUID"),
+            };
+            return match agent {
+                Agent::Codex => crate::codex_chat::launch(id, socket),
+                Agent::Claude => {
+                    let mut args = crate::claude_chat::args(id)?;
+                    args.extend(crate::claude_chat::hook_args(std::process::id()));
+                    Ok((
+                        kind.into(),
+                        args,
+                        vec![(
+                            "CRIT_SOCKET".into(),
+                            socket.to_str().context("invalid pane socket")?.into(),
+                        )],
+                    ))
+                }
+                Agent::Gemini => {
+                    let fresh;
+                    let selected = match id {
+                        Some(id) => id,
+                        None => {
+                            fresh = crate::native_chat::new_uuid()?;
+                            &fresh
+                        }
+                    };
+                    let args = crate::gemini_chat::arguments(selected, id.is_some())?;
+                    let env = crate::native_chat::gemini_env(socket, session)?;
+                    Ok((kind.into(), args, env))
+                }
+                _ => unreachable!(),
+            };
+        }
+        Some(Agent::Omp | Agent::OpenCode) => {}
+        _ => bail!("unsupported agent {kind:?}"),
     }
     install()?;
     launch(kind, session, socket, resume, scratch, &assets_directory()?)
@@ -505,12 +606,9 @@ fn launch(
 
 /// The settings overlay that OMP panes get through `PI_CONFIG_FILES`, in the assets directory.
 const OMP_OVERLAY_FILE: &str = "omp-overlay.yml";
-/// Turns off what OMP sends that Crit's panes never show: the run-state spinner it animates in
-/// the terminal title while it works, OSC 9;4 progress, and OSC 7501 program status (Crit
-/// learns an agent's state from its own extension).
+/// OMP already reports status through Crit's native extension.
 const OMP_OVERLAY: &str = "\
-# Crit's OMP panes read this through PI_CONFIG_FILES: Crit never shows the terminal
-# title, OSC 9;4 progress or OSC 7501 status, so OMP need not send them.
+# Crit's OMP panes read status from its extension and can skip duplicate terminal reports.
 tui:
   titleState: false
 terminal:
@@ -944,45 +1042,235 @@ const OPENCODE_COMMANDS: &[&str] = &[
     "upgrade",
 ];
 
-/// The agent whose interactive TUI runs in process group `group`, so the shell pane running
-/// it can reopen as that agent. Every member counts, because launchers such as npm's
-/// `opencode` wrapper run the real binary as their child.
-pub fn adopted_agent(group: libc::pid_t) -> Option<&'static str> {
-    let mut cmdline = Vec::new();
-    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
-        let pid: libc::pid_t = entry.file_name().to_str()?.parse().ok()?;
-        if unsafe { libc::getpgid(pid) } != group {
-            return None;
-        }
-        cmdline.clear();
-        fs::File::open(entry.path().join("cmdline"))
-            .and_then(|mut file| file.read_to_end(&mut cmdline))
-            .ok()?;
-        let argv = cmdline
-            .strip_suffix(&[0])
-            .unwrap_or(&cmdline)
-            .split(|byte| *byte == 0)
-            .map(std::str::from_utf8)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        agent_tui(&argv)
-    })
+/// The interactive process currently using a pane. Its working folder can differ from
+/// the shell's original folder. Only live, process-specific evidence selects a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForegroundAgent {
+    pub pid: u32,
+    pub kind: &'static str,
+    pub resume: ResumeUpdate,
+    pub cwd: Option<PathBuf>,
 }
 
-/// `"opencode"` or `"omp"` when `argv` starts that agent's interactive TUI, including V2 mini.
-fn agent_tui(argv: &[&str]) -> Option<&'static str> {
+pub fn adopted_agents(
+    groups: impl IntoIterator<Item = (libc::pid_t, u64)>,
+) -> HashMap<u64, ForegroundAgent> {
+    let mut wanted: HashMap<_, _> = groups.into_iter().collect();
+    let mut agents = HashMap::new();
+    let mut cmdline = Vec::new();
+    // Most jobs exec the CLI as their group leader. This path does no system-wide scan.
+    wanted.retain(|&group, session| {
+        let path = PathBuf::from(format!("/proc/{group}"));
+        let Some(kind) = read_cli_kind(&path, &mut cmdline) else {
+            return true;
+        };
+        let Some(kind) = kind else { return false };
+        let agent = foreground_agent(group, kind, &path);
+        // An interpreter wrapper may still be in front of the native client. Keep
+        // the wrapper as a fallback while checking its children for the actual PID.
+        let shim = cmdline
+            .split(|&b| b == 0)
+            .next()
+            .and_then(|name| Path::new(std::ffi::OsStr::from_bytes(name)).file_name())
+            .is_some_and(|name| name == "sh" || name == "bash");
+        agents.insert(*session, agent);
+        shim
+    });
+    if wanted.is_empty() {
+        return agents;
+    }
+    // A launcher such as npm can remain in front of the native binary. Multiple
+    // candidate processes in one such group make the selected conversation ambiguous.
+    let mut children: HashMap<u64, Option<ForegroundAgent>> = HashMap::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            let group = unsafe { libc::getpgid(pid) };
+            if group != pid
+                && let Some(&session) = wanted.get(&group)
+                && let Some(Some(kind)) = read_cli_kind(&entry.path(), &mut cmdline)
+            {
+                let agent = foreground_agent(pid, kind, &entry.path());
+                children
+                    .entry(session)
+                    .and_modify(|found| *found = None)
+                    .or_insert(Some(agent));
+            }
+        }
+    }
+    for (session, agent) in children {
+        if let Some(agent) = agent {
+            agents.insert(session, agent);
+        } else {
+            agents.remove(&session);
+        }
+    }
+    agents
+}
+
+fn foreground_agent(pid: libc::pid_t, kind: &'static str, path: &Path) -> ForegroundAgent {
+    let active = match kind {
+        "claude" => crate::claude_chat::active(pid as u32),
+        "codex" => crate::codex_chat::active(pid as u32),
+        _ => None,
+    };
+    let resume = match active {
+        Some(Some(id)) => ResumeUpdate::Selected(id),
+        Some(None) => ResumeUpdate::Clear,
+        None => ResumeUpdate::Unknown,
+    };
+    ForegroundAgent {
+        pid: pid as u32,
+        kind,
+        resume,
+        cwd: fs::read_link(path.join("cwd")).ok(),
+    }
+}
+
+/// A command hook is often launched by a shell. Bind it to the first CLI in the
+/// ancestry, so a nested headless Gemini command cannot report for its parent.
+pub fn gemini_hook_origin() -> Option<u32> {
+    let mut pid = unsafe { libc::getppid() } as u32;
+    let mut cmdline = Vec::new();
+    for _ in 0..32 {
+        if pid < 2 {
+            break;
+        }
+        if let Some(agent) = read_cli_kind(&PathBuf::from(format!("/proc/{pid}")), &mut cmdline) {
+            return (agent == Some("gemini")).then_some(pid);
+        }
+        pid = crate::terminal::process_stat(pid).ok()?.parent;
+    }
+    None
+}
+
+/// An unrecognized executable returns None; a recognized CLI's headless invocation
+/// returns Some(None) to stop a hook from being attributed to an outer CLI.
+fn read_cli_kind(path: &Path, cmdline: &mut Vec<u8>) -> Option<Option<&'static str>> {
+    cmdline.clear();
+    fs::File::open(path.join("cmdline"))
+        .and_then(|mut file| file.read_to_end(cmdline))
+        .ok()?;
+    let argv = cmdline
+        .strip_suffix(&[0])
+        .unwrap_or(cmdline)
+        .split(|byte| *byte == 0)
+        .map(std::str::from_utf8)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let (kind, args) = cli_program(&argv)?;
+    Some(interactive(kind, args))
+}
+
+pub(crate) fn agent_tui(argv: &[&str]) -> Option<&'static str> {
+    let (program, args) = cli_program(argv)?;
+    interactive(program, args)
+}
+
+fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     let (program, args) = argv.split_first()?;
-    match program.rsplit('/').next() {
-        Some("opencode" | "opencode.exe" | "opencode2")
+    match (program.rsplit('/').next()?, args) {
+        // These npm entry points run the CLI in the interpreter process. Codex's npm
+        // launcher instead starts a native child, where the writer lock resides.
+        ("node" | "bun", [script, rest @ ..])
+            if script.ends_with("/@google/gemini-cli/bundle/gemini.js")
+                || script.ends_with("/@google/gemini-cli/dist/index.js")
+                || script.ends_with("/bin/gemini") =>
+        {
+            Some(("gemini", rest))
+        }
+        ("node" | "bun", [script, rest @ ..])
+            if script.ends_with("/@anthropic-ai/claude-code/cli.js")
+                || script.ends_with("/bin/claude") =>
+        {
+            Some(("claude", rest))
+        }
+        // Shell-script frontends can keep their interpreter PID for their whole session.
+        ("bash" | "sh", [script, rest @ ..]) if script.ends_with("/bin/claude") => {
+            Some(("claude", rest))
+        }
+        ("bash" | "sh", [script, rest @ ..]) if script.ends_with("/bin/gemini") => {
+            Some(("gemini", rest))
+        }
+        (
+            name @ ("opencode" | "opencode.exe" | "opencode2" | "omp" | "codex" | "codex.exe"
+            | "gemini" | "claude"),
+            _,
+        ) => Some((name, args)),
+        _ => None,
+    }
+}
+
+fn interactive(program: &str, args: &[&str]) -> Option<&'static str> {
+    match program {
+        "opencode" | "opencode.exe" | "opencode2"
             if !args
                 .iter()
                 .any(|arg| *arg == "--mini" || OPENCODE_COMMANDS.contains(arg)) =>
         {
             Some("opencode")
         }
-        Some("omp") if args.iter().all(|arg| arg.starts_with('-')) => Some("omp"),
+        "omp" if args.iter().all(|arg| arg.starts_with('-')) => Some("omp"),
+        "codex" | "codex.exe" if native_interactive("codex", args) => Some("codex"),
+        "claude" if native_interactive("claude", args) => Some("claude"),
+        "gemini" if native_interactive("gemini", args) => Some("gemini"),
         _ => None,
     }
+}
+
+/// Recognize known interactive forms. Do not adopt a noninteractive CLI merely
+/// because an inner shell is waiting for one of its jobs.
+fn native_interactive(kind: &str, args: &[&str]) -> bool {
+    let (commands, headless, valued) = match kind {
+        "codex" => (
+            "agents exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help",
+            "",
+            "-c --config -m --model -s --sandbox -a --ask-for-approval -C --cd --add-dir --enable --disable -p --profile --remote --remote-auth-token-env",
+        ),
+        "claude" => (
+            "agents attach auth auto-mode brief channels commands config doctor extensions gateway install logs mcp plugin plugins project purge respawn rm setup-token stop kill update upgrade help",
+            "-p --print --bg --background --cloud --output-format --input-format --sdk-url --init-only --tmux",
+            "-r --resume --session-id --model --settings --permission-mode --effort --agent",
+        ),
+        "gemini" => (
+            "acp extensions hooks mcp skills help get-install-command",
+            "-p --prompt --list-sessions --delete-session --list-extensions -l --output-format --acp --experimental-acp",
+            "-r --resume -m --model --approval-mode --session-id --prompt-interactive -i",
+        ),
+        _ => return false,
+    };
+    let mut args = args.iter().copied().peekable();
+    let mut first_positional = true;
+    while let Some(arg) = args.next() {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if matches!(flag, "--help" | "-h" | "--version" | "-V" | "-v")
+            || headless
+                .split_ascii_whitespace()
+                .any(|option| option == flag)
+        {
+            return false;
+        }
+        if flag.starts_with('-') {
+            if value.is_none() && valued.split_ascii_whitespace().any(|option| option == flag) {
+                args.next_if(|next| !next.starts_with('-'));
+            }
+        } else if first_positional {
+            if kind == "gemini"
+                || commands
+                    .split_ascii_whitespace()
+                    .any(|command| command == arg)
+            {
+                return false;
+            }
+            first_positional = false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -990,6 +1278,17 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
     use std::sync::mpsc;
+
+    #[test]
+    fn native_launches_require_exact_chat_ids() {
+        let socket = Path::new("/unused.socket");
+        for kind in ["codex", "claude", "gemini"] {
+            assert!(command(kind, 7, socket, Some(Resume::Chat("old")), None).is_err());
+            assert!(command(kind, 7, socket, Some(Resume::Continue), None).is_err());
+        }
+        assert!(command("shell", 7, socket, None, None).is_err());
+        assert!(command("unknown", 7, socket, None, None).is_err());
+    }
 
     fn send(socket: &Path, frame: &[u8]) -> bool {
         let mut client = UnixStream::connect(socket).unwrap();
@@ -1239,7 +1538,7 @@ mod tests {
             .unwrap();
             frame.push(b'\n');
             assert!(send(&server.socket_path, &frame));
-            let crate::event::Event::Agent(update) =
+            let crate::event::Event::Agent(update, _) =
                 rx.recv_timeout(Duration::from_secs(1)).unwrap()
             else {
                 panic!("expected identity update");
@@ -1479,6 +1778,52 @@ mod tests {
         assert_eq!(agent_tui(&["/usr/bin/omp", "--continue"]), Some("omp"));
         assert_eq!(agent_tui(&["omp", "update"]), None);
         assert_eq!(agent_tui(&["omp", "-p", "a prompt"]), None);
+        for argv in [
+            vec!["codex"],
+            vec!["codex", "resume", "b834a7f1-8b85-4abe-b46e-d9f2472abb0f"],
+            vec!["codex", "--no-daemon", "fork", "--last"],
+            vec!["codex", "--remote", "unix://", "resume", "--last"],
+        ] {
+            assert_eq!(agent_tui(&argv), Some("codex"));
+        }
+        for argv in [
+            vec!["claude"],
+            vec!["claude", "--resume", "fixture"],
+            vec!["claude", "--session-id", "fixture"],
+            vec!["node", "/lib/node_modules/@anthropic-ai/claude-code/cli.js"],
+        ] {
+            assert_eq!(agent_tui(&argv), Some("claude"));
+        }
+        for argv in [
+            vec!["gemini", "-r", "uuid"],
+            vec![
+                "node",
+                "/opt/node_modules/@google/gemini-cli/bundle/gemini.js",
+            ],
+            vec!["node", "/usr/local/bin/gemini", "--resume=uuid"],
+        ] {
+            assert_eq!(agent_tui(&argv), Some("gemini"));
+        }
+        for argv in [
+            vec![
+                "codex",
+                "--config",
+                "model=local",
+                "exec",
+                "resume",
+                "--last",
+            ],
+            vec!["codex", "app-server"],
+            vec!["codex", "--remote", "unix://", "exec"],
+            vec!["claude", "--resume", "--print", "fixture"],
+            vec!["claude", "mcp", "serve"],
+            vec!["gemini", "--approval-mode", "auto_edit", "--prompt=hi"],
+            vec!["gemini", "--list-sessions"],
+            vec!["gemini", "mcp", "list"],
+            vec!["node", "/opt/another-tool/gemini.js"],
+        ] {
+            assert_eq!(agent_tui(&argv), None, "{argv:?}");
+        }
         assert_eq!(agent_tui(&["fish"]), None);
         assert_eq!(agent_tui(&[]), None);
     }
@@ -1503,19 +1848,73 @@ mod tests {
             .unwrap();
         let group = launcher.id() as libc::pid_t;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while adopted_agent(group).is_none() {
+        let groups = [(group, 4), (plain.id() as libc::pid_t, 5)];
+        while adopted_agents(groups).is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "the launched agent was never found"
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(adopted_agent(group), Some("opencode"));
-        assert_eq!(adopted_agent(plain.id() as libc::pid_t), None);
+        let found = adopted_agents(groups);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&4].kind, "opencode");
+        assert_eq!(found[&4].resume, ResumeUpdate::Unknown);
         unsafe { libc::kill(-group, libc::SIGKILL) };
         let _ = plain.kill();
         let _ = launcher.wait();
         let _ = plain.wait();
+    }
+
+    #[test]
+    fn adopted_claude_uses_the_live_registration_after_a_chat_switch() {
+        use std::os::unix::process::CommandExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("custom-claude");
+        fs::create_dir_all(config.join("sessions")).unwrap();
+        fs::create_dir_all(config.join("projects/test")).unwrap();
+        let current = "0191567d-af14-7ae2-84cb-b2da6706586b";
+        fs::write(
+            config.join(format!("projects/test/{current}.jsonl")),
+            "fixture",
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg0("claude")
+            .arg("60")
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .current_dir(root)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        fs::write(
+            config.join(format!("sessions/{pid}.json")),
+            json!({
+                "pid": pid, "procStart": crate::terminal::process_start(pid).unwrap().to_string(),
+                "sessionId": current, "cwd": root
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let agent = loop {
+            if let Some(agent) = adopted_agents([(pid as libc::pid_t, 9)]).remove(&9) {
+                break Some(agent);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let _ = child.kill();
+        child.wait().unwrap();
+        let agent = agent.expect("the foreground Claude process was never visible");
+        assert_eq!(agent.pid, pid);
+        assert_eq!(agent.kind, "claude");
+        assert_eq!(agent.resume, ResumeUpdate::Selected(current.into()));
+        assert_eq!(agent.cwd.as_deref(), Some(root));
     }
 
     #[test]
@@ -1537,7 +1936,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let first = b"{\"session\":18446744073709551615,\"state\":\"working\",\"message\":null}\n";
         assert!(send(&path, first));
-        let crate::event::Event::Agent(update) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        let crate::event::Event::Agent(update, _) =
+            rx.recv_timeout(Duration::from_secs(1)).unwrap()
         else {
             panic!("expected lifecycle update");
         };
@@ -1549,7 +1949,8 @@ mod tests {
             &path,
             b"{\"session\":7,\"state\":\"blocked\",\"message\":\"Approval\"}\n"
         ));
-        let crate::event::Event::Agent(update) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        let crate::event::Event::Agent(update, _) =
+            rx.recv_timeout(Duration::from_secs(1)).unwrap()
         else {
             panic!("expected lifecycle update");
         };

@@ -128,6 +128,30 @@ test("a frame lost to a stalled handshake is retried", () => isolated(async () =
   }
 }));
 
+test("coalescing status updates keeps the latest current resume selection", () => isolated(async () => {
+  const server = await crit(await mkdtemp(path.join(tmpdir(), "crit-selection-")));
+  try {
+    const reporter = createReporter();
+    for (const identity of ["second", null]) {
+      const sending = reporter.report("working", undefined, () => true, "first");
+      const change = reporter.report("working", undefined, () => true, identity);
+      const latest = reporter.report("idle");
+      await Promise.all([sending, change, latest]);
+      assert.deepEqual(JSON.parse(server.frames.at(-1)).resume,
+        identity ? { status: "selected", identity } : { status: "clear" });
+    }
+    let valid = true;
+    const sending = reporter.report("working", undefined, () => true, "durable");
+    reporter.report("working", undefined, () => valid, "discarded");
+    const latest = reporter.report("idle");
+    valid = false;
+    await Promise.all([sending, latest]);
+    assert.equal(JSON.parse(server.frames.at(-1)).resume.identity, "durable");
+  } finally {
+    await server.close();
+  }
+}));
+
 test("message truncation never splits a surrogate pair", () => isolated(async () => {
   const server = await crit(await mkdtemp(path.join(tmpdir(), "crit-surrogate-")));
   try {

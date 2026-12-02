@@ -1,8 +1,14 @@
+mod codex;
+mod policy;
+mod watchdog;
+pub(crate) use watchdog::run as watchdog;
+
+use crate::{intent::Agent, settings::Settings};
 use anyhow::{Context, Result};
 use semver::Version;
 use std::{
     env,
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     os::unix::{
@@ -15,19 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const TOOLS: [(&str, &str, &str); 2] = [
-    ("OMP", "omp", "update"),
-    ("OpenCode", "opencode", "upgrade"),
-];
+const TOOLS: [Agent; 4] = [Agent::Codex, Agent::OpenCode, Agent::Claude, Agent::Gemini];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum State {
-    Checking,
-    Ready,
-    Failed,
-    #[default]
-    Missing,
-}
 /// How long an updater may run, even after Crit has quit. One still running by then has hung, as
 /// `opencode upgrade` has: left waiting in epoll for hours, holding its runtime's memory and waking
 /// the CPU, until killed by hand.
@@ -39,7 +34,6 @@ const DIAGNOSTIC_BYTES: u64 = 4096;
 const CHECK_DEADLINE: Duration = Duration::from_secs(15);
 
 const OPENCODE_PACKAGE: &str = "@opencode/cli";
-const OPENCODE_PLATFORM_PACKAGE: &str = "@opencode/cli-linux-x64";
 
 // A private, automatically removed file captures both streams without pipe
 // backpressure, updater banners, or unbounded in-memory output buffers.
@@ -47,8 +41,7 @@ struct UpdateProcess {
     child: Child,
     output: File,
     started: Instant,
-    /// The deadline `timeout` holds the updater to; `None` when it runs without one.
-    deadline: Option<Duration>,
+    deadline: Duration,
 }
 
 /// Why an updater did not succeed.
@@ -73,12 +66,7 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl UpdateProcess {
-    /// `None` when the program is not installed. Updaters outlive Crit, so only a process of
-    /// their own can stop one that hangs: coreutils `timeout`, holding it to `deadline`. It leads
-    /// the process group the updater runs in, so its signals reach what the updater started too:
-    /// at the deadline it asks them all to stop (SIGTERM), and if the updater is still running
-    /// `STOP_GRACE` later, it kills them (SIGKILL). Without `timeout`, the updater runs directly,
-    /// with no deadline.
+    /// Installers get their own watchdog, which outlives the Crit window.
     #[cfg(test)]
     fn spawn(program: &str, argument: &str, deadline: Duration) -> Result<Option<Self>> {
         let Some(path) = locate(program).with_context(|| format!("find {program}"))? else {
@@ -87,20 +75,50 @@ impl UpdateProcess {
         Self::spawn_at(&path, &[argument], deadline).map(Some)
     }
 
-    fn spawn_at(path: &Path, arguments: &[&str], deadline: Duration) -> Result<Self> {
-        let context = || format!("start {} {}", path.display(), arguments.join(" "));
-        let timeout = locate("timeout").ok().flatten();
-        let mut command = match &timeout {
-            Some(timeout) => {
-                let mut command = Command::new(timeout);
-                command
-                    .arg(format!("--kill-after={}s", STOP_GRACE.as_secs_f64()))
-                    .arg(format!("{}s", deadline.as_secs_f64()))
-                    .arg(&path);
-                command
-            }
-            None => Command::new(&path),
+    fn spawn_at(path: &Path, arguments: &[impl AsRef<OsStr>], deadline: Duration) -> Result<Self> {
+        Self::supervised(path, arguments, deadline, STOP_GRACE)
+    }
+
+    fn probe(path: &Path, arguments: &[impl AsRef<OsStr>]) -> Result<Self> {
+        Self::supervised(path, arguments, CHECK_DEADLINE, Duration::ZERO)
+    }
+
+    fn supervised(
+        path: &Path,
+        arguments: &[impl AsRef<OsStr>],
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<Self> {
+        let context = || {
+            format!(
+                "start {} {}",
+                path.display(),
+                arguments
+                    .iter()
+                    .map(|arg| arg.as_ref().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
         };
+        let mut command = if let Some(timeout) = locate("timeout").ok().flatten() {
+            let mut command = Command::new(timeout);
+            if grace.is_zero() {
+                command.arg("--signal=KILL");
+            } else {
+                command.arg(format!("--kill-after={}s", grace.as_secs_f64()));
+            }
+            command.arg(format!("{}s", deadline.as_secs_f64()));
+            command
+        } else {
+            let mut command = Command::new("/proc/self/exe");
+            command.args([
+                "__update-watchdog",
+                &deadline.as_millis().to_string(),
+                &grace.as_millis().to_string(),
+            ]);
+            command
+        };
+        command.arg(path);
         let output = tempfile::tempfile().context("capture updater output")?;
         let started = Instant::now();
         let child = command
@@ -116,7 +134,7 @@ impl UpdateProcess {
             child,
             output,
             started,
-            deadline: timeout.is_some().then_some(deadline),
+            deadline,
         })
     }
 
@@ -152,11 +170,10 @@ impl UpdateProcess {
         // when it had to be killed, 137, or SIGKILL itself where `timeout` kills its whole
         // process group, itself included, as GNU's does. Before the deadline, these statuses are
         // the updater's own.
-        if let Some(deadline) = self.deadline
-            && self.started.elapsed() >= deadline
+        if self.started.elapsed() >= self.deadline
             && (matches!(status.code(), Some(124 | 137)) || status.signal() == Some(libc::SIGKILL))
         {
-            return Some(Err(Failure::TimedOut(deadline)));
+            return Some(Err(Failure::TimedOut(self.deadline)));
         }
         let detail = self
             .diagnostic()
@@ -181,37 +198,39 @@ impl UpdateProcess {
 enum Check {
     Running(UpdateProcess),
     Ready,
+    Available(String),
     Missing,
 }
 
 /// Background release checks and the installers they start. Dropping this never interrupts an
-/// installer; its separate `timeout` process still holds it to the deadline.
+/// installer; its separate watchdog still holds it to the deadline.
 #[derive(Default)]
 pub struct Checks {
     pending: Option<mpsc::Receiver<(&'static str, Result<Check, String>)>>,
     updaters: Vec<(String, Result<UpdateProcess, String>)>,
-    states: [State; TOOLS.len()],
 }
 
 /// Checks every owning-window launch, without waiting for either the network or an agent runtime.
 /// Other windows leave the installed tools alone.
-pub fn start(owns_workspace: bool) -> Checks {
-    if !owns_workspace {
+pub fn start(owns_workspace: bool, settings: &Settings) -> Checks {
+    if !owns_workspace || !TOOLS.iter().any(|agent| settings.allows(*agent)) {
         return Checks::default();
     }
     let (tx, rx) = mpsc::channel();
     let mut checks = Checks {
         pending: Some(rx),
-        states: [State::Checking; TOOLS.len()],
         ..Checks::default()
     };
-    for (name, program, argument) in TOOLS {
+    for agent in TOOLS {
+        if !settings.allows(agent) {
+            continue;
+        }
+        let (name, program) = (agent.label(), agent.as_str());
         let tx = tx.clone();
         if let Err(error) = std::thread::Builder::new()
             .name(format!("{program}-update"))
             .spawn(move || {
-                let outcome =
-                    check_and_update(program, argument).map_err(|error| format!("{error:#}"));
+                let outcome = check_and_update(agent).map_err(|error| format!("{error:#}"));
                 let _ = tx.send((name, outcome));
             })
         {
@@ -227,10 +246,6 @@ impl Checks {
     /// Startup may launch agents only after every version check and installer has finished.
     pub fn is_running(&self) -> bool {
         self.pending.is_some() || !self.updaters.is_empty()
-    }
-
-    pub fn states(&self) -> &[State; TOOLS.len()] {
-        &self.states
     }
 
     #[cfg(test)]
@@ -251,27 +266,19 @@ impl Checks {
         Self {
             updaters,
             pending: None,
-            ..Self::default()
         }
     }
 
-    /// Errors for the updaters that failed since the last call. Successful updates are silent.
+    /// New update notices and failures. Successful installs are silent.
     pub fn poll(&mut self) -> Vec<String> {
+        let mut messages = Vec::new();
         while let Some(pending) = &self.pending {
             match pending.try_recv() {
-                Ok((name, Ok(check))) => {
-                    let state = match check {
-                        Check::Running(process) => {
-                            self.updaters.push((name.to_owned(), Ok(process)));
-                            State::Checking
-                        }
-                        Check::Ready => State::Ready,
-                        Check::Missing => State::Missing,
-                    };
-                    if let Some(index) = TOOLS.iter().position(|tool| tool.0 == name) {
-                        self.states[index] = state;
-                    }
+                Ok((name, Ok(Check::Running(process)))) => {
+                    self.updaters.push((name.to_owned(), Ok(process)));
                 }
+                Ok((_, Ok(Check::Available(message)))) => messages.push(message),
+                Ok((_, Ok(Check::Ready | Check::Missing))) => {}
                 Ok((name, Err(error))) => {
                     self.updaters.push((name.to_owned(), Err(error)));
                 }
@@ -279,8 +286,6 @@ impl Checks {
                 Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
             }
         }
-        let mut errors = Vec::new();
-        let states = &mut self.states;
         self.updaters.retain_mut(|(name, process)| {
             let outcome = match process {
                 Ok(process) => match process.poll() {
@@ -289,13 +294,6 @@ impl Checks {
                 },
                 Err(error) => Err(Failure::Error(std::mem::take(error))),
             };
-            if let Some(index) = TOOLS.iter().position(|tool| tool.0 == name.as_str()) {
-                states[index] = if outcome.is_ok() {
-                    State::Ready
-                } else {
-                    State::Failed
-                };
-            }
             let failure = match outcome {
                 Ok(()) => return false,
                 Err(Failure::TimedOut(deadline)) => {
@@ -303,44 +301,74 @@ impl Checks {
                 }
                 Err(Failure::Error(detail)) => format!("failed: {detail}"),
             };
-            errors.push(format!(
+            messages.push(format!(
                 "{name} update {failure}. Continuing with the installed version."
             ));
             false
         });
-        errors
+        messages
     }
 }
 
-fn check_and_update(program: &str, argument: &str) -> Result<Check> {
+fn check_and_update(agent: Agent) -> Result<Check> {
+    let program = agent.as_str();
     let Some(path) = locate(program).with_context(|| format!("find {program}"))? else {
         return Ok(Check::Missing);
     };
-    // OMP's own updater already performs a metadata-only check before downloading anything.
-    // Let it resolve its build-service override, installation method and stable/canary setting.
-    if program == "omp" {
-        return UpdateProcess::spawn_at(&path, &[argument], UPDATE_DEADLINE).map(Check::Running);
+    match agent {
+        Agent::Codex => codex::check(&path),
+        Agent::Claude | Agent::Gemini => policy::check_managed(agent, &path),
+        Agent::OpenCode => check_opencode(&path, policy::opencode()?, release_json),
+        _ => Ok(Check::Ready),
     }
-    let installed = installed_version(&path)?;
+}
+
+fn check_opencode(
+    path: &Path,
+    policy: Option<policy::OpenCode>,
+    release: impl Fn(&str) -> Result<serde_json::Value>,
+) -> Result<Check> {
+    if matches!(
+        policy,
+        Some(policy::OpenCode::Auto | policy::OpenCode::NoNetwork)
+    ) {
+        return Ok(Check::Ready);
+    }
+    let argument = "upgrade";
+    let installed = installed_version(path)?;
     if installed.major != 2 || !installed.pre.is_empty() {
+        if policy.is_some() {
+            return Ok(Check::Ready); // OpenCode checks its own preview channel.
+        }
         // Custom builds and preview versions do not identify an npm dist-tag. Let the native
         // updater resolve their channel rather than guessing or moving them to stable.
-        return UpdateProcess::spawn_at(&path, &[argument], UPDATE_DEADLINE).map(Check::Running);
+        return UpdateProcess::spawn_at(path, &[argument], UPDATE_DEADLINE).map(Check::Running);
     }
-    let metadata = release_json("https://registry.npmjs.org/@opencode%2Fcli/latest")?;
-    let published = opencode_release_version(&metadata)?;
+    let metadata = release("https://registry.npmjs.org/@opencode%2Fcli/latest")?;
+    let published = release_version(&metadata, OPENCODE_PACKAGE)?;
     if published.major == installed.major && published.cmp_precedence(&installed).is_gt() {
         // The launcher can be published before its native binary. Do not start an installer
-        // until the exact Linux x64 dependency advertised by that launcher is available.
-        let platform = release_json(&format!(
-            "https://registry.npmjs.org/@opencode%2Fcli-linux-x64/{published}"
+        // until the exact dependency for this machine is available.
+        let platform_package = platform_package(env::consts::ARCH);
+        check_platform_dependency(&metadata, &platform_package)?;
+        let platform = release(&format!(
+            "https://registry.npmjs.org/{}/{published}",
+            platform_package.replace('/', "%2F")
         ))?;
         anyhow::ensure!(
-            release_version(&platform, OPENCODE_PLATFORM_PACKAGE)? == published,
+            release_version(&platform, &platform_package)? == published,
             "OpenCode platform release does not match launcher version {published}"
         );
+        if matches!(
+            policy,
+            Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
+        ) {
+            return Ok(Check::Available(format!(
+                "OpenCode {published} is available (installed {installed}). Run `opencode upgrade {published}` to install it."
+            )));
+        }
     }
-    update_if_newer(&path, argument, &installed, &published)
+    update_if_newer(path, argument, &installed, &published)
         .map(|process| process.map_or(Check::Ready, Check::Running))
 }
 
@@ -356,14 +384,22 @@ fn release_version(metadata: &serde_json::Value, package: &str) -> Result<Versio
     )
 }
 
-fn opencode_release_version(metadata: &serde_json::Value) -> Result<Version> {
-    let version = release_version(metadata, OPENCODE_PACKAGE)?;
+fn platform_package(arch: &str) -> String {
+    let arch = match arch {
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    format!("@opencode/cli-linux-{arch}")
+}
+
+fn check_platform_dependency(metadata: &serde_json::Value, package: &str) -> Result<()> {
     anyhow::ensure!(
-        metadata["optionalDependencies"][OPENCODE_PLATFORM_PACKAGE].as_str()
-            == metadata["version"].as_str(),
-        "OpenCode release has no matching {OPENCODE_PLATFORM_PACKAGE} dependency"
+        metadata["optionalDependencies"][package].as_str() == metadata["version"].as_str(),
+        "OpenCode release has no matching {package} dependency"
     );
-    Ok(version)
+    Ok(())
 }
 
 fn parse_version(text: &str) -> Result<Version> {
@@ -375,15 +411,15 @@ fn parse_version(text: &str) -> Result<Version> {
 
 /// npm's manifest describes this exact executable. Reading it avoids booting OpenCode's runtime
 /// just to ask its version; standalone binaries and other installation layouts use `--version`.
-fn package_version(path: &Path) -> Option<Version> {
+fn package_version(path: &Path, name: &str, command: &str) -> Option<Version> {
     let binary = path.canonicalize().ok()?;
     let root = binary.parent()?.parent()?;
     let package: serde_json::Value =
         serde_json::from_reader(File::open(root.join("package.json")).ok()?).ok()?;
-    if package["name"] != OPENCODE_PACKAGE {
+    if package["name"] != name {
         return None;
     }
-    let entry = package["bin"]["opencode"].as_str()?;
+    let entry = package["bin"][command].as_str()?;
     if root.join(entry).canonicalize().ok()? != binary {
         return None;
     }
@@ -391,12 +427,17 @@ fn package_version(path: &Path) -> Option<Version> {
 }
 
 fn installed_version(path: &Path) -> Result<Version> {
-    if let Some(version) = package_version(path) {
+    if let Some(version) = package_version(path, OPENCODE_PACKAGE, "opencode") {
         return Ok(version);
     }
-    let mut process = UpdateProcess::spawn_at(path, &["--version"], CHECK_DEADLINE)?;
+    command_version(path)
+}
+
+fn command_version(path: &Path) -> Result<Version> {
+    let mut process = UpdateProcess::probe(path, &["--version"])?;
     process.wait().context("read installed version")?;
-    parse_version(&process.diagnostic()?)
+    let output = process.diagnostic()?;
+    parse_version(output.strip_prefix("codex-cli ").unwrap_or(&output))
 }
 
 fn release_json(url: &str) -> Result<serde_json::Value> {
@@ -439,7 +480,7 @@ fn update_if_newer(
 /// the first `PATH` folder with an executable file by that name. `None` when there is no file by
 /// that name. One that is there but cannot be run, with no other to run instead, is a permission
 /// error, as it is to spawn: a failure to start, not a tool that is not installed.
-fn locate(program: &str) -> io::Result<Option<PathBuf>> {
+pub(crate) fn locate(program: &str) -> io::Result<Option<PathBuf>> {
     let mut denied = false;
     let mut runnable = |candidate: PathBuf| match fs::metadata(&candidate) {
         Ok(metadata) if metadata.is_file() && executable(&candidate) => Some(candidate),
@@ -466,7 +507,7 @@ fn locate(program: &str) -> io::Result<Option<PathBuf>> {
 }
 
 /// Whether this process may execute `path`.
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     CString::new(path.as_os_str().as_bytes())
         .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
 }
@@ -678,6 +719,42 @@ exit 9"#,
     }
 
     #[test]
+    fn opencode_with_install_disabled_checks_releases_and_only_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("opencode.json"), r#"{"autoupdate":false}"#).unwrap();
+        let mode = policy::opencode_in(dir.path()).unwrap();
+        let binary = dir.path().join("opencode");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.4.2; else : > \"$0.upgraded\"; fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let platform = platform_package(env::consts::ARCH);
+        let requests = std::cell::RefCell::new(Vec::new());
+        let result = check_opencode(&binary, mode, |url| {
+            requests.borrow_mut().push(url.to_owned());
+            Ok(if url.ends_with("/latest") {
+                serde_json::json!({"name":OPENCODE_PACKAGE, "version":"2.4.3","optionalDependencies":{&platform:"2.4.3"}})
+            } else {
+                serde_json::json!({"name":platform,"version":"2.4.3"})
+            })
+        }).unwrap();
+        assert!(matches!(result, Check::Available(s) if s.contains("opencode upgrade 2.4.3")));
+        assert_eq!(requests.into_inner().len(), 2);
+        assert!(!binary.with_extension("upgraded").exists());
+        for policy in [policy::OpenCode::NoNetwork, policy::OpenCode::Auto] {
+            assert!(matches!(
+                check_opencode(&binary, Some(policy), |_| panic!(
+                    "unexpected network request"
+                ))
+                .unwrap(),
+                Check::Ready
+            ));
+        }
+    }
+
+    #[test]
     fn current_newer_installed_or_other_major_never_starts_an_upgrade() {
         let directory = tempfile::tempdir().unwrap();
         let updater = directory.path().join("updater");
@@ -725,14 +802,16 @@ exit 9"#,
             "version": "2.2.0",
             "optionalDependencies": { "@opencode/cli-linux-x64": "2.2.0" }
         });
-        assert_eq!(
-            opencode_release_version(&metadata).unwrap(),
-            Version::parse("2.2.0").unwrap()
-        );
+        let package = platform_package("x86_64");
+        assert!(check_platform_dependency(&metadata, &package).is_ok());
+        let arm_package = platform_package("aarch64");
+        assert!(check_platform_dependency(&metadata, &arm_package).is_err());
+        metadata["optionalDependencies"]["@opencode/cli-linux-arm64"] = "2.2.0".into();
+        assert!(check_platform_dependency(&metadata, &arm_package).is_ok());
         metadata["optionalDependencies"]["@opencode/cli-linux-x64"] = "2.1.0".into();
-        assert!(opencode_release_version(&metadata).is_err());
+        assert!(check_platform_dependency(&metadata, &package).is_err());
         metadata["optionalDependencies"] = serde_json::json!({});
-        assert!(opencode_release_version(&metadata).is_err());
+        assert!(check_platform_dependency(&metadata, &package).is_err());
         metadata["name"] = "unrelated-package".into();
         assert!(release_version(&metadata, OPENCODE_PACKAGE).is_err());
 
@@ -741,13 +820,13 @@ exit 9"#,
             "version": "2.2.0"
         });
         assert_eq!(
-            release_version(&platform, OPENCODE_PLATFORM_PACKAGE).unwrap(),
+            release_version(&platform, &package).unwrap(),
             Version::parse("2.2.0").unwrap()
         );
         platform["version"] = serde_json::Value::Null;
-        assert!(release_version(&platform, OPENCODE_PLATFORM_PACKAGE).is_err());
+        assert!(release_version(&platform, &package).is_err());
         platform["version"] = "2.2.0\nunexpected output".into();
-        assert!(release_version(&platform, OPENCODE_PLATFORM_PACKAGE).is_err());
+        assert!(release_version(&platform, &package).is_err());
     }
 
     #[test]
@@ -785,15 +864,15 @@ exit 9"#,
         fs::write(root.join("bin/other.exe"), "").unwrap();
         package["bin"]["opencode"] = "./bin/other.exe".into();
         fs::write(&manifest, package.to_string()).unwrap();
-        assert!(package_version(&link).is_none());
+        assert!(package_version(&link, OPENCODE_PACKAGE, "opencode").is_none());
         package["bin"]["opencode"] = "./bin/opencode.exe".into();
         package["name"] = "unrelated-package".into();
         fs::write(&manifest, package.to_string()).unwrap();
-        assert!(package_version(&link).is_none());
+        assert!(package_version(&link, OPENCODE_PACKAGE, "opencode").is_none());
         package["name"] = "@opencode/cli".into();
         package["version"] = "2.2.0\nunexpected output".into();
         fs::write(&manifest, package.to_string()).unwrap();
-        assert!(package_version(&link).is_none());
+        assert!(package_version(&link, OPENCODE_PACKAGE, "opencode").is_none());
     }
 
     #[test]

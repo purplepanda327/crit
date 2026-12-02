@@ -1,17 +1,25 @@
+mod cleanup;
+mod new_tab;
+mod new_tab_pointer;
+mod overview_actions;
+mod resize;
+mod services;
 use crate::{
     checks, clipboard, compose,
-    event::Event,
+    event::{ClipboardTarget, Event},
     integration::{self, AgentState},
     intent::{self, Agent as AgentKind, Command as IntentCommand, Plan},
     keys::{self, Action},
     kitty, limits, restore,
     sandbox::{self, Sandbox},
     selection::Selection,
+    settings::Settings,
     terminal::Session,
     ui, updates,
     worktree::{self, Worktree},
 };
 use anyhow::{Context, Result};
+pub(crate) use cleanup::{Cleanup, CleanupStep};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -24,15 +32,20 @@ use crossterm::{
         BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
+pub(crate) use new_tab::{NewTabDestination, NewTabPicker, NewTabStep};
+pub(crate) use new_tab_pointer::{NewTabHit, NewTabPointer};
+use overview_actions::OverviewTarget;
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+pub(crate) use services::{ServiceAction, ServiceInventory, StopService};
 use std::{
-    collections::VecDeque,
+    cell::Cell,
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -53,6 +66,12 @@ pub enum Confirm {
     CloseSession,
     StopEnvironment,
     StopCompose,
+    OverviewStop {
+        compose: bool,
+        target: OverviewTarget,
+        path: PathBuf,
+        back: Option<Box<crate::overview::Overview>>,
+    },
     /// Delete a checkout: `None` is the focused worktree, `Some` the one a worktree pane row names.
     RemoveWorktree {
         tree: Option<Worktree>,
@@ -70,6 +89,8 @@ pub struct ProjectPicker {
     request: u64,
     search_text: Vec<String>,
     matches: Vec<usize>,
+    /// First row and page height from the last draw, shared by scrolling and page keys.
+    viewport: Cell<(usize, usize)>,
 }
 
 enum ProjectSelection {
@@ -95,6 +116,7 @@ impl ProjectPicker {
             request,
             search_text: Vec::new(),
             matches: Vec::new(),
+            viewport: Cell::new((0, 1)),
         })
     }
 
@@ -122,12 +144,29 @@ impl ProjectPicker {
         self.selected = 0;
     }
 
-    pub fn visible_projects(&self) -> impl ExactSizeIterator<Item = &PathBuf> {
-        self.matches.iter().map(|&index| &self.projects[index])
+    pub fn visible_projects(&self, first: usize) -> impl ExactSizeIterator<Item = &PathBuf> {
+        self.matches[first..]
+            .iter()
+            .map(|&index| &self.projects[index])
     }
 
     pub fn shows_terminal(&self) -> bool {
         self.terminal_path.is_some() && self.input.trim().is_empty()
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.matches.len() + usize::from(self.shows_terminal())
+    }
+
+    pub fn visible_rows(&self, height: usize) -> std::ops::Range<usize> {
+        let count = self.row_count();
+        let (first, _) = self.viewport.get();
+        let first = first
+            .min(self.selected)
+            .max((self.selected + 1).saturating_sub(height))
+            .min(count.saturating_sub(height));
+        self.viewport.set((first, height));
+        first..(first + height).min(count)
     }
 
     fn paste(&mut self, text: &str) {
@@ -186,8 +225,20 @@ impl ProjectPicker {
             | KeyCode::BackTab
             | KeyCode::Home
             | KeyCode::End => {
-                let count = self.matches.len() + usize::from(self.shows_terminal());
+                let count = self.row_count();
                 navigate(key, &mut self.selected, count);
+            }
+            KeyCode::PageDown => {
+                let (first, height) = self.viewport.get();
+                let count = self.row_count();
+                self.selected = (self.selected + height).min(count.saturating_sub(1));
+                self.viewport
+                    .set(((first + height).min(count.saturating_sub(height)), height));
+            }
+            KeyCode::PageUp => {
+                let (first, height) = self.viewport.get();
+                self.selected = self.selected.saturating_sub(height);
+                self.viewport.set((first.saturating_sub(height), height));
             }
             _ => {
                 let previous_len = self.input.len();
@@ -201,11 +252,64 @@ impl ProjectPicker {
     }
 }
 
+pub struct SettingsDialog {
+    pub dashboard: Option<crate::overview::Overview>,
+    pub draft: Settings,
+    pub selected: usize,
+    pub path: PathBuf,
+    pub error: Option<String>,
+}
+
+impl SettingsDialog {
+    fn new(draft: Settings, path: PathBuf) -> Self {
+        let selected = AgentKind::ALL_AGENTS
+            .iter()
+            .position(|&agent| agent == draft.default_agent())
+            .unwrap_or(0);
+        Self {
+            dashboard: None,
+            draft,
+            selected,
+            path,
+            error: None,
+        }
+    }
+
+    /// Returns true once the changes have been saved.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        navigate(key, &mut self.selected, AgentKind::ALL_AGENTS.len());
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let agent = AgentKind::ALL_AGENTS[self.selected];
+        match key.code {
+            KeyCode::Char(' ') => {
+                if let Some(index) = self.draft.enabled.iter().position(|&item| item == agent) {
+                    self.draft.enabled.remove(index);
+                } else {
+                    self.draft.enabled.push(agent);
+                }
+            }
+            KeyCode::Char('d' | 'D') => {
+                self.draft.enabled.retain(|&item| item != agent);
+                self.draft.enabled.insert(0, agent);
+            }
+            KeyCode::Enter => match self.draft.write_to(&self.path) {
+                Ok(()) => return true,
+                Err(error) => self.error = Some(format!("{error:#}")),
+            },
+            _ => {}
+        }
+        false
+    }
+}
+
 pub struct IntentDialog {
     pub input: String,
     pub error: Option<String>,
     pub loading: bool,
     pub pending: bool,
+    pub ask_enabled: bool,
     stale: bool,
     worker: Option<std::thread::JoinHandle<()>>,
     request: u64,
@@ -217,6 +321,10 @@ pub struct IntentDialog {
 }
 
 impl IntentDialog {
+    pub fn editable(&self) -> bool {
+        !self.pending && !self.submitted && !self.stale
+    }
+
     pub fn question(&self) -> Option<&str> {
         self.conversation
             .iter()
@@ -255,6 +363,13 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Split side by side", IntentCommand::SplitVertical),
     ("Split top and bottom", IntentCommand::SplitHorizontal),
     ("Full width", IntentCommand::FullWidth),
+    ("Balance pane sizes", IntentCommand::Balance),
+    ("Swap split panes", IntentCommand::SwapPanes),
+    ("Next pane needing attention", IntentCommand::NextAttention),
+    ("Workspace overview", IntentCommand::Overview),
+    ("Zoom / restore focused pane", IntentCommand::Zoom),
+    ("Tile open panes / restore layout", IntentCommand::Tile),
+    ("Rename focused pane", IntentCommand::Rename),
     ("Toggle global resources", IntentCommand::Worktrees),
     ("Start project services (Compose)", IntentCommand::ComposeUp),
     (
@@ -280,20 +395,63 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
         IntentCommand::RemoveWorktree,
     ),
     ("Toggle native Kitty shortcuts", IntentCommand::ToggleNative),
+    ("Find in pane scrollback", IntentCommand::Find),
+    ("Agent settings (/setting)", IntentCommand::Settings),
+    ("New tab", IntentCommand::NewTab),
+    ("Ask Crit", IntentCommand::AskCrit),
+    (
+        "Toggle agent CPU and memory limit",
+        IntentCommand::ToggleAgentCpu,
+    ),
     ("Exit Crit", IntentCommand::Quit),
 ];
 
-#[derive(Clone, Copy)]
-pub enum NewTabAction {
-    Home,
-    Command(IntentCommand),
+pub struct CommandPalette {
+    target: Option<OverviewTarget>,
+    pub dashboard: Option<crate::overview::Overview>,
+    pub request: u64,
+    pub revision: u64,
+    pub query: String,
+    pub matches: Vec<(&'static str, IntentCommand)>,
+    pub selected: usize,
+}
+
+impl CommandPalette {
+    fn new(request: u64) -> Self {
+        Self {
+            target: None,
+            dashboard: None,
+            request,
+            revision: 0,
+            query: String::new(),
+            matches: COMMANDS.to_vec(),
+            selected: 0,
+        }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut String)) {
+        let previous = self.query.len();
+        edit(&mut self.query);
+        if previous == self.query.len() {
+            return;
+        }
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.to_ascii_lowercase();
+        self.matches.clear();
+        self.matches
+            .extend(COMMANDS.iter().copied().filter(|(label, _)| {
+                let label = label.to_ascii_lowercase();
+                query.split_whitespace().all(|word| label.contains(word))
+            }));
+        self.selected = 0;
+    }
 }
 
 #[derive(Clone)]
 pub enum AgentTarget {
-    Home {
-        path: PathBuf,
-    },
     OpenProject {
         path: PathBuf,
     },
@@ -307,7 +465,7 @@ pub enum AgentTarget {
         tree: Worktree,
     },
     Session {
-        tree: String,
+        workspace: u64,
         session: Option<u64>,
     },
 }
@@ -318,14 +476,26 @@ pub enum NavigationRetry {
 }
 
 pub enum Modal {
+    Overview(crate::overview::Overview),
+    Cleanup(Cleanup),
+    StopService(StopService),
+    Rename {
+        target: OverviewTarget,
+        input: String,
+        request: u64,
+        back: Option<crate::overview::Overview>,
+    },
+    CloseGroup {
+        empty_tabs: Vec<u64>,
+        sessions: Vec<u64>,
+        name: String,
+        back: Option<crate::overview::Overview>,
+    },
+    Settings(SettingsDialog),
     Intent(IntentDialog),
-    Commands {
-        selected: usize,
-    },
-    NewTab {
-        choices: Vec<(String, NewTabAction)>,
-        selected: usize,
-    },
+    Commands(CommandPalette),
+    Find(crate::find::Find),
+    NewTab(NewTabPicker),
     OpenProject(ProjectPicker),
     Loading {
         request: u64,
@@ -337,11 +507,13 @@ pub enum Modal {
     },
     NewWorktree {
         input: String,
+        request: u64,
         /// When set, the created worktree opens as the second pane of this layout.
         split: Option<LayoutMode>,
         repository: worktree::Repository,
     },
     ChooseAgent {
+        choices: Vec<AgentKind>,
         selected: usize,
         target: AgentTarget,
         /// Keep the location form so a failed open can be edited without losing its input.
@@ -376,6 +548,7 @@ pub struct TerminalSplit {
     pub secondary: u64,
     pub layout: LayoutMode,
     pub split_ratio: u16,
+    pub height_ratio: u16,
 }
 impl TerminalSplit {
     fn contains(self, session: u64) -> bool {
@@ -384,6 +557,10 @@ impl TerminalSplit {
 }
 
 pub struct Workspace {
+    /// Identity of this open tab, including distinct tabs for the same plain folder.
+    pub instance: u64,
+    pub services: ServiceInventory,
+    pub custom_name: Option<String>,
     pub tree: Worktree,
     pub source: Option<PathBuf>,
     pub sessions: Vec<Session>,
@@ -393,7 +570,11 @@ pub struct Workspace {
 }
 impl Workspace {
     fn new(tree: Worktree) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
+            services: ServiceInventory::default(),
+            custom_name: None,
             tree,
             source: None,
             sessions: Vec::new(),
@@ -403,7 +584,9 @@ impl Workspace {
         }
     }
     pub fn label(&self) -> &str {
-        self.tree.label()
+        self.custom_name
+            .as_deref()
+            .unwrap_or_else(|| self.tree.label())
     }
 }
 
@@ -411,6 +594,7 @@ pub struct Pane {
     pub workspace: usize,
     pub session: usize,
     pub secondary: bool,
+    pub area: Rect,
     pub body: Rect,
     pub scrollbar: Option<Scrollbar>,
 }
@@ -423,6 +607,22 @@ pub struct Scrollbar {
 }
 
 impl Scrollbar {
+    /// A full-width terminal shares its outer column with the scroll thumb. Text,
+    /// wide characters, links and application colours keep ownership of their cells.
+    pub fn has_space(self, screen: &vt100::Screen, body: Rect, row: u16) -> bool {
+        self.track.x >= body.right()
+            || screen
+                .cell(row - body.y, self.track.x - body.x)
+                .is_none_or(|cell| {
+                    !cell.has_contents()
+                        && !cell.is_wide_continuation()
+                        && cell.bgcolor() == vt100::Color::Default
+                        && !cell.inverse()
+                        && !cell.underline()
+                        && cell.hyperlink().is_none()
+                })
+    }
+
     fn offset_at(self, row: u16, grab: u16) -> usize {
         let travel = self.track.height.saturating_sub(self.thumb.height);
         let position = row
@@ -435,45 +635,73 @@ impl Scrollbar {
 
 #[derive(Clone, Copy)]
 pub struct SplitDivider {
+    pub cut: crate::tiles::Cut,
     pub track: Rect,
     pub handle: Rect,
-    pub available_width: u16,
+    pub origin: u16,
+    pub span: u16,
 }
 
 impl SplitDivider {
-    const MIN_PANE_WIDTH: u16 = 28;
-
-    pub fn left_width(available_width: u16, ratio: u16) -> u16 {
-        let scale = u32::from(restore::SPLIT_RATIO_SCALE);
-        let width = (u32::from(available_width) * u32::from(ratio.min(restore::SPLIT_RATIO_SCALE))
-            + scale / 2)
-            / scale;
-        let minimum = Self::MIN_PANE_WIDTH.min(available_width / 2);
-        (width as u16).clamp(minimum, available_width - minimum)
-    }
-
-    fn ratio_at(self, column: u16, grab: u16) -> u16 {
-        let minimum = Self::MIN_PANE_WIDTH.min(self.available_width / 2);
-        // Grab offset is relative to the handle's left edge, before the pane boundary.
-        let width = (u32::from(column) + u32::from(self.track.x - self.handle.x))
-            .saturating_sub(u32::from(grab))
-            .clamp(
-                u32::from(minimum),
-                u32::from(self.available_width - minimum),
-            );
-        ((width * u32::from(restore::SPLIT_RATIO_SCALE) + u32::from(self.available_width) / 2)
-            / u32::from(self.available_width.max(1))) as u16
+    fn hit(self, column: u16, row: u16, panes: &[Pane]) -> bool {
+        let point = (column, row).into();
+        if self.track.contains(point) || self.handle.contains(point) {
+            return true;
+        }
+        self.cut.axis == crate::tiles::Axis::Columns
+            && column == self.handle.x
+            && (self.track.y..self.track.bottom()).contains(&row)
+            && !panes
+                .iter()
+                .any(|pane| pane.scrollbar.is_some_and(|s| s.track.contains(point)))
     }
 }
 
-/// A clickable cell in the tab bar: a project name (`workspace: None`) or one
-/// session in a worktree. `project: None` is the current project; `Some(i)` indexes
-/// `App::saved_projects`. An empty workspace has `session: None`.
+#[derive(Clone, Copy)]
+pub struct SplitDrag {
+    pub cut: crate::tiles::Cut,
+    /// Offset from the pressed cell to the stroke itself.
+    offset: u16,
+}
+
+/// A workspace's independently selectable layout. Paired terminals share a view.
+pub struct WorkspaceView {
+    pub project: Option<usize>,
+    pub order: u64,
+    pub workspace: usize,
+    pub session: Option<usize>,
+    pub peer: Option<usize>,
+    pub title: String,
+    pub short_title: Option<String>,
+    pub suffix_start: Option<usize>,
+    pub title_width: usize,
+}
+
+impl WorkspaceView {
+    pub fn contains(&self, session: usize) -> bool {
+        self.session.is_none() || self.session == Some(session) || self.peer == Some(session)
+    }
+
+    pub fn suffix(&self) -> Option<&str> {
+        self.suffix_start.map(|start| &self.title[start..])
+    }
+
+    pub fn label(&self) -> &str {
+        self.short_title.as_deref().unwrap_or(&self.title)
+    }
+}
+
+/// A visible tab. Its target stays tied to the frame that received the click.
 pub struct TabHit {
     pub area: Rect,
-    pub project: Option<usize>,
-    pub workspace: Option<usize>,
+    pub view: usize,
+    pub overflow: Option<(bool, usize)>,
+    pub compact: bool,
+    pub abbreviated: bool,
+    pub active: bool,
     pub session: Option<usize>,
+    pub project: Option<usize>,
+    pub workspace: usize,
 }
 
 /// The F2 sidebar listing resources across the workspace. It is driven by the mouse;
@@ -482,6 +710,8 @@ pub struct TabHit {
 pub struct WorktreePane {
     /// First logical global row; `ui::draw` clamps it to the rows that fit.
     pub scroll: usize,
+    /// Last reachable first row for the most recently drawn viewport.
+    pub max_scroll: Option<usize>,
 }
 
 /// A click in the sidebar: project identities are stable opening orders, not saved slots.
@@ -491,6 +721,7 @@ pub enum WorktreeHitAction {
     Remove { project: u64, tree: usize },
     Session(u64),
     Project(u64),
+    ScrollTo(usize),
     Close,
 }
 
@@ -501,6 +732,7 @@ pub struct WorktreeHit {
 }
 
 pub struct Project {
+    pub custom_name: bool,
     pub repository: Option<worktree::Repository>,
     pub name: String,
     pub workspaces: Vec<Workspace>,
@@ -511,9 +743,12 @@ pub struct Project {
     pub secondary: Option<usize>,
     /// Independent session in the second pane when both panes share a workspace.
     pub secondary_session: Option<usize>,
+    pub tiled: bool,
     pub focus_secondary: bool,
     pub layout: LayoutMode,
     pub split_ratio: u16,
+    pub height_ratio: u16,
+    pub grid_sizes: crate::tiles::GridSizes,
     /// Opening sequence; the tab bar lists projects in this order regardless
     /// of which one is current. `App::saved_projects` stays sorted by it.
     pub order: u64,
@@ -540,6 +775,7 @@ impl Project {
         let name = project_name(&trees[0].path, &repository.common_dir);
         let tree = trees[active].clone();
         Ok(Self {
+            custom_name: false,
             repository: Some(repository),
             name,
             workspaces: vec![Workspace::new(tree)],
@@ -547,9 +783,12 @@ impl Project {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order: 0,
         })
     }
@@ -561,7 +800,10 @@ impl Project {
             name.push_str("Terminal");
         }
         let tree = Worktree {
-            id: format!("terminal:{}", path.display()),
+            id: format!(
+                "terminal:{}",
+                worktree::digest(path.as_os_str().as_encoded_bytes())
+            ),
             path,
             branch: String::new(),
             head: String::new(),
@@ -571,6 +813,7 @@ impl Project {
             prunable: false,
         };
         Ok(Self {
+            custom_name: false,
             repository: None,
             name,
             workspaces: vec![Workspace::new(tree)],
@@ -578,9 +821,12 @@ impl Project {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order: 0,
         })
     }
@@ -595,6 +841,76 @@ impl Project {
         self.repository
             .as_ref()
             .map(|repository| repository.common_dir.as_path())
+    }
+
+    /// Refresh each open checkout in place. A move can be followed by branch only
+    /// when there is exactly one missing workspace and one available destination.
+    /// Returns whether a visible workspace changed and whether saved paths changed.
+    fn refresh_workspaces(&mut self, trees: &[Worktree]) -> (bool, bool) {
+        let by_id: HashMap<_, _> = trees.iter().map(|tree| (tree.id.as_str(), tree)).collect();
+        let mut updates: Vec<_> = self
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                by_id
+                    .get(workspace.tree.id.as_str())
+                    .copied()
+                    .filter(|tree| tree.path == workspace.tree.path)
+            })
+            .collect();
+        if updates.iter().any(Option::is_none) {
+            let mut missing = HashMap::new();
+            let mut open = HashSet::new();
+            for (index, workspace) in self.workspaces.iter().enumerate() {
+                open.insert(workspace.tree.id.as_str());
+                if updates[index].is_none() && !workspace.tree.branch.is_empty() {
+                    missing
+                        .entry(workspace.tree.branch.as_str())
+                        .and_modify(|origin| *origin = None)
+                        .or_insert(Some(index));
+                }
+            }
+            let mut seen = HashSet::new();
+            for tree in trees {
+                if let Some(&Some(index)) = missing.get(tree.branch.as_str())
+                    && tree.is_checkout()
+                    && !open.contains(tree.id.as_str())
+                    && !self.workspaces[index].removing
+                {
+                    // A second possible destination cancels the first.
+                    updates[index] = seen.insert(index).then_some(tree);
+                }
+            }
+        }
+        let mut changed = false;
+        let mut moved = HashMap::new();
+        for (workspace, update) in self.workspaces.iter_mut().zip(updates) {
+            if let Some(tree) = update
+                && workspace.tree != *tree
+            {
+                if workspace.tree.path != tree.path {
+                    workspace.services = ServiceInventory::default();
+                    moved.insert(workspace.tree.path.clone(), tree.path.as_path());
+                }
+                workspace.tree.clone_from(tree);
+                changed = true;
+            }
+        }
+        if !moved.is_empty() {
+            if let Some(repository) = &mut self.repository
+                && let Some(path) = moved.get(&repository.root)
+            {
+                repository.root = path.to_path_buf();
+            }
+            for workspace in &mut self.workspaces {
+                if let Some(source) = &mut workspace.source
+                    && let Some(path) = moved.get(source)
+                {
+                    *source = path.to_path_buf();
+                }
+            }
+        }
+        (changed, !moved.is_empty())
     }
 
     fn same_project(&self, other: &Self) -> bool {
@@ -615,7 +931,7 @@ impl Project {
         self.workspaces[self.active].selected
     }
 
-    fn terminal_split(&self) -> Option<TerminalSplit> {
+    pub(crate) fn terminal_split(&self) -> Option<TerminalSplit> {
         if self.layout == LayoutMode::Full || self.secondary != Some(self.active) {
             return None;
         }
@@ -625,6 +941,7 @@ impl Project {
             secondary: workspace.sessions.get(self.secondary_session?)?.id,
             layout: self.layout,
             split_ratio: self.split_ratio,
+            height_ratio: self.height_ratio,
         })
     }
 
@@ -633,12 +950,14 @@ impl Project {
             return;
         };
         let splits = &mut self.workspaces[self.active].terminal_splits;
-        if let Some(saved) = splits.iter_mut().find(|saved| {
-            saved.primary == split.primary && saved.secondary == split.secondary
-        }) {
+        if let Some(saved) = splits
+            .iter_mut()
+            .find(|saved| saved.primary == split.primary && saved.secondary == split.secondary)
+        {
             *saved = split;
         } else {
-            splits.retain(|saved| !saved.contains(split.primary) && !saved.contains(split.secondary));
+            splits
+                .retain(|saved| !saved.contains(split.primary) && !saved.contains(split.secondary));
             splits.push(split);
         }
     }
@@ -667,6 +986,7 @@ impl Project {
         self.focus_secondary = session.id == split.secondary;
         self.layout = split.layout;
         self.split_ratio = split.split_ratio;
+        self.height_ratio = split.height_ratio;
         self.workspaces[workspace].selected = primary;
         true
     }
@@ -768,6 +1088,9 @@ pub struct App {
     pub saved_projects: Vec<Project>,
     pub checks: Vec<checks::View>,
     pub native_keys: bool,
+    pub overview_sidebar: bool,
+    pub overview_sizes: crate::overview::Sizes,
+    pub resource_width: Option<u16>,
     /// The agent CPU limit (F3), saved with the workspace like `native_keys`.
     pub limiter: limits::Limiter,
     pub modal: Option<Modal>,
@@ -779,28 +1102,41 @@ pub struct App {
     scroll_drag: Option<(u64, u16)>,
     /// The session and pane body that received a forwarded press, until its release.
     mouse_capture: Option<(u64, Rect)>,
-    pub split_divider: Option<SplitDivider>,
-    pub split_drag: Option<u16>,
+    pub split_dividers: Vec<SplitDivider>,
+    pub split_drag: Option<SplitDrag>,
     pub selection: Option<Selection>,
     pub tab_hits: Vec<TabHit>,
+    pub tab_motion: ui::TabMotion,
+    pub window_colors: Option<kitty::WindowColors>,
+    colors_pending: bool,
+    /// Independent terminal views in project opening order, rebuilt on navigation or metadata changes.
+    pub tab_views: Vec<WorkspaceView>,
+    pub chrome_hits: Vec<(Rect, Action)>,
+    pub zoomed: bool,
     /// The worktree sidebar while it is open, even where the window is too narrow to draw it.
     pub worktree_pane: Option<WorktreePane>,
     /// Click cells of the worktree pane in the last frame (capacity reused across frames).
     pub worktree_hits: Vec<WorktreeHit>,
     /// Where the last frame drew the worktree pane; every mouse event inside it is the pane's.
     pub worktree_area: Option<Rect>,
+    pub(crate) resources_drag: bool,
+    pub(crate) dialogs: crate::dialog_size::DialogSizes,
     pub interaction_visible: bool,
     /// Whether the outer window has focus, as the terminal's focus reports (`?1004`) say. It
-    /// starts out true, which is all a terminal without the reports ever says. Without focus, as
-    /// behind a game, no one types here and few watch: the tab bar holds still, frames go out at
-    /// most every 100 ms (`frame_interval`), and Git is polled every
-    /// `UNFOCUSED_METADATA_INTERVAL`.
+    /// starts out true for terminals without focus reports. Background pane output and Git
+    /// polling slow down while tab activity continues on its normal clock.
     pub window_focused: bool,
     pub should_quit: bool,
-    default_agent: String,
+    settings: Settings,
+    settings_path: PathBuf,
+    /// Parent for multi-step terminal tools launched in F4, until accepted or canceled.
+    pub(crate) tool_dialog: Option<Box<crate::overview::Overview>>,
+    agent_override: Option<AgentKind>,
     next_session: u64,
     next_request: u64,
     pending_creations: VecDeque<(PathBuf, String, Modal)>,
+    pending_removals: HashMap<String, PathBuf>,
+    service_jobs: HashSet<PathBuf>,
     state_dirty: bool,
     /// The snapshot last written, so unchanged state is not saved again.
     last_saved: Option<restore::Snapshot>,
@@ -819,6 +1155,7 @@ pub struct App {
 }
 
 enum Job {
+    ReadWindowColors,
     OpenProject {
         request: u64,
         path: PathBuf,
@@ -853,10 +1190,6 @@ enum Job {
         operation: CheckOperation,
         owner: Option<checks::Owner>,
         source: Option<PathBuf>,
-    },
-    EndCheck {
-        session: u64,
-        automatic: bool,
     },
     Remove {
         repository: worktree::Repository,
@@ -945,10 +1278,30 @@ impl App {
         }
     }
 
+    /// Idle terminals wake for actual scheduled work. An in-flight job posts an event
+    /// on completion, and a window containing only plain folders has no Git poll.
+    fn maintenance_deadline(&self) -> Option<Instant> {
+        let poll = (!self.metadata_pending
+            && (self.project.repository.is_some()
+                || self
+                    .saved_projects
+                    .iter()
+                    .any(|project| project.repository.is_some())))
+        .then(|| self.metadata_checked + self.metadata_interval());
+        let clean = (self.sandbox.is_some() && !self.sandbox_cleaning).then_some(self.sandbox_due);
+        poll.into_iter().chain(clean).min()
+    }
+
     /// Polls Git once `metadata_interval` has passed since the last poll.
     fn refresh_metadata(&mut self) {
         if self.metadata_checked.elapsed() >= self.metadata_interval() {
             self.request_metadata();
+        }
+    }
+
+    fn request_window_colors(&mut self) {
+        if !self.colors_pending && !crossterm::style::Colored::ansi_color_disabled_memoized() {
+            self.colors_pending = self.jobs.try_send(Job::ReadWindowColors).is_ok();
         }
     }
 
@@ -975,86 +1328,70 @@ impl App {
     /// Queues a pass over the sandbox when one is due, at startup and then every
     /// `SANDBOX_INTERVAL`, and none is running.
     fn clean_sandbox(&mut self) {
-        if self.sandbox.is_none() || self.sandbox_cleaning || Instant::now() < self.sandbox_due {
+        let Some(sandbox) = &self.sandbox else {
+            return;
+        };
+        if self.sandbox_cleaning || Instant::now() < self.sandbox_due {
             return;
         }
         // Every workspace open in this window, in every project.
-        let open = std::iter::once(&self.project)
+        let open: Vec<_> = std::iter::once(&self.project)
             .chain(&self.saved_projects)
             .flat_map(|project| &project.workspaces)
             .map(|workspace| workspace.tree.path.clone())
             .collect();
-        // A full queue is tried again on the main loop's next turn.
+        sandbox.retain_open(&open);
         if self.jobs.try_send(Job::CleanSandbox { open }).is_ok() {
             self.sandbox_cleaning = true;
             self.sandbox_due = Instant::now() + Self::SANDBOX_INTERVAL;
+        } else {
+            // A busy worker must not make an already overdue timer spin the UI thread.
+            self.sandbox_due = Instant::now() + Duration::from_secs(1);
         }
     }
 
     fn apply_metadata(&mut self, listings: Vec<(PathBuf, Vec<Worktree>)>) -> bool {
         self.metadata_pending = false;
         self.metadata_checked = Instant::now();
+        if listings.is_empty() {
+            return false;
+        }
+        let listings: HashMap<_, _> = listings.into_iter().collect();
         let mut changed = false;
-        let mut moved = false;
-        let pane_open = self.worktree_pane.is_some();
         for project in std::iter::once(&mut self.project).chain(&mut self.saved_projects) {
-            let Some(trees) = project
-                .common_dir()
-                .and_then(|common_dir| listings.iter().find(|(listed, _)| listed == common_dir))
-                .map(|(_, trees)| trees)
-            else {
+            let Some(trees) = project.common_dir().and_then(|dir| listings.get(dir)) else {
                 continue;
             };
             if project.trees != *trees {
                 project.trees.clone_from(trees);
                 self.worktree_hits.clear();
-                changed |= pane_open;
-            }
-            for index in 0..project.workspaces.len() {
-                let current = &project.workspaces[index];
-                if let Some(tree) = trees
-                    .iter()
-                    .find(|tree| tree.id == current.tree.id && tree.path == current.tree.path)
-                {
-                    if current.tree.branch != tree.branch || current.tree.head != tree.head {
-                        let workspace = &mut project.workspaces[index];
-                        workspace.tree.branch.clone_from(&tree.branch);
-                        workspace.tree.head.clone_from(&tree.head);
-                        changed = true;
-                    }
-                    continue;
-                }
-                // `git worktree move` keeps the branch but changes the path, and with it the
-                // id. Follow the checkout when exactly one unopened one carries that branch.
-                if current.tree.branch.is_empty() || current.removing {
-                    continue;
-                }
-                let mut unopened = trees.iter().filter(|tree| {
-                    tree.branch == current.tree.branch
-                        && !project
-                            .workspaces
-                            .iter()
-                            .any(|open| open.tree.id == tree.id)
-                });
-                if let (Some(tree), None) = (unopened.next(), unopened.next()) {
-                    project.workspaces[index].tree = tree.clone();
-                    changed = true;
-                    moved = true;
+                changed |= self.worktree_pane.is_some();
+                if let Some(Modal::Cleanup(cleanup)) = &mut self.modal {
+                    changed |= cleanup.refresh(project);
                 }
             }
+            let (updated, moved) = project.refresh_workspaces(trees);
+            if updated {
+                self.tab_views.clear();
+            }
+            changed |= updated;
+            self.state_dirty |= moved;
         }
-        self.state_dirty |= moved;
         changed
     }
 
     fn workspace_changed(&mut self) {
+        self.finish_resource_drag();
+        self.zoomed = false;
         // Hit targets belong to the last frame, not the newly selected topology.
         self.panes.clear();
         self.scroll_drag = None;
-        self.split_divider = None;
+        self.split_dividers.clear();
         self.split_drag = None;
         self.selection = None;
         self.tab_hits.clear();
+        self.tab_views.clear();
+        self.chrome_hits.clear();
         self.worktree_hits.clear();
         self.state_dirty = true;
     }
@@ -1094,15 +1431,20 @@ impl App {
     /// A mouse event inside the worktree pane. None of it reaches a terminal.
     fn worktree_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> Result<bool> {
         match mouse.kind {
-            MouseEventKind::Moved => return Ok(false),
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                if let Some(pane) = &mut self.worktree_pane {
-                    pane.scroll = if mouse.kind == MouseEventKind::ScrollUp {
-                        pane.scroll.saturating_sub(1)
-                    } else {
-                        pane.scroll.saturating_add(1)
-                    };
-                }
+                let Some(pane) = &mut self.worktree_pane else {
+                    return Ok(false);
+                };
+                let scroll = if mouse.kind == MouseEventKind::ScrollUp {
+                    pane.scroll.saturating_sub(1)
+                } else {
+                    pane.scroll
+                        .saturating_add(1)
+                        .min(pane.max_scroll.unwrap_or(usize::MAX))
+                };
+                let changed = scroll != pane.scroll;
+                pane.scroll = scroll;
+                Ok(changed)
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = self
@@ -1113,10 +1455,10 @@ impl App {
                 if let Some(action) = hit {
                     self.worktree_click(action)?;
                 }
+                Ok(hit.is_some())
             }
-            _ => {}
+            _ => Ok(false),
         }
-        Ok(true)
     }
 
     /// Resolve stable project/session identities at use time. Metadata changes discard
@@ -1124,6 +1466,11 @@ impl App {
     fn worktree_click(&mut self, action: WorktreeHitAction) -> Result<()> {
         match action {
             WorktreeHitAction::Close => self.set_worktree_pane(false),
+            WorktreeHitAction::ScrollTo(first) => {
+                if let Some(pane) = &mut self.worktree_pane {
+                    pane.scroll = first;
+                }
+            }
             WorktreeHitAction::Session(id) => {
                 let Some((slot, workspace, session)) = self.find_session(id) else {
                     return Ok(());
@@ -1189,7 +1536,7 @@ impl App {
                         self.choose_agent(AgentTarget::Checkout {
                             project: repository.common_dir.clone(),
                             tree: tree.clone(),
-                        });
+                        })?;
                     }
                 } else if tree.is_main || tree.bare {
                     self.show_error("The main checkout cannot be removed.");
@@ -1256,10 +1603,30 @@ impl App {
         Ok(())
     }
 
-    /// Reads the system clipboard on a worker thread, so a hung clipboard owner cannot
-    /// stall the UI. The text returns as `Event::ClipboardText` for `target`: the session
-    /// that asked, or `None` for the dialog that was open then.
-    fn paste_from_clipboard(&self, target: Option<u64>) -> Result<()> {
+    fn clipboard_target(&self) -> Option<ClipboardTarget> {
+        if self.native_keys || self.modal.is_none() {
+            return self
+                .focused_session()
+                .map(|s| ClipboardTarget::Session(s.id));
+        }
+        match self.modal.as_ref()? {
+            Modal::Intent(dialog) if dialog.editable() => {
+                Some(ClipboardTarget::Dialog(dialog.request))
+            }
+            Modal::Rename { request, .. } => Some(ClipboardTarget::Dialog(*request)),
+            Modal::NewTab(picker) => picker.clipboard_request().map(ClipboardTarget::Dialog),
+            Modal::OpenProject(picker) if !picker.pending => {
+                Some(ClipboardTarget::Dialog(picker.request))
+            }
+            Modal::NewWorktree { request, .. } => Some(ClipboardTarget::Dialog(*request)),
+            Modal::Commands(palette) => Some(ClipboardTarget::Dialog(palette.request)),
+            Modal::Find(find) => Some(ClipboardTarget::Dialog(find.request)),
+            _ => None,
+        }
+    }
+
+    /// Reads the system clipboard on a worker thread, so a hung clipboard owner cannot stall the UI.
+    fn paste_from_clipboard(&self, target: ClipboardTarget) -> Result<()> {
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("clipboard-read".into())
@@ -1270,7 +1637,83 @@ impl App {
         Ok(())
     }
 
+    fn saved_session(
+        &self,
+        pane: &Session,
+        workspace: &Path,
+        process: Option<&integration::ForegroundAgent>,
+    ) -> restore::SavedSession {
+        use integration::ResumeUpdate;
+        let kind = if pane.kind == "shell" {
+            process
+                .map(|p| p.kind)
+                .filter(|kind| {
+                    AgentKind::from_kind(kind).is_some_and(|agent| self.settings.allows(agent))
+                })
+                .unwrap_or("shell")
+        } else {
+            &pane.kind
+        };
+        let process = process.filter(|p| p.kind == kind);
+        let cwd = process
+            .and_then(|p| p.cwd.as_deref())
+            .filter(|_| pane.kind == "shell")
+            .unwrap_or(&pane.launch_cwd);
+        let observed = process.map(|p| &p.resume);
+        let resume = match kind {
+            "codex" => pane.codex_identity().or_else(|| match observed {
+                Some(ResumeUpdate::Selected(id)) => Some(id.clone()),
+                _ => None,
+            }),
+            "gemini" => process
+                .and_then(|p| crate::native_chat::gemini_identity(&self.socket, p.pid))
+                .or_else(|| {
+                    if pane.kind == "gemini" {
+                        pane.resume.clone()
+                    } else {
+                        None
+                    }
+                }),
+            "claude" => match observed {
+                Some(ResumeUpdate::Selected(id)) => Some(id.clone()),
+                Some(ResumeUpdate::Clear) => None,
+                _ if pane.kind == "claude" => pane.resume.clone(),
+                _ => None,
+            },
+            "omp" | "opencode" => pane.resume.clone(),
+            _ => None,
+        };
+        let native = matches!(kind, "codex" | "claude" | "gemini");
+        restore::SavedSession {
+            label: pane.label.clone(),
+            kind: kind.into(),
+            resume,
+            cwd: (native && cwd != workspace && cwd.is_absolute() && cwd.to_str().is_some())
+                .then(|| cwd.to_owned()),
+        }
+    }
+
     fn snapshot(&self) -> restore::Snapshot {
+        self.snapshot_observing(|_, _, _, _| {})
+    }
+
+    fn snapshot_observing(
+        &self,
+        mut observe: impl FnMut(
+            (usize, usize, usize),
+            &Session,
+            &restore::SavedSession,
+            Option<&integration::ForegroundAgent>,
+        ),
+    ) -> restore::Snapshot {
+        let foreground = integration::adopted_agents(
+            std::iter::once(&self.project)
+                .chain(&self.saved_projects)
+                .flat_map(|project| &project.workspaces)
+                .flat_map(|workspace| &workspace.sessions)
+                .filter(|session| matches!(session.kind.as_str(), "shell" | "claude" | "gemini"))
+                .filter_map(|session| Some((session.foreground_group()?, session.id))),
+        );
         let mut active_project = 0;
         let projects = project_slots(&self.project, &self.saved_projects)
             // The snapshot stores UTF-8 paths. A project with a path that is not UTF-8 is not
@@ -1284,6 +1727,7 @@ impl App {
             })
             .enumerate()
             .map(|(index, (slot, project))| {
+                let index_of_project = index;
                 if slot.is_none() {
                     active_project = index;
                 }
@@ -1299,9 +1743,7 @@ impl App {
                             .sessions
                             .iter()
                             .enumerate()
-                            .filter(|(_, session)| {
-                                matches!(session.kind.as_str(), "omp" | "opencode" | "shell")
-                            })
+                            .filter(|(_, session)| AgentKind::from_kind(&session.kind).is_some())
                             .enumerate()
                             .map(|(saved_index, (index, session))| {
                                 if index == workspace.selected {
@@ -1313,15 +1755,16 @@ impl App {
                                 {
                                     secondary_session = Some(saved_index);
                                 }
-                                restore::SavedSession {
-                                    // A shell running an agent's TUI reopens as that agent.
-                                    kind: match session.kind.as_str() {
-                                        "shell" => session.foreground_agent().unwrap_or("shell"),
-                                        kind => kind,
-                                    }
-                                    .into(),
-                                    resume: session.resume.clone(),
-                                }
+                                let process = foreground.get(&session.id);
+                                let saved =
+                                    self.saved_session(session, &workspace.tree.path, process);
+                                observe(
+                                    (index_of_project, workspace_index, saved_index),
+                                    session,
+                                    &saved,
+                                    process,
+                                );
+                                saved
                             })
                             .collect();
                         // The fallback index 0 collides with a peer that is the first restorable
@@ -1340,9 +1783,7 @@ impl App {
                             workspace
                                 .sessions
                                 .iter()
-                                .filter(|session| {
-                                    matches!(session.kind.as_str(), "omp" | "opencode" | "shell")
-                                })
+                                .filter(|session| AgentKind::from_kind(&session.kind).is_some())
                                 .position(|session| session.id == id)
                         };
                         let terminal_splits = workspace
@@ -1366,10 +1807,12 @@ impl App {
                                         LayoutMode::Horizontal => restore::SavedLayout::Horizontal,
                                     },
                                     split_ratio: split.split_ratio,
+                                    height_ratio: split.height_ratio,
                                 })
                             })
                             .collect();
                         restore::SavedWorkspace {
+                            label: workspace.custom_name.clone(),
                             path: workspace.tree.path.clone(),
                             source: workspace
                                 .source
@@ -1387,10 +1830,13 @@ impl App {
                     || secondary_session
                         .is_some_and(|selected| selected != workspaces[project.active].selected);
                 restore::SavedProject {
+                    label: project.custom_name.then(|| project.name.clone()),
+                    terminal_only: project.repository.is_none(),
                     workspaces,
                     active: project.active,
                     secondary: project.secondary.filter(|_| keep_split),
                     secondary_session: secondary_session.filter(|_| keep_split),
+                    tiled: project.tiled,
                     focus_secondary: keep_split && project.focus_secondary,
                     layout: match if keep_split {
                         project.layout
@@ -1402,6 +1848,8 @@ impl App {
                         LayoutMode::Horizontal => restore::SavedLayout::Horizontal,
                     },
                     split_ratio: project.split_ratio,
+                    height_ratio: project.height_ratio,
+                    grid_sizes: project.grid_sizes.clone(),
                 }
             })
             .collect();
@@ -1410,6 +1858,9 @@ impl App {
             projects,
             active_project,
             native_keys: self.native_keys,
+            overview_sidebar: self.overview_sidebar,
+            overview_sizes: self.overview_sizes,
+            resource_width: self.resource_width,
             agent_cpu_limited: self.limiter.limited(),
             agent_cpu_percent: self.limiter.percent(),
         }
@@ -1438,37 +1889,93 @@ impl App {
         false
     }
 
-    /// Whether a pane the next frame draws should wait: its app is partway through a
-    /// synchronized update (DEC mode 2026), or has not repainted since the pane changed size.
-    /// Drawing now would show half a repaint, so the frame waits for the app, or for the holds
-    /// `Session::holds_frame` allows to run out. `next_panes` says what the frame draws, even
-    /// right after a layout change; `panes` is what the last frame drew, and the fallback.
-    /// A divider being dragged resizes its panes with every pointer move: they are drawn as they
-    /// are, and waited for once it is let go.
-    fn frame_held(&self) -> bool {
-        let dragging = self.split_drag.is_some();
-        let held = |workspace: usize, session: usize| {
+    /// Gemini's native conversation picker can switch IDs without firing a start hook.
+    /// Freeze the topology while its PTYs still exist, then let its exit hook publish the final ID.
+    fn checkpoint_on_exit(
+        &self,
+        store: Option<&restore::Store>,
+        events: &mpsc::Receiver<Event>,
+    ) -> Result<()> {
+        let Some(store) = store else { return Ok(()) };
+        let mut clients = Vec::new();
+        let mut snapshot = self.snapshot_observing(|indices, pane, saved, process| {
+            if saved.kind == "gemini"
+                && let Some(client) = process.filter(|p| p.kind == "gemini")
+                && let Ok(start) = crate::terminal::process_start(client.pid)
+                && let Some(group) = pane.foreground_group()
+            {
+                clients.push((indices, client.pid, start, group));
+            }
+        });
+        clients.retain(|&(_, pid, start, group)| crate::terminal::request_exit(pid, start, group));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && clients.iter().any(|&(_, pid, start, _)| {
+                crate::terminal::process_stat(pid).is_ok_and(|p| !p.zombie && p.start == start)
+            })
+        {
+            // Drain notifications so the integration server can acknowledge each closing CLI.
+            // An exit during this phase must not remove a pane from the frozen topology.
+            let _ = events.recv_timeout(Duration::from_millis(25));
+        }
+        for ((project, workspace, session), pid, start, _) in clients {
+            if let Some(id) = crate::native_chat::gemini_identity_at(&self.socket, pid, start) {
+                snapshot.projects[project].workspaces[workspace].sessions[session].resume =
+                    Some(id);
+            }
+        }
+        if self.last_saved.as_ref() != Some(&snapshot) {
+            store
+                .save(&snapshot)
+                .context("saving workspace before exit")?;
+        }
+        Ok(())
+    }
+
+    fn navigation_animating(&self) -> bool {
+        match &self.modal {
+            Some(Modal::Overview(browser)) => {
+                self.window_focused
+                    && self.interaction_visible
+                    && self.alert.is_none()
+                    && browser.animating()
+            }
+            _ => self.tab_motion.revealing(),
+        }
+    }
+
+    /// How long until every visible pane is ready if no more output arrives.
+    /// After a layout change, use the new panes even before their first draw.
+    fn frame_hold(&self, revealing_drawn_panes: bool) -> Duration {
+        if let Some(Modal::Overview(browser)) = &self.modal {
+            // The dashboard reads the selected preview at its existing PTY size. Only that
+            // session's synchronized update can have an incomplete frame on display.
+            return browser
+                .preview_pane(self)
+                .map_or(Duration::ZERO, |pane| pane.frame_hold(true));
+        }
+        // After the first frame at the new size, tab motion can share normal output updates.
+        // An open synchronized update always protects the pane, even during a reveal or drag.
+        let sync_only = self.split_drag.is_some() || self.resources_drag || revealing_drawn_panes;
+        let hold = |workspace: usize, session: usize| {
             self.project
                 .workspaces
                 .get(workspace)
                 .and_then(|workspace| workspace.sessions.get(session))
-                .is_some_and(|session| {
-                    if dragging {
-                        session.synchronized()
-                    } else {
-                        session.holds_frame()
-                    }
-                })
+                .map_or(Duration::ZERO, |session| session.frame_hold(sync_only))
         };
         if self.next_panes.is_empty() {
             self.panes
                 .iter()
-                .any(|pane| held(pane.workspace, pane.session))
+                .map(|pane| hold(pane.workspace, pane.session))
+                .max()
         } else {
             self.next_panes
                 .iter()
-                .any(|&(workspace, session)| held(workspace, session))
+                .map(|&(workspace, session)| hold(workspace, session))
+                .max()
         }
+        .unwrap_or_default()
     }
 
     pub fn focused_index(&self) -> usize {
@@ -1490,7 +1997,7 @@ impl App {
     }
 
     /// A visible tab is read only while the window is focused and no overlay hides its output.
-    pub fn acknowledge_viewed(&mut self, workspace: usize) {
+    pub fn acknowledge_viewed(&mut self, workspace: usize, session: usize) {
         if !self.window_focused
             || !self.interaction_visible
             || self.modal.is_some()
@@ -1498,8 +2005,9 @@ impl App {
         {
             return;
         }
-        for session in &mut self.project.workspaces[workspace].sessions {
+        if let Some(session) = self.project.workspaces[workspace].sessions.get_mut(session) {
             session.completed = false;
+            session.program_unread = false;
         }
     }
 
@@ -1573,8 +2081,14 @@ impl App {
 
     /// Resolve a stable project order, retaining the distinction between current and absent.
     fn project_slot(&self, order: u64) -> Option<Option<usize>> {
-        project_slots(&self.project, &self.saved_projects)
-            .find_map(|(slot, project)| (project.order == order).then_some(slot))
+        if order == self.project.order {
+            Some(None)
+        } else {
+            self.saved_projects
+                .binary_search_by_key(&order, |project| project.order)
+                .ok()
+                .map(Some)
+        }
     }
 
     /// Where session `id` is, in any open project: the project's slot (as `project_mut` takes
@@ -1592,7 +2106,8 @@ impl App {
         })
     }
 
-    /// Session tabs across all open projects, in opening, workspace, and session order.
+    /// The keyboard traversal order across projects, workspaces, and sessions.
+    #[cfg(test)]
     fn tabs(&self) -> impl Iterator<Item = (Option<usize>, usize, Option<usize>)> + '_ {
         project_slots(&self.project, &self.saved_projects).flat_map(|(slot, project)| {
             project
@@ -1607,11 +2122,99 @@ impl App {
         })
     }
 
+    fn next_attention(&mut self) -> Result<()> {
+        let focused = self.focused_session().map(|s| s.id);
+        let mut first = None;
+        let mut next = None;
+        let mut past_focus = false;
+        'projects: for (slot, project) in project_slots(&self.project, &self.saved_projects) {
+            for (w, workspace) in project.workspaces.iter().enumerate() {
+                for (i, pane) in workspace.sessions.iter().enumerate() {
+                    if Some(pane.id) == focused {
+                        past_focus = true;
+                        continue;
+                    }
+                    if pane.state == AgentState::Blocked
+                        || pane.completed
+                        || pane.program_unread
+                        || pane
+                            .program_status
+                            .as_ref()
+                            .is_some_and(|r| r.state == crate::program_status::State::Blocked)
+                    {
+                        let target = (slot, w, i);
+                        first.get_or_insert(target);
+                        if past_focus {
+                            next = Some(target);
+                            break 'projects;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((slot, w, i)) = next.or(first) {
+            self.focus_tab(slot, w, Some(i))?;
+        } else {
+            self.show_alert("Pane activity", "No other pane needs your attention.");
+        }
+        Ok(())
+    }
+
+    /// Follow the adjacent session, then workspace, then project in tab-bar order.
+    fn adjacent_tab(&self, forward: bool) -> Option<(Option<usize>, usize, Option<usize>)> {
+        let step = |at: usize, len: usize| {
+            if forward {
+                (at + 1 < len).then_some(at + 1)
+            } else {
+                at.checked_sub(1)
+            }
+        };
+        let edge = |len: usize| {
+            if forward {
+                (len != 0).then_some(0)
+            } else {
+                len.checked_sub(1)
+            }
+        };
+        let focused = self.focused_index();
+        let workspace = self.project.workspaces.get(focused)?;
+        if let Some(session) = step(self.focused_session_index(), workspace.sessions.len()) {
+            return Some((None, focused, Some(session)));
+        }
+        if let Some(next) = step(focused, self.project.workspaces.len()) {
+            return Some((
+                None,
+                next,
+                edge(self.project.workspaces[next].sessions.len()),
+            ));
+        }
+        let saved = &self.saved_projects;
+        let slot = if saved.is_empty() {
+            None
+        } else {
+            let position = saved.partition_point(|project| project.order < self.project.order);
+            Some(if forward {
+                position % saved.len()
+            } else {
+                position.checked_sub(1).unwrap_or(saved.len() - 1)
+            })
+        };
+        let project = slot.map_or(&self.project, |index| &saved[index]);
+        let index = edge(project.workspaces.len())?;
+        Some((slot, index, edge(project.workspaces[index].sessions.len())))
+    }
+
     fn swap_project(&mut self, index: usize) {
         self.workspace_changed();
-        std::mem::swap(&mut self.project, &mut self.saved_projects[index]);
-        self.saved_projects
-            .sort_unstable_by_key(|project| project.order);
+        let saved = &mut self.saved_projects;
+        let position = saved.partition_point(|project| project.order < self.project.order);
+        std::mem::swap(&mut self.project, &mut saved[index]);
+        // Only the former current project is out of order.
+        if index < position {
+            saved[index..position].rotate_left(1);
+        } else {
+            saved[position..=index].rotate_right(1);
+        }
     }
 
     fn switch_project(&mut self, index: usize, workspace: Option<usize>) -> Result<()> {
@@ -1645,6 +2248,8 @@ impl App {
             self.focus_workspace(workspace);
             self.select_session(session);
             Ok(())
+        } else if self.focused_index() == workspace {
+            self.ensure_session(workspace)
         } else {
             self.select_workspace(workspace, None)
         }
@@ -1658,6 +2263,7 @@ impl App {
         agent: Option<AgentKind>,
         fresh_tab: bool,
     ) -> Result<()> {
+        self.ensure_checkout_available(&project.workspaces[project.active].tree.path)?;
         self.workspace_changed();
         if !self.project.same_project(&project) {
             if let Some(index) = self
@@ -1674,9 +2280,10 @@ impl App {
                     .max(self.project.order)
                     + 1;
                 let previous = std::mem::replace(&mut self.project, project);
-                self.saved_projects.push(previous);
-                self.saved_projects
-                    .sort_unstable_by_key(|project| project.order);
+                let position = self
+                    .saved_projects
+                    .partition_point(|saved| saved.order < previous.order);
+                self.saved_projects.insert(position, previous);
                 self.modal = None;
                 return self.select_workspace(self.focused_index(), agent);
             }
@@ -1703,8 +2310,8 @@ impl App {
             if let Some(agent) = agent {
                 self.spawn(index, agent.as_str(), None)?;
             } else {
-                let kind = self.default_agent.clone();
-                self.spawn(index, &kind, None)?;
+                self.refresh_settings()?;
+                self.spawn(index, self.default_agent().as_str(), None)?;
             }
             return self.select_workspace(index, None);
         }
@@ -1717,36 +2324,60 @@ impl App {
         kind: &str,
         command: Option<(String, Vec<String>)>,
     ) -> Result<()> {
+        self.spawn_in(None, index, kind, command)
+    }
+
+    fn spawn_in(
+        &mut self,
+        slot: Option<usize>,
+        index: usize,
+        kind: &str,
+        command: Option<(String, Vec<String>)>,
+    ) -> Result<()> {
+        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+        self.ensure_checkout_available(&project.workspaces[index].tree.path)?;
+        if let Some(agent) = AgentKind::from_kind(kind) {
+            anyhow::ensure!(
+                self.settings.allows(agent),
+                "{} is disabled in Crit settings",
+                agent.label()
+            );
+        }
         let (cols, rows) = crossterm::terminal::size()?;
+        let area = ui::terminal_area(
+            ratatui::layout::Size::new(cols, rows),
+            self.resource_columns(cols),
+        );
         let session = Session::spawn(
             self.next_session,
             kind,
             None,
-            &self.project.workspaces[index].tree.path,
+            &project.workspaces[index].tree.path,
             &self.socket,
             self.tx.clone(),
-            rows.saturating_sub(8),
-            cols.saturating_sub(2),
+            area.height,
+            area.width,
             command,
             Some(&self.limiter),
             self.sandbox.as_ref(),
         )?;
         self.next_session += 1;
-        let workspace = &mut self.project.workspaces[index];
+        let workspace = &mut self.project_mut(slot).workspaces[index];
         workspace.sessions.push(session);
         let selected = workspace.sessions.len() - 1;
-        if index == self.focused_index() {
+        self.tab_views.clear();
+        if slot.is_none() && index == self.focused_index() {
             self.select_session(selected);
         } else {
-            self.project.workspaces[index].selected = selected;
+            self.project_mut(slot).workspaces[index].selected = selected;
             self.state_dirty = true;
         }
         Ok(())
     }
     fn ensure_session(&mut self, index: usize) -> Result<()> {
         if self.project.workspaces[index].sessions.is_empty() {
-            let kind = self.default_agent.clone();
-            self.spawn(index, &kind, None)?;
+            self.refresh_settings()?;
+            self.spawn(index, self.default_agent().as_str(), None)?;
         }
         Ok(())
     }
@@ -1758,7 +2389,10 @@ impl App {
         self.workspace_changed();
         if self.project.secondary_session.is_some() && index != self.project.active {
             self.project.remember_terminal_split();
-            self.project.show_full(index, self.project.workspaces[index].selected);
+            let previous = self.project.active;
+            self.project.workspaces[previous].selected = self.focused_session_index();
+            self.project
+                .show_full(index, self.project.workspaces[index].selected);
         }
         if self.project.secondary_session.is_some() {
             // Selecting the shared tab keeps its currently focused terminal.
@@ -1799,17 +2433,38 @@ impl App {
         Ok(())
     }
     fn check(&mut self, index: usize, operation: CheckOperation) -> Result<()> {
-        self.git_repository()?;
-        let workspace = &self.project.workspaces[index];
+        let session = if index == self.focused_index() {
+            self.focused_session_index()
+        } else {
+            self.project.workspaces[index].selected
+        };
+        self.check_target(
+            crate::overview::Target {
+                slot: None,
+                workspace: index,
+                session: Some(session),
+            },
+            operation,
+        )
+    }
+
+    fn check_target(
+        &self,
+        target: crate::overview::Target,
+        operation: CheckOperation,
+    ) -> Result<()> {
+        let project = target
+            .slot
+            .map_or(&self.project, |slot| &self.saved_projects[slot]);
+        anyhow::ensure!(project.repository.is_some(), "Open a Git project first.");
+        let workspace = &project.workspaces[target.workspace];
         anyhow::ensure!(!workspace.removing, "This worktree is being removed.");
         let owner = if operation == CheckOperation::Status {
             None
         } else {
-            let selected = if index == self.focused_index() {
-                self.focused_session_index()
-            } else {
-                workspace.selected
-            };
+            let selected = target
+                .session
+                .context("Open a terminal or agent in this worktree first.")?;
             let session = workspace
                 .sessions
                 .get(selected)
@@ -1832,22 +2487,39 @@ impl App {
         Ok(())
     }
 
-    fn end_check(&self, session: u64, automatic: bool) {
-        // Owner pidfds also cancel on pane death if the UI job queue is full.
-        if self
-            .checks
-            .iter()
-            .flat_map(|view| view.active.iter().chain(&view.queue))
-            .any(|entry| {
-                entry.owner.window == std::process::id()
-                    && entry.owner.session == session
-                    && (!automatic || entry.automatic)
-            })
+    fn end_check(&mut self, session: u64, automatic_before: Option<u64>) {
+        // Pane death also wakes the coordinator through its pidfd. An idle
+        // agent stays alive, so its lifecycle event needs an authoritative scan.
+        if automatic_before.is_none()
+            && !self
+                .checks
+                .iter()
+                .flat_map(|view| view.active.iter().chain(&view.queue))
+                .any(|entry| {
+                    entry.owner.window == std::process::id() && entry.owner.session == session
+                })
         {
-            let _ = self.jobs.try_send(Job::EndCheck { session, automatic });
+            return;
+        }
+        let tx = self.tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("check-release".into())
+            .spawn(move || {
+                let window = std::process::id();
+                let result = match automatic_before {
+                    Some(cutoff) => checks::finish_turn(window, session, cutoff),
+                    None => checks::close_session(window, session),
+                };
+                if let Err(error) = result {
+                    let _ = tx.send(Event::Error(format!("Check cleanup is blocked: {error:#}")));
+                }
+            });
+        if let Err(error) = worker {
+            self.show_error(format!("Could not start check cleanup: {error}"));
         }
     }
     fn full_width(&mut self) {
+        self.project.tiled = false;
         let selected = self.focused_session_index();
         self.workspace_changed();
         let workspace = self.focused_index();
@@ -1860,7 +2532,7 @@ impl App {
     }
 
     fn split(&mut self, layout: LayoutMode) -> Result<()> {
-        if self.project.layout == layout {
+        if !self.project.tiled && self.project.layout == layout {
             self.full_width();
             return Ok(());
         }
@@ -1886,6 +2558,7 @@ impl App {
         self.project.secondary = Some(index);
         self.project.secondary_session = Some(secondary);
         self.project.focus_secondary = true;
+        self.project.tiled = false;
         self.project.layout = layout;
         self.project.remember_terminal_split();
         Ok(())
@@ -1901,6 +2574,7 @@ impl App {
         self.full_width();
         self.project.secondary = Some(index);
         self.project.focus_secondary = focus_new;
+        self.project.tiled = false;
         self.project.layout = layout;
         if let Some(agent) = agent {
             self.spawn(index, agent.as_str(), None)?;
@@ -1909,22 +2583,46 @@ impl App {
         }
         Ok(())
     }
-    fn choose_agent(&mut self, target: AgentTarget) {
-        let selected = match self.default_agent.as_str() {
-            "opencode" => 1,
-            "shell" => 2,
-            _ => 0,
-        };
+    fn default_agent(&self) -> AgentKind {
+        self.agent_override
+            .filter(|&agent| self.settings.allows(agent))
+            .unwrap_or_else(|| self.settings.default_agent())
+    }
+
+    fn refresh_settings(&mut self) -> Result<()> {
+        self.settings = Settings::read_from(&self.settings_path)?;
+        Ok(())
+    }
+
+    fn program_choices(&mut self) -> Result<(Vec<AgentKind>, usize)> {
+        self.refresh_settings()?;
+        let choices: Vec<_> = self
+            .settings
+            .enabled
+            .iter()
+            .copied()
+            .chain([AgentKind::Shell])
+            .collect();
+        let selected = choices
+            .iter()
+            .position(|&choice| choice == self.default_agent())
+            .unwrap_or(0);
+        Ok((choices, selected))
+    }
+
+    fn choose_agent(&mut self, target: AgentTarget) -> Result<()> {
+        let (choices, selected) = self.program_choices()?;
         self.modal = Some(Modal::ChooseAgent {
+            choices,
             selected,
             target,
             folder: None,
         });
+        Ok(())
     }
 
     fn accept_agent(&mut self, target: AgentTarget, agent: AgentKind) -> Result<()> {
         match target {
-            AgentTarget::Home { path } => self.open_path(path, Some(agent), true)?,
             AgentTarget::OpenProject { path } => self.open_path(path, Some(agent), false)?,
             AgentTarget::NewWorktree {
                 repository,
@@ -1944,24 +2642,24 @@ impl App {
             AgentTarget::Checkout { project, tree } => {
                 self.open_checkout(&project, &tree, Some(agent))?
             }
-            AgentTarget::Session { tree, session } => {
-                let index = if let Some(session) = session {
-                    let (slot, index, _) = self
-                        .find_session(session)
-                        .context("The session's tab is no longer open")?;
-                    if let Some(slot) = slot {
-                        self.swap_project(slot);
-                    }
-                    index
-                } else {
-                    self.project
-                        .workspaces
-                        .iter()
-                        .position(|workspace| workspace.tree.id == tree)
-                        .context("The session's checkout is no longer open")?
-                };
-                self.spawn(index, agent.as_str(), None)?;
-                self.select_workspace(index, None)?;
+            AgentTarget::Session { workspace, session } => {
+                let (slot, index) = project_slots(&self.project, &self.saved_projects)
+                    .find_map(|(slot, project)| {
+                        project
+                            .workspaces
+                            .iter()
+                            .position(|w| {
+                                w.instance == workspace
+                                    && session.is_none_or(|id| {
+                                        w.sessions.iter().any(|pane| pane.id == id)
+                                    })
+                            })
+                            .map(|index| (slot, index))
+                    })
+                    .context("The session's tab is no longer open")?;
+                self.spawn_in(slot, index, agent.as_str(), None)?;
+                let pane = self.project_mut(slot).workspaces[index].sessions.len() - 1;
+                self.focus_tab(slot, index, Some(pane))?;
             }
         }
         Ok(())
@@ -1973,6 +2671,7 @@ impl App {
         picked: &Worktree,
         agent: Option<AgentKind>,
     ) -> Result<()> {
+        self.ensure_checkout_available(&picked.path)?;
         if self.project.common_dir() != Some(project) {
             let index = self
                 .saved_projects
@@ -2031,25 +2730,6 @@ impl App {
         Ok(())
     }
 
-    fn new_tab_choices(&self) -> Vec<(String, NewTabAction)> {
-        let mut choices = Vec::with_capacity(4);
-        choices.push(("Home (~)".to_owned(), NewTabAction::Home));
-        choices.push((
-            "Open folder — no Git required".to_owned(),
-            NewTabAction::Command(IntentCommand::OpenProject),
-        ));
-        if self.project.repository.is_some() {
-            choices.push((
-                format!("New branch / worktree in {}", self.project.name),
-                NewTabAction::Command(IntentCommand::NewWorktree),
-            ));
-            choices.push((
-                format!("Open existing worktree of {}", self.project.name),
-                NewTabAction::Command(IntentCommand::OpenWorktree),
-            ));
-        }
-        choices
-    }
     /// Closes the focused tab and its processes, keeping its checkout and data.
     fn close_workspace(&mut self) {
         self.close_tab(None, self.focused_index());
@@ -2060,8 +2740,13 @@ impl App {
     fn close_tab(&mut self, slot: Option<usize>, index: usize) {
         self.workspace_changed();
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
-        for session in &project.workspaces[index].sessions {
-            self.end_check(session.id, false);
+        let sessions: Vec<_> = project.workspaces[index]
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        for id in sessions {
+            self.end_check(id, None);
         }
         let project = self.project_mut(slot);
         if project.workspaces.len() > 1 {
@@ -2080,6 +2765,16 @@ impl App {
                 }
             },
         }
+        if let Some(Modal::SwitchProject { selected }) = &mut self.modal {
+            if self.saved_projects.is_empty() {
+                self.modal = None;
+            } else {
+                // Removing an earlier row must keep the same project highlighted.
+                let removed = slot.unwrap_or(self.saved_projects.len());
+                *selected = (*selected - usize::from(removed < *selected))
+                    .min(self.saved_projects.len() - 1);
+            }
+        }
     }
 
     /// Closes session `session` of workspace `workspace` in the project in `slot` (as
@@ -2093,7 +2788,7 @@ impl App {
         session: usize,
     ) -> Result<()> {
         let id = self.project_mut(slot).workspaces[workspace].sessions[session].id;
-        self.end_check(id, false);
+        self.end_check(id, None);
         let focused = slot.is_none()
             && workspace == self.focused_index()
             && session == self.focused_session_index();
@@ -2142,19 +2837,23 @@ impl App {
         let Some((slot, workspace, index)) = self.find_session(id) else {
             return Ok(());
         };
-        self.end_check(id, false);
         let session = &mut self.project_mut(slot).workspaces[workspace].sessions[index];
+        session.refresh_program_status(true);
         let closes = match session.kind.as_str() {
             "shell" => true,
-            "omp" | "opencode" => success && ran >= Self::AGENT_STARTUP,
+            kind if AgentKind::from_kind(kind).is_some() => success && ran >= Self::AGENT_STARTUP,
             _ => false,
         };
         if closes {
+            if matches!(&self.modal, Some(Modal::Find(find)) if find.session == id) {
+                self.modal = None;
+            }
             return self.close_session(slot, workspace, index);
         }
         session.state = AgentState::Exited;
         session.completed = false;
         session.message = Some(code);
+        self.end_check(id, None);
         Ok(())
     }
     fn new_request(&mut self) -> u64 {
@@ -2185,6 +2884,7 @@ impl App {
     }
 
     fn open_intent(&mut self) -> Result<()> {
+        self.refresh_settings()?;
         let request = self.new_request();
         let repository = self
             .project
@@ -2203,14 +2903,17 @@ impl App {
                     .map(|repository| repository.root.clone())
             })
             .collect();
-        self.jobs
-            .try_send(Job::IntentTargets {
-                request,
-                base: self.focused().tree.path.clone(),
-                repository,
-                known_projects,
-            })
-            .context("command queue is busy")?;
+        let ask_enabled = self.settings.allows(AgentKind::Omp);
+        if ask_enabled {
+            self.jobs
+                .try_send(Job::IntentTargets {
+                    request,
+                    base: self.focused().tree.path.clone(),
+                    repository,
+                    known_projects,
+                })
+                .context("command queue is busy")?;
+        }
         let context = serde_json::json!({
             "active_project": {
                 "name": self.project.name,
@@ -2224,13 +2927,15 @@ impl App {
                 "branch": self.project.repository.as_ref().map(|_| &self.focused().tree.branch),
                 "is_git": self.project.repository.is_some(),
             },
-            "default_agent": self.default_agent,
+            "default_agent": self.default_agent(),
+            "enabled_agents": self.settings.enabled.iter().copied().chain([AgentKind::Shell]).collect::<Vec<_>>(),
             "targets": [],
         });
         self.modal = Some(Modal::Intent(IntentDialog {
             input: String::new(),
             error: None,
-            loading: true,
+            loading: ask_enabled,
+            ask_enabled,
             pending: false,
             stale: false,
             worker: None,
@@ -2294,14 +2999,7 @@ impl App {
         fresh_tab: bool,
     ) -> Result<()> {
         let request = self.new_request();
-        self.jobs
-            .try_send(Job::OpenProject {
-                request,
-                path,
-                agent,
-                fresh_tab,
-            })
-            .context("command queue is busy")?;
+        self.queue_open_path(request, path, agent, fresh_tab)?;
         self.modal = Some(Modal::Loading {
             request,
             message: "Opening project...",
@@ -2310,7 +3008,36 @@ impl App {
         Ok(())
     }
 
+    fn queue_open_path(
+        &self,
+        request: u64,
+        path: PathBuf,
+        agent: Option<AgentKind>,
+        fresh_tab: bool,
+    ) -> Result<()> {
+        self.jobs
+            .try_send(Job::OpenProject {
+                request,
+                path,
+                agent,
+                fresh_tab,
+            })
+            .context("command queue is busy")
+    }
+
     fn execute_intent(&mut self, plan: Plan, targets: &[IntentTarget]) -> Result<()> {
+        let requested = match &plan {
+            Plan::CreateWorktree { agent, .. } | Plan::Open { agent, .. } => *agent,
+            Plan::Session { agent } => Some(*agent),
+            _ => None,
+        };
+        if let Some(agent) = requested {
+            anyhow::ensure!(
+                self.settings.allows(agent),
+                "{} is disabled in Crit settings",
+                agent.label()
+            );
+        }
         match plan {
             Plan::Clarify { .. } => anyhow::bail!("A clarification cannot execute an action"),
             Plan::CreateWorktree {
@@ -2360,6 +3087,24 @@ impl App {
             self.git_repository()?;
         }
         match command {
+            NewTab => self.action(Action::NewTab)?,
+            AskCrit => self.action(Action::Launcher)?,
+            ToggleAgentCpu => self.action(Action::ToggleAgentCpu)?,
+            Overview => self.action(Action::Overview)?,
+            Find => self.action(Action::Find)?,
+            Zoom => self.action(Action::Zoom)?,
+            Tile => {
+                self.project.tiled = !self.project.tiled;
+                self.workspace_changed();
+            }
+            Rename => self.rename_focused(),
+            Settings => {
+                self.refresh_settings()?;
+                self.modal = Some(Modal::Settings(SettingsDialog::new(
+                    self.settings.clone(),
+                    self.settings_path.clone(),
+                )));
+            }
             OpenProject => {
                 let request = self.new_request();
                 self.modal = Some(Modal::OpenProject(ProjectPicker::new(
@@ -2378,34 +3123,61 @@ impl App {
             }
             NewWorktree => {
                 self.modal = Some(Modal::NewWorktree {
+                    request: self.new_request(),
                     repository: self.focused_repository()?,
                     input: String::new(),
                     split: None,
                 })
             }
             NewSession => self.choose_agent(AgentTarget::Session {
-                tree: self.focused().tree.id.clone(),
+                workspace: self.focused().instance,
                 session: self.focused_session().map(|session| session.id),
-            }),
+            })?,
             SplitVertical => self.split(LayoutMode::Vertical)?,
             SplitHorizontal => self.split(LayoutMode::Horizontal)?,
             FullWidth => self.full_width(),
+            Balance => {
+                if self.project.layout != LayoutMode::Full || self.project.tiled {
+                    if self.project.tiled || self.project.layout == LayoutMode::Vertical {
+                        self.project.split_ratio = restore::default_split_ratio();
+                    }
+                    if self.project.tiled || self.project.layout == LayoutMode::Horizontal {
+                        self.project.height_ratio = restore::default_split_ratio();
+                    }
+                    if self.project.tiled {
+                        self.project.grid_sizes = Default::default();
+                    }
+                    self.project.remember_terminal_split();
+                    self.workspace_changed();
+                }
+            }
+            SwapPanes => {
+                if !self.project.tiled
+                    && let Some(other) = self.project.secondary
+                    && self.project.layout != LayoutMode::Full
+                {
+                    let project = &mut self.project;
+                    if let Some(peer) = &mut project.secondary_session {
+                        std::mem::swap(&mut project.workspaces[project.active].selected, peer);
+                    } else {
+                        project.secondary = Some(project.active);
+                        project.active = other;
+                    }
+                    project.focus_secondary = !project.focus_secondary;
+                    project.remember_terminal_split();
+                    self.workspace_changed();
+                }
+            }
+            NextAttention => self.next_attention()?,
             Worktrees => self.action(Action::Worktrees)?,
             ComposeUp | ComposeStatus | ComposeLogs => {
-                let args: &[&str] = match command {
-                    ComposeUp => &["compose", "up", "--detach"],
-                    ComposeStatus => &["compose", "ps", "--all"],
-                    ComposeLogs => &["compose", "logs", "--follow", "--tail", "512"],
+                let action = match command {
+                    ComposeUp => "up",
+                    ComposeStatus => "status",
+                    ComposeLogs => "logs",
                     _ => unreachable!(),
                 };
-                self.spawn(
-                    index,
-                    "compose",
-                    Some((
-                        "docker".into(),
-                        args.iter().map(|arg| (*arg).into()).collect(),
-                    )),
-                )?;
+                self.spawn_compose(None, index, action, None)?;
             }
             ComposeDown => self.modal = Some(Modal::Confirm(Confirm::StopCompose)),
             Artifacts => {
@@ -2446,16 +3218,14 @@ impl App {
                             .services
                             .iter()
                             .flat_map(|service| {
-                                service
-                                    .ports
-                                    .iter()
-                                    .filter(|port| port.protocol == "tcp")
-                                    .map(|port| {
+                                service.ports.iter().filter_map(|port| {
+                                    port.tcp_endpoint().map(|addr| {
                                         (
                                             format!("{}:{}", service.name, port.container),
-                                            format!("http://127.0.0.1:{}", port.host),
+                                            format!("http://{addr}"),
                                         )
                                     })
+                                })
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2501,7 +3271,8 @@ impl App {
                 .flat_map(|project| &project.workspaces)
                 .flat_map(|workspace| &workspace.sessions);
             for session in sessions {
-                if matches!(session.kind.as_str(), "omp" | "opencode")
+                if AgentKind::from_kind(&session.kind)
+                    .is_some_and(|agent| agent != AgentKind::Shell)
                     && session.alive.load(Ordering::Acquire)
                     && let Some(pid) = session.pid()
                 {
@@ -2515,6 +3286,18 @@ impl App {
 
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
+            Action::Overview => {
+                self.modal = Some(Modal::Overview(crate::overview::Overview::open(self)))
+            }
+            Action::Zoom => {
+                if (self.project.tiled && crate::tiles::sessions(&self.project).nth(1).is_some())
+                    || (self.project.secondary.is_some() && self.project.layout != LayoutMode::Full)
+                {
+                    let zoomed = !self.zoomed;
+                    self.workspace_changed();
+                    self.zoomed = zoomed;
+                }
+            }
             Action::ToggleNative => {
                 self.native_keys = !self.native_keys;
                 self.state_dirty = true;
@@ -2526,38 +3309,41 @@ impl App {
                 }
             }
             Action::Launcher => self.open_intent()?,
+            Action::Find => {
+                let request = self.new_request();
+                let session = self
+                    .focused_session()
+                    .context("No terminal open to search")?;
+                let snapshot =
+                    crate::find::Find::new(request, session.id, session.parser.lock().screen());
+                self.modal = Some(Modal::Find(snapshot));
+            }
+            Action::Palette => {
+                self.modal = Some(Modal::Commands(CommandPalette::new(self.new_request())));
+            }
             Action::Worktrees => self.set_worktree_pane(self.worktree_pane.is_none()),
             Action::ToggleAgentCpu => self.toggle_agent_cpu()?,
             Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit)),
             Action::NewTab => {
-                self.modal = Some(Modal::NewTab {
-                    choices: self.new_tab_choices(),
-                    selected: 0,
-                });
+                self.modal = Some(Modal::NewTab(NewTabPicker::new(self)?));
             }
             Action::CloseWorktree => {
                 self.modal = Some(Modal::Confirm(Confirm::CloseWorktree { selected: 2 }))
             }
             Action::CloseSession => self.modal = Some(Modal::Confirm(Confirm::CloseSession)),
             Action::NextWorktree | Action::PreviousWorktree => {
-                let current = (
-                    None,
-                    self.focused_index(),
-                    self.focused_session().map(|_| self.focused_session_index()),
-                );
-                let count = self.tabs().count();
-                if count == 0 {
-                    return Ok(());
-                }
-                let position = self.tabs().position(|tab| tab == current).unwrap_or(0);
-                let target = if action == Action::NextWorktree {
-                    (position + 1) % count
-                } else {
-                    (position + count - 1) % count
-                };
-                let target = self.tabs().nth(target);
-                if let Some((slot, workspace, session)) = target {
+                if let Some((slot, workspace, session)) =
+                    self.adjacent_tab(action == Action::NextWorktree)
+                {
                     self.focus_tab(slot, workspace, session)?;
+                }
+            }
+            Action::NextSession | Action::PreviousSession if self.project.tiled => {
+                let current = (self.focused_index(), self.focused_session_index());
+                if let Some((workspace, session)) =
+                    crate::tiles::adjacent(&self.project, current, action == Action::NextSession)
+                {
+                    self.focus_tab(None, workspace, Some(session))?;
                 }
             }
             Action::NextSession | Action::PreviousSession => {
@@ -2585,6 +3371,10 @@ impl App {
             }
             Action::SplitVertical => self.split(LayoutMode::Vertical)?,
             Action::SplitHorizontal => self.split(LayoutMode::Horizontal)?,
+            Action::CycleLayout if self.project.tiled => {
+                self.project.tiled = false;
+                self.workspace_changed();
+            }
             Action::CycleLayout => match self.project.layout {
                 LayoutMode::Full => self.split(LayoutMode::Vertical)?,
                 LayoutMode::Vertical => {
@@ -2597,16 +3387,162 @@ impl App {
         Ok(())
     }
 
+    fn desktop_palette(&mut self, input: crate::desktop_frame::PaletteInput) -> Result<bool> {
+        use crate::desktop_frame::PaletteAction;
+        if matches!(input.action, PaletteAction::ExitNativeKeys) {
+            if input.request == 0 && self.native_keys {
+                self.action(Action::ToggleNative)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.alert.is_some() || self.native_keys || !self.interaction_visible {
+            return Ok(false);
+        }
+        if matches!(input.action, PaletteAction::Open) && self.modal.is_none() {
+            self.action(Action::Palette)?;
+            return Ok(true);
+        }
+        let Some(Modal::Commands(palette)) = &mut self.modal else {
+            return Ok(false);
+        };
+        if palette.request != input.request {
+            return Ok(false);
+        }
+        let key = match input.action {
+            PaletteAction::Open | PaletteAction::ExitNativeKeys => return Ok(false),
+            PaletteAction::Edit { query, revision } => {
+                if revision <= palette.revision
+                    || query.len() > 256
+                    || query.chars().any(char::is_control)
+                {
+                    return Ok(false);
+                }
+                palette.revision = revision;
+                palette.query = query;
+                palette.filter();
+                return Ok(true);
+            }
+            PaletteAction::Activate { query, label } => {
+                if palette.query != query {
+                    return Ok(false);
+                }
+                if let Some(label) = label {
+                    let Some(row) = palette.matches.iter().position(|(s, _)| *s == label) else {
+                        return Ok(false);
+                    };
+                    palette.selected = row;
+                }
+                KeyCode::Enter
+            }
+            PaletteAction::Next => KeyCode::Down,
+            PaletteAction::Previous => KeyCode::Up,
+            PaletteAction::First => KeyCode::Home,
+            PaletteAction::Last => KeyCode::End,
+            PaletteAction::Cancel => KeyCode::Esc,
+            PaletteAction::Ask => KeyCode::F(1),
+            PaletteAction::NativeKeys => {
+                self.action(Action::ToggleNative)?;
+                return Ok(true);
+            }
+        };
+        self.modal_key(KeyEvent::new(key, KeyModifiers::NONE))?;
+        Ok(true)
+    }
+
     fn modal_key(&mut self, key: KeyEvent) -> Result<()> {
+        // A held Enter can open a dialog. Only a fresh press accepts its choice.
+        if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter {
+            return Ok(());
+        }
         let Some(mut modal) = self.modal.take() else {
             return Ok(());
         };
-        if key.code == KeyCode::Esc {
+        if let Modal::NewTab(picker) = modal {
+            self.new_tab_key(picker, key);
+            return Ok(());
+        }
+        if key.code == KeyCode::Esc && !matches!(modal, Modal::Overview(_) | Modal::Cleanup(_)) {
+            self.restore_overview(&mut modal);
+            if let Some(browser) = self.tool_dialog.take()
+                && self.modal.is_none()
+            {
+                self.modal = Some(Modal::Overview(*browser));
+            }
             return Ok(());
         }
         let mut retain = true;
         let result = (|| -> Result<()> {
             match &mut modal {
+                Modal::Overview(overview) => {
+                    if key.code == KeyCode::F(4) {
+                        retain = false;
+                    } else {
+                        let action = overview.key(self, key);
+                        retain = self.overview_action(action)?;
+                        self.remember_overview(overview);
+                    }
+                }
+                Modal::Cleanup(cleanup) => retain = self.cleanup_key(cleanup, key),
+                Modal::StopService(dialog) => {
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                    {
+                        match key.code {
+                            KeyCode::Char('y' | 'Y') => {
+                                self.confirm_service_stop(dialog)?;
+                                retain = false;
+                            }
+                            KeyCode::Char('n' | 'N') | KeyCode::Enter => retain = false,
+                            _ => {}
+                        }
+                    }
+                }
+                Modal::Rename { target, input, .. } => match key.code {
+                    KeyCode::Enter if !input.trim().is_empty() => {
+                        self.finish_rename(target, input);
+                        retain = false;
+                    }
+                    _ => edit_input(key, input, 96),
+                },
+                Modal::CloseGroup {
+                    sessions,
+                    empty_tabs,
+                    ..
+                } => {
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                    {
+                        match key.code {
+                            KeyCode::Char('y' | 'Y') => {
+                                // Remove confirmed empty tabs before closing their neighbours,
+                                // which can otherwise start a session in an empty replacement tab.
+                                for tab in empty_tabs {
+                                    let found = project_slots(&self.project, &self.saved_projects)
+                                        .find_map(|(slot, p)| {
+                                            p.workspaces
+                                                .iter()
+                                                .position(|w| {
+                                                    w.instance == *tab && w.sessions.is_empty()
+                                                })
+                                                .map(|index| (slot, index))
+                                        });
+                                    if let Some((slot, index)) = found {
+                                        self.close_tab(slot, index);
+                                    }
+                                }
+                                for id in sessions {
+                                    if let Some((slot, workspace, index)) = self.find_session(*id) {
+                                        self.close_session(slot, workspace, index)?;
+                                    }
+                                }
+                                retain = false;
+                            }
+                            KeyCode::Char('n' | 'N') | KeyCode::Enter => retain = false,
+                            _ => {}
+                        }
+                    }
+                }
                 Modal::Loading { .. } => {}
                 Modal::Removal { confirm, error, .. } => {
                     if error.is_some() && key.code == KeyCode::Enter {
@@ -2617,60 +3553,81 @@ impl App {
                         retain = false;
                     }
                 }
-                Modal::Intent(dialog) => match key.code {
-                    KeyCode::F(1) => retain = false,
-                    KeyCode::F(2) => {
-                        self.modal = Some(Modal::Commands { selected: 0 });
+                Modal::Settings(dialog) => {
+                    if dialog.key(key) {
+                        self.agent_override = None;
+                        self.settings = dialog.draft.clone();
                         retain = false;
                     }
-                    KeyCode::Enter
-                        if !dialog.pending && !dialog.stale && !dialog.input.trim().is_empty() =>
+                }
+                Modal::Intent(dialog) => match key.code {
+                    KeyCode::F(1) => retain = false,
+                    _ if key.code == KeyCode::F(2)
+                        || keys::action(key) == Some(Action::Palette) =>
                     {
-                        dialog.submitted = true;
-                        Self::start_intent(dialog, &self.tx);
+                        self.action(Action::Palette)?;
+                        retain = false;
                     }
-                    _ if !dialog.pending && !dialog.submitted => {
+                    KeyCode::Enter if dialog.editable() && !dialog.input.trim().is_empty() => {
+                        if matches!(dialog.input.trim(), "/setting" | "/settings") {
+                            self.run_command(IntentCommand::Settings)?;
+                            retain = false;
+                        } else if !dialog.ask_enabled {
+                            dialog.error = Some("Ask Crit requires OMP. Use /setting to enable it or Ctrl+Shift+P to open commands.".into());
+                        } else {
+                            dialog.submitted = true;
+                            Self::start_intent(dialog, &self.tx);
+                        }
+                    }
+                    _ if dialog.editable() => {
                         edit_input(key, &mut dialog.input, 4096);
                     }
                     _ => {}
                 },
-                Modal::Commands { selected } => {
-                    navigate(key, selected, COMMANDS.len());
-                    if key.code == KeyCode::Enter {
-                        self.run_command(COMMANDS[*selected].1)?;
-                        retain = false;
+                Modal::Find(find) => match key.code {
+                    KeyCode::Enter => find.step(key.modifiers.contains(KeyModifiers::SHIFT)),
+                    KeyCode::Up => find.step(true),
+                    KeyCode::Down => find.step(false),
+                    _ if keys::action(key) == Some(Action::Find) => {
+                        retain = key.kind != KeyEventKind::Press;
                     }
-                    if key.code == KeyCode::F(1) {
-                        self.open_intent()?;
-                        retain = false;
-                    }
-                }
-                Modal::NewTab { choices, selected } => {
-                    navigate(key, selected, choices.len());
-                    if key.code == KeyCode::Enter {
-                        if let Some(&(_, action)) = choices.get(*selected) {
-                            match action {
-                                NewTabAction::Home => self.choose_agent(AgentTarget::Home {
-                                    path: project_path("~", &self.focused().tree.path)?,
-                                }),
-                                NewTabAction::Command(IntentCommand::OpenProject) => {
-                                    self.run_command(IntentCommand::OpenProject)?;
+                    _ => find.edit(|query| edit_input(key, query, 256)),
+                },
+                Modal::Commands(palette) => {
+                    navigate(key, &mut palette.selected, palette.matches.len());
+                    match key.code {
+                        KeyCode::Enter => {
+                            if let Some(&(_, command)) = palette.matches.get(palette.selected) {
+                                if let Some(browser) = &palette.dashboard {
+                                    let target = palette.target.as_ref().and_then(|target| target.resolve(self)).context("The selected session or workspace closed. Return to F4 and choose another.")?;
+                                    let stay = self.overview_command(command, target)?;
+                                    if stay {
+                                        self.modal = palette.dashboard.take().map(Modal::Overview);
+                                    } else {
+                                        self.remember_overview(browser);
+                                        // An explicit open/focus command moves to its destination.
+                                        palette.dashboard = None;
+                                    }
+                                } else {
+                                    self.run_command(command)?;
                                 }
-                                NewTabAction::Command(IntentCommand::NewWorktree) => {
-                                    self.run_command(IntentCommand::NewWorktree)?;
-                                }
-                                NewTabAction::Command(IntentCommand::OpenWorktree) => {
-                                    self.run_command(IntentCommand::OpenWorktree)?;
-                                }
-                                NewTabAction::Command(_) => unreachable!("new tab destination"),
+                                retain = false;
                             }
                         }
-                        retain = false;
+                        KeyCode::F(1) => {
+                            self.open_intent()?;
+                            retain = false;
+                        }
+                        _ if keys::action(key) == Some(Action::Palette) => {
+                            retain = key.kind != KeyEventKind::Press;
+                        }
+                        _ => palette.edit(|query| edit_input(key, query, 256)),
                     }
                 }
+                Modal::NewTab(_) => unreachable!("new tab handles its own back navigation"),
                 Modal::OpenProject(picker) => match picker.key(key) {
                     Ok(Some(ProjectSelection::Folder(path))) => {
-                        self.choose_agent(AgentTarget::OpenProject { path });
+                        self.choose_agent(AgentTarget::OpenProject { path })?;
                         retain = false;
                     }
                     Ok(_) => {}
@@ -2689,28 +3646,27 @@ impl App {
                     input,
                     split,
                     repository,
+                    ..
                 } => match key.code {
                     KeyCode::Enter if !input.trim().is_empty() => {
                         self.choose_agent(AgentTarget::NewWorktree {
                             repository: repository.clone(),
                             branch: input.trim().to_owned(),
                             split: *split,
-                        });
+                        })?;
                         retain = false;
                     }
                     _ => edit_input(key, input, 256),
                 },
                 Modal::ChooseAgent {
+                    choices,
                     selected,
                     target,
                     folder,
                 } => {
-                    navigate(key, selected, 3);
+                    navigate(key, selected, choices.len());
                     if key.code == KeyCode::Enter {
-                        self.accept_agent(
-                            target.clone(),
-                            [AgentKind::Omp, AgentKind::OpenCode, AgentKind::Shell][*selected],
-                        )?;
+                        self.accept_agent(target.clone(), choices[*selected])?;
                         if let Some(picker) = folder.take()
                             && let Some(Modal::Loading { retry, .. }) = &mut self.modal
                         {
@@ -2738,7 +3694,7 @@ impl App {
                                 self.choose_agent(AgentTarget::Checkout {
                                     project: project.clone(),
                                     tree: picked.clone(),
-                                });
+                                })?;
                             }
                         }
                         retain = false;
@@ -2749,6 +3705,7 @@ impl App {
                     if key.code == KeyCode::Enter {
                         if *selected == 0 {
                             self.modal = Some(Modal::NewWorktree {
+                                request: self.new_request(),
                                 repository: self.focused_repository()?,
                                 input: String::new(),
                                 split: Some(*layout),
@@ -2772,9 +3729,11 @@ impl App {
                     if let Confirm::CloseWorktree { selected } = confirm {
                         navigate(key, selected, 3);
                     }
+                    let confirm_key = key.kind == KeyEventKind::Press
+                        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                     let choice = match key.code {
-                        KeyCode::Char('y' | 'Y') => Some(0),
-                        KeyCode::Char('n' | 'N') => Some(2),
+                        KeyCode::Char('y' | 'Y') if confirm_key => Some(0),
+                        KeyCode::Char('n' | 'N') if confirm_key => Some(2),
                         KeyCode::Enter => match confirm {
                             Confirm::CloseWorktree { selected } => Some(*selected),
                             _ => None,
@@ -2801,54 +3760,49 @@ impl App {
                                     self.close_session(None, index, self.focused_session_index())?;
                                 }
                             }
+                            Confirm::OverviewStop {
+                                compose,
+                                target,
+                                path,
+                                ..
+                            } => {
+                                let selected = target
+                                    .resolve(self)
+                                    .context("The selected workspace or session closed.")?;
+                                let workspace =
+                                    &self.overview_project(selected).workspaces[selected.workspace];
+                                anyhow::ensure!(
+                                    workspace.tree.path == *path,
+                                    "The checkout moved. Review the action again."
+                                );
+                                if *compose {
+                                    self.overview_stack(selected, true)?;
+                                } else {
+                                    self.check_target(selected, CheckOperation::Release)?;
+                                }
+                            }
                             Confirm::StopEnvironment => {
                                 self.check(index, CheckOperation::Release)?
                             }
                             Confirm::StopCompose => {
-                                self.spawn(
-                                    index,
-                                    "compose",
-                                    Some(("docker".into(), vec!["compose".into(), "down".into()])),
-                                )?;
+                                self.spawn_compose(None, index, "down", None)?;
                             }
                             Confirm::CloseWorktree { .. } | Confirm::RemoveWorktree { .. } => {
                                 // The worktree pane names the checkout it deletes, which need
                                 // not be the focused one, or have a tab at all.
-                                let (target, open) = match confirm {
-                                    Confirm::RemoveWorktree { tree: Some(tree) } => (
-                                        tree.clone(),
-                                        self.project
-                                            .workspaces
-                                            .iter()
-                                            .position(|workspace| workspace.tree.id == tree.id),
-                                    ),
-                                    _ => (self.focused().tree.clone(), Some(index)),
+                                let target = match confirm {
+                                    Confirm::RemoveWorktree { tree: Some(tree) } => tree.clone(),
+                                    _ => self.focused().tree.clone(),
                                 };
                                 let tree = target.id.clone();
                                 let result = (|| -> Result<()> {
-                                    let repository = self.git_repository()?;
+                                    let repository = self.git_repository()?.clone();
                                     anyhow::ensure!(
                                         !target.is_main,
                                         "This is the main checkout, not a linked worktree. Choose Yes to close the tab without deleting the repository."
                                     );
-                                    anyhow::ensure!(
-                                        !open.is_some_and(
-                                            |open| self.project.workspaces[open].removing
-                                        ),
-                                        "This worktree is already being removed."
-                                    );
-                                    self.jobs
-                                        .try_send(Job::Remove {
-                                            repository: repository.clone(),
-                                            tree: target,
-                                        })
-                                        .context("command queue is busy")
+                                    self.queue_removal(repository, target)
                                 })();
-                                if result.is_ok()
-                                    && let Some(open) = open
-                                {
-                                    self.project.workspaces[open].removing = true;
-                                }
                                 self.modal = Some(Modal::Removal {
                                     tree,
                                     confirm: confirm.clone(),
@@ -2858,6 +3812,9 @@ impl App {
                         }
                         retain = false;
                     } else if choice == Some(2) {
+                        if let Some(browser) = self.tool_dialog.take() {
+                            self.modal = Some(Modal::Overview(*browser));
+                        }
                         retain = false;
                     }
                 }
@@ -2896,10 +3853,12 @@ impl App {
                 .find(|workspace| workspace.tree.path == repository.root)
                 .map(|workspace| workspace.tree.id.clone())
                 .unwrap_or_else(|| repository.root.to_string_lossy().into_owned());
+            let request = self.new_request();
             self.pending_creations.push_back((
                 repository.common_dir.clone(),
                 origin,
                 Modal::NewWorktree {
+                    request,
                     repository: repository.clone(),
                     input: branch.clone(),
                     split: *split,
@@ -2909,27 +3868,45 @@ impl App {
         }
         if retain {
             self.modal = Some(modal);
+        } else if self.modal.is_none() && !self.should_quit {
+            self.tool_dialog = None;
+            self.restore_overview(&mut modal);
         }
         Ok(())
     }
 
     fn handle(&mut self, event: Event) -> Result<bool> {
+        if self.modal.is_none() {
+            self.tool_dialog = None;
+        }
         if self.should_quit {
             return Ok(false);
         }
-        // Focus is the window's, not a pane's: it reaches no program, even one that asked for
-        // focus reports, and it leaves dialogs, selections, scroll positions and drags as they
-        // are, behind an alert or below the minimum size too.
+        if let Event::Input(input) = &event
+            && let Some(changed) = self.resize_input(input)
+        {
+            return Ok(changed);
+        }
+        // Window focus reports leave dialogs, selections and scroll positions intact.
+        // A divider's mouse release can land outside the window after focus is lost.
         match &event {
             Event::Input(crossterm::event::Event::FocusGained) => {
+                let was_focused = self.window_focused;
                 self.window_focused = true;
                 // What changed in Git meanwhile shows now, not a poll later.
                 self.request_metadata();
+                if !was_focused {
+                    self.request_window_colors();
+                }
                 return Ok(true);
             }
-            // Drawn once more, so that the tab bar settles into its still frame.
+            // Refresh focus-dependent UI while the tab animation clock continues.
             Event::Input(crossterm::event::Event::FocusLost) => {
                 self.window_focused = false;
+                self.finish_split_drag();
+                if let Some(Modal::NewTab(picker)) = &self.modal {
+                    picker.pointer.invalidate();
+                }
                 return Ok(true);
             }
             _ => {}
@@ -2990,12 +3967,8 @@ impl App {
                         KeyCode::Char('v' | 'V') => {
                             // The text belongs to what has focus now, not to whatever has
                             // focus when the read finishes.
-                            if self.native_keys || self.modal.is_none() {
-                                if let Some(session) = self.focused_session() {
-                                    self.paste_from_clipboard(Some(session.id))?;
-                                }
-                            } else {
-                                self.paste_from_clipboard(None)?;
+                            if let Some(target) = self.clipboard_target() {
+                                self.paste_from_clipboard(target)?;
                             }
                             return Ok(false);
                         }
@@ -3045,32 +4018,104 @@ impl App {
                     }
                 } else {
                     match &mut self.modal {
-                        Some(Modal::Intent(dialog)) if !dialog.pending && !dialog.submitted => {
+                        Some(Modal::Intent(dialog)) if dialog.editable() => {
                             paste_input(&mut dialog.input, &text, 4096);
                         }
                         Some(Modal::NewWorktree { input, .. }) => paste_input(input, &text, 256),
+                        Some(Modal::Rename { input, .. }) => paste_input(input, &text, 96),
                         Some(Modal::OpenProject(picker)) => picker.paste(&text),
+                        Some(Modal::NewTab(picker)) => picker.paste(&text),
+                        Some(Modal::Find(find)) => {
+                            find.edit(|query| paste_input(query, &text, 256))
+                        }
+                        Some(Modal::Commands(palette)) => {
+                            palette.edit(|query| paste_input(query, &text, 256));
+                        }
                         _ => {}
                     }
                 }
             }
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if matches!(self.modal, Some(Modal::NewTab(_))) && self.mouse_capture.is_none() =>
+            {
+                let Some(Modal::NewTab(picker)) = &mut self.modal else {
+                    unreachable!()
+                };
+                let Some(key) = picker.mouse_key(mouse) else {
+                    return Ok(false);
+                };
+                self.modal_key(KeyEvent::new(key, KeyModifiers::NONE))?;
+            }
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if matches!(self.modal, Some(Modal::StopService(_))) =>
+            {
+                let Some(Modal::StopService(dialog)) = &self.modal else {
+                    unreachable!()
+                };
+                let Some(key) = dialog.mouse(mouse) else {
+                    return Ok(false);
+                };
+                self.modal_key(KeyEvent::new(key, KeyModifiers::NONE))?;
+            }
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if matches!(self.modal, Some(Modal::Cleanup(_))) =>
+            {
+                let Some(Modal::Cleanup(dialog)) = &mut self.modal else {
+                    unreachable!()
+                };
+                let Some(key) = dialog.mouse(mouse) else {
+                    return Ok(false);
+                };
+                self.modal_key(KeyEvent::new(key, KeyModifiers::NONE))?;
+            }
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if matches!(self.modal, Some(Modal::Overview(_))) =>
+            {
+                if mouse.kind == MouseEventKind::Moved {
+                    return Ok(false);
+                }
+                if let Some(Modal::Overview(mut overview)) = self.modal.take() {
+                    let action = overview.mouse(self, mouse);
+                    match self.overview_action(action) {
+                        Ok(true) => self.modal = Some(Modal::Overview(overview)),
+                        Ok(false) => {
+                            self.remember_overview(&overview);
+                            if let Some(Modal::StopService(dialog)) = &mut self.modal {
+                                dialog.click = Some((mouse.column, mouse.row, Instant::now()));
+                            }
+                        }
+                        Err(error) => {
+                            self.modal = Some(Modal::Overview(overview));
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             Event::Input(crossterm::event::Event::Mouse(mouse)) if self.modal.is_none() => {
-                if let Some(grab) = self.split_drag {
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && let Some((_, action)) = self
+                        .chrome_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+                    && self.native_keys == (*action == Action::ToggleNative)
+                {
+                    self.action(*action)?;
+                    return Ok(true);
+                }
+                if let Some(drag) = self.split_drag {
                     if matches!(
                         mouse.kind,
                         MouseEventKind::Drag(MouseButton::Left)
                             | MouseEventKind::Up(MouseButton::Left)
                     ) {
-                        if let Some(divider) = self.split_divider {
-                            let ratio = divider.ratio_at(mouse.column, grab);
-                            if SplitDivider::left_width(divider.available_width, ratio)
-                                != SplitDivider::left_width(
-                                    divider.available_width,
-                                    self.project.split_ratio,
-                                )
-                            {
-                                self.project.split_ratio = ratio;
-                            }
+                        if let Some(divider) =
+                            self.split_dividers.iter().find(|d| d.cut == drag.cut)
+                        {
+                            let coord = drag.cut.axis.coordinate(mouse.column, mouse.row);
+                            let offset = coord
+                                .saturating_add(drag.offset)
+                                .saturating_sub(divider.origin);
+                            drag.cut.move_to(&mut self.project, divider.span, offset);
                         }
                         if matches!(mouse.kind, MouseEventKind::Up(_)) {
                             self.finish_split_drag();
@@ -3082,24 +4127,20 @@ impl App {
                     }
                 }
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && let Some(divider) = self.split_divider
-                    && Rect::new(
-                        divider.handle.x,
-                        divider.track.y,
-                        divider.handle.width,
-                        divider.track.height,
-                    )
-                    .contains((mouse.column, mouse.row).into())
-                    && (mouse.column != divider.handle.x
-                        || (divider.handle.y..divider.handle.bottom()).contains(&mouse.row)
-                        || self
-                            .panes
-                            .first()
-                            .is_some_and(|pane| pane.scrollbar.is_none()))
+                    && let Some(divider) = self
+                        .split_dividers
+                        .iter()
+                        .find(|d| d.hit(mouse.column, mouse.row, &self.panes))
                 {
                     self.selection = None;
                     self.scroll_drag = None;
-                    self.split_drag = Some(mouse.column - divider.handle.x);
+                    self.mouse_capture = None;
+                    let axis = divider.cut.axis;
+                    self.split_drag = Some(SplitDrag {
+                        cut: divider.cut,
+                        offset: axis.coordinate(divider.track.x, divider.track.y)
+                            - axis.coordinate(mouse.column, mouse.row),
+                    });
                     return Ok(true);
                 }
                 if self
@@ -3128,12 +4169,10 @@ impl App {
                     }
                     return Ok(true);
                 }
-                if matches!(
+                let cleared_selection = matches!(
                     mouse.kind,
                     MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                ) {
-                    self.selection = None;
-                }
+                ) && self.selection.take().is_some();
                 if let Some((id, grab)) = self.scroll_drag
                     && matches!(
                         mouse.kind,
@@ -3168,7 +4207,7 @@ impl App {
                 if let Some(area) = self.worktree_area
                     && area.contains((mouse.column, mouse.row).into())
                 {
-                    return self.worktree_mouse(mouse);
+                    return Ok(self.worktree_mouse(mouse)? || cleared_selection);
                 }
                 if let Some(hit) = self
                     .tab_hits
@@ -3176,14 +4215,21 @@ impl App {
                     .find(|hit| hit.area.contains((mouse.column, mouse.row).into()))
                 {
                     if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
-                        match (hit.project, hit.workspace, hit.session) {
-                            (slot, Some(workspace), session) => {
-                                self.focus_tab(slot, workspace, session)?
-                            }
-                            (Some(index), None, _) => self.switch_project(index, None)?,
-                            (None, None, _) => {}
-                        }
+                        self.focus_tab(hit.project, hit.workspace, hit.session)?;
                     }
+                } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                    && let Some(pane) = self.panes.iter().find(|pane| {
+                        mouse.row < pane.body.y
+                            && pane.area.contains((mouse.column, mouse.row).into())
+                    })
+                {
+                    if self.project.tiled {
+                        self.focus_tab(None, pane.workspace, Some(pane.session))?;
+                    } else if self.project.focus_secondary != pane.secondary {
+                        self.project.focus_secondary = pane.secondary;
+                        self.state_dirty = true;
+                    }
+                    return Ok(true);
                 } else if let Some(pane) = self.panes.iter().find(|p| {
                     p.body.contains((mouse.column, mouse.row).into())
                         || p.scrollbar
@@ -3196,7 +4242,13 @@ impl App {
                         pane.body,
                         pane.scrollbar,
                     );
-                    if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_))
+                    if self.project.tiled
+                        && matches!(mouse.kind, MouseEventKind::Down(_))
+                        && (self.focused_index(), self.focused_session_index()) != (index, selected)
+                    {
+                        self.focus_tab(None, index, Some(selected))?;
+                    } else if !self.project.tiled
+                        && matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_))
                         && self.project.focus_secondary != secondary
                     {
                         self.project.focus_secondary = secondary;
@@ -3204,9 +4256,15 @@ impl App {
                     }
                     let workspace = &self.project.workspaces[index];
                     if let Some(session) = workspace.sessions.get(selected) {
-                        if let Some(bar) = scrollbar
-                            .filter(|bar| bar.track.contains((mouse.column, mouse.row).into()))
-                        {
+                        if let Some(bar) = scrollbar.filter(|bar| {
+                            bar.track.contains((mouse.column, mouse.row).into())
+                                && (bar.track.x >= body.right()
+                                    || bar.has_space(
+                                        session.parser.lock().screen(),
+                                        body,
+                                        mouse.row,
+                                    ))
+                        }) {
                             match mouse.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
                                     let grab =
@@ -3226,7 +4284,7 @@ impl App {
                                 _ => {}
                             }
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Middle) {
-                            self.paste_from_clipboard(Some(session.id))?;
+                            self.paste_from_clipboard(ClipboardTarget::Session(session.id))?;
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                             let parser = session.parser.lock();
                             let selection = Selection::new(
@@ -3261,13 +4319,18 @@ impl App {
             }
             Event::Input(crossterm::event::Event::Resize(cols, rows)) => {
                 self.interaction_visible = cols >= 30 && rows >= 10;
+                if let Some(Modal::NewTab(picker)) = &self.modal {
+                    picker.pointer.invalidate();
+                }
                 self.panes.clear();
+                self.worktree_area = None;
                 self.scroll_drag = None;
                 self.finish_split_drag();
-                self.split_divider = None;
+                self.split_dividers.clear();
                 self.selection = None;
                 self.mouse_capture = None;
                 self.tab_hits.clear();
+                self.chrome_hits.clear();
                 self.worktree_hits.clear();
             }
             // Pointer motion over a dialog changes nothing worth a frame.
@@ -3285,8 +4348,56 @@ impl App {
                 }
             }
             Event::Input(_) => {}
+            Event::WindowColors(colors) => {
+                self.colors_pending = false;
+                let changed = self.window_colors != colors;
+                self.window_colors = colors;
+                return Ok(changed);
+            }
             Event::Metadata(listings) => return Ok(self.apply_metadata(listings)),
+            Event::GeminiChatChanged {
+                session,
+                pid,
+                identity,
+            } => {
+                if let Some((slot, workspace, index)) = self.find_session(session) {
+                    let pane = &mut self.project_mut(slot).workspaces[workspace].sessions[index];
+                    if pane.kind == "gemini"
+                        && let Some(group) = pane.foreground_group()
+                        && unsafe { libc::getpgid(pid as i32) } == group
+                    {
+                        pane.resume = Some(identity);
+                    }
+                    self.state_dirty = true;
+                }
+                return Ok(false);
+            }
+            Event::ClaudeChatChanged(id) => {
+                self.state_dirty |= self.find_session(id).is_some();
+                return Ok(false);
+            }
+            Event::ChatIdentity { session, identity } => {
+                if identity.as_deref().is_none_or(crate::native_chat::is_uuid)
+                    && let Some((slot, workspace, index)) = self.find_session(session)
+                {
+                    let pane = &mut self.project_mut(slot).workspaces[workspace].sessions[index];
+                    if pane.kind == "shell" {
+                        self.state_dirty = true;
+                    } else if pane.kind == "codex" && pane.resume != identity {
+                        pane.resume = identity;
+                        self.state_dirty = true;
+                    }
+                }
+                return Ok(false);
+            }
             Event::Dirty(id) => {
+                if matches!(&self.modal, Some(Modal::Find(find)) if find.session == id) {
+                    // This pane is frozen while the search field has focus.
+                    return Ok(false);
+                }
+                if let Some(Modal::Overview(browser)) = &self.modal {
+                    return Ok(browser.preview_output(self, id));
+                }
                 return Ok(self.panes.iter().any(|p| {
                     self.project.workspaces[p.workspace]
                         .sessions
@@ -3308,17 +4419,7 @@ impl App {
                 Err(error) => self.show_error(error),
                 Ok(text) => {
                     // The read took a while: paste only where it was asked for.
-                    let terminal_has_input = self.native_keys || self.modal.is_none();
-                    let still_there = match target {
-                        Some(id) => {
-                            terminal_has_input
-                                && self
-                                    .focused_session()
-                                    .is_some_and(|session| session.id == id)
-                        }
-                        None => !terminal_has_input,
-                    };
-                    if still_there {
+                    if self.clipboard_target() == Some(target) {
                         return self.handle(Event::Input(crossterm::event::Event::Paste(text)));
                     }
                     self.show_error(
@@ -3326,7 +4427,14 @@ impl App {
                     );
                 }
             },
-            Event::Agent(update) => {
+            Event::DesktopPalette(input) => return self.desktop_palette(input),
+            Event::ProgramStatus(id) => {
+                if let Some((slot, workspace, index)) = self.find_session(id) {
+                    self.project_mut(slot).workspaces[workspace].sessions[index]
+                        .refresh_program_status(false);
+                }
+            }
+            Event::Agent(update, received_at) => {
                 let mut identity_changed = false;
                 let mut finished_turn = false;
                 for workspace in self.all_workspaces_mut() {
@@ -3367,7 +4475,7 @@ impl App {
                     }
                 }
                 if finished_turn {
-                    self.end_check(update.session, true);
+                    self.end_check(update.session, Some(received_at));
                 }
                 self.state_dirty |= identity_changed;
             }
@@ -3455,6 +4563,13 @@ impl App {
             }
             Event::Projects { request, projects } => {
                 let picker = match &mut self.modal {
+                    Some(Modal::NewTab(launcher)) => match &mut launcher.step {
+                        NewTabStep::Folder(picker) if picker.request == request => {
+                            launcher.pointer.invalidate();
+                            Some(picker)
+                        }
+                        _ => None,
+                    },
                     Some(Modal::OpenProject(picker)) => Some(picker),
                     Some(Modal::ChooseAgent { folder, .. }) => folder.as_mut(),
                     Some(Modal::Loading {
@@ -3475,6 +4590,25 @@ impl App {
                 agent,
                 fresh_tab,
             } => {
+                if matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.opening == Some(request))
+                {
+                    let Some(Modal::NewTab(mut picker)) = self.modal.take() else {
+                        unreachable!()
+                    };
+                    let opened = result.and_then(|project| {
+                        self.open_project(project, agent, fresh_tab)
+                            .map_err(|e| format!("{e:#}"))
+                    });
+                    if let Err(error) = opened {
+                        picker.opening = None;
+                        picker.error = Some(error);
+                        picker.pointer.invalidate();
+                        self.modal = Some(Modal::NewTab(picker));
+                    } else {
+                        self.tool_dialog = None;
+                    }
+                    return Ok(true);
+                }
                 let expected = matches!(
                     &self.modal,
                     Some(Modal::Loading { request: pending, .. }) if *pending == request
@@ -3577,6 +4711,9 @@ impl App {
                             if let Modal::Intent(dialog) = &mut modal {
                                 Arc::make_mut(&mut dialog.conversation).pop();
                                 dialog.error = error.take();
+                            } else if let Modal::NewTab(picker) = &mut modal {
+                                picker.error = error.take();
+                                picker.pointer.invalidate();
                             }
                             self.modal = Some(modal);
                         }
@@ -3585,6 +4722,13 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::Services { path, result } => {
+                self.finish_service_job(&path, result);
+                return Ok(matches!(
+                    self.modal,
+                    Some(Modal::Overview(_) | Modal::StopService(_))
+                ));
             }
             Event::ChecksChanged(views) => self.checks = views,
             Event::CheckResult {
@@ -3647,22 +4791,40 @@ impl App {
                 result,
                 agent,
             } => {
-                if self.project.common_dir() == Some(project.as_path())
-                    && matches!(&self.modal, Some(Modal::Loading { request: pending, .. }) if *pending == request)
-                {
+                let launch = matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.worktree_request(&project, request));
+                let standalone = self.project.common_dir() == Some(project.as_path())
+                    && matches!(&self.modal, Some(Modal::Loading { request: pending, .. }) if *pending == request);
+                if launch || standalone {
                     match result {
                         Ok(trees) => {
                             for tree in &trees {
                                 self.note_tree(&project, tree);
                             }
-                            self.modal = Some(Modal::OpenWorktree {
-                                trees,
-                                selected: 0,
-                                agent,
-                                project,
-                            });
+                            if let Some(Modal::NewTab(picker)) = &mut self.modal {
+                                picker.step = NewTabStep::Worktrees {
+                                    request,
+                                    trees: Some(trees),
+                                    selected: 0,
+                                };
+                                picker.pointer.invalidate();
+                            } else {
+                                self.modal = Some(Modal::OpenWorktree {
+                                    trees,
+                                    selected: 0,
+                                    agent,
+                                    project,
+                                });
+                            }
                         }
-                        Err(error) => self.navigation_error(error),
+                        Err(error) => {
+                            if let Some(Modal::NewTab(picker)) = &mut self.modal {
+                                picker.step = NewTabStep::Destinations;
+                                picker.error = Some(error);
+                                picker.pointer.invalidate();
+                            } else {
+                                self.navigation_error(error);
+                            }
+                        }
                     }
                 }
             }
@@ -3670,69 +4832,75 @@ impl App {
                 tree,
                 result,
                 scratch,
-            } => match result {
-                Ok(()) => {
-                    self.workspace_changed();
-                    // The progress dialog is this removal's, whichever tab (if any) held the
-                    // checkout, and the pane stops listing it now instead of at the next poll.
-                    if matches!(&self.modal, Some(Modal::Removal { tree: pending, .. }) if *pending == tree)
-                    {
-                        self.modal = None;
-                    }
-                    for project in
-                        std::iter::once(&mut self.project).chain(&mut self.saved_projects)
-                    {
-                        project.trees.retain(|listed| listed.id != tree);
-                    }
-                    if let Some(index) = self
-                        .project
-                        .workspaces
-                        .iter()
-                        .position(|w| w.tree.id == tree)
-                    {
-                        let removed_focus = index == self.focused_index();
-                        if removed_focus {
+            } => {
+                self.pending_removals.remove(&tree);
+                let cleanup = self.finish_cleanup(&tree, &result);
+                match result {
+                    Ok(()) => {
+                        self.workspace_changed();
+                        // The progress dialog is this removal's, whichever tab (if any) held the
+                        // checkout, and the pane stops listing it now instead of at the next poll.
+                        if matches!(&self.modal, Some(Modal::Removal { tree: pending, .. }) if *pending == tree)
+                        {
                             self.modal = None;
                         }
-                        self.close_tab(None, index);
-                        if removed_focus && !self.should_quit {
-                            self.ensure_session(self.focused_index())?;
+                        for project in
+                            std::iter::once(&mut self.project).chain(&mut self.saved_projects)
+                        {
+                            project.trees.retain(|listed| listed.id != tree);
                         }
-                    } else if let Some((project, index)) = self
-                        .saved_projects
-                        .iter()
-                        .enumerate()
-                        .find_map(|(project, saved)| {
-                            saved
-                                .workspaces
-                                .iter()
-                                .position(|w| w.tree.id == tree)
-                                .map(|index| (project, index))
-                        })
-                    {
-                        self.close_tab(Some(project), index);
+                        if let Some(index) = self
+                            .project
+                            .workspaces
+                            .iter()
+                            .position(|w| w.tree.id == tree)
+                        {
+                            let removed_focus = index == self.focused_index();
+                            if removed_focus && !cleanup {
+                                self.modal = None;
+                            }
+                            self.close_tab(None, index);
+                            if removed_focus && !self.should_quit {
+                                self.ensure_session(self.focused_index())?;
+                            }
+                        } else if let Some((project, index)) = self
+                            .saved_projects
+                            .iter()
+                            .enumerate()
+                            .find_map(|(project, saved)| {
+                                saved
+                                    .workspaces
+                                    .iter()
+                                    .position(|w| w.tree.id == tree)
+                                    .map(|index| (project, index))
+                            })
+                        {
+                            self.close_tab(Some(project), index);
+                        }
+                        if let Some(error) = scratch {
+                            self.show_error(format!("Its scratch stays in the sandbox: {error}"));
+                        }
                     }
-                    if let Some(error) = scratch {
-                        self.show_error(format!("Its scratch stays in the sandbox: {error}"));
+                    Err(error) => {
+                        if let Some(workspace) =
+                            self.all_workspaces_mut().find(|w| w.tree.id == tree)
+                        {
+                            workspace.removing = false;
+                        }
+                        if let Some(Modal::Removal {
+                            tree: pending,
+                            error: failure,
+                            ..
+                        }) = &mut self.modal
+                            && *pending == tree
+                        {
+                            *failure = Some(error);
+                        } else {
+                            self.show_error(error);
+                        }
                     }
                 }
-                Err(error) => {
-                    if let Some(workspace) = self.all_workspaces_mut().find(|w| w.tree.id == tree) {
-                        workspace.removing = false;
-                    }
-                    if let Some(Modal::Removal {
-                        tree: pending,
-                        error: failure,
-                        ..
-                    }) = &mut self.modal
-                        && *pending == tree
-                    {
-                        *failure = Some(error);
-                    } else {
-                        self.show_error(error);
-                    }
-                }
-            },
+            }
             Event::CpuLimit(message) => self.show_error(message),
             Event::SandboxCleaned(result) => {
                 self.sandbox_cleaning = false;
@@ -3978,6 +5146,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
             let mut listing_cache = worktree::ListingCache::default();
             while let Ok(job) = rx.recv() {
                 let event = match job {
+                    Job::ReadWindowColors => Event::WindowColors(kitty::window_colors()),
                     Job::Projects { request, base } => {
                         let home = std::env::var_os("HOME").map(PathBuf::from);
                         let projects = worktree::projects(&base, home.as_deref());
@@ -4091,25 +5260,6 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                                 prepared: false,
                                 result: Err(format!("could not start the check operation: {error}")),
                             },
-                        }
-                    }
-                    Job::EndCheck { session, automatic } => {
-                        let cleanup_tx = tx.clone();
-                        let result = std::thread::Builder::new()
-                            .name("check-release".into())
-                            .spawn(move || {
-                                let result = if automatic {
-                                    checks::finish_turn(std::process::id(), session)
-                                } else {
-                                    checks::close_session(std::process::id(), session)
-                                };
-                                if let Err(error) = result {
-                                    let _ = cleanup_tx.send(Event::Error(format!("Check cleanup is blocked: {error:#}")));
-                                }
-                            });
-                        match result {
-                            Ok(_) => continue,
-                            Err(error) => Event::Error(format!("could not start check cleanup: {error}")),
                         }
                     }
                     // Successful retuning is already reflected by the top-bar hint.
@@ -4317,28 +5467,23 @@ fn finish_startup_updates(
     warnings: &mut Vec<String>,
     window_focused: &mut bool,
 ) -> Result<bool> {
-    if !checks.is_running() {
-        return Ok(true);
-    }
-    const FRAME_INTERVAL: Duration = Duration::from_millis(80);
+    const FRAME_MS: u64 = 80;
     let started = Instant::now();
-    let mut last_frame = started;
-    let mut redraw = true;
+    let mut drawn_step = None;
     loop {
         warnings.extend(checks.poll());
-        let running = checks.is_running();
-        if redraw || !running || last_frame.elapsed() >= FRAME_INTERVAL {
-            let tick = (started.elapsed().as_millis() / FRAME_INTERVAL.as_millis()) as usize % 24;
-            draw_frame(terminal, output, window_size()?, |frame| {
-                ui::draw_startup_updates(frame, checks.states(), tick);
-            })?;
-            last_frame = Instant::now();
-            redraw = false;
-        }
-        if !running {
+        if !checks.is_running() {
             return Ok(true);
         }
-        match rx.recv_timeout(FRAME_INTERVAL.saturating_sub(last_frame.elapsed())) {
+        let step = (started.elapsed().as_millis() / u128::from(FRAME_MS)) as u64;
+        if drawn_step != Some(step) {
+            draw_frame(terminal, output, window_size()?, |frame| {
+                ui::draw_startup_updates(frame, (step % 24) as usize);
+            })?;
+            drawn_step = Some(step);
+        }
+        let next_frame = Duration::from_millis((step + 1) * FRAME_MS);
+        match rx.recv_timeout(next_frame.saturating_sub(started.elapsed())) {
             Ok(Event::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
             Ok(Event::Input(crossterm::event::Event::Key(key)))
                 if key.kind != KeyEventKind::Release =>
@@ -4350,7 +5495,7 @@ fn finish_startup_updates(
                     return Ok(false);
                 }
             }
-            Ok(Event::Input(crossterm::event::Event::Resize(..))) => redraw = true,
+            Ok(Event::Input(crossterm::event::Event::Resize(..))) => drawn_step = None,
             Ok(Event::Input(crossterm::event::Event::FocusGained)) => *window_focused = true,
             Ok(Event::Input(crossterm::event::Event::FocusLost)) => *window_focused = false,
             Ok(Event::Error(error)) => warnings.push(error),
@@ -4371,8 +5516,9 @@ fn choose_project(
     path: &Path,
     startup_error: Option<&str>,
     use_kitty: bool,
+    native_keys: &mut bool,
     window_focused: &mut bool,
-) -> Result<Option<(Project, bool, bool)>> {
+) -> Result<Option<(Project, bool)>> {
     let launch_path = std::env::current_dir().context("the current folder no longer exists")?;
     let base = if path.is_dir() {
         path.to_path_buf()
@@ -4381,8 +5527,8 @@ fn choose_project(
     };
     let mut error = startup_error.map(str::to_owned);
     let mut picker = ProjectPicker::new(base, jobs, 0)?;
+    let mut dialogs = crate::dialog_size::DialogSizes::default();
     picker.terminal_path = Some(launch_path.clone());
-    let mut native_keys = false;
     let mut interaction_visible = true;
     // Drawn again only after an event it handles: mouse capture reports every pointer move,
     // and the chooser shows nothing of the pointer.
@@ -4392,11 +5538,28 @@ fn choose_project(
             draw_frame(terminal, output, window_size()?, |frame| {
                 let bounds = frame.area();
                 interaction_visible = bounds.width >= 30 && bounds.height >= 10;
-                ui::draw_project_chooser(frame, &picker, error.as_deref(), native_keys);
+                dialogs.begin(if error.is_some() {
+                    crate::dialog_size::Layer::Alert
+                } else {
+                    crate::dialog_size::Layer::Standalone
+                });
+                ui::draw_project_chooser(frame, &dialogs, &picker, error.as_deref(), *native_keys);
             })?;
         }
         redraw = true;
-        match rx.recv()? {
+        let event = rx.recv()?;
+        let layer = if error.is_some() {
+            crate::dialog_size::Layer::Alert
+        } else {
+            crate::dialog_size::Layer::Standalone
+        };
+        if let Event::Input(input) = &event
+            && let Some(changed) = dialogs.input(layer, input)
+        {
+            redraw = changed;
+            continue;
+        }
+        match event {
             Event::Input(crossterm::event::Event::Key(key))
                 if key.kind != KeyEventKind::Release =>
             {
@@ -4415,16 +5578,16 @@ fn choose_project(
                     }
                     KeyCode::F(12) if key.modifiers.is_empty() => {
                         if key.kind == KeyEventKind::Press {
-                            native_keys = !native_keys;
+                            *native_keys = !*native_keys;
                             if use_kitty {
-                                kitty::set_native(&mut io::stdout(), native_keys)?;
+                                kitty::set_native(&mut io::stdout(), *native_keys)?;
                             }
                         }
                     }
                     _ if !interaction_visible => {}
                     _ => match picker.key(key) {
                         Ok(Some(ProjectSelection::Terminal)) => {
-                            return Ok(Some((Project::terminal(&launch_path)?, native_keys, true)));
+                            return Ok(Some((Project::terminal(&launch_path)?, true)));
                         }
                         Ok(Some(ProjectSelection::Folder(path))) => {
                             match jobs
@@ -4466,7 +5629,7 @@ fn choose_project(
             Event::ProjectOpened {
                 request, result, ..
             } if picker.request == request => match result {
-                Ok(project) => return Ok(Some((project, native_keys, false))),
+                Ok(project) => return Ok(Some((project, false))),
                 Err(failure) => {
                     picker.pending = false;
                     error = Some(failure);
@@ -4483,8 +5646,10 @@ fn choose_project(
 /// agent that cannot be reopened is left out and described in the returned lines, and a split
 /// that loses a pane falls back to full width on the survivor. The first element is `None`
 /// when no project could be reopened.
+#[expect(clippy::too_many_arguments)]
 fn restore_projects(
     snapshot: &restore::Snapshot,
+    settings: &Settings,
     socket: &Path,
     limiter: &limits::Limiter,
     sandbox: Option<&Sandbox>,
@@ -4503,6 +5668,9 @@ fn restore_projects(
         .flat_map(|project| &project.workspaces)
     {
         for session in &workspace.sessions {
+            if AgentKind::from_kind(&session.kind).is_some_and(|agent| !settings.allows(agent)) {
+                continue;
+            }
             match (session.kind.as_str(), session.resume.as_deref()) {
                 ("omp", _) => omp_panes += 1,
                 ("opencode", Some(identity)) => opencode_ids.push(identity),
@@ -4516,6 +5684,7 @@ fn restore_projects(
     // Every pane reopens as the next session, sized for the window, under the agent CPU limit,
     // with its scratch in the sandbox.
     let mut omp_store = None;
+    let area = ui::terminal_area(size, 0);
     let mut spawn = |kind: &str, resume: Option<integration::Resume<'_>>, cwd: &Path| {
         if kind == "omp" && omp_panes > 1 {
             // OMP checks its auth schema before altering it. Let one local, noninteractive
@@ -4544,8 +5713,8 @@ fn restore_projects(
             cwd,
             socket,
             tx.clone(),
-            size.height.saturating_sub(4),
-            size.width.saturating_sub(2),
+            area.height,
+            area.width,
             None,
             Some(limiter),
             sandbox,
@@ -4555,9 +5724,13 @@ fn restore_projects(
     let mut projects = Vec::with_capacity(snapshot.projects.len());
     let mut current = None;
     for (index, saved) in snapshot.projects.iter().enumerate() {
-        let Some(mut project) =
-            restore_project(saved, &mut opencode_chats, &mut spawn, &mut skipped)
-        else {
+        let Some(mut project) = restore_project(
+            saved,
+            settings,
+            &mut opencode_chats,
+            &mut spawn,
+            &mut skipped,
+        ) else {
             continue;
         };
         project.order = projects.len() as u64;
@@ -4578,6 +5751,7 @@ fn restore_projects(
 /// `spawn`. Every item that cannot be reopened adds a line to `skipped`.
 fn restore_project(
     saved: &restore::SavedProject,
+    settings: &Settings,
     opencode_chats: &mut Result<integration::OpencodeChats, String>,
     spawn: &mut impl FnMut(&str, Option<integration::Resume<'_>>, &Path) -> Result<Session>,
     skipped: &mut Vec<String>,
@@ -4588,7 +5762,12 @@ fn restore_project(
     let mut active_sessions: Vec<Option<usize>> = Vec::new();
     for (index, saved_workspace) in saved.workspaces.iter().enumerate() {
         let path = &saved_workspace.path;
-        let mut opened = match Project::open(path) {
+        let opened = if saved.terminal_only {
+            Project::terminal(path)
+        } else {
+            Project::open(path)
+        };
+        let mut opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 skipped.push(format!("{}: {error:#}", path.display()));
@@ -4610,9 +5789,21 @@ fn restore_project(
         let tree = opened.workspaces.remove(0).tree;
         let project = project.get_or_insert(opened);
         let mut workspace = Workspace::new(tree);
+        workspace.custom_name.clone_from(&saved_workspace.label);
         workspace.source = saved_workspace.source.clone();
         let mut sessions = Vec::with_capacity(saved_workspace.sessions.len());
         for saved_session in &saved_workspace.sessions {
+            if AgentKind::from_kind(&saved_session.kind)
+                .is_some_and(|agent| !settings.allows(agent))
+            {
+                skipped.push(format!(
+                    "{} session in {}: disabled in Crit settings",
+                    saved_session.kind,
+                    path.display()
+                ));
+                sessions.push(None);
+                continue;
+            }
             // An agent that remembers no chat picks up its folder's newest one.
             let resume = match (saved_session.kind.as_str(), saved_session.resume.as_deref()) {
                 (_, Some(identity)) => Some(integration::Resume::Chat(identity)),
@@ -4624,10 +5815,28 @@ fn restore_project(
                     .map(|chat| integration::Resume::Chat(chat.as_str())),
                 _ => None,
             };
-            let spawned = check_resume(saved_session, opencode_chats)
-                .and_then(|()| spawn(&saved_session.kind, resume, &workspace.tree.path));
+            let launch_cwd = saved_session.cwd.as_deref().unwrap_or(&workspace.tree.path);
+            let spawned = check_resume(saved_session, opencode_chats).and_then(|()| {
+                // Native TUIs assign an ID before the first turn is on disk. A pane that
+                // closed empty gets a new chat, without ever choosing a sibling's history.
+                let resume = match (saved_session.kind.as_str(), resume) {
+                    ("codex", Some(integration::Resume::Chat(id)))
+                        if matches!(crate::codex_chat::exists(launch_cwd, id), Ok(false)) =>
+                    {
+                        None
+                    }
+                    ("gemini", Some(integration::Resume::Chat(id)))
+                        if !crate::gemini_chat::exists(launch_cwd, id)? =>
+                    {
+                        None
+                    }
+                    _ => resume,
+                };
+                spawn(&saved_session.kind, resume, launch_cwd)
+            });
             match spawned {
-                Ok(session) => {
+                Ok(mut session) => {
+                    session.label.clone_from(&saved_session.label);
                     if saved_session.kind == "opencode"
                         && saved_session.resume.is_none()
                         && let Ok(chats) = opencode_chats.as_mut()
@@ -4648,12 +5857,16 @@ fn restore_project(
                 }
             }
         }
-        workspace.selected = sessions
-            .get(saved_workspace.selected)
-            .copied()
-            .flatten()
-            .unwrap_or(0);
-        workspace.terminal_splits = saved_workspace.terminal_splits.iter()
+        let primary = sessions.get(saved_workspace.selected).copied().flatten();
+        // If a shared split loses its primary session, select its surviving peer.
+        let peer = saved
+            .secondary_session
+            .filter(|_| index == saved.active)
+            .and_then(|peer| sessions.get(peer).copied().flatten());
+        workspace.selected = primary.or(peer).unwrap_or(0);
+        workspace.terminal_splits = saved_workspace
+            .terminal_splits
+            .iter()
             .filter_map(|split| {
                 let primary = sessions.get(split.primary).copied().flatten()?;
                 let secondary = sessions.get(split.secondary).copied().flatten()?;
@@ -4666,6 +5879,7 @@ fn restore_project(
                         restore::SavedLayout::Horizontal => LayoutMode::Horizontal,
                     },
                     split_ratio: split.split_ratio,
+                    height_ratio: split.height_ratio,
                 })
             })
             .collect();
@@ -4676,6 +5890,11 @@ fn restore_project(
         }
     }
     let mut project = project?;
+    project.tiled = saved.tiled;
+    if let Some(name) = &saved.label {
+        project.name.clone_from(name);
+        project.custom_name = true;
+    }
     let active = workspaces.get(saved.active).copied().flatten();
     let secondary = saved
         .secondary
@@ -4704,6 +5923,8 @@ fn restore_project(
         project.active = active.or(secondary.flatten()).unwrap_or(0);
     }
     project.split_ratio = saved.split_ratio;
+    project.height_ratio = saved.height_ratio;
+    project.grid_sizes.clone_from(&saved.grid_sizes);
     // Older snapshots contain only the visible shared split.
     project.remember_terminal_split();
     Some(project)
@@ -4734,35 +5955,129 @@ fn check_resume(
 /// Frames that come within this long of the one before count as streaming: see `frame_interval`.
 const STREAMING_GAP: Duration = Duration::from_millis(100);
 
-/// How long after the last frame the next one may go out. Frames go out at least 16 ms apart,
-/// so that what is typed shows at once. While app output keeps them coming, each within
-/// `STREAMING_GAP` of the one before (`streaming`), they go out at least 33 ms apart: still
-/// smooth, for half the drawing, in crit and in the outer terminal. Typing keeps the quick pace
-/// for `STREAMING_GAP` after each key (`since_typed`): fast typing and key repeat draw frames
-/// that close together too, and an echo must not wait out the slow pace. A window without focus,
-/// as behind a game, takes no typing and is watched little: it is drawn at most every 100 ms,
-/// which still shows output as it comes, with a third of the frames.
-fn frame_interval(window_focused: bool, streaming: bool, since_typed: Duration) -> Duration {
-    if !window_focused {
+/// Typing and short navigation transitions get a 16 ms frame budget in the focused window.
+/// Continuous pane output runs at 33 ms once typing has been quiet for `STREAMING_GAP`.
+/// Background output uses 100 ms frames, with a brief allowance for the tab selection reveal.
+fn frame_interval(
+    window_focused: bool,
+    streaming: bool,
+    since_typed: Duration,
+    navigation_animating: bool,
+) -> Duration {
+    if !window_focused && !navigation_animating {
         Duration::from_millis(100)
-    } else if streaming && since_typed >= STREAMING_GAP {
+    } else if streaming && since_typed >= STREAMING_GAP && !navigation_animating {
         Duration::from_millis(33)
     } else {
         Duration::from_millis(16)
     }
 }
 
+fn start_terminal_input(
+    tx: SyncSender<Event>,
+    use_kitty: bool,
+) -> Result<(TerminalGuard, signal_hook::iterator::Handle)> {
+    let signal_tx = tx.clone();
+    let mut signals =
+        signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGHUP, libc::SIGINT])?;
+    let signal_handle = signals.handle();
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            if signals.forever().next().is_some() {
+                let _ = signal_tx.send(Event::Shutdown);
+            }
+        })?;
+    let guard = TerminalGuard::enter(use_kitty)?;
+    install_panic_hook(use_kitty);
+    std::thread::Builder::new()
+        .name("input".into())
+        .spawn(move || {
+            loop {
+                match crossterm::event::read() {
+                    Ok(event) => {
+                        if tx.send(Event::Input(event)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Event::Error(format!("terminal input: {error}")));
+                        let _ = tx.send(Event::Shutdown);
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok((guard, signal_handle))
+}
+
+pub fn run_settings() -> Result<()> {
+    anyhow::ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "crit settings needs an interactive terminal"
+    );
+    let path = Settings::path()?;
+    let mut dialog = SettingsDialog::new(Settings::read_from(&path)?, path);
+    let (tx, rx) = mpsc::sync_channel(32);
+    let (guard, signals) = start_terminal_input(tx, false)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut redraw = true;
+    let mut dialogs = crate::dialog_size::DialogSizes::default();
+    let saved = loop {
+        if redraw {
+            dialogs.begin(crate::dialog_size::Layer::Standalone);
+            terminal.draw(|frame| ui::draw_settings(frame, &dialogs, &dialog))?;
+        }
+        redraw = true;
+        let event = rx.recv()?;
+        if let Event::Input(input) = &event
+            && let Some(changed) = dialogs.input(crate::dialog_size::Layer::Standalone, input)
+        {
+            redraw = changed;
+            continue;
+        }
+        match event {
+            Event::Input(crossterm::event::Event::Key(key))
+                if key.kind != KeyEventKind::Release =>
+            {
+                if key.code == KeyCode::Esc
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+                {
+                    break false;
+                }
+                let size = terminal.size()?;
+                if size.width >= 30 && size.height >= 10 && dialog.key(key) {
+                    break true;
+                }
+            }
+            Event::Input(crossterm::event::Event::Resize(..)) => {}
+            Event::Error(message) => anyhow::bail!("{message}"),
+            Event::Shutdown => break false,
+            _ => redraw = false,
+        }
+    };
+    signals.close();
+    drop(guard);
+    if saved {
+        println!("Saved Crit settings to {}", dialog.path.display());
+    }
+    Ok(())
+}
+
 pub fn run(
     path: &Path,
-    agent: &str,
+    agent: Option<AgentKind>,
     use_kitty: bool,
     direct_start: bool,
     fresh: bool,
     agent_cpu: Option<u8>,
+    settings: Settings,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         anyhow::bail!("Crit needs an interactive terminal; use --help for noninteractive commands");
     }
+    let mut desktop = crate::desktop_frame::Publisher::take();
     // Startup failures remain actionable, but routine status never interrupts the terminal.
     let mut warnings: Vec<String> = Vec::new();
     let sandbox = Sandbox::open(&mut warnings);
@@ -4776,39 +6091,11 @@ pub fn run(
         }
     }
     let (tx, rx) = mpsc::sync_channel(128);
+    if let Some(publisher) = &desktop {
+        publisher.start_input(tx.clone())?;
+    }
     let jobs = start_worker(tx.clone(), sandbox.clone())?;
-    let input_tx = tx.clone();
-    let signal_tx = tx.clone();
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGHUP, libc::SIGINT])?;
-    let signal_handle = signals.handle();
-    std::thread::Builder::new()
-        .name("signals".into())
-        .spawn(move || {
-            if signals.forever().next().is_some() {
-                let _ = signal_tx.send(Event::Shutdown);
-            }
-        })?;
-    let _guard = TerminalGuard::enter(use_kitty)?;
-    install_panic_hook(use_kitty);
-    std::thread::Builder::new()
-        .name("input".into())
-        .spawn(move || {
-            loop {
-                match crossterm::event::read() {
-                    Ok(event) => {
-                        if input_tx.send(Event::Input(event)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = input_tx.send(Event::Error(format!("terminal input: {error}")));
-                        let _ = input_tx.send(Event::Shutdown);
-                        break;
-                    }
-                }
-            }
-        })?;
+    let (_guard, signal_handle) = start_terminal_input(tx.clone(), use_kitty)?;
     let output = FrameWriter::default();
     // Fixed, as `draw_frame` fits it to the size read for each frame.
     let mut terminal = Terminal::with_options(
@@ -4832,7 +6119,7 @@ pub fn run(
         &mut terminal,
         &output,
         &rx,
-        updates::start(store.is_some()),
+        updates::start(store.is_some(), &settings),
         &mut warnings,
         &mut window_focused,
     )? {
@@ -4860,13 +6147,17 @@ pub fn run(
         (None, Some(saved)) => (saved.agent_cpu_limited, saved.agent_cpu_percent),
         (None, None) => (true, limits::DEFAULT_PERCENT),
     };
-    let snapshot = snapshot.filter(|snapshot| !snapshot.projects.is_empty());
+    let mut native_keys = snapshot.as_ref().is_some_and(|saved| saved.native_keys);
+    if use_kitty && native_keys {
+        kitty::set_native(&mut io::stdout(), true)?;
+    }
     let server = integration::start(tx.clone())?;
     let limiter = limits::Limiter::new(server.directory(), cpu_percent, cpu_limited);
     let mut next_session = 1;
     let (restored, skipped) = match &snapshot {
         Some(snapshot) => restore_projects(
             snapshot,
+            &settings,
             &server.socket_path,
             &limiter,
             sandbox.as_ref(),
@@ -4907,51 +6198,41 @@ pub fn run(
         warnings.push(format!("{}\n{summary}", skipped.join("\n")));
     }
     let was_restored = restored.is_some();
-    let (project, saved_projects, native_keys, start_shell) =
-        if let Some((project, saved)) = restored {
-            (
-                project,
-                saved,
-                snapshot.as_ref().unwrap().native_keys,
-                false,
-            )
-        } else {
-            let selection = match direct_start.then(|| Project::open(path)) {
-                Some(Ok(project)) => Ok(Some((project, false, false))),
-                result => {
-                    warnings.extend(
-                        result
-                            .and_then(Result::err)
-                            .map(|error| format!("{error:#}")),
-                    );
-                    let shown = warnings.join("\n");
-                    let selected = choose_project(
-                        &mut terminal,
-                        &output,
-                        &rx,
-                        &jobs,
-                        path,
-                        (!shown.is_empty()).then_some(shown.as_str()),
-                        use_kitty,
-                        &mut window_focused,
-                    );
-                    warnings.clear();
-                    selected
-                }
-            };
-            match selection {
-                Ok(Some((project, native_keys, start_shell))) => {
-                    (project, Vec::new(), native_keys, start_shell)
-                }
-                result => {
-                    signal_handle.close();
-                    return result.map(|_| ());
-                }
+    let (project, saved_projects, start_shell) = if let Some((project, saved)) = restored {
+        (project, saved, false)
+    } else {
+        let selection = match direct_start.then(|| Project::open(path)) {
+            Some(Ok(project)) => Ok(Some((project, false))),
+            result => {
+                warnings.extend(
+                    result
+                        .and_then(Result::err)
+                        .map(|error| format!("{error:#}")),
+                );
+                let shown = warnings.join("\n");
+                let selected = choose_project(
+                    &mut terminal,
+                    &output,
+                    &rx,
+                    &jobs,
+                    path,
+                    (!shown.is_empty()).then_some(shown.as_str()),
+                    use_kitty,
+                    &mut native_keys,
+                    &mut window_focused,
+                );
+                warnings.clear();
+                selected
             }
         };
-    if use_kitty && native_keys {
-        kitty::set_native(&mut io::stdout(), true)?;
-    }
+        match selection {
+            Ok(Some((project, start_shell))) => (project, Vec::new(), start_shell),
+            result => {
+                signal_handle.close();
+                return result.map(|_| ());
+            }
+        }
+    };
     let check_watcher = match checks::watch(tx.clone()) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
@@ -4961,12 +6242,20 @@ pub fn run(
     };
     let active = project.active;
     let mut app = App {
-        split_divider: None,
+        split_dividers: Vec::new(),
         split_drag: None,
         project,
         saved_projects,
         checks: Vec::new(),
         native_keys,
+        overview_sidebar: snapshot
+            .as_ref()
+            .is_some_and(|saved| saved.overview_sidebar),
+        overview_sizes: snapshot
+            .as_ref()
+            .map(|s| s.overview_sizes)
+            .unwrap_or_default(),
+        resource_width: snapshot.as_ref().and_then(|s| s.resource_width),
         limiter: limiter.clone(),
         modal: None,
         alert: None,
@@ -4976,16 +6265,29 @@ pub fn run(
         mouse_capture: None,
         selection: None,
         tab_hits: Vec::new(),
+        tab_views: Vec::new(),
+        tab_motion: Default::default(),
+        window_colors: None,
+        colors_pending: false,
+        chrome_hits: Vec::new(),
+        zoomed: false,
         worktree_pane: None,
         worktree_hits: Vec::new(),
         worktree_area: None,
+        resources_drag: false,
+        dialogs: Default::default(),
         interaction_visible: true,
         window_focused,
         should_quit: false,
-        default_agent: agent.into(),
+        settings,
+        settings_path: Settings::path()?,
+        tool_dialog: None,
+        agent_override: agent,
         next_session,
         next_request: 1,
         pending_creations: VecDeque::new(),
+        pending_removals: HashMap::new(),
+        service_jobs: HashSet::new(),
         state_dirty: true,
         last_saved: None,
         metadata_pending: false,
@@ -5014,21 +6316,21 @@ pub fn run(
     if was_restored
         && direct_start
         && let Err(error) =
-            Project::open(path).and_then(|project| app.open_project(project, None, false))
+            Project::open(path).and_then(|project| app.open_project(project, None, true))
     {
         warnings.push(format!("Could not open {}: {error:#}", path.display()));
     }
     if app.all_workspaces_mut().any(|workspace| {
-        workspace
-            .sessions
-            .iter()
-            .any(|session| matches!(session.kind.as_str(), "omp" | "opencode"))
+        workspace.sessions.iter().any(|session| {
+            AgentKind::from_kind(&session.kind).is_some_and(|agent| agent != AgentKind::Shell)
+        })
     }) {
         warnings.extend(limiter.startup_warning());
     }
     if !warnings.is_empty() {
         app.show_alert("Startup", warnings.join("\n"));
     }
+    app.request_window_colors();
     // The longest a frame stays held while panes keep repainting: a window drag resizes
     // them with every pointer move, and an app can stream output after a resize. Either
     // would otherwise freeze the screen until the resize is forgotten.
@@ -5040,9 +6342,7 @@ pub fn run(
     let mut streaming = false;
     let mut held_since: Option<Instant> = None;
     let mut redraw = true;
-    // How long after `last_draw` the tab bar's animations (spinners, a blinking decision
-    // mark, a scrolling label) next change; `None` while nothing on it moves, as in a window
-    // without focus, so an idle window draws nothing.
+    // Time from the last draw to the next animation frame. A settled interface has no tick.
     let mut tick: Option<Duration> = None;
     while !app.should_quit {
         app.refresh_metadata();
@@ -5050,57 +6350,80 @@ pub fn run(
         if tick.is_some_and(|tick| last_draw.elapsed() >= tick) {
             redraw = true;
         }
+        let mut retry_at = None;
         if redraw
             && last_draw.elapsed()
-                >= frame_interval(app.window_focused, streaming, last_typed.elapsed())
+                >= frame_interval(
+                    app.window_focused,
+                    streaming,
+                    last_typed.elapsed(),
+                    tick.is_some() && app.navigation_animating(),
+                )
         {
             // Sized before the hold is checked: the resize is what makes an app repaint, and
             // a frame drawn before that would show the pane's old content cut to its new size.
             let size = window_size()?;
-            ui::resize_sessions(&mut app, size)?;
-            let overdue = held_since.is_some_and(|since| since.elapsed() >= max_hold);
-            if overdue || !app.frame_held() {
+            let panes_already_drawn = ui::resize_sessions(&mut app, size)?;
+            let now = Instant::now();
+            let deadline = held_since.unwrap_or(now) + max_hold;
+            let hold = if deadline <= now {
+                Duration::ZERO
+            } else {
+                app.frame_hold(panes_already_drawn && app.tab_motion.revealing())
+            };
+            if hold.is_zero() {
                 draw_frame(&mut terminal, &output, size, |frame| {
-                    tick = ui::draw(frame, &mut app);
+                    tick = if desktop.is_some() {
+                        ui::draw_window(frame, &mut app, true)
+                    } else {
+                        ui::draw(frame, &mut app)
+                    };
+                    if let Some(desktop) = &mut desktop
+                        && !desktop.draw(&app)
+                    {
+                        let retry = Duration::from_millis(32);
+                        tick = Some(tick.map_or(retry, |delay| delay.min(retry)));
+                    }
                 })?;
                 redraw = false;
                 let now = Instant::now();
                 streaming = now.duration_since(last_draw) < STREAMING_GAP;
                 last_draw = now;
                 held_since = None;
-            } else if held_since.is_none() {
-                held_since = Some(Instant::now());
+            } else {
+                held_since.get_or_insert(now);
+                retry_at = Some((now + hold).min(deadline));
             }
         }
         redraw |= app.checkpoint(&mut store);
-        let event = if redraw {
-            // A frame is tried when it is due, then every few ms while an app's update or repaint
-            // holds it, so that it goes out right after the app is done, or once the hold runs
-            // out. Tries before it is due could not draw it.
-            let due = frame_interval(app.window_focused, streaming, last_typed.elapsed())
-                .saturating_sub(last_draw.elapsed());
-            let wait = if due.is_zero() && app.frame_held() {
-                Duration::from_millis(4)
-            } else {
-                due
-            };
-            match rx.recv_timeout(wait) {
-                Ok(event) => Some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(_) => break,
-            }
+        let deadline = if let Some(retry) = retry_at {
+            // The reader wakes us early when a synchronized update ends or a resized pane
+            // first repaints. A silent pane needs only its deadline.
+            Some(retry)
+        } else if redraw {
+            Some(
+                last_draw
+                    + frame_interval(
+                        app.window_focused,
+                        streaming,
+                        last_typed.elapsed(),
+                        tick.is_some() && app.navigation_animating(),
+                    ),
+            )
         } else {
-            // Up to the next animation frame, else the metadata poll, which is ten times as far
-            // apart while the window has no focus.
-            let poll = app.metadata_interval();
-            let wait = tick.map_or(poll, |tick| {
-                tick.saturating_sub(last_draw.elapsed()).min(poll)
-            });
-            match rx.recv_timeout(wait) {
-                Ok(event) => Some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(_) => break,
-            }
+            tick.map(|tick| last_draw + tick)
+                .into_iter()
+                .chain(app.maintenance_deadline())
+                .min()
+        };
+        let received = match deadline {
+            Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let event = match received {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(_) => break,
         };
         if let Some(event) = event {
             let mut handle = |event: Event| {
@@ -5129,9 +6452,7 @@ pub fn run(
             }
         }
     }
-    // An agent started in a shell does not mark the state dirty; recheck before the final save.
-    app.state_dirty = true;
-    app.checkpoint(&mut store);
+    let saved = app.checkpoint_on_exit(store.as_ref(), &rx);
     signal_handle.close();
     drop(app);
     drop(check_watcher);
@@ -5139,12 +6460,426 @@ pub fn run(
     // Panes still starting leave FIFOs that would keep the server's folder from going.
     limiter.remove_gates();
     drop(server);
-    Ok(())
+    saved
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_tab_click_opens_the_displayed_folder_and_ignores_unpaired_releases() {
+        let (mut app, jobs, _events) = interaction_app();
+        app.action(Action::NewTab).unwrap();
+        let location = Rect::new(12, 8, 20, 1);
+        let register = |app: &App, index| {
+            let Some(Modal::NewTab(picker)) = &app.modal else {
+                panic!("expected the new-tab launcher")
+            };
+            picker.pointer.begin();
+            picker.pointer.add(location, NewTabHit::Row(index));
+        };
+        let down = || mouse_event(MouseEventKind::Down(MouseButton::Left), 14, 8);
+        let up = || mouse_event(MouseEventKind::Up(MouseButton::Left), 14, 8);
+        register(&app, 1);
+        app.handle(up()).unwrap();
+        app.handle(down()).unwrap();
+        app.handle(focus_event(false)).unwrap();
+        register(&app, 1);
+        app.handle(up()).unwrap();
+        assert!(jobs.try_recv().is_err());
+        app.handle(down()).unwrap();
+        app.handle(up()).unwrap();
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected folder discovery")
+        };
+        let path = PathBuf::from("/example/project");
+        app.handle(Event::Projects {
+            request,
+            projects: vec![path.clone()],
+        })
+        .unwrap();
+        app.handle(Event::Input(crossterm::event::Event::Paste("/exa".into())))
+            .unwrap();
+        register(&app, 0);
+        app.handle(down()).unwrap();
+        app.handle(up()).unwrap();
+        assert!(
+            matches!(jobs.try_recv().unwrap(), Job::OpenProject { path: picked, .. } if picked == path)
+        );
+    }
+
+    #[test]
+    fn swap_and_balance_keep_focus_and_attention_finds_the_pending_pane() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        app.project.workspaces[0].sessions = (1..=3)
+            .map(|id| sleeping_session(&app, directory.path(), id))
+            .collect();
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.layout = LayoutMode::Vertical;
+        app.project.focus_secondary = true;
+        app.project.split_ratio = 6200;
+        app.run_command(IntentCommand::SwapPanes).unwrap();
+        assert_eq!(app.focused_session().unwrap().id, 2);
+        assert!(!app.project.focus_secondary);
+        assert_eq!(app.project.secondary_session, Some(0));
+        app.run_command(IntentCommand::Balance).unwrap();
+        assert_eq!(app.project.split_ratio, restore::default_split_ratio());
+        app.project.workspaces[0].sessions[2].state = AgentState::Blocked;
+        app.run_command(IntentCommand::NextAttention).unwrap();
+        assert_eq!(app.focused_session().unwrap().id, 3);
+        app.project.workspaces[0].sessions[0].completed = true;
+        app.run_command(IntentCommand::NextAttention).unwrap();
+        assert_eq!(app.focused_session().unwrap().id, 1);
+    }
+
+    #[test]
+    fn clicking_the_native_routing_indicator_only_restores_crit_keys() {
+        let (mut app, _jobs, _events) = interaction_app();
+        app.native_keys = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        let point = app
+            .chrome_hits
+            .iter()
+            .find(|(_, action)| *action == Action::ToggleNative)
+            .unwrap()
+            .0;
+        for _ in 0..2 {
+            app.handle(mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                point.x + 1,
+                point.y,
+            ))
+            .unwrap();
+            assert!(!app.native_keys);
+        }
+        app.native_keys = true;
+        for (request, expected) in [(1, false), (0, true), (0, false)] {
+            let updated = app
+                .desktop_palette(crate::desktop_frame::PaletteInput {
+                    request,
+                    action: crate::desktop_frame::PaletteAction::ExitNativeKeys,
+                })
+                .unwrap();
+            assert_eq!(updated, expected);
+        }
+        assert!(!app.native_keys);
+    }
+
+    #[test]
+    fn command_menu_zoom_restores_the_same_pair_and_widths() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        app.project.workspaces[0].sessions = (1..=2)
+            .map(|id| sleeping_session(&app, directory.path(), id))
+            .collect();
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.layout = LayoutMode::Vertical;
+        app.project.focus_secondary = true;
+        app.project.split_ratio = 6200;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        let paint = |terminal: &mut Terminal<ratatui::backend::TestBackend>, app: &mut App| {
+            ui::resize_sessions(app, ratatui::layout::Size::new(140, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    ui::draw(frame, app);
+                })
+                .unwrap();
+        };
+        paint(&mut terminal, &mut app);
+        assert_eq!(app.panes.len(), 2);
+        let initial = [app.panes[0].body, app.panes[1].body];
+        assert_eq!(app.chrome_hits.len(), 2);
+        let menu = app
+            .chrome_hits
+            .iter()
+            .find(|(_, action)| *action == Action::Palette)
+            .unwrap()
+            .0;
+        app.handle(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            menu.x + 1,
+            menu.y,
+        ))
+        .unwrap();
+        assert!(matches!(app.modal, Some(Modal::Commands(_))));
+        for ch in "zoom".chars() {
+            app.handle(key_event(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        paint(&mut terminal, &mut app);
+        assert_eq!(app.panes.len(), 1);
+        assert_eq!(app.panes[0].session, 1);
+        assert!(app.panes[0].body.width > initial[1].width);
+        app.handle(key_event(KeyCode::F(6))).unwrap();
+        paint(&mut terminal, &mut app);
+        assert_eq!(initial, [app.panes[0].body, app.panes[1].body]);
+        assert_eq!(app.focused_session().unwrap().id, 2);
+        assert!(
+            app.focused()
+                .sessions
+                .iter()
+                .all(|s| s.alive.load(Ordering::Acquire))
+        );
+    }
+
+    #[test]
+    fn service_confirmation_and_failed_refresh_stay_with_the_browsed_workspace() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let selected = crate::overview::Target {
+            slot: None,
+            workspace: 1,
+            session: None,
+        };
+        let path = app.project.workspaces[1].tree.path.clone();
+        app.finish_service_job(
+            &path,
+            Ok(vec![compose::Service {
+                name: "web".into(),
+                state: "running".into(),
+                ..Default::default()
+            }]),
+        );
+        assert!(app.project.workspaces[0].services.rows.is_empty());
+        assert!(
+            !app.service_action(selected, ServiceAction::Stop("web".into()))
+                .unwrap()
+        );
+        let Some(Modal::StopService(dialog)) = app.modal.take() else {
+            panic!("expected service confirmation")
+        };
+        assert_eq!(dialog.workspace, app.project.workspaces[1].instance);
+        assert_eq!(dialog.path, path);
+        assert_eq!(app.focused_index(), 0);
+        app.finish_service_job(&path, Err("Docker unavailable".into()));
+        app.confirm_service_stop(&dialog).unwrap();
+        assert!(app.service_jobs.is_empty());
+        assert!(app.alert.is_some());
+        assert!(app.project.workspaces[1].services.rows.is_empty());
+        assert!(!app.project.workspaces[1].services.loaded);
+        assert_eq!(
+            app.project.workspaces[1].services.error.as_deref(),
+            Some("Docker unavailable")
+        );
+        assert_eq!(app.focused_index(), 0);
+    }
+
+    #[test]
+    fn overview_labels_follow_saved_objects_and_group_close_uses_confirmed_ids() {
+        use crate::overview::{Action as BrowserAction, Column, Target};
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        app.project.workspaces[0].sessions = (1..=2)
+            .map(|id| sleeping_session(&app, directory.path(), id))
+            .collect();
+        let target = Target {
+            slot: None,
+            workspace: 0,
+            session: Some(1),
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 22)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        for (column, label) in [
+            (Column::Project, "Client"),
+            (Column::Workspace, "Site"),
+            (Column::Session, "Build"),
+        ] {
+            app.overview_action(BrowserAction::Rename(column, target))
+                .unwrap();
+            app.modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+                .unwrap();
+            app.handle(Event::Input(crossterm::event::Event::Paste(
+                label.to_owned(),
+            )))
+            .unwrap();
+            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+        }
+        draw_frame(&mut app, &mut terminal);
+        assert!(screen_rows(&terminal)[0].contains("Site"));
+        let snapshot = app.snapshot();
+        let store = restore::Store::open_in(directory.path()).unwrap();
+        store.save(&snapshot).unwrap();
+        let restored = store.load().unwrap().unwrap();
+        assert_eq!(restored.projects[0].label.as_deref(), Some("Client"));
+        let saved = &restored.projects[0].workspaces[0];
+        assert_eq!(saved.label.as_deref(), Some("Site"));
+        assert_eq!(saved.sessions[0].label, None);
+        assert_eq!(saved.sessions[1].label.as_deref(), Some("Build"));
+
+        app.overview_action(BrowserAction::Close(Column::Workspace, target))
+            .unwrap();
+        app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.project.workspaces[0].sessions.len(), 2);
+        app.overview_action(BrowserAction::Close(Column::Workspace, target))
+            .unwrap();
+        let later = sleeping_session(&app, directory.path(), 3);
+        app.project.workspaces[0].sessions.push(later);
+        app.modal_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .unwrap();
+        let open = &app.project.workspaces[0].sessions;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, 3);
+    }
+
+    #[test]
+    fn dashboard_catalog_dispatches_to_the_reviewed_workspace_after_tabs_move() {
+        use crate::overview::{Action, Overview, Target};
+        let (mut app, jobs, _events) = interaction_app();
+        let browser = Overview::open(&app);
+        let target = Target {
+            slot: None,
+            workspace: 1,
+            session: None,
+        };
+        app.overview_action(Action::Commands(target)).unwrap();
+        app.remember_overview(&browser);
+        let Some(Modal::Commands(palette)) = &mut app.modal else {
+            panic!()
+        };
+        palette.edit(|query| query.push_str("check environment status"));
+        app.project.workspaces.swap(0, 1);
+        app.project.active = 1;
+        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Check { tree, operation: CheckOperation::Status, .. }) if tree.id == "other")
+        );
+        assert_eq!(app.focused().tree.id, "main");
+        assert!(matches!(app.modal, Some(Modal::Overview(_))));
+
+        app.overview_action(Action::Commands(Target {
+            workspace: 0,
+            ..target
+        }))
+        .unwrap();
+        app.remember_overview(&browser);
+        let Some(Modal::Commands(palette)) = &mut app.modal else {
+            panic!()
+        };
+        palette.edit(|query| query.push_str("check environment status"));
+        app.project.close_workspace(0);
+        assert!(
+            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .is_err()
+        );
+        assert!(jobs.try_recv().is_err());
+        app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(app.modal, Some(Modal::Overview(_))));
+    }
+
+    #[test]
+    fn canceling_a_dashboard_worktree_form_preserves_the_active_terminal() {
+        use crate::overview::{Action, Overview, Target};
+        let (mut app, _jobs, _events) = interaction_app();
+        let browser = Overview::open(&app);
+        let target = Target {
+            slot: None,
+            workspace: 1,
+            session: None,
+        };
+        app.overview_action(Action::Command(IntentCommand::NewWorktree, target))
+            .unwrap();
+        app.remember_overview(&browser);
+        assert!(
+            matches!(&app.modal, Some(Modal::NewWorktree {repository, ..}) if repository.root.ends_with("other"))
+        );
+        assert_eq!(app.focused().tree.id, "main");
+        app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.tool_dialog.is_none());
+        assert!(matches!(app.modal, Some(Modal::Overview(_))));
+    }
+
+    #[test]
+    fn overview_closes_only_the_selected_empty_tab_for_a_repeated_folder() {
+        let (mut app, _queued, _events) = interaction_app();
+        let tree = app.project.workspaces[0].tree.clone();
+        let first = app.project.workspaces[0].instance;
+        app.project.workspaces.push(Workspace::new(tree));
+        app.run_command(IntentCommand::Overview).unwrap();
+        for key in [
+            KeyCode::Right,
+            KeyCode::End,
+            KeyCode::Char('x'),
+            KeyCode::Char('y'),
+        ] {
+            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert_eq!(app.project.workspaces.len(), 2);
+        assert_eq!(app.project.workspaces[0].instance, first);
+        assert!(matches!(app.modal, Some(Modal::Overview(_))));
+    }
+
+    #[test]
+    fn cleanup_confirmation_stays_with_its_worktree_and_revalidates_open_panes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, jobs, _events) = worktree_pane_app(directory.path());
+        let input = |app: &mut App, key| {
+            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .unwrap()
+        };
+        app.run_command(IntentCommand::Overview).unwrap();
+        input(&mut app, KeyCode::Char('d'));
+        input(&mut app, KeyCode::Down);
+        input(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.step == CleanupStep::Confirm && dialog.tree().unwrap().id == "feature/login")
+        );
+        // Completion of a preceding row's cleanup must not shift confirmation to its neighbour.
+        app.handle(Event::Removed {
+            tree: "other".into(),
+            result: Ok(()),
+            scratch: None,
+        })
+        .unwrap();
+        let feature = app
+            .project
+            .trees
+            .iter()
+            .find(|tree| tree.id == "feature/login")
+            .unwrap()
+            .clone();
+        let mut open = Workspace::new(feature.clone());
+        open.sessions
+            .push(sleeping_session(&app, directory.path(), 90));
+        app.project.workspaces.push(open);
+        input(&mut app, KeyCode::Char('y'));
+        assert!(jobs.try_recv().is_err());
+        assert!(
+            app.alert
+                .as_ref()
+                .is_some_and(|alert| alert.text.contains("open panes"))
+        );
+        app.alert = None;
+        app.project.workspaces.pop();
+        input(&mut app, KeyCode::Enter);
+        input(&mut app, KeyCode::Char('y'));
+        let Job::Remove { tree, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected removal")
+        };
+        assert_eq!(tree.id, feature.id);
+        input(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.modal, Some(Modal::Overview(_))));
+        assert!(
+            app.ensure_checkout_available(&tree.path.join("subfolder"))
+                .is_err()
+        );
+        app.handle(Event::Removed {
+            tree: tree.id,
+            result: Err("dirty".into()),
+            scratch: None,
+        })
+        .unwrap();
+        app.ensure_checkout_available(&feature.path).unwrap();
+    }
 
     #[test]
     fn shared_panes_route_focus_resize_and_close_to_distinct_sessions() {
@@ -5209,7 +6944,7 @@ mod tests {
             ui::resize_sessions(&mut app, ratatui::layout::Size::new(40, 10)).unwrap();
             assert_eq!(
                 app.focused_session().unwrap().parser.lock().screen().size(),
-                (7, 38)
+                (9, 40)
             );
             // Selecting a session already visible in the peer moves focus, not its PTY.
             app.action(Action::FocusSession(0)).unwrap();
@@ -5229,29 +6964,23 @@ mod tests {
     }
 
     #[test]
-    fn a_window_without_focus_draws_at_most_ten_frames_a_second() {
+    fn frame_pacing_preserves_typing_and_tab_motion_during_streaming() {
+        let ms = Duration::from_millis;
         for streaming in [false, true] {
             for since_typed in [Duration::ZERO, STREAMING_GAP] {
-                assert_eq!(
-                    frame_interval(false, streaming, since_typed),
-                    Duration::from_millis(100)
-                );
+                for revealing in [false, true] {
+                    assert_eq!(
+                        frame_interval(false, streaming, since_typed, revealing),
+                        ms(if revealing { 16 } else { 100 })
+                    );
+                }
             }
         }
-        // With focus the pace is as it was: quick after a pause or a key, smooth while output
-        // streams.
-        assert_eq!(
-            frame_interval(true, false, STREAMING_GAP),
-            Duration::from_millis(16)
-        );
-        assert_eq!(
-            frame_interval(true, true, Duration::ZERO),
-            Duration::from_millis(16)
-        );
-        assert_eq!(
-            frame_interval(true, true, STREAMING_GAP),
-            Duration::from_millis(33)
-        );
+        assert_eq!(frame_interval(true, false, STREAMING_GAP, false), ms(16));
+        assert_eq!(frame_interval(true, true, Duration::ZERO, false), ms(16));
+        // Mouse selection and the tail of a keyboard reveal both run after the typing grace.
+        assert_eq!(frame_interval(true, true, STREAMING_GAP, true), ms(16));
+        assert_eq!(frame_interval(true, true, STREAMING_GAP, false), ms(33));
     }
 
     #[test]
@@ -5275,7 +7004,7 @@ mod tests {
             .unwrap(),
         );
         // Before a frame has said what it draws, nothing is held.
-        assert!(!app.frame_held());
+        assert!(app.frame_hold(false).is_zero());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
         ui::resize_sessions(&mut app, ratatui::layout::Size::new(120, 24)).unwrap();
         terminal
@@ -5284,17 +7013,17 @@ mod tests {
             })
             .unwrap();
         assert!(!app.panes.is_empty());
-        assert!(!app.frame_held());
+        assert!(app.frame_hold(false).is_zero());
         let parser = app.project.workspaces[0].sessions[0].parser.clone();
         parser.lock().process(b"\x1b[?2026h");
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
         parser.lock().process(b"\x1b[?2026l");
-        assert!(!app.frame_held());
+        assert!(app.frame_hold(false).is_zero());
         // A layout change empties `panes`; the frame still waits for the sessions it will draw.
         parser.lock().process(b"\x1b[?2026h");
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
         app.panes.clear();
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
         // Without that list it falls back to what the last frame drew, and with neither, holds
         // nothing.
         terminal
@@ -5303,9 +7032,99 @@ mod tests {
             })
             .unwrap();
         app.next_panes.clear();
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
         app.panes.clear();
-        assert!(!app.frame_held());
+        assert!(app.frame_hold(false).is_zero());
+    }
+
+    #[test]
+    fn overview_header_rule_is_continuous_on_the_first_frame() {
+        for (width, height) in [(120, 32), (45, 16)] {
+            let (mut app, _jobs, _events) = interaction_app();
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            app.action(Action::Overview).unwrap();
+            let frame = terminal
+                .draw(|frame| {
+                    ui::draw(frame, &mut app);
+                })
+                .unwrap();
+            let buffer = frame.buffer;
+            let row = 1 + u16::from(height >= 20);
+            let line: String = (0..width).map(|x| buffer[(x, row)].symbol()).collect();
+            let rule = line.trim();
+            assert!(rule.chars().count() >= usize::from(width - 6));
+            assert!(rule.chars().all(|c| c == '─'), "{line}");
+        }
+    }
+
+    #[test]
+    fn overview_animation_ticks_only_while_visible_and_focused() {
+        for native in [false, true] {
+            let (mut app, _queued, _events) = interaction_app();
+            app.window_colors = Some(kitty::WindowColors {
+                background: [32; 3],
+                foreground: [224; 3],
+            });
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+            let mut paint = |app: &mut App| {
+                let mut tick = None;
+                terminal
+                    .draw(|frame| {
+                        tick = ui::draw_window(frame, app, native);
+                    })
+                    .unwrap();
+                tick
+            };
+            app.action(Action::Overview).unwrap();
+            assert!(paint(&mut app).is_some());
+            assert!(app.navigation_animating());
+            app.handle(focus_event(false)).unwrap();
+            assert!(!app.navigation_animating());
+            assert!(paint(&mut app).is_none());
+            app.handle(focus_event(true)).unwrap();
+            app.modal_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
+                .unwrap();
+            assert!(paint(&mut app).is_some());
+            app.show_alert("Notice", "Dismiss to continue");
+            assert!(paint(&mut app).is_none());
+            assert!(!app.navigation_animating());
+            app.alert = None;
+            app.modal_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
+                .unwrap();
+            assert!(paint(&mut app).is_none());
+            assert!(!app.navigation_animating());
+        }
+    }
+
+    #[test]
+    fn overview_waits_only_for_its_selected_preview_to_finish_painting() {
+        let (mut app, _queued, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        let first = sleeping_session(&app, directory.path(), 1);
+        let second = sleeping_session(&app, directory.path(), 2);
+        let first_parser = first.parser.clone();
+        let second_parser = second.parser.clone();
+        app.project.workspaces[0].sessions.extend([first, second]);
+        app.action(Action::Overview).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        first_parser.lock().process(b"\x1b[?2026h");
+        assert!(!app.frame_hold(false).is_zero());
+        for key in ['l', 'l', 'j'] {
+            app.modal_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(app.frame_hold(false).is_zero());
+        second_parser.lock().process(b"\x1b[?2026h");
+        assert!(!app.frame_hold(false).is_zero());
+        app.modal_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.frame_hold(false).is_zero());
     }
 
     #[test]
@@ -5317,32 +7136,62 @@ mod tests {
         app.project.workspaces[0].sessions.push(session);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
         draw_frame(&mut app, &mut terminal);
-        assert_eq!(parser.lock().screen().size(), (21, 118));
+        assert_eq!(parser.lock().screen().size(), (22, 120));
 
         // A pane that has painted nothing shows a placeholder, so no resize holds its frame.
         app.handle(key_event(KeyCode::F(2))).unwrap();
         ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap();
-        assert_eq!(parser.lock().screen().size(), (21, 78));
-        assert!(!app.frame_held());
+        assert_eq!(parser.lock().screen().size(), (22, 80));
+        assert!(app.frame_hold(false).is_zero());
         draw_frame(&mut app, &mut terminal);
 
         // One that has painted is held, though the layout change emptied `panes`.
         app.project.workspaces[0].sessions[0].mark_output();
         app.handle(key_event(KeyCode::F(2))).unwrap();
         assert!(app.panes.is_empty());
-        ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap();
-        assert_eq!(parser.lock().screen().size(), (21, 118));
+        assert!(!ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap());
+        assert_eq!(parser.lock().screen().size(), (22, 120));
         assert_eq!(app.next_panes, [(0, 0)]);
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
         // The pointer resizes a dragged divider's panes with every move; they are not waited for.
-        app.split_drag = Some(0);
-        assert!(!app.frame_held());
+        app.split_drag = Some(SplitDrag {
+            cut: crate::tiles::Cut {
+                axis: crate::tiles::Axis::Columns,
+                tracks: 2,
+                edge: 1,
+            },
+            offset: 0,
+        });
+        assert!(app.frame_hold(false).is_zero());
         app.split_drag = None;
-        assert!(app.frame_held());
+        assert!(!app.frame_hold(false).is_zero());
+        draw_frame(&mut app, &mut terminal);
+        let drawn = ui::resize_sessions(&mut app, terminal.size().unwrap()).unwrap();
+        assert!(drawn);
+        assert!(app.frame_hold(drawn).is_zero());
+        parser.lock().process(b"\x1b[?2026h");
+        assert!(!app.frame_hold(drawn).is_zero());
+        parser.lock().process(b"\x1b[?2026l");
         // Once its app has repainted and gone quiet, the frame is drawn.
         app.project.workspaces[0].sessions[0].note_output();
         std::thread::sleep(Duration::from_millis(40));
-        assert!(!app.frame_held());
+        assert!(app.frame_hold(false).is_zero());
+    }
+
+    #[test]
+    fn shell_checkpoint_survives_a_stale_agent_identity() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        let mut shell = sleeping_session(&app, directory.path(), 1);
+        shell.resume = Some("previous-chat".into());
+        app.project.workspaces[0].sessions.push(shell);
+        app.state_dirty = true;
+        let mut store = Some(restore::Store::open_in(directory.path()).unwrap());
+        assert!(!app.checkpoint(&mut store));
+        let saved = store.unwrap().load().unwrap().unwrap();
+        let session = &saved.projects[0].workspaces[0].sessions[0];
+        assert_eq!(session.kind, "shell");
+        assert!(session.resume.is_none());
     }
 
     #[test]
@@ -5428,6 +7277,7 @@ mod tests {
             let mut skipped = Vec::new();
             let restored = restore_project(
                 &snapshot.projects[0],
+                &Settings::default(),
                 &mut Ok(integration::OpencodeChats::default()),
                 &mut |_, _, cwd| {
                     next += 1;
@@ -5462,6 +7312,40 @@ mod tests {
                 assert_eq!(app.project.layout, LayoutMode::Full);
             }
         }
+    }
+
+    #[test]
+    fn a_failed_primary_session_restores_the_visible_peer_at_full_width() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _queued, _events) = interaction_app();
+        app.project = Project::terminal(directory.path()).unwrap();
+        for id in 1..=3 {
+            let session = sleeping_session(&app, directory.path(), id);
+            app.project.workspaces[0].sessions.push(session);
+        }
+        app.project.workspaces[0].selected = 1;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(2);
+        app.project.layout = LayoutMode::Vertical;
+        let snapshot = app.snapshot();
+        let mut spawned = 0;
+        let mut skipped = Vec::new();
+        let restored = restore_project(
+            &snapshot.projects[0],
+            &Settings::default(),
+            &mut Ok(integration::OpencodeChats::default()),
+            &mut |_, _, cwd| {
+                spawned += 1;
+                anyhow::ensure!(spawned != 2, "primary unavailable");
+                Ok(sleeping_session(&app, cwd, spawned))
+            },
+            &mut skipped,
+        )
+        .unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(restored.layout, LayoutMode::Full);
+        let open = &restored.workspaces[restored.active];
+        assert_eq!(open.sessions[open.selected].id, 3);
     }
 
     #[test]
@@ -5607,7 +7491,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_events_update_tabs_and_split_headers_without_changing_topology() {
+    fn metadata_events_update_workspace_labels_without_changing_split_sessions() {
         let (mut app, _queued, _events) = interaction_app();
         let directory = tempfile::tempdir().unwrap();
         let session = Session::spawn(
@@ -5692,13 +7576,44 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                 .collect::<String>()
         };
+        assert_eq!(app.project.workspaces[0].label(), "switched");
         assert!(row(0).contains("switched"));
         assert!(row(0).contains("detached HEAD"));
         assert!(row(0).contains("renamed"));
-        assert!(row(1).contains("switched"));
-        assert!(row(1).contains("detached HEAD"));
+        assert_eq!(row(1), "─".repeat(160));
+        assert!(row(2).contains("shell #1"));
+        assert!(row(2).contains("Terminal"));
+        assert!(!row(2).contains("detached HEAD"));
         assert!(!app.handle(Event::Metadata(Vec::new())).unwrap());
         assert_eq!(app.project.workspaces[1].label(), "detached HEAD");
+    }
+
+    #[test]
+    fn idle_wait_uses_existing_deadlines_and_sleeps_through_pending_jobs() {
+        let (mut app, queue, _) = interaction_app();
+        let poll = app.metadata_checked + App::METADATA_INTERVAL;
+        assert_eq!(app.maintenance_deadline(), Some(poll));
+        app.request_metadata();
+        assert!(app.maintenance_deadline().is_none());
+        let tmp = tempfile::tempdir().unwrap();
+        app.sandbox = Some(Sandbox::at(tmp.path(), false));
+        app.clean_sandbox(); // The Git poll occupies the worker queue.
+        assert!(app.sandbox_due > Instant::now());
+        assert_eq!(app.maintenance_deadline(), Some(app.sandbox_due));
+        queue.recv().unwrap();
+        app.sandbox_due = Instant::now();
+        app.clean_sandbox();
+        assert!(app.maintenance_deadline().is_none());
+        app.apply_metadata(vec![]);
+        let git = app.project.repository.take();
+        assert!(app.maintenance_deadline().is_none());
+        let mut other = Project::terminal(tmp.path()).unwrap();
+        other.repository = git;
+        app.saved_projects.push(other);
+        assert_eq!(
+            app.maintenance_deadline(),
+            Some(app.metadata_checked + App::METADATA_INTERVAL)
+        );
     }
 
     #[test]
@@ -5757,7 +7672,7 @@ mod tests {
                     ui::draw(frame, &mut app);
                 })
                 .unwrap();
-            let handle = app.split_divider.unwrap().handle;
+            let handle = app.split_dividers[0].handle;
             let mouse = |kind, column, row| {
                 Event::Input(crossterm::event::Event::Mouse(
                     crossterm::event::MouseEvent {
@@ -5789,7 +7704,7 @@ mod tests {
                     ui::draw(frame, &mut app);
                 })
                 .unwrap();
-            assert_eq!(app.split_divider.unwrap().track.x, 79);
+            assert_eq!(app.split_dividers[0].track.x, 79);
             assert_eq!(app.panes[0].body.width, 77);
             assert_eq!(app.panes[1].body.width, 39);
             assert!(app.project.focus_secondary);
@@ -5825,6 +7740,109 @@ mod tests {
     }
 
     #[test]
+    fn stack_and_grid_edges_resize_the_real_panes_and_survive_balancing_and_zoom() {
+        use crate::tiles::{Axis, Cut};
+        let (mut app, _jobs, _events) = interaction_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.project.workspaces[0].sessions = (1..=9)
+            .map(|id| sleeping_session(&app, dir.path(), id))
+            .collect();
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.layout = LayoutMode::Horizontal;
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(162, 54)).unwrap();
+        let drag = |app: &mut App, term: &mut Terminal<ratatui::backend::TestBackend>, cut, to| {
+            draw_frame(app, term);
+            let d = app
+                .split_dividers
+                .iter()
+                .find(|d| d.cut == cut)
+                .copied()
+                .unwrap();
+            let (x, y) = (d.track.x, d.track.y);
+            app.handle(mouse_event(MouseEventKind::Down(MouseButton::Left), x, y))
+                .unwrap();
+            let target = match cut.axis {
+                Axis::Columns => (to, y),
+                Axis::Rows => (x, to),
+            };
+            app.handle(mouse_event(
+                MouseEventKind::Up(MouseButton::Left),
+                target.0,
+                target.1,
+            ))
+            .unwrap();
+            draw_frame(app, term);
+            assert!(app.split_drag.is_none());
+            for p in &app.panes {
+                let sess = &app.project.workspaces[p.workspace].sessions[p.session];
+                assert_eq!(
+                    sess.parser.lock().screen().size(),
+                    (p.body.height, p.body.width)
+                );
+            }
+        };
+        drag(&mut app, &mut term, Cut::pair(Axis::Rows), 0);
+        assert_eq!(app.panes[0].area.height, 6);
+        let saved = app.snapshot();
+        let project = &saved.projects[saved.active_project];
+        assert_eq!(project.height_ratio, app.project.height_ratio);
+        assert_eq!(
+            project.workspaces[0].terminal_splits[0].height_ratio,
+            project.height_ratio
+        );
+        app.run_command(IntentCommand::Balance).unwrap();
+        draw_frame(&mut app, &mut term);
+        assert!(app.panes[0].area.height.abs_diff(app.panes[1].area.height) <= 1);
+        app.project.tiled = true;
+        draw_frame(&mut app, &mut term);
+        assert_eq!(app.panes.len(), 9);
+        let right = app.panes[2].area;
+        drag(
+            &mut app,
+            &mut term,
+            Cut {
+                axis: Axis::Columns,
+                tracks: 3,
+                edge: 1,
+            },
+            150,
+        );
+        assert_eq!(app.panes[1].area.width, 28);
+        assert_eq!(app.panes[2].area, right);
+        drag(
+            &mut app,
+            &mut term,
+            Cut {
+                axis: Axis::Rows,
+                tracks: 3,
+                edge: 2,
+            },
+            54,
+        );
+        assert_eq!(app.panes[8].area.height, 6);
+        assert_eq!(app.panes[3].area.width, app.panes[0].area.width);
+        let geometry: Vec<_> = app.panes.iter().map(|p| p.area).collect();
+        let saved = app.snapshot();
+        assert_eq!(
+            saved.projects[saved.active_project].grid_sizes,
+            app.project.grid_sizes
+        );
+        assert!(!app.project.grid_sizes.is_empty());
+        app.action(Action::Zoom).unwrap();
+        draw_frame(&mut app, &mut term);
+        assert!(app.split_dividers.is_empty());
+        app.action(Action::Zoom).unwrap();
+        draw_frame(&mut app, &mut term);
+        assert_eq!(
+            geometry,
+            app.panes.iter().map(|p| p.area).collect::<Vec<_>>()
+        );
+        app.run_command(IntentCommand::Balance).unwrap();
+        assert!(app.project.grid_sizes.is_empty());
+    }
+
+    #[test]
     fn split_drag_cannot_survive_resize_or_closing_a_pane() {
         let (mut app, _queued, _events) = interaction_app();
         app.project.layout = LayoutMode::Vertical;
@@ -5845,7 +7863,7 @@ mod tests {
                 },
             ))
         };
-        let handle = app.split_divider.unwrap().handle;
+        let handle = app.split_dividers[0].handle;
         app.handle(mouse(
             MouseEventKind::Down(MouseButton::Left),
             handle.x,
@@ -5865,7 +7883,7 @@ mod tests {
                 ui::draw(frame, &mut app);
             })
             .unwrap();
-        assert!(app.split_divider.is_none());
+        assert!(app.split_dividers.is_empty());
         assert_eq!(app.panes.len(), 1);
 
         terminal
@@ -5873,7 +7891,7 @@ mod tests {
                 ui::draw(frame, &mut app);
             })
             .unwrap();
-        let handle = app.split_divider.unwrap().handle;
+        let handle = app.split_dividers[0].handle;
         app.handle(mouse(
             MouseEventKind::Down(MouseButton::Left),
             handle.x,
@@ -5884,7 +7902,7 @@ mod tests {
         app.handle(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 0))
             .unwrap();
         assert_eq!(app.project.split_ratio, ratio);
-        assert!(app.split_divider.is_none());
+        assert!(app.split_dividers.is_empty());
         assert!(app.split_drag.is_none());
     }
 
@@ -6235,6 +8253,30 @@ mod tests {
     }
 
     #[test]
+    fn project_switcher_tracks_highlight_across_background_project_closures() {
+        let (mut app, _queued, _events) = interaction_app();
+        for name in ["first", "second", "third", "fourth"] {
+            let (mut saved, _, _) = interaction_app();
+            saved.project.name = name.into();
+            saved.project.workspaces.truncate(1);
+            app.saved_projects.push(saved.project);
+        }
+        app.modal = Some(Modal::SwitchProject { selected: 2 });
+        let highlighted = |app: &App| match app.modal {
+            Some(Modal::SwitchProject { selected }) => app.saved_projects[selected].name.clone(),
+            _ => panic!("expected switch project dialog"),
+        };
+        app.close_tab(Some(0), 0);
+        assert_eq!(highlighted(&app), "third");
+        app.close_tab(Some(1), 0);
+        assert_eq!(highlighted(&app), "fourth");
+        app.close_tab(Some(1), 0);
+        assert_eq!(highlighted(&app), "second");
+        app.close_tab(Some(0), 0);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn exits_in_background_projects_close_there() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = interaction_app();
@@ -6476,7 +8518,7 @@ mod tests {
                     ui::draw(frame, &mut app);
                 })
                 .unwrap();
-            assert_eq!(parser.lock().screen().size(), (21, 78));
+            assert_eq!(parser.lock().screen().size(), (22, 80));
             assert_eq!(parser.lock().screen().contents(), before);
             assert_eq!(app.panes[0].body.bottom(), 24);
             app.handle(key_event(KeyCode::Enter)).unwrap();
@@ -6602,10 +8644,17 @@ mod tests {
                     }
                     app.selection = Some(Selection::new(1, body, parser.lock().screen(), 0, 1));
                     app.scroll_drag = Some((1, 0));
-                    app.split_drag = Some(0);
+                    app.split_drag = Some(SplitDrag {
+                        cut: crate::tiles::Cut {
+                            axis: crate::tiles::Axis::Columns,
+                            tracks: 2,
+                            edge: 1,
+                        },
+                        offset: 0,
+                    });
                     app.mouse_capture = Some((1, body));
                     app.project.workspaces[0].sessions[0].scroll_to(5);
-                    // Losing focus draws once more, for the tab bar to hold still; regaining it
+                    // Losing focus repaints the window; regaining it
                     // draws at once.
                     assert!(app.handle(focus_event(false)).unwrap());
                     assert!(!app.window_focused);
@@ -6613,7 +8662,7 @@ mod tests {
                     assert!(app.window_focused);
                     assert_eq!(app.alert.is_some(), alert);
                     assert!(app.selection.is_some());
-                    assert!(app.scroll_drag.is_some() && app.split_drag.is_some());
+                    assert!(app.scroll_drag.is_some() && app.split_drag.is_none());
                     assert!(app.mouse_capture.is_some());
                     assert_eq!(parser.lock().screen().scrollback(), 5);
                     app.alert = None;
@@ -6642,12 +8691,17 @@ mod tests {
         std::fs::create_dir(&kept).unwrap();
         std::fs::create_dir(&gone).unwrap();
         let saved = |path: &Path, kinds: &[&str], split: bool| restore::SavedProject {
+            label: None,
+            terminal_only: false,
             workspaces: vec![restore::SavedWorkspace {
+                label: None,
                 path: path.to_path_buf(),
                 source: None,
                 sessions: kinds
                     .iter()
                     .map(|kind| restore::SavedSession {
+                        label: None,
+                        cwd: None,
                         kind: (*kind).into(),
                         resume: None,
                     })
@@ -6658,6 +8712,7 @@ mod tests {
             active: 0,
             secondary: split.then_some(0),
             secondary_session: split.then_some(1),
+            tiled: false,
             focus_secondary: split,
             layout: if split {
                 restore::SavedLayout::Vertical
@@ -6665,19 +8720,24 @@ mod tests {
                 restore::SavedLayout::Full
             },
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
         };
         let snapshot = |projects, active_project| restore::Snapshot {
             version: restore::VERSION,
             projects,
             active_project,
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             agent_cpu_limited: true,
             agent_cpu_percent: limits::DEFAULT_PERCENT,
         };
         // The shared split's second chat cannot start, and the current project is deleted.
         let both = snapshot(
             vec![
-                saved(&kept, &["shell", "bogus"], true),
+                saved(&kept, &["shell", "bogus", "codex"], true),
                 saved(&gone, &["shell"], false),
             ],
             1,
@@ -6692,6 +8752,7 @@ mod tests {
         let mut next_session = 1;
         let (restored, skipped) = restore_projects(
             &both,
+            &Settings::default(),
             &socket,
             &limiter,
             Some(&sandbox),
@@ -6712,7 +8773,12 @@ mod tests {
             ),
             (None, None, false)
         );
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.contains("codex session") && line.contains("disabled"))
+        );
         assert!(skipped.iter().any(|line| line.contains("bogus session in")));
         assert!(
             skipped
@@ -6740,6 +8806,7 @@ mod tests {
         let only_gone = snapshot(vec![saved(&gone, &["shell"], false)], 0);
         let (restored, skipped) = restore_projects(
             &only_gone,
+            &Settings::default(),
             &socket,
             &limiter,
             None,
@@ -6755,6 +8822,8 @@ mod tests {
     #[test]
     fn opencode_restore_validates_exact_saved_identities() {
         let session = |resume: Option<&str>| restore::SavedSession {
+            label: None,
+            cwd: None,
             kind: "opencode".into(),
             resume: resume.map(str::to_owned),
         };
@@ -6786,19 +8855,28 @@ mod tests {
     fn opencode_restore_passes_the_exact_folder_chat_and_never_continue() {
         let directory = tempfile::tempdir().unwrap();
         let saved = restore::SavedProject {
+            label: None,
+            terminal_only: false,
             workspaces: vec![restore::SavedWorkspace {
+                label: None,
                 path: directory.path().to_path_buf(),
                 source: None,
                 sessions: vec![
                     restore::SavedSession {
+                        label: None,
+                        cwd: None,
                         kind: "opencode".into(),
                         resume: Some("ses_saved".into()),
                     },
                     restore::SavedSession {
+                        label: None,
+                        cwd: None,
                         kind: "opencode".into(),
                         resume: None,
                     },
                     restore::SavedSession {
+                        label: None,
+                        cwd: None,
                         kind: "opencode".into(),
                         resume: Some("ses_gone".into()),
                     },
@@ -6809,9 +8887,12 @@ mod tests {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: restore::SavedLayout::Full,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
         };
         for (mut discovery, expected) in [
             (
@@ -6833,6 +8914,7 @@ mod tests {
             let mut skipped = Vec::new();
             restore_project(
                 &saved,
+                &Settings::default(),
                 &mut discovery,
                 &mut |kind, resume, cwd| {
                     assert_eq!(kind, "opencode");
@@ -6864,10 +8946,15 @@ mod tests {
     fn restored_fallback_chat_is_claimed_once_and_only_after_a_successful_spawn() {
         let directory = tempfile::tempdir().unwrap();
         let saved = restore::SavedProject {
+            label: None,
+            terminal_only: false,
             workspaces: vec![restore::SavedWorkspace {
+                label: None,
                 path: directory.path().to_path_buf(),
                 source: None,
                 sessions: vec![restore::SavedSession {
+                    label: None,
+                    cwd: None,
                     kind: "opencode".into(),
                     resume: None,
                 }],
@@ -6877,9 +8964,12 @@ mod tests {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: restore::SavedLayout::Full,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
         };
         let mut chats = Ok(integration::OpencodeChats {
             existing: Default::default(),
@@ -6896,6 +8986,7 @@ mod tests {
         for fail in [true, false, false] {
             let project = restore_project(
                 &saved,
+                &Settings::default(),
                 &mut chats,
                 &mut |_, resume, cwd| {
                     resumed.push(match resume {
@@ -7034,7 +9125,7 @@ mod tests {
         let parser = session.parser.clone();
         app.project.workspaces[0].sessions.push(session);
         ui::resize_sessions(&mut app, Size::new(80, 24)).unwrap();
-        assert_eq!(parser.lock().screen().size(), (21, 78));
+        assert_eq!(parser.lock().screen().size(), (22, 80));
         // Nothing is drawn below 30x10, so the program keeps its last usable size.
         for tiny in [
             Size::new(3, 10),
@@ -7043,10 +9134,10 @@ mod tests {
             Size::new(30, 9),
         ] {
             ui::resize_sessions(&mut app, tiny).unwrap();
-            assert_eq!(parser.lock().screen().size(), (21, 78));
+            assert_eq!(parser.lock().screen().size(), (22, 80));
         }
         ui::resize_sessions(&mut app, Size::new(30, 10)).unwrap();
-        assert_eq!(parser.lock().screen().size(), (7, 28));
+        assert_eq!(parser.lock().screen().size(), (9, 30));
     }
 
     #[test]
@@ -7109,6 +9200,9 @@ mod tests {
             projects: Vec::new(),
             active_project: 0,
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             agent_cpu_limited: true,
             agent_cpu_percent: limits::DEFAULT_PERCENT,
         };
@@ -7124,6 +9218,62 @@ mod tests {
             store.as_ref().unwrap().load().unwrap(),
             Some(app.snapshot())
         );
+    }
+
+    #[test]
+    fn solo_terminal_owns_both_edges_and_keeps_an_actionable_exit_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("received");
+        let (mut app, _queued, _events) = interaction_app();
+        let session = recording_session(1, directory.path(), app.tx.clone(), &output);
+        let parser = session.parser.clone();
+        app.project.workspaces[0].sessions.push(session);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        {
+            let mut parser = parser.lock();
+            for _ in 0..30 {
+                parser.process(b"history\r\n");
+            }
+            parser.process(b"\x1b[2J\x1b[1;1HT\x1b[11;40HZ");
+        }
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(app.panes[0].body, Rect::new(0, 1, 40, 11));
+        assert!(app.panes[0].scrollbar.is_none());
+        assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "T");
+        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
+        for (column, row) in [(0, 1), (39, 11)] {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.handle(mouse_event(kind, column, row)).unwrap();
+            }
+        }
+        wait_for_file(
+            &output,
+            b"\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<0;40;11M\x1b[<0;40;11m",
+        );
+
+        parser.lock().process(b"\x1b[?1002l");
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(app.panes[0].scrollbar.unwrap().track.x, 39);
+        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
+        app.handle(mouse_event(MouseEventKind::Down(MouseButton::Left), 39, 11))
+            .unwrap();
+        assert!(app.selection.is_some());
+        assert!(app.scroll_drag.is_none());
+
+        let session = &mut app.project.workspaces[0].sessions[0];
+        session.state = AgentState::Exited;
+        session.message = Some("status 1".into());
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(app.panes[0].body, Rect::new(0, 2, 40, 10));
+        let status: String = (0..40)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect();
+        assert!(status.contains("F1") && status.contains("Exited (status 1)"));
+        assert_eq!(terminal.backend().buffer()[(39, 11)].symbol(), "Z");
     }
 
     #[test]
@@ -7255,7 +9405,7 @@ mod tests {
         let tab = app
             .tab_hits
             .iter()
-            .find(|hit| hit.workspace == Some(0))
+            .find(|hit| hit.workspace == 0)
             .unwrap()
             .area;
         for kind in [
@@ -7276,7 +9426,7 @@ mod tests {
         let session = recording_session(1, directory.path(), app.tx.clone(), &output);
         app.project.workspaces[0].sessions.push(session);
         app.handle(Event::ClipboardText {
-            target: Some(1),
+            target: ClipboardTarget::Session(1),
             result: Ok("from the clipboard".into()),
         })
         .unwrap();
@@ -7284,12 +9434,13 @@ mod tests {
 
         // An open dialog takes the text instead, exactly as a native paste would.
         app.modal = Some(Modal::NewWorktree {
+            request: app.new_request(),
             input: String::new(),
             split: None,
             repository: app.focused_repository().unwrap(),
         });
         app.handle(Event::ClipboardText {
-            target: None,
+            target: app.clipboard_target().unwrap(),
             result: Ok("feature/login".into()),
         })
         .unwrap();
@@ -7298,7 +9449,7 @@ mod tests {
         );
 
         app.handle(Event::ClipboardText {
-            target: None,
+            target: app.clipboard_target().unwrap(),
             result: Err("no clipboard tool".into()),
         })
         .unwrap();
@@ -7347,23 +9498,33 @@ mod tests {
 
         // Asked in "main"; focus moved to "other" while the clipboard tool was answering.
         app.project.active = 1;
-        app.handle(text(Some(1))).unwrap();
+        app.handle(text(ClipboardTarget::Session(1))).unwrap();
 
         // Asked with no dialog open; a dialog has opened since.
         app.project.active = 0;
         app.alert = None;
         app.modal = Some(Modal::NewWorktree {
+            request: app.new_request(),
             input: String::new(),
             split: None,
             repository: app.focused_repository().unwrap(),
         });
-        app.handle(text(Some(1))).unwrap();
+        app.handle(text(ClipboardTarget::Session(1))).unwrap();
+        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input.is_empty()));
+
+        // A second branch form, even for the same checkout, must not inherit the paste.
+        let first_form = app.clipboard_target().unwrap();
+        app.alert = None;
+        app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        app.run_command(IntentCommand::NewWorktree).unwrap();
+        app.handle(text(first_form)).unwrap();
         assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input.is_empty()));
 
         // Asked from a dialog that has closed since: the terminal behind it must not get it.
         app.modal = None;
         app.alert = None;
-        app.handle(text(None)).unwrap();
+        app.handle(text(first_form)).unwrap();
 
         // Nothing reached either program: each sees only what is sent to it later.
         for (workspace, output) in outputs.iter().enumerate() {
@@ -7413,6 +9574,7 @@ mod tests {
         let (mut app, queued, _events) = interaction_app();
         // A failed creation would bring back the branch dialog.
         app.modal = Some(Modal::NewWorktree {
+            request: app.new_request(),
             input: "taken".into(),
             split: None,
             repository: app.focused_repository().unwrap(),
@@ -7446,8 +9608,9 @@ mod tests {
             project.order = order;
             app.saved_projects.push(project);
         }
-        // Nothing can start in the project switched to.
-        app.default_agent = "bogus".into();
+        // Looking up the default program for the new project fails after the switch.
+        app.settings_path = directory.path().join("settings.json");
+        std::fs::write(&app.settings_path, "invalid").unwrap();
         app.modal = Some(Modal::SwitchProject { selected: 1 });
         assert!(
             app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -7519,8 +9682,6 @@ mod tests {
             app.action(Action::NewTab).unwrap();
             app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
-            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
             assert!(deliver(&mut app), "Home asks for a fresh tab");
             assert_eq!(app.project.workspaces.len(), tabs);
             assert_eq!(app.focused_index(), tabs - 1);
@@ -7548,9 +9709,10 @@ mod tests {
         let session = sleeping_session(&app, directory.path(), 1);
         app.project.workspaces[1].sessions.push(session);
         app.project.workspaces[1].tree.path = directory.path().to_owned();
-        app.default_agent = "omp".into();
+        app.agent_override = Some(AgentKind::Omp);
         app.next_session = 2;
         let reopened = Project {
+            custom_name: false,
             repository: app.project.repository.clone(),
             name: "fixture".into(),
             workspaces: vec![Workspace::new(app.project.workspaces[1].tree.clone())],
@@ -7558,9 +9720,12 @@ mod tests {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order: 0,
         };
         app.open_project(reopened, Some(AgentKind::Shell), true)
@@ -7580,18 +9745,23 @@ mod tests {
     }
 
     #[test]
-    fn canceling_agent_or_destination_choice_keeps_live_tabs_untouched() {
+    fn canceling_new_tab_or_its_branch_form_keeps_live_tabs_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, queued, _events) = interaction_app();
         let session = sleeping_session(&app, directory.path(), 1);
         app.project.workspaces[0].sessions.push(session);
         app.next_session = 2;
-        app.default_agent = "omp".into();
-        for agent_choice in [false, true] {
+        app.agent_override = Some(AgentKind::Omp);
+        for branch_form in [false, true] {
             app.action(Action::NewTab).unwrap();
-            if agent_choice {
-                app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                    .unwrap();
+            if branch_form {
+                for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+                    app.modal_key(KeyEvent::new(code, KeyModifiers::NONE))
+                        .unwrap();
+                }
+                assert!(
+                    matches!(&app.modal, Some(Modal::NewTab(picker)) if matches!(picker.step, NewTabStep::Destinations) && picker.selected == 2)
+                );
             }
             app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
                 .unwrap();
@@ -7603,6 +9773,156 @@ mod tests {
             assert_eq!(app.next_session, 2);
             assert!(queued.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn new_tab_folder_ignores_canceled_opens_and_retains_failed_drafts() {
+        let (mut app, queued, _events) = interaction_app();
+        let press = |app: &mut App, key| {
+            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .unwrap()
+        };
+        app.action(Action::NewTab).unwrap();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(queued.try_recv(), Ok(Job::Projects { .. })));
+        app.handle(Event::Input(crossterm::event::Event::Paste(
+            "/draft/folder".into(),
+        )))
+        .unwrap();
+        press(&mut app, KeyCode::Right);
+        let open = |app: &mut App| {
+            press(app, KeyCode::Enter);
+            let Job::OpenProject {
+                request,
+                path,
+                agent,
+                fresh_tab,
+            } = queued.try_recv().unwrap()
+            else {
+                panic!("folder should open directly with its chosen program");
+            };
+            assert_eq!(path, PathBuf::from("/draft/folder"));
+            assert_eq!(agent, Some(AgentKind::Omp));
+            assert!(!fresh_tab);
+            request
+        };
+        let first = open(&mut app);
+        press(&mut app, KeyCode::Esc);
+        let second = open(&mut app);
+        let reply = |request, message: &str| Event::ProjectOpened {
+            request,
+            result: Err(message.into()),
+            fresh_tab: false,
+            agent: Some(AgentKind::Omp),
+        };
+        assert!(!app.handle(reply(first, "stale failure")).unwrap());
+        assert!(
+            matches!(&app.modal, Some(Modal::NewTab(p)) if p.opening == Some(second) && p.error.is_none())
+        );
+        app.handle(reply(second, "folder missing")).unwrap();
+        assert!(
+            matches!(&app.modal, Some(Modal::NewTab(p)) if p.error.as_deref() == Some("folder missing")
+            && p.opening.is_none() && p.programs[p.program] == AgentKind::Omp
+            && matches!(&p.step, NewTabStep::Folder(f) if f.input == "/draft/folder"))
+        );
+        assert!(app.alert.is_none());
+    }
+
+    #[test]
+    fn new_tab_branch_failure_restores_program_and_editable_branch() {
+        let (mut app, queued, _events) = interaction_app();
+        let press = |app: &mut App, key| {
+            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .unwrap()
+        };
+        app.action(Action::NewTab).unwrap();
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Right] {
+            press(&mut app, code);
+        }
+        let target = app.clipboard_target().unwrap();
+        app.handle(Event::ClipboardText {
+            target,
+            result: Ok("feature/again".into()),
+        })
+        .unwrap();
+        press(&mut app, KeyCode::Enter);
+        let Job::Create {
+            repository,
+            branch,
+            agent,
+            ..
+        } = queued.try_recv().unwrap()
+        else {
+            panic!("expected worktree creation");
+        };
+        assert_eq!(branch, "feature/again");
+        assert_eq!(agent, Some(AgentKind::Omp));
+        assert!(app.modal.is_none());
+        app.handle(Event::Created {
+            project: repository.common_dir,
+            source: repository.root,
+            result: Err("already exists".into()),
+            preparation_error: None,
+            agent,
+            split: None,
+        })
+        .unwrap();
+        assert!(app.pending_creations.is_empty());
+        assert!(
+            matches!(&app.modal, Some(Modal::NewTab(p)) if p.error.as_deref() == Some("already exists") && p.programs[p.program] == AgentKind::Omp
+            && matches!(&p.step, NewTabStep::Branch {input, ..} if input == "feature/again"))
+        );
+        press(&mut app, KeyCode::Backspace);
+        assert!(
+            matches!(&app.modal, Some(Modal::NewTab(p)) if p.error.is_none() && matches!(&p.step, NewTabStep::Branch {input, ..} if input == "feature/agai"))
+        );
+    }
+
+    #[test]
+    fn new_tab_worktree_listing_can_be_canceled_and_preserves_a_live_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, queued, _events) = interaction_app();
+        let session = sleeping_session(&app, directory.path(), 1);
+        app.project.workspaces[1].sessions.push(session);
+        app.agent_override = Some(AgentKind::Omp);
+        let tree = app.project.workspaces[1].tree.clone();
+        let press = |app: &mut App, key| {
+            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .unwrap()
+        };
+        let list = |app: &mut App| {
+            press(app, KeyCode::Enter);
+            let Job::List {
+                request,
+                repository,
+                agent,
+            } = queued.try_recv().unwrap()
+            else {
+                panic!("expected worktree listing");
+            };
+            Event::Worktrees {
+                request,
+                project: repository.common_dir,
+                result: Ok(vec![tree.clone()]),
+                agent,
+            }
+        };
+        app.action(Action::NewTab).unwrap();
+        press(&mut app, KeyCode::End);
+        let canceled = list(&mut app);
+        press(&mut app, KeyCode::Esc);
+        let current = list(&mut app);
+        app.handle(canceled).unwrap();
+        assert!(
+            matches!(&app.modal, Some(Modal::NewTab(p)) if matches!(p.step, NewTabStep::Worktrees { trees: None, .. }))
+        );
+        app.handle(current).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.focused().tree.id, tree.id);
+        assert_eq!(app.focused_session().unwrap().id, 1);
+        assert_eq!(app.focused().sessions.len(), 1);
     }
 
     #[test]
@@ -7625,7 +9945,7 @@ mod tests {
         .unwrap();
         app.project.workspaces[1].sessions.push(session);
         app.next_session = 2;
-        app.default_agent = "omp".into();
+        app.agent_override = Some(AgentKind::Omp);
         app.project.trees = app
             .project
             .workspaces
@@ -7634,7 +9954,8 @@ mod tests {
             .collect();
         let project = app.git_repository().unwrap().common_dir.clone();
         let tree = app.project.workspaces[1].tree.clone();
-        app.choose_agent(AgentTarget::Checkout { project, tree });
+        app.choose_agent(AgentTarget::Checkout { project, tree })
+            .unwrap();
         app.modal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
             .unwrap();
         app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -7653,6 +9974,51 @@ mod tests {
             1
         );
         assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
+    fn picker_reloads_profile_and_preserves_an_enabled_cli_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = interaction_app();
+        app.settings_path = dir.path().join("settings.json");
+        app.agent_override = Some(AgentKind::Claude);
+        for (enabled, expected) in [
+            (vec![AgentKind::Codex, AgentKind::Claude], AgentKind::Claude),
+            (vec![AgentKind::OpenCode], AgentKind::OpenCode),
+            (vec![], AgentKind::Shell),
+        ] {
+            Settings {
+                enabled: enabled.clone(),
+            }
+            .write_to(&app.settings_path)
+            .unwrap();
+            app.run_command(IntentCommand::NewSession).unwrap();
+            let Some(Modal::ChooseAgent {
+                choices, selected, ..
+            }) = &app.modal
+            else {
+                panic!("expected agent picker");
+            };
+            assert_eq!(choices[*selected], expected);
+            assert!(
+                choices
+                    .iter()
+                    .copied()
+                    .eq(enabled.iter().copied().chain([AgentKind::Shell]))
+            );
+            app.action(Action::NewTab).unwrap();
+            let Some(Modal::NewTab(launcher)) = &app.modal else {
+                panic!("expected new tab");
+            };
+            assert_eq!(launcher.programs[launcher.program], expected);
+            assert!(
+                launcher
+                    .programs
+                    .iter()
+                    .copied()
+                    .eq(enabled.into_iter().chain([AgentKind::Shell]))
+            );
+        }
     }
 
     #[test]
@@ -7841,6 +10207,9 @@ mod tests {
         let main = app.project.workspaces[0].tree.clone();
         // `git worktree move` keeps the branch but changes the path, and with it the id.
         let mut moved = app.project.workspaces[1].tree.clone();
+        // The window was opened from this checkout and another workspace uses it as its source.
+        app.project.repository.as_mut().unwrap().root = moved.path.clone();
+        app.project.workspaces[0].source = Some(moved.path.clone());
         moved.id = "other-moved".into();
         moved.path = PathBuf::from("/interaction-fixture/other-moved");
 
@@ -7860,7 +10229,10 @@ mod tests {
         assert_eq!(app.project.workspaces.len(), 2);
         assert_eq!(app.project.workspaces[1].tree.id, "other-moved");
         assert_eq!(app.project.workspaces[1].tree.path, moved.path);
-        assert_eq!(app.snapshot().projects[0].workspaces[1].path, moved.path);
+        assert_eq!(app.project.path(), moved.path);
+        let saved = &app.snapshot().projects[0].workspaces;
+        assert_eq!(saved[1].path, moved.path);
+        assert_eq!(saved[0].source.as_deref(), Some(moved.path.as_path()));
         assert!(app.state_dirty);
 
         // A later rename in the new location updates the label like any other checkout.
@@ -7894,6 +10266,42 @@ mod tests {
             .unwrap();
         assert_eq!(app.project.workspaces.len(), 2);
         assert_eq!(app.focused().tree.id, "other-moved");
+    }
+
+    #[test]
+    fn checkout_refresh_tracks_flags_and_requires_a_unique_move_origin() {
+        let (mut app, _, _) = interaction_app();
+        let project = &mut app.project;
+        let main = project.workspaces[0].tree.clone();
+        let mut linked = project.workspaces[1].tree.clone();
+        linked.locked = true;
+        assert_eq!(
+            project.refresh_workspaces(&[main.clone(), linked.clone()]),
+            (true, false)
+        );
+        assert!(project.workspaces[1].tree.locked);
+
+        let mut twin = linked.clone();
+        twin.id = "twin".into();
+        twin.path = PathBuf::from("/twin");
+        project.workspaces.push(Workspace::new(twin.clone()));
+        let mut candidate = linked.clone();
+        candidate.id = "moved".into();
+        candidate.path = PathBuf::from("/moved");
+        assert_eq!(
+            project.refresh_workspaces(&[main.clone(), candidate.clone()]),
+            (false, false)
+        );
+        assert_eq!(project.workspaces[1].tree.path, linked.path);
+        assert_eq!(project.workspaces[2].tree.path, twin.path);
+
+        project.workspaces.pop();
+        candidate.prunable = true;
+        assert_eq!(
+            project.refresh_workspaces(&[main, candidate]),
+            (false, false)
+        );
+        assert_eq!(project.workspaces[1].tree.path, linked.path);
     }
 
     fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
@@ -8004,9 +10412,10 @@ mod tests {
         let (jobs, queued) = mpsc::sync_channel(1);
         let root = PathBuf::from("/interaction-fixture");
         let app = App {
-            split_divider: None,
+            split_dividers: Vec::new(),
             split_drag: None,
             project: Project {
+                custom_name: false,
                 secondary_session: None,
                 trees: Vec::new(),
                 repository: Some(worktree::Repository {
@@ -8031,14 +10440,20 @@ mod tests {
                     .collect(),
                 active: 0,
                 secondary: None,
+                tiled: false,
                 focus_secondary: false,
                 layout: LayoutMode::Full,
                 order: 0,
                 split_ratio: restore::default_split_ratio(),
+                height_ratio: restore::default_split_ratio(),
+                grid_sizes: Default::default(),
             },
             saved_projects: Vec::new(),
             checks: Vec::new(),
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
             alert: None,
@@ -8048,16 +10463,29 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            tab_views: Vec::new(),
+            tab_motion: Default::default(),
+            window_colors: None,
+            colors_pending: false,
+            chrome_hits: Vec::new(),
+            zoomed: false,
             worktree_pane: None,
             worktree_hits: Vec::new(),
             worktree_area: None,
+            resources_drag: false,
+            dialogs: Default::default(),
             interaction_visible: true,
             window_focused: true,
             should_quit: false,
-            default_agent: "shell".into(),
+            settings: Settings::default(),
+            settings_path: PathBuf::from("/crit-test-fixture/settings.json"),
+            tool_dialog: None,
+            agent_override: Some(AgentKind::Shell),
             next_session: 1,
             next_request: 1,
             pending_creations: VecDeque::new(),
+            pending_removals: HashMap::new(),
+            service_jobs: HashSet::new(),
             state_dirty: false,
             last_saved: None,
             metadata_pending: false,
@@ -8307,10 +10735,13 @@ mod tests {
             .iter()
             .position(|(_, command)| *command == IntentCommand::NewWorktree)
             .unwrap();
-        app.modal = Some(Modal::Commands { selected });
+        app.modal = Some(Modal::Commands(CommandPalette {
+            selected,
+            ..CommandPalette::new(0)
+        }));
         assert!(app.modal_key(enter).is_err());
         assert!(
-            matches!(app.modal, Some(Modal::Commands { selected: actual }) if actual == selected)
+            matches!(app.modal, Some(Modal::Commands(ref palette)) if palette.selected == selected)
         );
         app.project.repository = repository;
         app.jobs
@@ -8320,6 +10751,7 @@ mod tests {
             })
             .unwrap();
         app.modal = Some(Modal::NewWorktree {
+            request: app.new_request(),
             input: "typed-branch".into(),
             split: Some(LayoutMode::Vertical),
             repository: app.focused_repository().unwrap(),
@@ -8364,6 +10796,7 @@ mod tests {
         let (mut app, queued, _events) = interaction_app();
         let submit = |app: &mut App| {
             app.modal = Some(Modal::NewWorktree {
+                request: app.new_request(),
                 input: "existing-branch".into(),
                 split: Some(LayoutMode::Horizontal),
                 repository: app.focused_repository().unwrap(),
@@ -8485,6 +10918,7 @@ mod tests {
             "hidden shortcuts must not open invisible dialogs"
         );
         app.modal = Some(Modal::NewWorktree {
+            request: app.new_request(),
             input: "kept".into(),
             split: None,
             repository: app.focused_repository().unwrap(),
@@ -8787,6 +11221,35 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_terminal_inside_a_checkout_keeps_its_folder_and_project_type() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let folder = repo.path().join("subfolder");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, _jobs, _events) = interaction_app();
+        app.project = Project::terminal(&folder).unwrap();
+        app.saved_projects.clear();
+        let saved = app.snapshot();
+        let restored = restore_project(
+            &saved.projects[0],
+            &Settings::default(),
+            &mut Ok(integration::OpencodeChats::default()),
+            &mut |_, _, _| unreachable!(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(restored.repository.is_none());
+        assert_eq!(restored.path(), folder.canonicalize().unwrap());
+    }
+
+    #[test]
     fn bare_repository_projects_are_named_after_their_folder() {
         for (main_tree, common_dir, name) in [
             ("/x/myapp/.bare", "/x/myapp/.bare", "myapp"),
@@ -8815,12 +11278,15 @@ mod tests {
         let (tx, _events) = mpsc::sync_channel(8);
         let (jobs, _queued) = mpsc::sync_channel(8);
         let mut app = App {
-            split_divider: None,
+            split_dividers: Vec::new(),
             split_drag: None,
             project: Project::terminal(parent.path()).unwrap(),
             saved_projects: Vec::new(),
             checks: Vec::new(),
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
             alert: None,
@@ -8830,16 +11296,29 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            tab_views: Vec::new(),
+            tab_motion: Default::default(),
+            window_colors: None,
+            colors_pending: false,
+            chrome_hits: Vec::new(),
+            zoomed: false,
             worktree_pane: None,
             worktree_hits: Vec::new(),
             worktree_area: None,
+            resources_drag: false,
+            dialogs: Default::default(),
             interaction_visible: true,
             window_focused: true,
             should_quit: false,
-            default_agent: "shell".into(),
+            settings: Settings::default(),
+            settings_path: PathBuf::from("/crit-test-fixture/settings.json"),
+            tool_dialog: None,
+            agent_override: Some(AgentKind::Shell),
             next_session: 1,
             next_request: 1,
             pending_creations: VecDeque::new(),
+            pending_removals: HashMap::new(),
+            service_jobs: HashSet::new(),
             state_dirty: false,
             last_saved: None,
             metadata_pending: false,
@@ -8868,12 +11347,15 @@ mod tests {
         let (tx, _events) = mpsc::sync_channel(8);
         let (jobs, queued) = mpsc::sync_channel(8);
         let mut app = App {
-            split_divider: None,
+            split_dividers: Vec::new(),
             split_drag: None,
             project: Project::terminal(directory.path()).unwrap(),
             saved_projects: Vec::new(),
             checks: Vec::new(),
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
             alert: None,
@@ -8883,16 +11365,29 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            tab_views: Vec::new(),
+            tab_motion: Default::default(),
+            window_colors: None,
+            colors_pending: false,
+            chrome_hits: Vec::new(),
+            zoomed: false,
             worktree_pane: None,
             worktree_hits: Vec::new(),
             worktree_area: None,
+            resources_drag: false,
+            dialogs: Default::default(),
             interaction_visible: true,
             window_focused: true,
             should_quit: false,
-            default_agent: "omp".into(),
+            settings: Settings::default(),
+            settings_path: PathBuf::from("/crit-test-fixture/settings.json"),
+            tool_dialog: None,
+            agent_override: Some(AgentKind::Omp),
             next_session: 1,
             next_request: 1,
             pending_creations: VecDeque::new(),
+            pending_removals: HashMap::new(),
+            service_jobs: HashSet::new(),
             state_dirty: false,
             last_saved: None,
             metadata_pending: false,
@@ -8986,12 +11481,15 @@ mod tests {
                 .unwrap();
         };
         let update = |id, state| {
-            Event::Agent(integration::AgentUpdate {
-                session: id,
-                state,
-                message: None,
-                resume: integration::ResumeUpdate::Unknown,
-            })
+            Event::Agent(
+                integration::AgentUpdate {
+                    session: id,
+                    state,
+                    message: None,
+                    resume: integration::ResumeUpdate::Unknown,
+                },
+                checks::monotonic_nanos(),
+            )
         };
         let unread = |app: &App, id: u64| {
             std::iter::once(&app.project)
@@ -9020,7 +11518,7 @@ mod tests {
         let hit = app
             .tab_hits
             .iter()
-            .find(|hit| hit.project == Some(0) && hit.workspace == Some(0))
+            .find(|hit| hit.project == Some(0) && hit.workspace == 0)
             .unwrap()
             .area;
         app.handle(mouse_event(MouseEventKind::Moved, hit.x, hit.y))
@@ -9059,7 +11557,7 @@ mod tests {
         let hit = app
             .tab_hits
             .iter()
-            .find(|hit| hit.project.is_none() && hit.workspace == Some(0))
+            .find(|hit| hit.project.is_none() && hit.workspace == 0)
             .unwrap()
             .area;
         app.handle(mouse_event(
@@ -9098,6 +11596,7 @@ mod tests {
         // Both panes of a split are viewed; the peer of a collapsed split is not.
         let peer = app.saved_projects[0].workspaces.remove(0);
         app.project.workspaces.push(peer);
+        app.workspace_changed();
         app.project.layout = LayoutMode::Vertical;
         app.project.secondary = Some(1);
         for id in 1..=2 {
@@ -9114,10 +11613,44 @@ mod tests {
         draw(&mut app, &mut narrow);
         assert!(!unread(&app, 1));
         assert!(unread(&app, 2));
+
+        // A shared workspace only acknowledges the sessions actually visible in its panes.
+        let peer = app.project.workspaces[1].sessions.remove(0);
+        app.project.workspaces[0].sessions.push(peer);
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        draw(&mut app, &mut narrow);
+        assert!(unread(&app, 2));
+        draw(&mut app, &mut terminal);
+        assert!(!unread(&app, 2));
     }
 
     #[test]
-    fn a_tab_bar_without_focus_holds_still() {
+    fn tab_divider_spans_the_window_and_shares_the_baseline_in_short_terminals() {
+        let (mut app, _queued, _events) = interaction_app();
+        for height in [10, 23, 24, 40] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            draw_frame(&mut app, &mut terminal);
+            let buffer = terminal.backend().buffer();
+            let short = height < 24;
+            for x in 0..80 {
+                assert_eq!(
+                    buffer[(x, 0)]
+                        .modifier
+                        .contains(ratatui::style::Modifier::UNDERLINED),
+                    short,
+                );
+                if !short {
+                    assert_eq!(buffer[(x, 1)].symbol(), "─");
+                }
+            }
+            assert_eq!(app.panes[0].area.y, if short { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn tab_activity_continues_after_focus_loss_and_sleeps_when_idle() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = interaction_app();
         // A working agent, and one waiting for a decision behind a label too long to fit.
@@ -9126,7 +11659,7 @@ mod tests {
             session.state = state;
             app.project.workspaces[workspace].sessions.push(session);
         }
-        app.project.workspaces[1].tree.branch = "fix-juror-ranker-silent-fallback".into();
+        app.project.workspaces[1].tree.branch = "fix-juror-ranker-silent-fallback-and-retry".into();
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
         let mut draw = |app: &mut App| {
             let mut tick = None;
@@ -9137,19 +11670,23 @@ mod tests {
                 .unwrap();
             (screen_row(&terminal, 0), tick)
         };
-        // With focus, the marks and the label ask for frames of their own.
         assert!(draw(&mut app).1.is_some());
         assert!(app.handle(focus_event(false)).unwrap());
-        let (still, tick) = draw(&mut app);
-        assert_eq!(tick, None);
-        // Spinner steps later, the bar is unchanged: each animation at its first frame.
-        std::thread::sleep(Duration::from_millis(300));
-        let (later, tick) = draw(&mut app);
-        assert_eq!(tick, None);
-        assert_eq!(later, still);
-        // Focus brings the animations back.
+        let (first, tick) = draw(&mut app);
+        assert!(tick.is_some_and(|t| t <= Duration::from_millis(125)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while draw(&mut app).0 == first {
+            assert!(
+                Instant::now() < deadline,
+                "tab spinner stalled in the background"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for workspace in &mut app.project.workspaces {
+            workspace.sessions[0].state = AgentState::Idle;
+        }
+        assert!(draw(&mut app).1.is_none());
         assert!(app.handle(focus_event(true)).unwrap());
-        assert!(draw(&mut app).1.is_some());
     }
 
     #[test]
@@ -9159,7 +11696,9 @@ mod tests {
             let (mut app, queued, _events) = interaction_app();
             for id in 1..=4 {
                 let session = sleeping_session(&app, directory.path(), id);
-                app.project.workspaces[usize::from(id == 4)].sessions.push(session);
+                app.project.workspaces[usize::from(id == 4)]
+                    .sessions
+                    .push(session);
             }
             app.project.layout = layout;
             app.project.secondary = Some(0);
@@ -9188,7 +11727,145 @@ mod tests {
     }
 
     #[test]
-    fn instance_tabs_cycle_and_click_exact_sessions_without_restarting() {
+    fn independent_views_in_the_same_checkout_are_labeled_and_directly_selectable() {
+        let (mut app, _queued, _events) = interaction_app();
+        app.window_colors = Some(kitty::WindowColors {
+            foreground: [224; 3],
+            background: [32; 3],
+        });
+        let directory = tempfile::tempdir().unwrap();
+        app.project.workspaces.truncate(1);
+        app.project.name = "crit".into();
+        app.project.workspaces[0].tree.branch = "main".into();
+        for (id, kind) in [(1, "omp"), (2, "codex"), (3, "codex")] {
+            let mut session = sleeping_session(&app, directory.path(), id);
+            session.kind = kind.into();
+            app.project.workspaces[0].sessions.push(session);
+        }
+        for (width, desktop) in [(110, false), (30, false), (110, true), (30, true)] {
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, 24)).unwrap();
+            app.action(Action::FocusSession(0)).unwrap();
+            for destination in [2, 1, 0] {
+                term.draw(|f| {
+                    ui::draw_window(f, &mut app, desktop);
+                })
+                .unwrap();
+                assert_eq!(
+                    app.tab_views
+                        .iter()
+                        .map(|v| v.title.as_str())
+                        .collect::<Vec<_>>(),
+                    ["crit · omp", "crit · codex #2", "crit · codex #3"]
+                );
+                assert_eq!(app.tab_hits.iter().filter(|hit| hit.active).count(), 1);
+                for _ in 0..3 {
+                    let hit = app
+                        .tab_hits
+                        .iter()
+                        .find(|hit| hit.view == destination)
+                        .or_else(|| {
+                            app.tab_hits.iter().find(|hit| {
+                                hit.overflow.is_some_and(|(before, _)| {
+                                    before == (destination < app.focused_session_index())
+                                })
+                            })
+                        })
+                        .unwrap();
+                    let (area, exact) = (hit.area, hit.view == destination);
+                    app.handle(mouse_event(
+                        MouseEventKind::Down(MouseButton::Left),
+                        area.x + 1,
+                        area.y,
+                    ))
+                    .unwrap();
+                    term.draw(|f| {
+                        ui::draw_window(f, &mut app, desktop);
+                    })
+                    .unwrap();
+                    if exact {
+                        break;
+                    }
+                }
+                if !desktop {
+                    use ratatui::style::Color;
+                    assert!(screen_row(&term, 0).contains(app.tab_views[destination].label()));
+                    let active_area = app.tab_hits.iter().find(|hit| hit.active).unwrap().area;
+                    let monochrome = crossterm::style::Colored::ansi_color_disabled_memoized();
+                    let buffer = term.backend().buffer();
+                    let marker = &buffer[(active_area.x, 0)];
+                    assert_eq!(marker.symbol(), "▎");
+                    let mut passed_highlight = false;
+                    for x in 0..width {
+                        let bg = buffer[(x, 0)].bg;
+                        if monochrome || !active_area.contains((x, 0).into()) {
+                            assert_eq!(bg, Color::Reset, "column {x}");
+                        } else if bg == Color::Reset {
+                            passed_highlight = true;
+                        } else {
+                            assert!(!passed_highlight, "highlight resumes at column {x}");
+                        }
+                    }
+                }
+                assert_eq!(app.focused_session().unwrap().id, destination as u64 + 1);
+            }
+        }
+        app.project.name = "a-very-long-path-to-the-crit-project".into();
+        app.workspace_changed();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        draw_frame(&mut app, &mut term);
+        let labels = app
+            .tab_views
+            .iter()
+            .map(WorkspaceView::label)
+            .collect::<HashSet<_>>();
+        assert_eq!(labels.len(), 3);
+        assert!(
+            labels
+                .iter()
+                .all(|label| screen_row(&term, 0).contains(*label))
+        );
+        assert!(labels.iter().any(|label| label.ends_with("codex #3")));
+    }
+
+    #[test]
+    fn workspace_click_restores_the_secondary_pane_and_identifies_duplicate_folders() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _queued, _events) = interaction_app();
+        app.project = Project::terminal(directory.path()).unwrap();
+        let tree = app.project.workspaces[0].tree.clone();
+        app.project.workspaces.push(Workspace::new(tree));
+        for (id, workspace) in [(1, 0), (2, 0), (3, 1)] {
+            let session = sleeping_session(&app, directory.path(), id);
+            app.project.workspaces[workspace].sessions.push(session);
+        }
+        app.project.layout = LayoutMode::Vertical;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.focus_secondary = true;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        for (workspace, id) in [(0, 2), (1, 3), (0, 2)] {
+            draw_frame(&mut app, &mut terminal);
+            assert_eq!(app.tab_hits.len(), 2);
+            assert_ne!(app.tab_views[0].title, app.tab_views[1].title);
+            let tab = app
+                .tab_hits
+                .iter()
+                .find(|hit| hit.workspace == workspace)
+                .unwrap()
+                .area;
+            app.handle(mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                tab.x,
+                tab.y,
+            ))
+            .unwrap();
+            assert_eq!(app.focused_session().unwrap().id, id);
+        }
+        assert!(app.project.focus_secondary);
+    }
+
+    #[test]
+    fn keyboard_cycles_sessions_and_workspace_tabs_restore_focus_without_restarting() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, queued, _events) = interaction_app();
         app.project.workspaces.truncate(1);
@@ -9244,18 +11921,21 @@ mod tests {
             );
         }
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 24)).unwrap();
-        for id in [2, 1, 4, 3] {
+        // The first project last had its primary split pane focused (id 1);
+        // the second project last had its second session focused (id 4).
+        for id in [1, 4, 3, 1, 4] {
             draw_frame(&mut app, &mut terminal);
+            assert_eq!(app.tab_hits.len(), 3);
             let (slot, workspace, session) = app.find_session(id).unwrap();
             let hit = app
                 .tab_hits
                 .iter()
                 .find(|hit| {
                     hit.project == slot
-                        && hit.workspace == Some(workspace)
-                        && hit.session == Some(session)
+                        && hit.workspace == workspace
+                        && app.tab_views[hit.view].contains(session)
                 })
-                .expect("each instance has a directly clickable top tab")
+                .unwrap()
                 .area;
             app.handle(mouse_event(
                 MouseEventKind::Down(MouseButton::Left),
@@ -9264,10 +11944,10 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(app.focused_session().unwrap().id, id);
-            if id <= 2 {
-                assert!(app.project.layout == LayoutMode::Vertical);
-                assert_eq!(app.project.focus_secondary, id == 2);
+            if id == 1 {
+                assert_eq!(app.project.layout, LayoutMode::Vertical);
                 assert_eq!(app.project.secondary_session, Some(1));
+                assert!(!app.project.focus_secondary);
             }
         }
         for (slot, workspace, session) in [
@@ -9276,7 +11956,7 @@ mod tests {
             (None, 0, Some(99)),
         ] {
             app.focus_tab(slot, workspace, session).unwrap();
-            assert_eq!(app.focused_session().unwrap().id, 3);
+            assert_eq!(app.focused_session().unwrap().id, 4);
         }
         for (id, pid, parser) in identities {
             let (slot, workspace, session) = app.find_session(id).unwrap();
@@ -9289,10 +11969,52 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_tab_matches_the_display_order_in_both_directions() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        for id in 1..=3 {
+            let session = sleeping_session(&app, directory.path(), id);
+            app.project.workspaces[0].sessions.push(session);
+        }
+        for order in [1, 2, 3] {
+            let mut other = Project::terminal(directory.path()).unwrap();
+            other.order = order;
+            app.saved_projects.push(other);
+        }
+        for order in [0, 2, 3, 1, 0] {
+            if let Some(slot) = app.project_slot(order).unwrap() {
+                app.swap_project(slot);
+            }
+            let tabs: Vec<_> = app.tabs().collect();
+            for (position, &(slot, workspace, session)) in tabs.iter().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                app.project.active = workspace;
+                app.project.workspaces[workspace].selected = session.unwrap_or(0);
+                assert_eq!(
+                    app.adjacent_tab(true),
+                    Some(tabs[(position + 1) % tabs.len()])
+                );
+                assert_eq!(
+                    app.adjacent_tab(false),
+                    Some(tabs[(position + tabs.len() - 1) % tabs.len()])
+                );
+            }
+            assert!(
+                app.saved_projects
+                    .windows(2)
+                    .all(|pair| pair[0].order < pair[1].order)
+            );
+        }
+    }
+
+    #[test]
     fn tab_bar_lists_every_open_project_in_opening_order_and_tabs_wrap_across_them() {
         let (tx, _events) = mpsc::sync_channel(8);
         let (jobs, queued) = mpsc::sync_channel(8);
         let project = |name: &str, order: u64, branches: &[&str]| Project {
+            custom_name: false,
             secondary_session: None,
             trees: Vec::new(),
             repository: None,
@@ -9314,18 +12036,24 @@ mod tests {
                 .collect(),
             active: 0,
             secondary: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             order,
             split_ratio: restore::default_split_ratio(),
+            height_ratio: restore::default_split_ratio(),
+            grid_sizes: Default::default(),
         };
         let mut app = App {
-            split_divider: None,
+            split_dividers: Vec::new(),
             split_drag: None,
             project: project("alpha", 0, &["main", "dev"]),
             saved_projects: vec![project("beta", 1, &["main"])],
             checks: Vec::new(),
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
             alert: None,
@@ -9335,16 +12063,29 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            tab_views: Vec::new(),
+            tab_motion: Default::default(),
+            window_colors: None,
+            colors_pending: false,
+            chrome_hits: Vec::new(),
+            zoomed: false,
             worktree_pane: None,
             worktree_hits: Vec::new(),
             worktree_area: None,
+            resources_drag: false,
+            dialogs: Default::default(),
             interaction_visible: true,
             window_focused: true,
             should_quit: false,
-            default_agent: "shell".into(),
+            settings: Settings::default(),
+            settings_path: PathBuf::from("/crit-test-fixture/settings.json"),
+            tool_dialog: None,
+            agent_override: Some(AgentKind::Shell),
             next_session: 1,
             next_request: 1,
             pending_creations: VecDeque::new(),
+            pending_removals: HashMap::new(),
+            service_jobs: HashSet::new(),
             state_dirty: false,
             last_saved: None,
             metadata_pending: false,
@@ -9401,23 +12142,22 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        for expected in ["alpha", " main ", " dev ", "beta"] {
+        for expected in ["alpha ", "dev ", "beta "] {
             assert!(row.contains(expected), "{expected:?} missing from {row:?}");
         }
         assert_eq!(tick, None);
-        // A long label scrolls and a working tab spins, in a background project too: both
-        // ask for a next frame. beta is current here; alpha is `saved_projects[0]`.
-        app.saved_projects[0].workspaces[1].tree.branch = "fix-juror-ranker-silent-fallback".into();
+        // Background names hold still. A working background pane can still request a frame.
+        app.saved_projects[0].workspaces[1].tree.branch =
+            "fix-juror-ranker-silent-fallback-and-retry".into();
+        app.tab_views.clear();
         terminal
             .draw(|frame| {
                 tick = ui::draw(frame, &mut app);
             })
             .unwrap();
-        assert!(
-            tick.is_some_and(|tick| tick <= Duration::from_millis(2500)),
-            "{tick:?}"
-        );
+        assert_eq!(tick, None);
         app.saved_projects[0].workspaces[1].tree.branch = "dev".into();
+        app.tab_views.clear();
         let directory = tempfile::tempdir().unwrap();
         let session = sleeping_session(&app, directory.path(), 1);
         app.saved_projects[0].workspaces[0].sessions.push(session);
@@ -9435,7 +12175,7 @@ mod tests {
         let dev = app
             .tab_hits
             .iter()
-            .find(|hit| hit.project == Some(0) && hit.workspace == Some(1))
+            .find(|hit| hit.project == Some(0) && hit.workspace == 1)
             .map(|hit| hit.area)
             .expect("alpha's dev tab is clickable");
         let click = |column, row| {
@@ -9457,7 +12197,7 @@ mod tests {
         );
         assert_eq!(names(&app), ["alpha", "beta"]);
 
-        // Clicking a project name switches to that project's focused worktree.
+        // The other project remains directly accessible by its workspace tab.
         terminal
             .draw(|frame| {
                 ui::draw(frame, &mut app);
@@ -9466,7 +12206,7 @@ mod tests {
         let beta = app
             .tab_hits
             .iter()
-            .find(|hit| hit.project == Some(0) && hit.workspace.is_none())
+            .find(|hit| hit.project == Some(0) && hit.workspace == 0)
             .map(|hit| hit.area)
             .expect("beta's name is clickable");
         app.handle(click(beta.x + 1, beta.y)).unwrap();
@@ -9480,9 +12220,10 @@ mod tests {
         let (jobs, queued) = mpsc::sync_channel(8);
         let root = PathBuf::from("/intent-fixture");
         let mut app = App {
-            split_divider: None,
+            split_dividers: Vec::new(),
             split_drag: None,
             project: Project {
+                custom_name: false,
                 secondary_session: None,
                 trees: Vec::new(),
                 repository: Some(worktree::Repository {
@@ -9507,14 +12248,20 @@ mod tests {
                     .collect(),
                 active: 0,
                 secondary: None,
+                tiled: false,
                 focus_secondary: false,
                 layout: LayoutMode::Full,
                 order: 0,
                 split_ratio: restore::default_split_ratio(),
+                height_ratio: restore::default_split_ratio(),
+                grid_sizes: Default::default(),
             },
             saved_projects: Vec::new(),
             checks: Vec::new(),
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
             alert: None,
@@ -9524,16 +12271,29 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            tab_views: Vec::new(),
+            tab_motion: Default::default(),
+            window_colors: None,
+            colors_pending: false,
+            chrome_hits: Vec::new(),
+            zoomed: false,
             worktree_pane: None,
             worktree_hits: Vec::new(),
             worktree_area: None,
+            resources_drag: false,
+            dialogs: Default::default(),
             interaction_visible: true,
             window_focused: true,
             should_quit: false,
-            default_agent: "shell".into(),
+            settings: Settings::default(),
+            settings_path: PathBuf::from("/crit-test-fixture/settings.json"),
+            tool_dialog: None,
+            agent_override: Some(AgentKind::Shell),
             next_session: 1,
             next_request: 1,
             pending_creations: VecDeque::new(),
+            pending_removals: HashMap::new(),
+            service_jobs: HashSet::new(),
             state_dirty: false,
             last_saved: None,
             metadata_pending: false,
@@ -9552,6 +12312,7 @@ mod tests {
                 error: None,
                 loading: false,
                 pending: true,
+                ask_enabled: true,
                 stale: false,
                 worker: None,
                 request,
@@ -9625,7 +12386,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             vec![&paths[1], &paths[2]]
         );
         assert_eq!(picker.selected, 0);
@@ -9652,7 +12413,7 @@ mod tests {
         picker.paste("CAFÉ");
         picker.set_projects(paths.clone());
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             vec![&paths[0], &paths[1]]
         );
         let _ = picker
@@ -9660,7 +12421,7 @@ mod tests {
             .unwrap();
         picker.paste("-ui");
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             vec![&paths[1]]
         );
         assert_eq!(picker.selected, 0);
@@ -9670,19 +12431,19 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             vec![&paths[0], &paths[1]]
         );
         let _ = picker
             .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
             .unwrap();
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             paths.iter().collect::<Vec<_>>()
         );
         picker.paste("no-such-project");
         assert_eq!(
-            picker.visible_projects().collect::<Vec<_>>(),
+            picker.visible_projects(0).collect::<Vec<_>>(),
             Vec::<&PathBuf>::new()
         );
         assert!(
@@ -9690,6 +12451,66 @@ mod tests {
                 .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn project_picker_pages_follow_the_visible_rows_at_every_supported_height() {
+        for (width, height) in (10..=26).flat_map(|height| [(30, height), (80, height)]) {
+            let mut picker = picker(Path::new("/work"));
+            picker.terminal_path = Some("/work".into());
+            picker.set_projects(
+                (0..100)
+                    .map(|index| PathBuf::from(format!("/work/repo-{index:02}")))
+                    .collect(),
+            );
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            let mut screen = |picker: &ProjectPicker| {
+                terminal
+                    .draw(|frame| {
+                        ui::draw_project_chooser(frame, &Default::default(), picker, None, false)
+                    })
+                    .unwrap();
+                screen_rows(&terminal)
+            };
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            let rows = screen(&picker);
+            let page = rows.iter().filter(|row| row.contains("repo-")).count() + 1;
+            assert!(rows.iter().any(|row| row.contains("› New terminal")));
+            assert!(page >= 3, "height {height}: {rows:?}");
+            picker.key(key(KeyCode::PageDown)).unwrap();
+            assert_eq!(picker.selected, page);
+            let selected = format!("› repo-{:02}", page - 1);
+            let rows = screen(&picker);
+            assert!(
+                rows.iter()
+                    .find(|row| row.contains("repo-"))
+                    .unwrap()
+                    .contains(&selected)
+            );
+            picker.key(key(KeyCode::PageUp)).unwrap();
+            assert_eq!(picker.selected, 0);
+            assert!(
+                screen(&picker)
+                    .iter()
+                    .any(|row| row.contains("› New terminal"))
+            );
+
+            picker.paste("repo-");
+            picker.key(key(KeyCode::End)).unwrap();
+            let rows = screen(&picker);
+            assert!(rows.iter().any(|row| row.contains("› repo-99")));
+            assert!(rows.iter().any(|row| row.contains("100/100")));
+            picker.key(key(KeyCode::PageDown)).unwrap();
+            picker.key(key(KeyCode::Up)).unwrap();
+            let rows = screen(&picker);
+            assert!(rows.iter().any(|row| row.contains("› repo-98")));
+            assert!(rows.iter().any(|row| row.contains("repo-99")));
+            assert!(matches!(
+                picker.key(key(KeyCode::Enter)).unwrap(),
+                Some(ProjectSelection::Folder(path)) if path == Path::new("/work/repo-98")
+            ));
+        }
     }
 
     #[test]
@@ -9706,6 +12527,208 @@ mod tests {
                 .unwrap(),
             Some(ProjectSelection::Folder(path)) if path == target
         ));
+    }
+
+    #[test]
+    fn find_in_pane_reads_history_without_moving_or_typing_into_the_live_terminal() {
+        let (mut app, _queued, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("received");
+        let session = recording_session(1, directory.path(), app.tx.clone(), &output);
+        let parser = session.parser.clone();
+        app.project.workspaces[0].sessions.push(session);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(88, 15)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        {
+            let mut live = parser.lock();
+            live.process(b"\x1b[2J\x1b[Hold needle\r\n");
+            for _ in 0..25 {
+                live.process(b"spacer\r\n");
+            }
+            live.process(b"new needle");
+            live.screen_mut().set_scrollback(2);
+        }
+        let cursor = parser.lock().screen().cursor_position();
+        let shortcut = KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.handle(Event::Input(crossterm::event::Event::Key(shortcut)))
+            .unwrap();
+        app.handle(Event::Input(crossterm::event::Event::Paste(
+            "needle".into(),
+        )))
+        .unwrap();
+        draw_frame(&mut app, &mut terminal);
+        let screen = screen_rows(&terminal).join("\n");
+        assert!(
+            screen.contains("new needle") && screen.contains("2/2"),
+            "{screen}"
+        );
+        let body = app.panes[0].body;
+        let y = screen_rows(&terminal)
+            .iter()
+            .position(|line| line.contains("new needle"))
+            .unwrap() as u16;
+        let cells = terminal.backend().buffer();
+        assert_ne!(cells[(body.x, y)].bg, cells[(body.x + 4, y)].bg);
+        assert_eq!(cells[(body.x + 4, y)].bg, cells[(body.x + 9, y)].bg);
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        let screen = screen_rows(&terminal).join("\n");
+        assert!(
+            screen.contains("old needle") && screen.contains("1/2"),
+            "{screen}"
+        );
+        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
+            .unwrap();
+        draw_frame(&mut app, &mut terminal);
+        assert!(screen_rows(&terminal).join("\n").contains("2/2"));
+        terminal
+            .draw(|f| {
+                ui::draw_window(f, &mut app, true);
+            })
+            .unwrap();
+        let visible = &screen_rows(&terminal)[usize::from(app.panes[0].area.y)..];
+        assert!(visible[0].contains("Find") && visible[0].contains("2/2"));
+        assert!(visible[1..].iter().any(|row| row.contains("new needle")));
+        assert_eq!(parser.lock().screen().cursor_position(), cursor);
+        assert_eq!(parser.lock().screen().scrollback(), 2);
+        parser.lock().process(b" and live");
+        app.handle(key_event(KeyCode::Esc)).unwrap();
+        draw_frame(&mut app, &mut terminal);
+        assert!(app.modal.is_none());
+        assert!(!screen_rows(&terminal).join("\n").contains(" Find "));
+        parser.lock().screen_mut().set_scrollback(0);
+        assert!(
+            parser
+                .lock()
+                .screen()
+                .contents()
+                .contains("new needle and live")
+        );
+        assert!(std::fs::read(output).unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn command_palette_filters_and_runs_only_a_matching_action() {
+        let (mut app, _queued, _events) = interaction_app();
+        let shortcut = KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        app.handle(Event::Input(crossterm::event::Event::Key(shortcut)))
+            .unwrap();
+        let target = app.clipboard_target().expect("palette owns paste");
+        app.handle(Event::Input(crossterm::event::Event::Paste(
+            "missing".into(),
+        )))
+        .unwrap();
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        assert!(matches!(&app.modal, Some(Modal::Commands(palette)) if palette.matches.is_empty()));
+        app.modal_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .unwrap();
+        for ch in "CRIT exit".chars() {
+            app.handle(key_event(KeyCode::Char(ch))).unwrap();
+        }
+        assert!(matches!(&app.modal, Some(Modal::Commands(palette)) if
+            palette.matches.as_slice() == [("Exit Crit", IntentCommand::Quit)]));
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        app.handle(key_event(KeyCode::Esc)).unwrap();
+        app.handle(Event::Input(crossterm::event::Event::Key(shortcut)))
+            .unwrap();
+        assert_ne!(app.clipboard_target(), Some(target));
+        app.handle(Event::Input(crossterm::event::Event::Key(shortcut)))
+            .unwrap();
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn modal_choices_require_fresh_acceptance_and_plain_confirmation_keys() {
+        let (mut app, _queued, _events) = interaction_app();
+        let quit = COMMANDS.len() - 1;
+        app.modal = Some(Modal::Commands(CommandPalette {
+            selected: quit,
+            ..CommandPalette::new(0)
+        }));
+        app.modal_key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+        .unwrap();
+        assert!(
+            matches!(app.modal, Some(Modal::Commands(ref palette)) if palette.selected == quit)
+        );
+        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        for key in [
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            app.modal_key(key).unwrap();
+            assert!(!app.should_quit);
+            assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        }
+        app.modal_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn compact_intent_dialog_shows_typed_text_question_status_and_controls() {
+        let (mut app, queued, _events) = interaction_app();
+        app.open_intent().unwrap();
+        queued.recv().unwrap();
+        let Some(Modal::Intent(dialog)) = &mut app.modal else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut dialog.conversation).push(serde_json::json!({
+            "role": "assistant", "content": "Which workspace?"
+        }));
+        app.handle(Event::Input(crossterm::event::Event::Paste(
+            "chosen folder".into(),
+        )))
+        .unwrap();
+        for height in 10..18 {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(30, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    ui::draw(frame, &mut app);
+                })
+                .unwrap();
+            let screen = screen_rows(&terminal).join("\n");
+            for text in [
+                "Which workspace?",
+                "› chosen folder",
+                "Finding projects",
+                "Enter send · Esc close",
+            ] {
+                assert!(screen.contains(text), "30x{height}: {screen}");
+            }
+        }
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        app.handle(key_event(KeyCode::Char('x'))).unwrap();
+        let Some(Modal::Intent(dialog)) = &app.modal else {
+            unreachable!()
+        };
+        assert!(dialog.submitted);
+        assert_eq!(dialog.input, "chosen folder");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        assert!(
+            screen_rows(&terminal)
+                .iter()
+                .any(|row| row.contains("Waiting for projects"))
+        );
     }
 
     #[test]
@@ -9732,7 +12755,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let shown = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
-        let controls = "Enter send · Esc cancel · Ctrl+U clear · F2 manual controls";
+        let controls = "Enter send · Esc cancel · Ctrl+U clear";
         let long = format!(
             "OMP intent interpreter failed (1): {}FINAL-CAUSE",
             "stderr ".repeat(130)
@@ -9765,10 +12788,46 @@ mod tests {
         let hit = app
             .tab_hits
             .iter()
-            .find(|hit| hit.project.is_none() && hit.workspace == Some(app.focused_index()))
-            .expect("the focused workspace has no click target in the 16-column tab bar");
-        // The compact key-mode label takes the last 14 of 30 columns.
-        assert!(hit.area.width > 0 && hit.area.right() <= 16);
+            .find(|hit| hit.project.is_none() && hit.workspace == app.focused_index())
+            .expect("the focused workspace has no click target");
+        assert!(hit.area.width > 0);
+        assert!(
+            app.chrome_hits
+                .iter()
+                .all(|(area, _)| hit.area.right() <= area.x)
+        );
+    }
+
+    #[test]
+    fn crowded_tab_bar_keeps_only_the_visible_click_targets() {
+        let (mut app, _queued, _events) = interaction_app();
+        let tree = app.project.workspaces[0].tree.clone();
+        app.project.workspaces = (0..256)
+            .map(|index| {
+                let mut tree = tree.clone();
+                tree.branch = format!("feature/restore-工作区-{index}");
+                Workspace::new(tree)
+            })
+            .collect();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        for active in [0, 128, 255, 1] {
+            app.project.active = active;
+            terminal
+                .draw(|frame| {
+                    ui::draw(frame, &mut app);
+                })
+                .unwrap();
+            let visible: Vec<_> = app.tab_hits.iter().map(|hit| hit.workspace).collect();
+            assert!(visible.contains(&active));
+            assert!(visible.windows(2).all(|pair| pair[1] == pair[0] + 1));
+            assert!(app.tab_hits.iter().all(|hit| hit.area.width > 0));
+            assert!(
+                app.tab_hits
+                    .windows(2)
+                    .all(|pair| pair[0].area.right() == pair[1].area.x)
+            );
+            assert!(app.tab_hits.capacity() < app.project.workspaces.len());
+        }
     }
 
     /// `interaction_app()` listing four checkouts: its two tabs, an unopened `feature/login`
@@ -9848,6 +12907,33 @@ mod tests {
     }
 
     #[test]
+    fn resource_divider_clamps_and_reopens_at_the_saved_width() {
+        use ratatui::backend::TestBackend;
+        let (mut app, _jobs, _events) = interaction_app();
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        app.set_worktree_pane(true);
+        draw_frame(&mut app, &mut terminal);
+        let panel = app.worktree_area.unwrap();
+        assert_eq!(panel.width, 40);
+        for (kind, x) in [
+            (MouseEventKind::Down(MouseButton::Left), panel.x),
+            (MouseEventKind::Drag(MouseButton::Left), 0),
+            (MouseEventKind::Up(MouseButton::Left), 0),
+        ] {
+            app.handle(mouse_event(kind, x, panel.y + 2)).unwrap();
+            draw_frame(&mut app, &mut terminal);
+        }
+        assert_eq!(app.worktree_area.unwrap().width, 93);
+        assert_eq!(app.snapshot().resource_width, Some(93));
+        app.set_worktree_pane(false);
+        assert_eq!(app.resource_columns(140), 0);
+        app.set_worktree_pane(true);
+        assert_eq!(app.resource_columns(65), 31);
+        assert_eq!(app.resource_columns(50), 0);
+        assert_eq!(app.resource_columns(140), 93);
+    }
+
+    #[test]
     fn resources_omit_dormant_checkouts_but_keep_home_and_live_instances() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = worktree_pane_app(directory.path());
@@ -9913,7 +12999,7 @@ mod tests {
 
         draw_frame(&mut app, &mut terminal);
         assert!(app.worktree_area.is_none() && app.worktree_hits.is_empty());
-        assert_eq!(parser.lock().screen().size(), (27, 98));
+        assert_eq!(parser.lock().screen().size(), (28, 100));
 
         app.state_dirty = false;
         assert!(app.handle(key_event(KeyCode::F(2))).unwrap());
@@ -9930,7 +13016,7 @@ mod tests {
         assert!(app.worktree_area.is_none() && app.worktree_hits.is_empty());
         draw_frame(&mut app, &mut terminal);
         assert!(app.worktree_hits.is_empty());
-        assert_eq!(parser.lock().screen().size(), (27, 98));
+        assert_eq!(parser.lock().screen().size(), (28, 100));
         assert_ne!(terminal.backend().buffer()[(67, 5)].symbol(), "│");
 
         // A resize drops the cells of the frame before it; the × cell closes the pane.
@@ -9953,7 +13039,7 @@ mod tests {
         let parser = session.parser.clone();
         app.project.workspaces[0].sessions.push(session);
         app.worktree_pane = Some(WorktreePane::default());
-        for (width, columns) in [(50, 48), (59, 57)] {
+        for width in [50, 59] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
             draw_frame(&mut app, &mut terminal);
@@ -9961,13 +13047,13 @@ mod tests {
             assert!(app.worktree_pane.is_some());
             assert!(app.worktree_area.is_none());
             assert!(app.worktree_hits.is_empty());
-            assert_eq!(parser.lock().screen().size(), (17, columns));
+            assert_eq!(parser.lock().screen().size(), (19, width));
         }
         // 60 columns is the first width that shows it, leaving 34 for the terminal.
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
         draw_frame(&mut app, &mut terminal);
         assert_eq!(app.worktree_area, Some(Rect::new(34, 1, 26, 19)));
-        assert_eq!(parser.lock().screen().size(), (17, 32));
+        assert_eq!(parser.lock().screen().size(), (19, 34));
     }
 
     #[test]
@@ -9980,7 +13066,7 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
         draw_frame(&mut app, &mut terminal);
         assert_eq!(app.panes.len(), 2);
-        assert_eq!(app.worktree_area, Some(Rect::new(67, 1, 33, 23)));
+        assert_eq!(app.worktree_area, Some(Rect::new(67, 2, 33, 22)));
         assert!(app.panes[1].body.right() < 67);
         // At 85 columns the 57 left beside the sidebar cannot hold two panes.
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(85, 24)).unwrap();
@@ -10256,7 +13342,34 @@ mod tests {
         assert_eq!(initial.first(), Some(&0));
         assert!(initial.last().copied().unwrap() < app.project.trees.len() - 1);
 
+        // A click turns a whole page without sending input or changing terminal focus.
+        let next = app
+            .worktree_hits
+            .iter()
+            .find_map(|hit| match hit.action {
+                WorktreeHitAction::ScrollTo(row) => Some(row),
+                _ => None,
+            })
+            .unwrap();
+        assert!(next > 1);
+        let active = app.project.active;
+        assert!(press_worktree_cell(
+            &mut app,
+            WorktreeHitAction::ScrollTo(next)
+        ));
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(app.worktree_pane.as_ref().unwrap().scroll, next);
+        assert_eq!(app.project.active, active);
+        assert!(visible(&app).first() > initial.last());
+        assert!(press_worktree_cell(
+            &mut app,
+            WorktreeHitAction::ScrollTo(0)
+        ));
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(visible(&app), initial);
+
         let wheel = |app: &mut App, kind| app.handle(mouse_event(kind, 80, 5)).unwrap();
+        assert!(!wheel(&mut app, MouseEventKind::ScrollUp));
         for _ in 0..3 {
             assert!(wheel(&mut app, MouseEventKind::ScrollDown));
         }
@@ -10273,9 +13386,17 @@ mod tests {
         let end = visible(&app);
         assert_eq!(end.last(), Some(&(app.project.trees.len() - 1)));
         assert!(end.first() > scrolled.first());
-        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert!(!wheel(&mut app, MouseEventKind::ScrollDown));
+        assert!(wheel(&mut app, MouseEventKind::ScrollUp));
         draw_frame(&mut app, &mut terminal);
         assert!(visible(&app).first() < end.first());
+
+        // When most rows disappear at the end of the list the remaining page fills immediately.
+        app.project.workspaces.truncate(3);
+        app.workspace_changed();
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(app.worktree_pane.as_ref().unwrap().scroll, 0);
+        assert_eq!(visible(&app), [0]);
     }
 
     #[test]
@@ -10491,8 +13612,10 @@ mod tests {
         let pane = app.worktree_area.unwrap();
         let body = app.panes[0].body;
         assert!(body.right() <= pane.x);
-        // On the border, on a list row and on blank space, whatever the event is the pane's.
+        // The sidebar and the divider above both panes are outside the child terminal.
         for (column, row) in [
+            (body.x + 2, body.y - 1),
+            (pane.x + 2, pane.y - 1),
             (pane.x, pane.y + 4),
             (pane.x + 3, pane.y + 3),
             (pane.x + 5, pane.bottom() - 2),
@@ -10532,6 +13655,17 @@ mod tests {
         app.project = Project::terminal(directory.path()).unwrap();
         let session = sleeping_session(&app, directory.path(), 1);
         app.project.workspaces[0].sessions.push(session);
+        let mut second = Workspace::new(app.project.workspaces[0].tree.clone());
+        second.tree.id.push_str("-second");
+        second.tree.path.push("second");
+        second
+            .sessions
+            .push(sleeping_session(&app, directory.path(), 2));
+        second
+            .sessions
+            .push(sleeping_session(&app, directory.path(), 3));
+        second.selected = 1;
+        app.project.workspaces.push(second);
         app.worktree_pane = Some(WorktreePane::default());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         draw_frame(&mut app, &mut terminal);
@@ -10542,6 +13676,16 @@ mod tests {
         );
         assert!(press_worktree_cell(&mut app, WorktreeHitAction::Session(1)));
         assert_eq!(app.focused_session().unwrap().id, 1);
+        draw_frame(&mut app, &mut terminal);
+        // Both the second folder's heading and its selected session focus that session.
+        let targets = app
+            .worktree_hits
+            .iter()
+            .filter(|hit| hit.action == WorktreeHitAction::Session(3))
+            .count();
+        assert_eq!(targets, 2);
+        assert!(press_worktree_cell(&mut app, WorktreeHitAction::Session(3)));
+        assert_eq!(app.focused_session().unwrap().id, 3);
     }
 
     #[test]
@@ -10618,13 +13762,16 @@ mod tests {
         app.open_intent().unwrap();
         queued.recv().unwrap();
         app.handle(key_event(KeyCode::F(2))).unwrap();
-        assert!(matches!(app.modal, Some(Modal::Commands { .. })));
+        assert!(matches!(app.modal, Some(Modal::Commands(_))));
         assert!(app.worktree_pane.is_none());
         let selected = COMMANDS
             .iter()
             .position(|(_, command)| *command == IntentCommand::Worktrees)
             .unwrap();
-        app.modal = Some(Modal::Commands { selected });
+        app.modal = Some(Modal::Commands(CommandPalette {
+            selected,
+            ..CommandPalette::new(0)
+        }));
         app.handle(key_event(KeyCode::Enter)).unwrap();
         assert!(app.modal.is_none());
         assert!(app.worktree_pane.is_some());
@@ -10700,7 +13847,6 @@ mod tests {
             let fields = stat.rsplit_once(") ").unwrap().1;
             fields.split_whitespace().nth(16).unwrap().parse().unwrap()
         };
-        let own = nice(std::process::id());
         let agent = Session::spawn(
             1,
             "omp",
@@ -10710,24 +13856,38 @@ mod tests {
             app.tx.clone(),
             10,
             40,
-            Some(("/bin/sleep".into(), vec!["30".into()])),
+            Some((
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "echo $$ > agent.pid; echo ready > started; exec /bin/sleep 30".into(),
+                ],
+            )),
             None,
             None,
         )
         .unwrap();
         let shell = sleeping_session(&app, directory.path(), 2);
-        let (agent_pid, shell_pid) = (agent.pid().unwrap(), shell.pid().unwrap());
+        wait_for_file(&directory.path().join("started"), b"ready\n");
+        let agent_pid: u32 = std::fs::read_to_string(directory.path().join("agent.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let supervisor = agent.pid().unwrap();
+        let shell_pid = shell.pid().unwrap();
+        let before = [nice(supervisor), nice(agent_pid), nice(shell_pid)];
         app.project.workspaces[0].sessions.extend([agent, shell]);
 
         app.handle(key_event(KeyCode::F(3))).unwrap();
         assert!(app.limiter.limited());
         assert!(queued.try_recv().is_err());
-        // Only the agent yields; no process can lower its niceness below its parent's.
-        assert_eq!(nice(agent_pid), own.max(10));
-        assert_eq!(nice(shell_pid), own);
+        assert_eq!(nice(supervisor), before[0].max(10));
+        assert_eq!(nice(agent_pid), before[1].max(10));
+        assert_eq!(nice(shell_pid), before[2]);
 
         app.handle(key_event(KeyCode::F(3))).unwrap();
         assert!(!app.limiter.limited());
-        assert_eq!(nice(agent_pid), own.max(10));
+        assert_eq!(nice(agent_pid), before[1].max(10));
     }
 }

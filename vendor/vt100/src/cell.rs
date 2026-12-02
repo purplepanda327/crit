@@ -1,5 +1,3 @@
-use unicode_width::UnicodeWidthChar as _;
-
 // Inline text storage; hyperlink URIs are shared between linked cells.
 const CONTENT_BYTES: usize = 22;
 
@@ -45,13 +43,10 @@ impl Cell {
         usize::from(self.len & LEN_BITS)
     }
 
-    pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {
+    pub(crate) fn set(&mut self, c: char, wide: bool, a: crate::attrs::Attrs) {
         self.len = 0;
         self.append_char(0, c);
-        // strings in this context should always be an arbitrary character
-        // followed by zero or more zero-width characters, so we should only
-        // have to look at the first character
-        self.set_wide(c.width().unwrap_or(1) > 1);
+        self.set_wide(wide);
         self.attrs = a;
     }
 
@@ -102,6 +97,10 @@ impl Cell {
     #[must_use]
     pub fn has_contents(&self) -> bool {
         self.len() > 0
+    }
+
+    pub(crate) fn has_contents_within(&self, col: u16, end: u16) -> bool {
+        self.has_contents() && (!self.is_wide() || col + 1 < end)
     }
 
     /// Returns whether the text data in the cell represents a wide character.

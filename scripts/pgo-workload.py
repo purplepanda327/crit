@@ -16,6 +16,7 @@ import fcntl
 import os
 import pty
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -48,6 +49,7 @@ def main() -> None:
     env = dict(
         os.environ,
         HOME=str(root / "home"),
+        XDG_CONFIG_HOME=str(root / "home" / ".config"),
         XDG_STATE_HOME=str(root / "state"),
         PATH=str(root / "bin"),
         CRIT_SANDBOX=str(root / "sandbox"),
@@ -78,7 +80,7 @@ def main() -> None:
         # Done once the shell has run the command: what crit draws is a diff of the screen,
         # in which no marker text can be relied on to appear whole.
         done = work / f"done-{next(steps)}"
-        os.write(fd, f"{command}; touch {done}\r".encode())
+        os.write(fd, f"{command} && touch {shlex.quote(str(done))}\r".encode())
         pump(180, done)
         # A profile of a crit that never ran the workload would lay the build out for startup
         # alone, which measured slower than no profile at all.
@@ -87,7 +89,7 @@ def main() -> None:
 
     try:
         pump(2.5)
-        run(f"cat {replay}")
+        run(f"cat {shlex.quote(str(replay))}")
         run(
             "i=0; while [ $i -lt 120 ]; do printf '\\033[H'; j=0; while [ $j -lt 45 ]; do "
             "printf '\\033[3%dmrow %d frame %d \\033[1mbold\\033[0m %s\\n' $((j%8)) $j $i "
@@ -99,7 +101,7 @@ def main() -> None:
         for keys in (b"\x1b[44;6u", b"\x1b[B\r", b"\x1b[91;6u", b"\x1b[93;6u", b"\x1bOQ", b"\x1bOQ"):
             os.write(fd, keys)
             pump(0.6)
-        run(f"cat {replay}")
+        run(f"cat {shlex.quote(str(replay))}")
         if os.waitpid(pid, os.WNOHANG)[0]:
             raise RuntimeError("crit exited before the training ended")
     finally:

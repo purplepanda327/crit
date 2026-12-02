@@ -1,17 +1,30 @@
 mod app;
+mod attached;
 mod checks;
+mod claude_chat;
 mod clipboard;
+mod codex_chat;
 mod compose;
+mod desktop;
+mod desktop_frame;
+mod dialog_size;
 mod event;
+mod find;
+mod gemini_chat;
 mod integration;
 mod intent;
 mod keys;
 mod kitty;
 mod limits;
+mod native_chat;
+mod overview;
+mod program_status;
 mod restore;
 mod sandbox;
 mod selection;
+mod settings;
 mod terminal;
+mod tiles;
 mod ui;
 mod updates;
 mod worktree;
@@ -20,11 +33,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "crit — worktree-first terminals for OMP and OpenCode
+const HELP: &str = "crit — worktree-first terminals for coding agents
 
 USAGE
-  crit [--fresh] [--repo PATH] [--agent omp|opencode|shell] [--no-kitty]
+  crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty]
        [--agent-cpu PERCENT]
+  crit settings
+  crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
+  crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
+  crit detach
   crit worktree list [--repo PATH]
   crit worktree create BRANCH [--base REF] [--repo PATH]
   crit worktree remove PATH [--repo PATH]
@@ -43,11 +60,32 @@ OMP and OpenCode quit on it, a shell reads end of input. When a shell or agent
 ends, or Ctrl+Shift+W closes a pane, the pane closes like a Kitty window: a
 split's other pane goes full width, an emptied tab closes, and the last tab
 closes Crit. An agent that fails, or quits within a second of starting, stays
-open with its exit status (F1 to restart).
-Ctrl+Shift+T chooses Home, open folder, new worktree, or existing worktree.
-Choose the folder, branch name, or registered checkout first, then OMP /
-OpenCode / Terminal. Nothing launches before the program choice. Esc cancels.
-Switch projects from the tab bar, F1, or F1 then F2.
+open for inspection. Use New agent / shell session in the command palette to
+start another session in the same workspace.
+Ctrl+Shift+T opens New tab. Up/Down chooses a destination and Left/Right
+changes the program. Enter opens Home immediately. For a folder, new branch,
+or existing worktree, choose the location or enter the branch name to open it.
+Esc goes back one screen and closes the launcher from the destination list.
+In the folder picker, type to filter or enter a path. Page Up and Page Down
+move by one visible page, and Enter opens the highlighted match or explicit path.
+Click a workspace tab or choose Switch project from the ⋯ menu.
+F4 opens the dashboard. Browse projects, workspaces, and live terminal previews.
+Press t or Tab for Tools. Left and Right switch between Workspace, Services,
+Checks, and Crit. Enter runs the selected tool. Services discovers this folder's
+Docker Compose services on demand, with status, ports, logs, and start/stop
+controls. Crit → All commands opens the full searchable command list.
+In wide windows, v switches between a single sidebar and separate project and
+workspace columns. Press p to toggle the live preview or ? for dashboard help.
+Use x to close a Crit item or d to clean linked Git worktrees in the selected
+project. Esc goes back, and F4 closes the dashboard. Ctrl+Shift+P searches
+Crit commands, including Tile open panes, Rename and Next pane needing attention.
+Drag a divider to resize split and tiled panes, F4 panels, or the Resources sidebar.
+In F4, press z, Tab to a divider and use the arrow keys. 0 resets that divider.
+Resize a dialog from its lower-right corner or with Alt+Shift+arrows.
+F6 zooms or restores a pane. Ctrl+Shift+F searches its screen and scrollback.
+Run crit desktop for the graphical window. Run crit attach to keep your processes
+running between terminal connections. Ctrl+B then d detaches that client.
+Run crit attach again to reconnect, or crit detach to disconnect all its clients.
 F2 opens global resources on the right: live sessions and checking runtimes
 grouped by project, independent of the selected tab. Click a session to focus
 it without restarting it. Only checkouts with live panes or checking ownership appear.
@@ -57,9 +95,20 @@ same folder. Open inactive checkouts through the existing-worktree picker.
 F12 persistently toggles Crit/native Kitty shortcuts. Run `crit setup kitty` once
 to enable the window-scoped mappings.
 
+AGENT SETTINGS
+  Run crit settings to choose the agents shown in this profile and the default
+  for new panes. Inside Crit, press F1 and enter /settings. Space toggles the
+  highlighted agent, d makes it the default, and Enter saves. Esc discards
+  edits. Terminal is always available and becomes the default when all agents
+  are disabled. Crit uses the CLI already installed on the profile's PATH.
+  Preferences live in $XDG_CONFIG_HOME/crit/settings.json, falling back to
+  ~/.config/crit/settings.json. Workbox uses its own copy in its work home.
+
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,
-  through your authenticated OMP installation. It is separate from the
+  through your authenticated OMP installation when OMP is enabled. Local
+  settings and the F2 manual controls are available in every profile.
+  The natural-language launcher is separate from the
   coding agents: no tools, extensions, skills, rules, or persistent session.
   Examples: \"Start a branch for login fixes in a separate worktree\",
   \"Open portfolio with OpenCode\", or \"Show this workspace's logs\".
@@ -74,19 +123,22 @@ ASK CRIT
   Only supported Crit actions and known destinations can execute, never
   model-generated shell commands. Destructive actions still need confirmation.
   Errors remain visible without executing a guessed action or fallback model.
-  F2 inside the launcher opens manual controls: Up/Down and Enter, no AI needed.
+  Ctrl+Shift+P or F2 inside the launcher opens the command palette.
+  Type to filter manual controls, use Up/Down to select, and press Enter.
 
 APPEARANCE
-  Crit uses the terminal's default background, including its tabs and
-  dialogs, so leftover pixels at the window edges blend into the UI.
-  Embedded agents querying the background receive this Kitty window's current
-  color when its remote-control socket is available.
+  The terminal and tab strip use your terminal's default background. New tab
+  blends the terminal foreground into the background for its panel, with a
+  stronger tint on the selected row. When colors are unavailable or NO_COLOR
+  is set, the selection uses a vertical bar and bold text.
+  Crit reads the desktop terminal palette, Kitty's live window colors or
+  configured theme, or the Alacritty profile installed in Workbox. It checks
+  the colors again when the terminal regains focus.
   Crit removes Kitty padding/margins only in its own terminal and restores
   configured spacing on exit. Other terminals are unaffected.
-  A muted, low-contrast divider spans the full terminal width below workspace/
-  session headers. Stroke thickness is terminal-rendered; its row is excluded
-  from the embedded terminal's size.
-  The bottom row always belongs to the embedded terminal.
+  A single pane uses every row below the workspace tabs. When the window is
+  split, a short header identifies each pane. The bottom row belongs to the
+  embedded terminal.
   Window shape, rounded corners, borders, shadows, and desktop gaps stay under
   your normal compositor configuration; Crit installs no desktop overrides.
   The minimum interactive size is 30x10. Below it, typing, paste, mouse input,
@@ -95,37 +147,29 @@ APPEARANCE
   Enter or Esc dismisses them; ordinary input is blocked until then, while
   F12 remains available. Dialogs never resize the embedded terminal.
   Routine closes, limit toggles, cleanup and creation successes are silent.
-  Every agent or shell instance has its own top-level tab, including sessions
-  sharing a folder and Home. Tabs show the program and unique instance number;
-  Ctrl+Tab cycles instances across projects. A pane header shows only its instance.
-  Closing a tab without deleting its worktree leaves sibling instances running.
-  Tab labels fit without padding short names. Longer folder labels
-  scroll through an 18-column slot. A compact status column follows the instance:
-  a baseline-aligned braille spinner while working, a blinking ◆ for a
-  decision, ○ while starting, and × when exited. A green ✓ means an unread completed
-  turn, not merely idle. Viewing the tab in the focused window clears it
-  automatically; a turn finishing while already visible is read immediately.
-  Hidden tabs keep their check until viewed. Idle shells do not notify.
-  Shortcut labels stay muted; F2 highlights while the worktree pane is open.
-  Amber marks CPU limits turned off or native Kitty key routing.
-  A thin scroll thumb appears in the right gutter when normal-screen history
-  exists; its whole column is clickable and draggable to review history or
-  return to live output at the bottom.
+  Independent sessions in a workspace have tabs labeled with their agent or pane
+  name. Paired terminals share a tab. Click a tab to return to that view.
+  Ctrl+Tab cycles sessions across projects. Closing a session keeps its
+  siblings running. The active tab label turns bold as its left marker fades in.
+  When terminal colors are available, the highlight expands from that marker.
+  Narrow windows tighten the spacing. Click an arrow at either end of the
+  row to bring the next hidden view into focus. F4 opens the overview.
+  The ⋯ menu opens commands and + opens a new tab. Resources shows the
+  agent CPU limit. When native Kitty routing is enabled, the strip shows
+  “Kitty keys”. Click it or press F12 to return to Crit shortcuts.
+  Scroll back with the mouse wheel to review terminal history.
   Mouse-aware apps receive the wheel normally; Shift+wheel scrolls Crit's
   history instead. Typing or pasting returns to live output.
-  Side-by-side panes share a thin rail with a centered highlighted segment.
-  Drag the rail or the column beside it without changing focus.
-  Each pane keeps a usable minimum width; the proportion follows window resizing
-  and is saved per project. Narrow windows show one pane until both fit again.
+  Drag the shared edge between terminal panes to resize either split or a tile.
+  Crit keeps a minimum size for each pane and saves the proportions with the
+  project. Choose Balance pane sizes in the command palette to even them out.
   After a pane changes size, Crit waits for the app's repaint before drawing
   it, so a resize never shows cut-off lines; apps that do not repaint are
   drawn after a short pause.
-  While the Crit window does not have focus (you are in a game or another
-  window), its tab bar holds still: spinners, the blinking ◆ and scrolling
-  labels show one still frame. Pane output is drawn at most 10 times a second,
-  and Git branches and worktrees are checked every 10 seconds instead of every
-  second. Focusing the window brings all of it back at once, with a fresh Git
-  check. Terminals that do not report focus always count as focused.
+  Tab activity keeps animating when another window has focus. Background pane
+  output normally redraws at most ten times a second. Git branches and worktrees
+  refresh every ten seconds in the background and immediately on returning.
+  Terminals that omit focus reports use the foreground timings.
 
 COPY, PASTE, AND LINKS
   Drag terminal text to select it and copy to the clipboard and primary selection.
@@ -139,13 +183,13 @@ COPY, PASTE, AND LINKS
   reload Kitty configuration with Ctrl+Shift+F5. Other Kitty windows are unaffected.
 
 AGENT CPU
-  Crit limits how much CPU and memory OMP and OpenCode panes use, together
+  Crit limits how much CPU and memory agent panes use, together
   with everything they run (builds, tests, tools), so that a game or other
   apps stay responsive while agents work. Shell panes are never limited. By
   default the agent panes of a window share 50% of the machine's CPU (half of
   its cores) and 50% of its memory; --agent-cpu PERCENT (1-100) sets both
   shares and turns the limit on. F3 turns the limit off and on again, for
-  running agents too; the key hint shows the share, or Off. The share and
+  running agents too. Resources shows the share or OFF. The share and
   F3's choice are saved with the workspace, like F12; --fresh starts over
   with the default. In native Kitty mode F3 goes to the terminal like every
   key except F12.
@@ -176,7 +220,7 @@ AGENT CPU
   Without cgroup v2, a systemd user session, busctl, or a user
   manager that can limit CPU, agents run at a lower priority (nice 10) while
   the limit is on instead, those started while it is on as SCHED_BATCH with
-  the 1 ms timer slack too; the key hint shows Low, and a startup warning
+  the 1 ms timer slack too. Resources shows LOW, and a startup warning
   says why. No process can raise that priority again, so turning the limit
   off then applies only to agents started afterwards.
 
@@ -231,8 +275,9 @@ AGENT RUNTIME
   ~/.local/share/crit/integrations). It turns off tui.titleState,
   terminal.showProgress and terminal.programStatus: the spinner OMP animates
   in the terminal title while it works, its OSC 9;4 progress and its OSC 7501
-  status, none of which Crit shows. Overlays of your own in PI_CONFIG_FILES
-  come after Crit's, so yours win.
+  status. OMP reports status via Crit’s extension. Other programs can use
+  OSC 7501 to report progress, input requests, completion and errors in their pane.
+  Overlays of your own in PI_CONFIG_FILES come after Crit’s, so yours win.
   A BUN_GC_TIMER_INTERVAL or BUN_JSC_numberOfGCMarkers already set in Crit's
   environment wins: the panes inherit it as it is. Shell panes get none of
   these.
@@ -244,28 +289,40 @@ AGENT RUNTIME
   OPENCODE_TUI_CONFIG overlays are no longer used.
 
 UPDATES
-  Every startup, the window owning the saved workspace (see RESTORE) checks
-  OMP and OpenCode in parallel on the animated blue-scan startup screen.
-  Separate rows show each tool checking, ready, not installed, or using its
-  installed version after a failure. Other windows never run the checks.
+  The window owning the saved workspace (see RESTORE) checks enabled agents
+  at startup and displays Checking for updates... while it waits.
   Crit waits for the checks and any necessary installs before restoring or
   launching agents, so those panes use the updated executables immediately.
-  There is no daily throttle. OMP's native updater checks release metadata
-  and installs only a newer build, respecting its stable/canary setting.
-  For OpenCode 2, Crit checks official @opencode/cli npm release metadata and
+  OMP uses its own startup check, update.auto setting and release channel.
+  Native and npm Claude installations manage their own updates. Gemini's
+  package-manager CLI handles its release checks and automatic updates.
+  For Homebrew or supported Linux system packages, Crit checks the package
+  manager's release or local package index and reports available upgrades.
+  Standalone Gemini binaries get a release notice. Crit leaves these installs
+  with their owners and honors disabled native update notifications.
+  For stable Codex, Crit compares the CLI on PATH with the official npm or
+  GitHub release. Global npm installations update at their existing prefix.
+  Other supported installations use codex update. Crit verifies the CLI
+  version after installing. Development and prerelease builds retain their
+  selected channel.
+  For OpenCode 2, an explicit auto policy hands updates to OpenCode. An
+  explicit notify or disable policy (including autoupdate: false) lets Crit
+  check for releases and report them without installing. Setting
+  OPENCODE_DISABLE_AUTOUPDATE=1 skips Crit’s release check as well.
+  With no explicit policy, Crit checks @opencode/cli npm release metadata and
   its platform package before running opencode upgrade VERSION for a newer
   version of the same major. An npm-installed OpenCode's version is read from
   its package manifest without starting its runtime; other installs use
   --version. Custom and prerelease builds keep their native upgrade check.
-  OpenCode metadata requests have 15 seconds. Updater banners stay out of the
+  Release metadata requests have 15 seconds. Updater banners stay out of the
   UI. A failed check or update shows an error dialog and startup continues
   with the installed version. A missing tool is not a failure.
   Esc quits the startup screen without replacing the saved workspace; an
   installer already running is left to finish. Every updater has 10 minutes,
   even after Crit quits: one still running then is stopped with
   everything it started (and killed 30 seconds later if it keeps running).
-  A running Crit reports that it timed out. The process deadlines need
-  coreutils timeout; without it, child processes are not limited.
+  A running Crit reports that it timed out. Version probes have a 15-second
+  deadline. Crit supplies the watchdog when coreutils timeout is unavailable.
 
 PROJECTS
   Run crit from any folder, including a Git checkout, to choose New terminal
@@ -275,10 +332,12 @@ PROJECTS
   requested agent or shell. With a saved workspace, that folder opens as an
   extra tab after the restore. No Git initialization is required, including
   for research.
-  Interactive new tabs choose a destination option, then OMP, OpenCode or
-  Terminal; --agent may preselect that choice but does not skip it.
-  Opening an already-running instance keeps its process; an unopened checkout
-  selected from the existing-worktree picker asks which agent or shell to launch.
+  New tab shows the destination and program together. The program starts at
+  the profile default or the enabled --agent override. Left/Right cycles
+  through enabled agents and Terminal. Enter on a destination opens Home
+  or lets you choose a folder, name a branch, or select a worktree.
+  Opening a live checkout with the default selection focuses its existing
+  session. Choose a different program to use that program in the checkout.
   Crit passes --allow-home to OMP so a home-folder workspace stays in home,
   rather than being automatically relocated to /tmp.
   The picker finds Git projects near the launch folder and under your home.
@@ -294,15 +353,17 @@ PROJECTS
   Absolute paths, ~, and paths containing / open directly. Other relative folders
   open when no detected project matches; paths use the displayed base folder.
   A folder outside Git opens as a workspace named after the folder and can run
-  OMP, OpenCode, or shells. Home (~) is first and preselected in the new-tab menu.
-  Each Enter opens a new ~ instance tab with a fresh session, even in a Git checkout.
+  any enabled agent or shell. Home is preselected in New tab. Enter starts a
+  fresh session there. A plain Home folder gets a new tab each time. A Git
+  Home folder gets a new session in its checkout tab.
   Opening a Git folder opens only its checkout, not every branch/worktree.
   Ask to open an existing worktree or switch to a named project.
   Already open projects and shell/agent sessions stay alive when switching.
   Branch labels refresh automatically after git switch, checkout, or branch rename,
   including background tabs. Detached checkouts are labeled detached HEAD.
-  An ordinary folder workspace can open Git projects later through F1 / F2.
-  Worktree and Docker actions require opening a Git project first.
+  From an ordinary folder, use New tab → Open folder to open a Git project.
+  Git worktrees and shared check environments require a Git project. F4
+  Services can manage an ordinary folder with its own Docker Compose file.
   New worktrees use the focused checkout's current HEAD, not another project.
   Esc cancels pending project opens and worktree listings; late results
   cannot reopen canceled dialogs or replace newer ones. Failed worktree creation
@@ -337,16 +398,16 @@ RESOURCES AND WORKTREES (F2)
   In native Kitty mode F2 goes to the terminal like every key except F12;
   Ask Crit keeps F2 for manual controls.
   Windows narrower than 60 columns hide the pane and give the terminal its full
-  width; it returns when the window is wide enough. While it shows, the
-  terminal (and any split) lays out in the remaining width. It belongs to the
-  window and is not saved.
+  width. Drag the pane’s left edge to adjust its width. Crit remembers this
+  width the next time you open Resources and leaves the terminal at least
+  34 columns.
   The list is live: session changes appear with the next frame. Git metadata
   for every open project is checked each second (every 10 seconds unfocused)
   and refreshed when changed, with a 30-second safety refresh.
   Each row shows the branch (detached HEAD when there is none) and markers:
   ● a tab is open, main, locked, missing (checkout deleted outside Git; it
-  cannot be opened). The focused tab's row is highlighted. Long lists scroll
-  with the wheel over the pane, with ↑ n more / ↓ n more marking hidden rows.
+  cannot be opened). The focused tab's row is highlighted. Scroll with the
+  wheel over the pane, or click Previous or Next to move a page at a time.
   Each project's check summary names its phase, owner branch and queue count,
   including live/uncertain check projects without a local open tab. Owner and
   Q1/Q2 markers follow registered worktrees even without open tabs.
@@ -361,16 +422,17 @@ RESOURCES AND WORKTREES (F2)
   cells (main, locked) only explain why that checkout cannot be deleted.
 
 RESTORE
-  Crit checkpoints workspace changes and exact OMP/OpenCode chat references in
+  Crit checkpoints workspace changes and agent chat references in
   $XDG_STATE_HOME/crit/workspace.json (default ~/.local/state/crit/workspace.json).
   Metadata is owner-private; chat contents stay in the agents' own stores.
-  All saved agent sessions reopen, including those in background tabs/projects.
-  OMP resumes its exact session file; OpenCode resumes its exact session ID.
+  Enabled agents reopen in their saved folders, including background tabs.
+  Codex, Claude Code, Gemini CLI and OpenCode resume their saved conversation
+  IDs. OMP resumes its saved session file. Empty native CLI panes start fresh.
   When restoring multiple OMP panes, Crit lets OMP initialize its credential
   store once before starting them so they cannot race a database upgrade.
-  An agent with no remembered chat continues its folder's newest one: OMP with
-  its own --continue, OpenCode with the newest chat started in that exact folder
-  that no other saved pane names (a new chat if there is none).
+  With no saved chat reference, OMP uses its own --continue. OpenCode looks
+  for the newest chat started in that exact folder that no other saved pane
+  names, and starts a new chat if none is available.
   OpenCode discovery reads V2's active session store, with its paginated global
   session API as fallback; legacy V1 session rows are not used.
   A pane whose agent has not drawn yet says what it is starting; a large saved
@@ -378,8 +440,9 @@ RESTORE
   last page until the whole chat is in.
   Switching chats inside an agent updates its saved reference. Closing a session
   or tab removes it from the saved workspace, without deleting chat history.
-  A shell running an OMP or OpenCode TUI in the foreground at exit reopens as
-  that agent, continuing that folder's newest chat; the shell is not restored.
+  When an enabled agent is running in a shell at exit, Crit recognizes the
+  foreground TUI and records its chat when the agent exposes an identity.
+  Terminal-launched agents reopen in their launch directory.
   Shells reopen fresh in their worktrees; running processes, unsent input and
   terminal scrollback are not restored. Docker log followers are not reopened.
   --fresh skips restoration and starts a new saved workspace; use it with
@@ -402,7 +465,11 @@ PROJECT SERVICES
     crit compose exec SERVICE sh
     crit compose down
   Docker's environment, project configuration, terminal and exit status stay
-  intact. F1 then F2 provides start, stop, status and logs for the focused folder.
+  intact. In F4, select a workspace and open Tools → Services to see individual
+  services, their state and published ports. Enter on a service offers logs,
+  start, stop and available endpoints. Dashboard actions use the Compose file
+  in the selected workspace. The command palette also offers project-wide
+  start, stop, status and logs for the focused folder.
   Stop asks for confirmation; it does not add --volumes. Detached services
   remain running when Crit closes until you stop them.
   Crit does not elevate privileges, change Docker socket permissions, or
@@ -471,7 +538,8 @@ Ordinary folders are never deleted. Deletion shows progress; Esc hides it.
 A refusal leaves the tab and checkout intact and shows an error dialog.
 Crit owns its pane and checking command descendants and stops them on close.
 The next launch restores saved workspace and supported chats, not old processes
-or checking turns. Agent hooks are launch-scoped, not global plugins.
+or checking turns. Gemini's first tracked launch installs the crit-session extension
+in its profile. It reports chat selections only to the originating Crit pane.
 ";
 
 fn main() {
@@ -503,8 +571,17 @@ fn agent_cpu_percent(value: OsString) -> Result<u8> {
 fn run() -> Result<()> {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
     match raw.first().and_then(|arg| arg.to_str()) {
+        Some("desktop") => return desktop::run(&raw[1..]),
+        Some("attach") => return attached::run(false, &raw[1..]),
+        Some("detach") => return attached::run(true, &raw[1..]),
         Some("__checks") => return checks::internal(&raw[1..]),
+        Some("__update-watchdog") => return updates::watchdog(&raw[1..]),
+        Some("__shell-agent") => return native_chat::shell_agent(&raw[1..]),
+        Some("__codex") => return codex_chat::run(&raw[1..]),
+        Some("__claude-checkpoint") => return native_chat::claude_checkpoint(),
+        Some("__chat-hook") => return native_chat::hook(),
         Some("__pane") => return terminal::supervise(&raw[1..]),
+        Some("__compose-project") => return compose::services::output(&raw[1..]),
         Some("compose") => return compose::native_cli(&raw[1..]),
         Some("check") => {
             return checks::cli(&raw[1..], &std::env::current_dir().unwrap_or_default());
@@ -514,7 +591,7 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut positionals: Vec<OsString> = Vec::new();
     let mut repo = None;
-    let mut agent = String::from("omp");
+    let mut agent = None;
     let mut base = None;
     let mut use_kitty = true;
     let mut direct_start = false;
@@ -540,11 +617,13 @@ fn run() -> Result<()> {
             }
             Some("--agent") => {
                 direct_start = true;
-                agent = utf8(
+                let name = utf8(
                     "--agent",
-                    args.next()
-                        .context("--agent requires omp, opencode, or shell")?,
-                )?
+                    args.next().context("--agent requires a program name")?,
+                )?;
+                agent = Some(intent::Agent::from_kind(&name).with_context(|| {
+                    format!("unsupported agent {name:?}; choose omp, codex, claude, gemini, opencode, or shell")
+                })?);
             }
             Some("--base") => {
                 base = Some(utf8(
@@ -575,9 +654,6 @@ fn run() -> Result<()> {
             "the current folder no longer exists; cd to an existing folder or pass --repo PATH",
         ),
     };
-    if !matches!(agent.as_str(), "omp" | "opencode" | "shell") {
-        bail!("unsupported agent {agent:?}; choose omp, opencode, or shell");
-    }
     if fresh && !positionals.is_empty() {
         bail!("--fresh is only available when opening Crit");
     }
@@ -598,7 +674,27 @@ fn run() -> Result<()> {
         .first()
         .map(|command| command.to_str().unwrap_or_default())
     {
-        None => app::run(&repo()?, &agent, use_kitty, direct_start, fresh, agent_cpu),
+        None => {
+            let settings = settings::Settings::load()?;
+            if let Some(agent) = agent
+                && !settings.allows(agent)
+            {
+                bail!(
+                    "{} is disabled in this profile. Enable it with `crit settings`.",
+                    agent.label()
+                );
+            }
+            app::run(
+                &repo()?,
+                agent,
+                use_kitty,
+                direct_start,
+                fresh,
+                agent_cpu,
+                settings,
+            )
+        }
+        Some("settings" | "setting") if positionals.len() == 1 => app::run_settings(),
         Some("keys") if positionals.len() == 1 => {
             print!("{}", keys::HELP);
             Ok(())

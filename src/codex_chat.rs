@@ -1,0 +1,567 @@
+use crate::{integration::Launch, native_chat::is_uuid};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    io::{Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub fn launch(resume: Option<&str>, socket: &Path) -> Result<Launch> {
+    // Resolve the local backend in the pane, so a cold daemon cannot stall the UI.
+    let mut args = vec!["__codex".into()];
+    if let Some(id) = resume {
+        ensure!(is_uuid(id), "invalid Codex thread ID");
+        args.extend(["resume".into(), id.into()]);
+    }
+    Ok((
+        format!("/proc/{}/exe", std::process::id()),
+        args,
+        vec![("CRIT_SOCKET".into(), socket.to_string_lossy().into_owned())],
+    ))
+}
+
+pub fn run(args: &[OsString]) -> Result<()> {
+    let binary = crate::updates::locate("codex")?.context("Codex is not installed")?;
+    let parsed = args
+        .iter()
+        .map(|arg| arg.to_str().context("invalid Codex argument"))
+        .collect::<Result<Vec<_>>>()?;
+    Err(Command::new(&binary)
+        .args(shell_args(&binary, &parsed))
+        .args(args)
+        .exec()
+        .into())
+}
+
+// Native backend overrides and options which Codex disallows for an explicit remote.
+fn native_backend(args: &[&str]) -> bool {
+    args.iter()
+        .copied()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some(
+                    "--remote"
+                        | "--no-daemon"
+                        | "--config"
+                        | "--profile"
+                        | "--search"
+                        | "--enable"
+                        | "--disable"
+                        | "--oss"
+                        | "--strict-config"
+                        | "--dangerously-bypass-hook-trust"
+                        | "--worktree"
+                        | "--add-dir"
+                )
+            ) || arg.starts_with("-c")
+                || arg.starts_with("-p")
+        })
+}
+
+pub fn shell_args(binary: &Path, args: &[&str]) -> Vec<String> {
+    let compatible = !native_backend(args)
+        && [
+            "CODEX_EXEC_SERVER_URL",
+            "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
+            "CODEX_SQLITE_HOME",
+        ]
+        .iter()
+        .all(|key| env::var_os(key).is_none_or(|v| v.is_empty()));
+    let shared = compatible
+        && codex_home().is_some_and(|home| {
+            local_daemon_listening(&home) || request_daemon(binary, &home).unwrap_or(false)
+        });
+    tui_args(shared)
+}
+
+fn tui_args(shared: bool) -> Vec<String> {
+    let mut options = Vec::new();
+    // A -c override normally makes Codex start an embedded server. Only the TUI
+    // needs the title override; keep the existing daemon as the thread writer.
+    if shared {
+        options.extend(["--remote".into(), "unix://".into()]);
+    }
+    options.extend([
+        "-c".into(),
+        r#"tui.terminal_title=["app-name","thread-id"]"#.into(),
+    ]);
+    options
+}
+
+fn packaged_cli(binary: &Path) -> bool {
+    let Some(bin) = binary.parent() else {
+        return false;
+    };
+    let Some(package) = bin.parent() else {
+        return false;
+    };
+    // The native standalone package and the npm CLI are the supported managed
+    // daemon distributions. Older versions must also advertise the enabled feature.
+    (binary.ends_with("bin/codex") && package.join("codex-package.json").is_file())
+        || (binary.ends_with("@openai/codex/bin/codex.js")
+            && package.join("package.json").is_file())
+}
+
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn request_daemon(binary: &Path, home: &Path) -> Result<bool> {
+    let binary = binary.canonicalize()?;
+    if !packaged_cli(&binary) {
+        return Ok(false);
+    }
+    let socket = env::var_os("CRIT_SOCKET").context("missing Crit window")?;
+    // Resolve effective settings in the caller's actual project and environment.
+    let features = crate::terminal::output_within(
+        Command::new(&binary).args(["features", "list"]),
+        "read Codex features",
+        Duration::from_secs(2),
+    )?;
+    if !features.stdout.split(|&b| b == b'\n').any(|line| {
+        let mut fields = line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
+        fields.next() == Some(b"daemon_auto_start") && fields.next_back() == Some(b"true")
+    }) {
+        return Ok(false);
+    }
+    let mut stream = crate::native_chat::window_socket(Path::new(&socket))?;
+    stream.set_read_timeout(Some(BOOTSTRAP_TIMEOUT + Duration::from_secs(2)))?;
+    writeln!(
+        stream,
+        "{}",
+        serde_json::json!({"codex_daemon":home,"binary":binary})
+    )?;
+    let mut ready = [0];
+    stream.read_exact(&mut ready)?;
+    Ok(ready == *b"1")
+}
+
+pub fn start_daemon_for_pane(mut stream: UnixStream, home: PathBuf, binary: PathBuf) -> Result<()> {
+    let peer = crate::checks::peer_pid(&stream)?;
+    let pane = unsafe { libc::getsid(peer) };
+    ensure!(
+        pane > 0 && crate::terminal::process_stat(pane as u32)?.parent == std::process::id(),
+        "foreign pane"
+    );
+    let exe = fs::metadata("/proc/self/exe")?;
+    let caller = fs::metadata(format!("/proc/{peer}/exe"))?;
+    ensure!(
+        (exe.dev(), exe.ino()) == (caller.dev(), caller.ino()),
+        "foreign launcher"
+    );
+    let own_cli = crate::updates::locate("codex")?
+        .context("Codex unavailable")?
+        .canonicalize()?;
+    ensure!(
+        Some(&home) == codex_home().as_ref() && binary == own_cli && packaged_cli(&binary),
+        "different Codex installation"
+    );
+    let cwd = fs::read_link(format!("/proc/{peer}/cwd"))?;
+    // Run outside the pane's subreaper so closing this pane preserves the daemon
+    // and the outside clients using it. Never restart or stop an existing daemon.
+    std::thread::Builder::new()
+        .name("crit-codex-start".into())
+        .spawn(move || {
+            static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = START.lock().unwrap_or_else(|e| e.into_inner());
+            if !local_daemon_listening(&home) {
+                let mut command = Command::new(binary);
+                command
+                    .args(["app-server", "daemon", "start"])
+                    .current_dir(cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(mut child) = command.spawn() {
+                    let started = Instant::now();
+                    while matches!(child.try_wait(), Ok(None)) {
+                        if started.elapsed() >= BOOTSTRAP_TIMEOUT {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+            let _ = stream.write_all(if local_daemon_listening(&home) {
+                b"1"
+            } else {
+                b"0"
+            });
+        })?;
+    Ok(())
+}
+
+fn local_daemon_listening(home: &Path) -> bool {
+    let socket = home.join("app-server-control/app-server-control.sock");
+    if !fs::metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+        return false;
+    }
+    // The socket file can outlive a crashed server. Inspect Linux's listeners without
+    // opening a speculative client connection or blocking startup on a full accept queue.
+    let Ok(table) = fs::read("/proc/net/unix") else {
+        return false;
+    };
+    let canonical = socket.canonicalize().ok();
+    table.split(|&b| b == b'\n').any(|line| {
+        let mut columns = line.splitn(8, |&b| b == b' ');
+        if columns.nth(3) != Some(b"00010000") || columns.next() != Some(b"0001") {
+            return false;
+        }
+        columns.nth(2).is_some_and(|path| {
+            path == socket.as_os_str().as_bytes()
+                || canonical
+                    .as_ref()
+                    .is_some_and(|p| path == p.as_os_str().as_bytes())
+        })
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Title {
+    Exact(String),
+    Prefix(String),
+}
+
+impl Title {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let id = std::str::from_utf8(bytes).ok()?.strip_prefix("codex | ")?;
+        if is_uuid(id) {
+            return Some(Self::Exact(id.to_owned()));
+        }
+        // Codex 0.172 truncates its UUID to 29 ASCII characters and appends "...".
+        let prefix = id.strip_suffix("...")?;
+        if prefix.len() != 29
+            || !prefix.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return None;
+        }
+        Some(Self::Prefix(prefix.to_owned()))
+    }
+
+    pub fn resolve(&self, cwd: &Path, group: Option<libc::pid_t>) -> Option<String> {
+        match self {
+            Self::Exact(id) => Some(id.clone()),
+            Self::Prefix(prefix) => {
+                let home = codex_home()?;
+                // The native writer lock exists even before an empty thread enters SQLite.
+                let locks = home.join("thread-writer-locks");
+                let mut ids = Vec::new();
+                if let Ok(entries) = fs::read_dir(locks) {
+                    for entry in entries {
+                        let name = entry.ok()?.file_name();
+                        if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".lock"))
+                            && id.starts_with(prefix)
+                            && is_uuid(id)
+                        {
+                            ids.push(id.to_owned());
+                        }
+                    }
+                }
+                match ids.len() {
+                    0 => {
+                        let job = group.map(|pid| PathBuf::from(format!("/proc/{pid}/cwd")));
+                        resolve_prefix(
+                            &open_index(&home, job.as_deref().unwrap_or(cwd)).ok()??,
+                            prefix,
+                        )
+                        .ok()
+                        .flatten()
+                    }
+                    1 => ids.pop(),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+}
+
+fn open_index(home: &Path, cwd: &Path) -> Result<Option<Connection>> {
+    #[derive(serde::Deserialize)]
+    struct Storage {
+        sqlite_home: Option<PathBuf>,
+    }
+    let config = home.join("config.toml");
+    let storage = match fs::read_to_string(&config) {
+        Ok(data) => {
+            toml::from_str::<Storage>(&data)
+                .with_context(|| format!("reading Codex storage settings in {}", config.display()))?
+                .sqlite_home
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let root = storage
+        .map(|p| home.join(p))
+        .or_else(|| {
+            env::var_os("CODEX_SQLITE_HOME")
+                .filter(|p| !p.is_empty())
+                .map(|p| cwd.join(p))
+        })
+        .unwrap_or_else(|| home.to_owned());
+    let path = root.join("state_5.sqlite");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening Codex index {}", path.display()))?;
+    db.busy_timeout(Duration::from_millis(50))?;
+    Ok(Some(db))
+}
+
+fn resolve_prefix(db: &Connection, prefix: &str) -> Result<Option<String>> {
+    let mut statement =
+        db.prepare("SELECT id FROM threads WHERE id GLOB ?1 AND archived = 0 LIMIT 2")?;
+    let mut rows = statement.query(params![format!("{prefix}*")])?;
+    let first = rows
+        .next()?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    Ok(first.filter(|id| is_uuid(id) && id.starts_with(prefix)))
+}
+
+/// Older Codex rollouts can survive a missing or rebuilding SQLite index. Only inspect
+/// names in the YYYY/MM/DD session directories. Never open a conversation or follow links.
+fn legacy_rollout(dir: &Path, depth: usize, id: &str) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if depth == 3 {
+            let name = name.strip_suffix(".zst").unwrap_or(name);
+            // Legacy names contain a 19-byte timestamp, then thread UUID. Newer
+            // generations also add a separate _ROLLOUT_UUID before the extension.
+            let ids = name
+                .strip_prefix("rollout-")
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .and_then(|core| core.get(19..))
+                .and_then(|ids| ids.strip_prefix('-'));
+            if ids.is_some_and(|ids| ids.split_once('_').map_or(ids, |(thread, _)| thread) == id)
+                && entry.file_type()?.is_file()
+            {
+                return Ok(true);
+            }
+        } else if name.len() == if depth == 0 { 4 } else { 2 }
+            && name.bytes().all(|b| b.is_ascii_digit())
+            && entry.file_type()?.is_dir()
+            && legacy_rollout(&entry.path(), depth + 1, id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn exists(cwd: &Path, id: &str) -> Result<bool> {
+    ensure!(is_uuid(id), "invalid Codex thread ID");
+    let home = codex_home().context("cannot locate Codex home")?;
+    exists_in(&home, cwd, id)
+}
+
+fn exists_in(home: &Path, cwd: &Path, id: &str) -> Result<bool> {
+    let indexed = open_index(home, cwd).and_then(|db| match db {
+        Some(db) => Ok(db
+            .query_row("SELECT archived FROM threads WHERE id = ?1", [id], |row| {
+                row.get::<_, bool>(0)
+            })
+            .optional()?),
+        None => Ok(None),
+    });
+    match indexed {
+        Ok(Some(archived)) => Ok(!archived),
+        unknown => {
+            if legacy_rollout(&home.join("sessions"), 0, id)? {
+                Ok(true)
+            } else {
+                unknown.map(|_| false)
+            }
+        }
+    }
+}
+
+/// Only the process actually holding a single native writer lock identifies this TUI.
+/// A shared daemon or a process retaining multiple threads cannot be tied to one pane.
+pub fn active(pid: u32) -> Option<Option<String>> {
+    let locks = codex_home()?
+        .join("thread-writer-locks")
+        .canonicalize()
+        .ok()?;
+    let mut found = None;
+    for entry in fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if target.parent() != Some(locks.as_path()) {
+            continue;
+        }
+        let Some(id) = target
+            .file_name()
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.strip_suffix(".lock"))
+            .filter(|s| is_uuid(s))
+        else {
+            continue;
+        };
+        if found.as_deref().is_some_and(|previous| previous != id) {
+            return None;
+        }
+        found = Some(id.to_owned());
+    }
+    let id = found?;
+    Some(
+        exists(Path::new(&format!("/proc/{pid}/cwd")), &id)
+            .ok()?
+            .then_some(id),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const A: &str = "01a2344b-ab39-7823-be7c-63d86de42a86";
+    const B: &str = "01a2344b-ab39-7823-be7c-63d86de42a87";
+
+    #[test]
+    fn codex_uses_a_listening_local_daemon_and_respects_the_callers_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("Codex Home");
+        let control = home.join("app-server-control");
+        fs::create_dir_all(&control).unwrap();
+        let socket = control.join("app-server-control.sock");
+        let options =
+            |args: &[&str]| tui_args(!native_backend(args) && local_daemon_listening(&home));
+        assert_eq!(options(&[])[0], "-c");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for args in [&[][..], &["resume", A], &["--yolo"], &["--", "--remote"]] {
+            assert_eq!(&options(args)[..3], ["--remote", "unix://", "-c"]);
+        }
+        for args in [
+            &["--remote", "unix:///custom"][..],
+            &["--remote=wss://example.invalid"],
+            &["--no-daemon"],
+            &["-c", "model=custom"],
+            &["--config=model=custom"],
+            &["-pwork"],
+            &["--profile", "work"],
+            &["--strict-config"],
+            &["--add-dir", "/another/project"],
+            &["--worktree"],
+        ] {
+            assert_eq!(options(args)[0], "-c");
+        }
+        drop(listener);
+        assert!(socket.exists());
+        // A concurrent libtest fork can briefly retain our listener until exec.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while local_daemon_listening(&home) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(options(&[])[0], "-c");
+    }
+
+    #[test]
+    fn legacy_lookup_uses_the_thread_field_in_plain_and_compressed_rollouts() {
+        let home = tempfile::tempdir().unwrap();
+        let date = home.path().join("2026/12/01");
+        fs::create_dir_all(&date).unwrap();
+        fs::write(
+            date.join(format!("rollout-2026-12-01T12-30-00-{A}_{B}.jsonl.zst")),
+            [],
+        )
+        .unwrap();
+        assert!(legacy_rollout(home.path(), 0, A).unwrap());
+        assert!(!legacy_rollout(home.path(), 0, B).unwrap());
+        fs::write(
+            date.join(format!("rollout-2026-12-01T12-30-00-{B}.jsonl")),
+            [],
+        )
+        .unwrap();
+        assert!(legacy_rollout(home.path(), 0, B).unwrap());
+    }
+
+    #[test]
+    fn an_index_being_rebuilt_still_recognizes_persisted_rollouts() {
+        let home = tempfile::tempdir().unwrap();
+        // Give the test its own index even if the calling environment selected another.
+        fs::write(home.path().join("config.toml"), "sqlite_home = '.'").unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        let date = home.path().join("sessions/2026/12/01");
+        fs::create_dir_all(&date).unwrap();
+        fs::write(
+            date.join(format!("rollout-2026-12-01T12-30-00-{A}.jsonl")),
+            [],
+        )
+        .unwrap();
+        assert!(exists_in(home.path(), home.path(), A).unwrap());
+        assert!(exists_in(home.path(), home.path(), B).is_err());
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER)")
+            .unwrap();
+        db.execute("INSERT INTO threads VALUES (?1, 1)", [A])
+            .unwrap();
+        assert!(!exists_in(home.path(), home.path(), A).unwrap());
+        assert!(!exists_in(home.path(), home.path(), B).unwrap());
+    }
+
+    #[test]
+    fn titles_follow_the_selected_pane_and_prefix_matches_must_be_unique() {
+        assert_eq!(
+            Title::parse(format!("codex | {}...", &A[..29]).as_bytes()),
+            Some(Title::Prefix(A[..29].into()))
+        );
+        assert_eq!(
+            Title::parse(format!("codex | {A}").as_bytes()),
+            Some(Title::Exact(A.into()))
+        );
+        assert!(Title::parse(A.as_bytes()).is_none());
+        assert!(Title::parse(format!("other | {A}").as_bytes()).is_none());
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER)")
+            .unwrap();
+        for id in [A, B] {
+            db.execute("INSERT INTO threads VALUES (?,0)", [id])
+                .unwrap();
+        }
+        assert_eq!(resolve_prefix(&db, &A[..29]).unwrap(), None);
+        db.execute("UPDATE threads SET archived=1 WHERE id=?", [B])
+            .unwrap();
+        assert_eq!(resolve_prefix(&db, &A[..29]).unwrap().as_deref(), Some(A));
+    }
+}

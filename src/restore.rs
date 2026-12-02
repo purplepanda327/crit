@@ -1,8 +1,9 @@
+use crate::intent::Agent;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -13,6 +14,10 @@ pub const SPLIT_RATIO_SCALE: u16 = 10_000;
 
 pub fn default_split_ratio() -> u16 {
     5_000
+}
+
+fn equal_split(ratio: &u16) -> bool {
+    *ratio == default_split_ratio()
 }
 
 /// Snapshots from before the agent CPU limit existed turn it on.
@@ -27,6 +32,8 @@ fn default_agent_cpu_percent() -> u8 {
 const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
 const SNAPSHOT_FILE: &str = "workspace.json";
 const BACKUP_FILE: &str = "workspace.json.bak";
+const HANDOFF_FILE: &str = "workspace-native-handoff.json";
+const PRE_HANDOFF_BACKUP: &str = "workspace.pre-native-handoff.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +42,12 @@ pub struct Snapshot {
     pub projects: Vec<SavedProject>,
     pub active_project: usize,
     pub native_keys: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overview_sidebar: bool,
+    #[serde(default, skip_serializing_if = "crate::overview::Sizes::is_default")]
+    pub overview_sizes: crate::overview::Sizes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_width: Option<u16>,
     /// Whether agent panes run under the CPU limit (F3).
     #[serde(default = "default_agent_cpu_limited")]
     pub agent_cpu_limited: bool,
@@ -46,16 +59,27 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedProject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Ordinary terminal folders can also be inside a Git checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_only: bool,
     pub workspaces: Vec<SavedWorkspace>,
     pub active: usize,
     pub secondary: Option<usize>,
     /// Independent secondary selection, only when both panes share the active workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_session: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tiled: bool,
     pub focus_secondary: bool,
     pub layout: SavedLayout,
     #[serde(default = "default_split_ratio")]
     pub split_ratio: u16,
+    #[serde(default = "default_split_ratio", skip_serializing_if = "equal_split")]
+    pub height_ratio: u16,
+    #[serde(default, skip_serializing_if = "crate::tiles::GridSizes::is_empty")]
+    pub grid_sizes: crate::tiles::GridSizes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +93,8 @@ pub enum SavedLayout {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedWorkspace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub path: PathBuf,
     pub source: Option<PathBuf>,
     pub sessions: Vec<SavedSession>,
@@ -87,13 +113,84 @@ pub struct SavedTerminalSplit {
     pub secondary: usize,
     pub layout: SavedLayout,
     pub split_ratio: u16,
+    #[serde(default = "default_split_ratio", skip_serializing_if = "equal_split")]
+    pub height_ratio: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Actual launch directory when a foreground CLI was started elsewhere in a shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     pub kind: String,
     pub resume: Option<String>,
+}
+
+/// A pre-upgrade Crit process can only checkpoint a shell. The deployer may identify
+/// its foreground conversation before restart and tie that evidence to this exact snapshot.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeHandoff {
+    expected: Snapshot,
+    project: usize,
+    workspace: usize,
+    session: usize,
+    replacement: SavedSession,
+}
+
+impl NativeHandoff {
+    fn read(path: &Path) -> Option<Self> {
+        let file = open_snapshot(path).ok()??;
+        let meta = file.metadata().ok()?;
+        let limit = MAX_SNAPSHOT_BYTES + 16 * 1024;
+        if meta.mode() & 0o077 != 0 || meta.len() > limit {
+            return None;
+        }
+        serde_json::from_reader(file.take(limit)).ok()
+    }
+
+    fn apply(self, snapshot: &mut Snapshot) -> bool {
+        if self.expected != *snapshot
+            || !matches!(
+                self.replacement.kind.as_str(),
+                "codex" | "claude" | "gemini"
+            )
+            || !self
+                .replacement
+                .resume
+                .as_deref()
+                .is_some_and(crate::native_chat::is_uuid)
+            || !self
+                .replacement
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| valid_path(cwd).is_ok())
+        {
+            return false;
+        }
+        let Some(workspace) = snapshot
+            .projects
+            .get_mut(self.project)
+            .and_then(|p| p.workspaces.get_mut(self.workspace))
+        else {
+            return false;
+        };
+        let mut candidates = workspace
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == "shell" && s.resume.is_none() && s.cwd.is_none());
+        if candidates.next().map(|(index, _)| index) != Some(self.session)
+            || candidates.next().is_some()
+        {
+            return false;
+        }
+        workspace.sessions[self.session] = self.replacement;
+        true
+    }
 }
 
 impl Snapshot {
@@ -113,7 +210,11 @@ impl Snapshot {
             );
         }
         for (project_index, project) in self.projects.iter().enumerate() {
-            if project.split_ratio > SPLIT_RATIO_SCALE {
+            valid_label(project.label.as_deref())?;
+            if project.split_ratio > SPLIT_RATIO_SCALE
+                || project.height_ratio > SPLIT_RATIO_SCALE
+                || !project.grid_sizes.valid()
+            {
                 bail!("project {project_index} has an out-of-range split ratio");
             }
             if project.workspaces.is_empty() {
@@ -163,6 +264,7 @@ impl Snapshot {
             }
             for (workspace_index, workspace) in project.workspaces.iter().enumerate() {
                 let validate_workspace = || -> Result<()> {
+                    valid_label(workspace.label.as_deref())?;
                     valid_path(&workspace.path).context("invalid workspace path")?;
                     if let Some(source) = &workspace.source {
                         valid_path(source).context("invalid source checkout path")?;
@@ -186,19 +288,35 @@ impl Snapshot {
                             if split.layout == SavedLayout::Full {
                                 bail!("terminal split {split_index} has a full layout");
                             }
-                            if split.split_ratio > SPLIT_RATIO_SCALE {
-                                bail!("terminal split {split_index} has an out-of-range split ratio");
+                            if split.split_ratio > SPLIT_RATIO_SCALE
+                                || split.height_ratio > SPLIT_RATIO_SCALE
+                            {
+                                bail!(
+                                    "terminal split {split_index} has an out-of-range split ratio"
+                                );
                             }
                             paired_sessions[split.primary] = true;
                             paired_sessions[split.secondary] = true;
                         }
                     }
                     for (session_index, session) in workspace.sessions.iter().enumerate() {
-                        match session.kind.as_str() {
-                            "omp" | "opencode" => {}
-                            "shell" if session.resume.is_none() => {}
-                            "shell" => bail!("shell session {session_index} has a resume identity"),
-                            _ => bail!(
+                        valid_label(session.label.as_deref())?;
+                        if let Some(cwd) = &session.cwd {
+                            valid_path(cwd).context("invalid agent launch directory")?;
+                        }
+                        match Agent::from_kind(&session.kind) {
+                            Some(Agent::Omp | Agent::OpenCode) => {}
+                            Some(Agent::Codex | Agent::Claude | Agent::Gemini)
+                                if session
+                                    .resume
+                                    .as_deref()
+                                    .is_none_or(crate::native_chat::is_uuid) => {}
+                            Some(_) if session.resume.is_none() => {}
+                            Some(agent) => bail!(
+                                "{} session {session_index} has a resume identity",
+                                agent.as_str()
+                            ),
+                            None => bail!(
                                 "session {session_index} has unknown kind {:?}",
                                 session.kind
                             ),
@@ -218,6 +336,14 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+fn valid_label(label: Option<&str>) -> Result<()> {
+    if label.is_some_and(|s| s.trim().is_empty() || s.len() > 96 || s.chars().any(char::is_control))
+    {
+        bail!("invalid workspace display label");
+    }
+    Ok(())
 }
 
 fn valid_selection(selected: usize, count: usize) -> Result<()> {
@@ -337,7 +463,30 @@ impl Store {
         };
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .context("making workspace snapshot private")?;
-        read_snapshot(file).map(Some)
+        let mut snapshot = read_snapshot(&file)?;
+        let path = self.directory.join(HANDOFF_FILE);
+        if let Some(handoff) = NativeHandoff::read(&path) {
+            if handoff.apply(&mut snapshot) {
+                // Preserve the original bytes (including legacy fields and formatting).
+                let mut file = file;
+                file.rewind()?;
+                self.write_file(PRE_HANDOFF_BACKUP, |writer| {
+                    io::copy(&mut file, writer).context("backing up the original workspace")?;
+                    Ok(())
+                })?;
+                self.save(&snapshot)?;
+                // A crash here leaves the new snapshot and the marker: on the next
+                // load their mismatch retires the marker without applying it again.
+                if fs::remove_file(&path).is_ok() {
+                    let _ = self.directory_file.sync_all();
+                }
+            } else {
+                // A later coincidentally identical layout must never revive stale evidence.
+                // Keep the mismatched handoff for inspection without disturbing the workspace.
+                let _ = fs::rename(&path, path.with_extension("json.stale"));
+            }
+        }
+        Ok(Some(snapshot))
     }
 
     pub fn save(&self, snapshot: &Snapshot) -> Result<()> {
@@ -356,6 +505,16 @@ impl Store {
         snapshot
             .validate()
             .context("validating workspace snapshot")?;
+        self.write_file(name, |writer| {
+            serde_json::to_writer(writer, snapshot).context("encoding workspace snapshot")
+        })
+    }
+
+    fn write_file(
+        &self,
+        name: &str,
+        encode: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
+    ) -> Result<()> {
         let mut temporary = tempfile::Builder::new()
             .prefix(".workspace-")
             .tempfile_in(&self.directory)
@@ -366,7 +525,7 @@ impl Store {
             .context("making temporary workspace snapshot private")?;
         {
             let mut writer = BufWriter::new(temporary.as_file_mut());
-            serde_json::to_writer(&mut writer, snapshot).context("encoding workspace snapshot")?;
+            encode(&mut writer)?;
             writer.flush().context("writing workspace snapshot")?;
         }
         if temporary.as_file().metadata()?.len() > MAX_SNAPSHOT_BYTES {
@@ -420,7 +579,7 @@ pub fn peek() -> Result<Option<Snapshot>> {
 /// `peek` in this exact state directory.
 fn peek_in(directory: &Path) -> Result<Option<Snapshot>> {
     match open_snapshot(&directory.join(SNAPSHOT_FILE))? {
-        Some(file) => read_snapshot(file).map(Some),
+        Some(file) => read_snapshot(&file).map(Some),
         None => Ok(None),
     }
 }
@@ -443,7 +602,7 @@ fn open_snapshot(path: &Path) -> Result<Option<File>> {
 }
 
 /// The snapshot `file` holds, validated.
-fn read_snapshot(file: File) -> Result<Snapshot> {
+fn read_snapshot(file: &File) -> Result<Snapshot> {
     let length = file.metadata()?.len();
     if length > MAX_SNAPSHOT_BYTES {
         bail!("workspace snapshot exceeds the {MAX_SNAPSHOT_BYTES}-byte limit");
@@ -483,20 +642,29 @@ mod tests {
             version: VERSION,
             projects: vec![
                 SavedProject {
+                    label: None,
+                    terminal_only: false,
                     workspaces: vec![
                         SavedWorkspace {
+                            label: None,
                             path: "/missing/project/first".into(),
                             source: Some("/missing/project/source".into()),
                             sessions: vec![
                                 SavedSession {
+                                    label: None,
+                                    cwd: None,
                                     kind: "omp".into(),
                                     resume: Some("/missing/chats/first.jsonl".into()),
                                 },
                                 SavedSession {
+                                    label: None,
+                                    cwd: None,
                                     kind: "omp".into(),
                                     resume: Some("/missing/chats/second.jsonl".into()),
                                 },
                                 SavedSession {
+                                    label: None,
+                                    cwd: None,
                                     kind: "shell".into(),
                                     resume: None,
                                 },
@@ -505,14 +673,19 @@ mod tests {
                             terminal_splits: vec![],
                         },
                         SavedWorkspace {
+                            label: None,
                             path: "/missing/project/second".into(),
                             source: None,
                             sessions: vec![
                                 SavedSession {
+                                    label: None,
+                                    cwd: None,
                                     kind: "opencode".into(),
                                     resume: Some("ses_distinct_chat".into()),
                                 },
                                 SavedSession {
+                                    label: None,
+                                    cwd: None,
                                     kind: "omp".into(),
                                     resume: None,
                                 },
@@ -524,12 +697,18 @@ mod tests {
                     active: 0,
                     secondary: Some(1),
                     secondary_session: None,
+                    tiled: false,
                     focus_secondary: true,
                     layout: SavedLayout::Vertical,
                     split_ratio: default_split_ratio(),
+                    height_ratio: default_split_ratio(),
+                    grid_sizes: Default::default(),
                 },
                 SavedProject {
+                    label: None,
+                    terminal_only: false,
                     workspaces: vec![SavedWorkspace {
+                        label: None,
                         path: "/missing/other-project".into(),
                         source: None,
                         sessions: vec![],
@@ -539,13 +718,19 @@ mod tests {
                     active: 0,
                     secondary: None,
                     secondary_session: None,
+                    tiled: false,
                     focus_secondary: false,
                     layout: SavedLayout::Full,
                     split_ratio: default_split_ratio(),
+                    height_ratio: default_split_ratio(),
+                    grid_sizes: Default::default(),
                 },
             ],
             active_project: 1,
             native_keys: true,
+            overview_sidebar: true,
+            overview_sizes: Default::default(),
+            resource_width: None,
             agent_cpu_limited: false,
             agent_cpu_percent: 30,
         }
@@ -566,6 +751,9 @@ mod tests {
             projects: vec![],
             active_project: 0,
             native_keys: false,
+            overview_sidebar: false,
+            overview_sizes: Default::default(),
+            resource_width: None,
             agent_cpu_limited: true,
             agent_cpu_percent: 100,
         };
@@ -658,6 +846,8 @@ mod tests {
                 let workspace = &mut project.workspaces[0];
                 for _ in 0..2 {
                     workspace.sessions.push(SavedSession {
+                        label: None,
+                        cwd: None,
                         kind: "shell".into(),
                         resume: None,
                     });
@@ -668,12 +858,14 @@ mod tests {
                         secondary: 0,
                         layout,
                         split_ratio,
+                        height_ratio: 4_000,
                     },
                     SavedTerminalSplit {
                         primary: 4,
                         secondary: 3,
                         layout: SavedLayout::Horizontal,
                         split_ratio: 6_250,
+                        height_ratio: 4_000,
                     },
                 ];
                 project.workspaces[1].terminal_splits = vec![SavedTerminalSplit {
@@ -681,6 +873,7 @@ mod tests {
                     secondary: 0,
                     layout: SavedLayout::Vertical,
                     split_ratio: 4_250,
+                    height_ratio: 4_000,
                 }];
                 store.save(&expected).unwrap();
                 drop(store);
@@ -699,6 +892,8 @@ mod tests {
         let workspace = &mut valid.projects[0].workspaces[0];
         for _ in 0..2 {
             workspace.sessions.push(SavedSession {
+                label: None,
+                cwd: None,
                 kind: "shell".into(),
                 resume: None,
             });
@@ -709,12 +904,14 @@ mod tests {
                 secondary: 2,
                 layout: SavedLayout::Vertical,
                 split_ratio: 3_750,
+                height_ratio: 4_000,
             },
             SavedTerminalSplit {
                 primary: 3,
                 secondary: 4,
                 layout: SavedLayout::Horizontal,
                 split_ratio: 6_250,
+                height_ratio: 4_000,
             },
         ];
         let mutations: &[fn(&mut SavedWorkspace)] = &[
@@ -727,6 +924,7 @@ mod tests {
             },
             |w| w.terminal_splits[0].layout = SavedLayout::Full,
             |w| w.terminal_splits[0].split_ratio = SPLIT_RATIO_SCALE + 1,
+            |w| w.terminal_splits[0].height_ratio = SPLIT_RATIO_SCALE + 1,
             |w| w.terminal_splits[1].primary = w.terminal_splits[0].primary,
             |w| w.terminal_splits[1].primary = w.terminal_splits[0].secondary,
             |w| w.terminal_splits[1].secondary = w.terminal_splits[0].primary,
@@ -830,6 +1028,11 @@ mod tests {
             let store = Store::open_in(directory.path()).unwrap();
             let mut expected = snapshot();
             expected.projects[0].split_ratio = ratio;
+            expected.projects[0].height_ratio = SPLIT_RATIO_SCALE - ratio;
+            expected.projects[0].grid_sizes = serde_json::from_str(
+                r#"{"columns":{"3":[2500,6800]},"rows":{"4":[0,2750,10000]}}"#,
+            )
+            .unwrap();
             store.save(&expected).unwrap();
             drop(store);
             let reopened = Store::open_in(directory.path()).unwrap();
@@ -955,6 +1158,119 @@ mod tests {
         }
     }
 
+    fn handoff_marker(directory: &Path, expected: &Snapshot) -> serde_json::Value {
+        let agent = serde_json::json!({
+            "kind": "codex", "cwd": "/selected/folder", "resume": "019d1234-4321-7345-b001-a234567890ab"
+        });
+        let marker = serde_json::json!({
+            "expected": expected, "project": 0, "workspace": 0, "session": 2, "replacement": agent
+        });
+        let path = directory.join(HANDOFF_FILE);
+        fs::write(&path, marker.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        marker
+    }
+
+    #[test]
+    fn native_handoff_preserves_original_bytes_and_applies_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let expected = snapshot();
+        let bytes = serde_json::to_vec_pretty(&expected).unwrap();
+        fs::write(dir.path().join(SNAPSHOT_FILE), &bytes).unwrap();
+        let marker = handoff_marker(dir.path(), &expected);
+        let mut migrated = expected.clone();
+        migrated.projects[0].workspaces[0].sessions[2] =
+            serde_json::from_value(marker["replacement"].clone()).unwrap();
+        assert_eq!(peek_in(dir.path()).unwrap().unwrap(), expected);
+        assert_eq!(store.load().unwrap().unwrap(), migrated);
+        assert_eq!(peek_in(dir.path()).unwrap().unwrap(), migrated);
+        let backup = dir.path().join(PRE_HANDOFF_BACKUP);
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        assert_eq!(fs::metadata(backup).unwrap().mode() & 0o777, 0o600);
+        assert!(!dir.path().join(HANDOFF_FILE).exists());
+        store.save(&expected).unwrap();
+        assert_eq!(store.load().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn native_handoff_never_resurrects_changed_or_ambiguous_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let expected = snapshot();
+        let mut changed = expected.clone();
+        changed.native_keys = !changed.native_keys;
+        store.save(&changed).unwrap();
+        handoff_marker(dir.path(), &expected);
+        assert_eq!(store.load().unwrap().unwrap(), changed);
+        store.save(&expected).unwrap();
+        assert_eq!(store.load().unwrap().unwrap(), expected);
+
+        let mut ambiguous = expected.clone();
+        let shell = ambiguous.projects[0].workspaces[0].sessions[2].clone();
+        ambiguous.projects[0].workspaces[0].sessions.push(shell);
+        store.save(&ambiguous).unwrap();
+        handoff_marker(dir.path(), &ambiguous);
+        assert_eq!(store.load().unwrap().unwrap(), ambiguous);
+        assert!(!dir.path().join(PRE_HANDOFF_BACKUP).exists());
+
+        store.save(&expected).unwrap();
+        let path = dir.path().join(HANDOFF_FILE);
+        for (field, bad) in [
+            ("resume", "latest"),
+            ("kind", "shell"),
+            ("cwd", "./relative"),
+        ] {
+            let mut marker = handoff_marker(dir.path(), &expected);
+            marker["replacement"][field] = bad.into();
+            fs::write(&path, marker.to_string()).unwrap();
+            assert_eq!(store.load().unwrap().unwrap(), expected);
+        }
+        handoff_marker(dir.path(), &expected);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(store.load().unwrap().unwrap(), expected);
+        assert!(!dir.path().join(PRE_HANDOFF_BACKUP).exists());
+    }
+
+    #[test]
+    fn native_handoff_can_retry_after_a_failed_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let expected = snapshot();
+        store.save(&expected).unwrap();
+        handoff_marker(dir.path(), &expected);
+        let backup = dir.path().join(PRE_HANDOFF_BACKUP);
+        fs::create_dir(&backup).unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(peek_in(dir.path()).unwrap().unwrap(), expected);
+        assert!(dir.path().join(HANDOFF_FILE).exists());
+        fs::remove_dir(backup).unwrap();
+        assert_ne!(store.load().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn native_agent_panes_round_trip_with_or_without_an_exact_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_in(directory.path()).unwrap();
+        let mut saved = snapshot();
+        for kind in ["codex", "claude", "gemini"] {
+            saved.projects[0].workspaces[0].sessions[0] = SavedSession {
+                label: None,
+                cwd: None,
+                kind: kind.into(),
+                resume: None,
+            };
+            store.save(&saved).unwrap();
+            assert_eq!(store.load().unwrap(), Some(saved.clone()));
+            saved.projects[0].workspaces[0].sessions[0].resume =
+                Some("019d1234-4321-7345-b001-a234567890ab".into());
+            store.save(&saved).unwrap();
+            assert_eq!(store.load().unwrap(), Some(saved.clone()));
+            saved.projects[0].workspaces[0].sessions[0].resume = Some("other chat".into());
+            assert!(store.save(&saved).is_err());
+        }
+    }
+
     #[test]
     fn invalid_indices_layout_ratios_paths_and_sessions_are_rejected_without_overwriting() {
         let directory = tempfile::tempdir().unwrap();
@@ -975,6 +1291,11 @@ mod tests {
             |s| s.projects[0].layout = SavedLayout::Full,
             |s| s.projects[1].focus_secondary = true,
             |s| s.projects[0].split_ratio = SPLIT_RATIO_SCALE + 1,
+            |s| s.projects[0].height_ratio = SPLIT_RATIO_SCALE + 1,
+            |s| {
+                s.projects[0].grid_sizes =
+                    serde_json::from_str(r#"{"rows":{"3":[9500,1000]}}"#).unwrap()
+            },
             |s| s.projects[0].workspaces[0].selected = 3,
             |s| s.projects[1].workspaces[0].selected = 1,
             |s| s.projects[0].workspaces[0].path = "relative".into(),

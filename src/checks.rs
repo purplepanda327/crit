@@ -35,18 +35,9 @@ pub struct Owner {
     pub window_start: u64,
 }
 fn start(pid: u32) -> Result<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let fields = stat.rsplit_once(')').context("invalid process stat")?.1;
-    ensure!(
-        fields.split_whitespace().next() != Some("Z"),
-        "process has exited"
-    );
-    fields
-        .split_whitespace()
-        .nth(19)
-        .context("missing process start")?
-        .parse()
-        .context("invalid process start")
+    let stat = crate::terminal::process_stat(pid)?;
+    ensure!(!stat.zombie, "process has exited");
+    Ok(stat.start)
 }
 impl Owner {
     pub fn session(pid: u32, session: u64) -> Result<Self> {
@@ -99,6 +90,25 @@ pub struct Entry {
     pub branch: String,
     pub revision: String,
     pub automatic: bool,
+    /// When this pane last requested the turn, on Linux's shared monotonic clock.
+    #[serde(default)]
+    pub requested_at: u64,
+}
+impl Entry {
+    fn cancellable_by(&self, request: &Entry) -> bool {
+        self.owner.same(&request.owner)
+            && (!request.automatic || (self.automatic && self.requested_at <= request.requested_at))
+    }
+}
+
+pub fn monotonic_nanos() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_MONOTONIC is always available on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -225,6 +235,9 @@ fn receive<T: for<'a> Deserialize<'a>>(s: &mut UnixStream) -> Result<T> {
     Ok(serde_json::from_slice(&b)?)
 }
 fn peer(s: &UnixStream) -> Result<()> {
+    peer_pid(s).map(drop)
+}
+pub(crate) fn peer_pid(s: &UnixStream) -> Result<libc::pid_t> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
     ensure!(
@@ -240,7 +253,7 @@ fn peer(s: &UnixStream) -> Result<()> {
             && cred.uid == unsafe { libc::geteuid() },
         "foreign checks client"
     );
-    Ok(())
+    Ok(cred.pid)
 }
 fn send_fd(socket: &UnixStream, fd: i32) -> Result<()> {
     let mut byte = 1u8;
@@ -464,6 +477,7 @@ fn call(
                 branch: t.branch,
                 revision: t.head,
                 automatic,
+                requested_at: monotonic_nanos(),
             },
             exec,
         },
@@ -528,21 +542,39 @@ fn observed(dir: &Path) -> Result<Option<View>> {
     }
     Ok(view)
 }
-fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
+fn close(window: u32, session: Option<u64>, automatic_before: Option<u64>) -> Result<()> {
     let window_start = start(window).context("identify checking cleanup window")?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut errors = vec![];
     let mut pending = vec![];
     // Initiate independent teardowns together, then await one absolute deadline.
-    for dir in fs::read_dir(root()?)? {
-        let dir = dir?.path();
-        let Some(v) = load(&dir)? else { continue };
+    for entry in fs::read_dir(root()?)? {
+        let dir =
+            match entry.and_then(|entry| Ok(entry.file_type()?.is_dir().then(|| entry.path()))) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => continue,
+                Err(error) => {
+                    errors.push(format!("listing check state: {error}"));
+                    continue;
+                }
+            };
+        let v = match load(&dir) {
+            Ok(Some(view)) => view,
+            Ok(None) => continue,
+            Err(error) => {
+                errors.push(format!(
+                    "reading check state in {}: {error:#}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
         for e in v.active.iter().chain(v.queue.iter()) {
             if e.owner.window == window
                 // Workbox restarts can reuse PIDs while old check state survives.
                 && e.owner.window_start == window_start
                 && session.is_none_or(|s| s == e.owner.session)
-                && (!automatic || e.automatic)
+                && automatic_before.is_none_or(|cutoff| e.automatic && e.requested_at <= cutoff)
             {
                 let result = (|| -> Result<UnixStream> {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -555,7 +587,12 @@ fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
                         &mut s,
                         &Request {
                             action: "cancel".into(),
-                            entry: e.clone(),
+                            // The worker rechecks this condition against its live
+                            // queue. A UI request can pin the turn after our read.
+                            entry: Entry {
+                                automatic: automatic_before.is_some(),
+                                ..e.clone()
+                            },
                             exec: None,
                         },
                     )?;
@@ -596,13 +633,13 @@ fn close(window: u32, session: Option<u64>, automatic: bool) -> Result<()> {
     Ok(())
 }
 pub fn close_session(window: u32, session: u64) -> Result<()> {
-    close(window, Some(session), false)
+    close(window, Some(session), None)
 }
-pub fn finish_turn(window: u32, session: u64) -> Result<()> {
-    close(window, Some(session), true)
+pub fn finish_turn(window: u32, session: u64, cutoff: u64) -> Result<()> {
+    close(window, Some(session), Some(cutoff))
 }
 pub fn close_window(window: u32) -> Result<()> {
-    close(window, None, false)
+    close(window, None, None)
 }
 pub fn removal_guard(repository: &worktree::Repository, t: &worktree::Worktree) -> Result<File> {
     let dir = root()?.join(compose::project_id(repository));
@@ -933,6 +970,7 @@ fn queue_entry(v: &mut View, entry: &Entry) -> Result<()> {
         if !entry.automatic {
             existing.automatic = false;
         }
+        existing.requested_at = existing.requested_at.max(entry.requested_at);
     } else {
         v.queue.push(entry.clone());
     }
@@ -1273,8 +1311,11 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
                     }
                 }
                 "release" | "cancel" => {
-                    v.queue.retain(|e| !e.owner.same(owner));
-                    if is_active {
+                    v.queue.retain(|e| !e.cancellable_by(&r.entry));
+                    if v.active
+                        .as_ref()
+                        .is_some_and(|e| e.cancellable_by(&r.entry))
+                    {
                         cancelled_owner = Some(owner.clone());
                         rebuild = false;
                         if v.phase == Phase::Active {
@@ -1352,10 +1393,13 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
             }
         });
         disconnected.retain(|o| {
-            v.active
+            !waiting
                 .iter()
-                .chain(v.queue.iter())
-                .any(|e| e.owner.same(o) && e.automatic)
+                .any(|w| w.action == "acquire" && w.entry.owner.same(o))
+                && v.active
+                    .iter()
+                    .chain(v.queue.iter())
+                    .any(|e| e.owner.same(o) && e.automatic)
         });
         if let Some(e) = v.active.as_ref() {
             if disconnected.iter().any(|o| e.owner.same(o)) {
@@ -1457,7 +1501,7 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
                     ("down", Ok(_)) => {
                         v.environment = None;
                         save_execs(dir, &[])?;
-                        if rebuild {
+                        if std::mem::take(&mut rebuild) {
                             v.phase = Phase::Starting;
                         } else {
                             v.active = None;
@@ -1517,6 +1561,8 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
                 save(dir, &v)?;
             }
         }
+        let mut delivered_grant = false;
+        let mut failed_grant = false;
         waiting.retain_mut(|w| {
             let own = v
                 .active
@@ -1548,14 +1594,21 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
                         worker: std::process::id(),
                     },
                 );
-                if sent.is_err() && ready && w.action == "acquire" {
-                    cancelled_owner = Some(w.entry.owner.clone());
+                if ready && w.action == "acquire" {
+                    delivered_grant |= sent.is_ok();
+                    failed_grant |= sent.is_err();
                 }
                 false
             } else {
                 true
             }
         });
+        if failed_grant
+            && !delivered_grant
+            && let Some(e) = v.active.as_ref().filter(|e| e.automatic)
+        {
+            cancelled_owner = Some(e.owner.clone());
+        }
         if cancelled_owner
             .as_ref()
             .is_some_and(|o| v.active.as_ref().is_some_and(|e| e.owner.same(o)))
@@ -1810,7 +1863,7 @@ pub fn cli(args: &[OsString], repo: &Path) -> Result<()> {
     }
     let owner = Owner::from_env()?;
     if automatic {
-        finish_turn(owner.window, owner.session)?;
+        finish_turn(owner.window, owner.session, monotonic_nanos())?;
         return Ok(());
     }
     let view = match action {
@@ -1835,6 +1888,7 @@ pub fn cli(args: &[OsString], repo: &Path) -> Result<()> {
                 branch: t.branch,
                 revision: t.head,
                 automatic: true,
+                requested_at: 0,
             };
             frame(
                 &mut socket,
@@ -1991,6 +2045,7 @@ mod tests {
             branch: session.to_string(),
             revision: "revision".into(),
             automatic: true,
+            requested_at: 0,
         }
     }
     #[test]
@@ -2023,7 +2078,51 @@ mod tests {
         assert!(queue_entry(&mut v, &a).is_err());
     }
     #[test]
+    fn delayed_idle_cleanup_spares_renewed_and_pinned_turns() {
+        let mut view = empty(PathBuf::from("repo"));
+        let mut request = entry(1);
+        request.requested_at = 10;
+        queue_entry(&mut view, &request).unwrap();
+        let finished = view.queue[0].clone();
+        assert!(view.queue[0].cancellable_by(&finished));
+
+        request.requested_at = 20;
+        queue_entry(&mut view, &request).unwrap();
+        queue_entry(&mut view, &finished).unwrap();
+        assert!(!view.queue[0].cancellable_by(&finished));
+        assert!(view.queue[0].cancellable_by(&request));
+
+        let mut manual = request.clone();
+        manual.automatic = false;
+        queue_entry(&mut view, &manual).unwrap();
+        assert!(!view.queue[0].cancellable_by(&request));
+        assert!(view.queue[0].cancellable_by(&manual));
+    }
+    // A concurrent test forking a PTY briefly holds every open file description until exec.
+    // To test the instant the last holder drops, run these assertions without other fork threads.
+    fn isolated_lock_test(name: &str) -> bool {
+        let test = format!("checks::tests::{name}");
+        if std::env::var("CRIT_LOCK_TEST").ok().as_ref() == Some(&test) {
+            return true;
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env("CRIT_LOCK_TEST", &test)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        false
+    }
+
+    #[test]
     fn lifecycle_lock_excludes_successors_until_last_holder_drops() {
+        if !isolated_lock_test("lifecycle_lock_excludes_successors_until_last_holder_drops") {
+            return;
+        }
         let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let path = dir.path().join("project.lock");
         let first = lock(&path, true).unwrap();
@@ -2046,6 +2145,9 @@ mod tests {
     }
     #[test]
     fn transferred_lock_blocks_successor_after_original_owner_drops() {
+        if !isolated_lock_test("transferred_lock_blocks_successor_after_original_owner_drops") {
+            return;
+        }
         let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
         let path = dir.path().join("project.lock");
         let original = lock(&path, true).unwrap();

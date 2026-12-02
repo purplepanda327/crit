@@ -80,14 +80,15 @@ export default function (pi) {
 
   async function initialize(_event, ctx) {
     if (!root(ctx, true)) return;
-    await checks?.finish(ctx.cwd);
-    epoch += 1;
+    const generation = ++epoch;
     cancelIdle();
     blocked = 0;
     blockedMessage = undefined;
     failure = undefined;
     const idle = ctx.isIdle?.();
     active = typeof idle === "boolean" ? !idle : undefined;
+    await checks?.finishLifecycle(ctx.cwd);
+    if (generation !== epoch) return;
     // OMP awaits lifecycle handlers. Deliver before its synchronous UI startup
     // can stall the event loop beyond the socket's bounded handshake timeout.
     return publish(ctx);
@@ -98,6 +99,7 @@ export default function (pi) {
   pi.on("session_branch", initialize);
   pi.on("agent_start", (_event, ctx) => {
     if (!root(ctx)) return;
+    epoch++;
     cancelIdle();
     failure = undefined;
     active = true;
@@ -131,7 +133,9 @@ export default function (pi) {
   });
   pi.on("agent_end", async (event, ctx) => {
     if (!root(ctx)) return;
-    if (event.willContinue !== true) await checks?.finish(ctx.cwd);
+    const generation = epoch;
+    if (event.willContinue !== true) await checks?.finishLifecycle(ctx.cwd);
+    if (generation !== epoch) return;
     if (active !== true || event.willContinue === true) return publish(ctx);
     cancelIdle();
     active = false;
@@ -148,11 +152,13 @@ export default function (pi) {
   pi.on("session_shutdown", async (_event, ctx) => {
     if (!root(ctx)) return;
     cancelIdle();
-    await checks?.finish(ctx.cwd);
+    const generation = epoch;
+    await checks?.finishLifecycle(ctx.cwd);
+    if (generation !== epoch) return;
     // Preserve a valid identity during teardown, but capture a draft/session
     // that became durable since the last normal lifecycle event.
     const file = ctx.sessionManager?.getSessionFile?.();
-    await reporter.report("exited", undefined, () => true,
+    await reporter.report("exited", undefined, () => generation === epoch,
       typeof file === "string" && file && existsSync(file) ? resolve(file) : undefined);
   });
 }

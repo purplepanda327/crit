@@ -62,6 +62,15 @@ impl Selection {
         }
         self.cells
             .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+            .filter(|cell| !cell.is_wide() || col + 1 < self.cols)
+    }
+
+    fn displayed_text(&self, row: u16, col: u16) -> &str {
+        match self.cell(row, col) {
+            Some(cell) if cell.is_wide_continuation() => "",
+            Some(cell) if cell.has_contents() => cell.contents(),
+            _ => " ",
+        }
     }
 
     fn range(&self) -> ((u16, u16), (u16, u16)) {
@@ -113,15 +122,7 @@ impl Selection {
             let first = if row == start.0 { start.1 } else { 0 };
             let last = if row == end.0 { end.1 } else { self.cols - 1 };
             for col in first..=last {
-                let cell = self.cell(row, col).unwrap();
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                text.push_str(if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " "
-                });
+                text.push_str(self.displayed_text(row, col));
             }
             if !self.wrapped[usize::from(row)] || row == end.0 {
                 text.truncate(text.trim_end_matches(' ').len());
@@ -154,17 +155,10 @@ impl Selection {
         let mut position = 0;
         for r in first..=last {
             for c in 0..self.cols {
-                let cell = self.cell(r, c)?;
                 if (r, c) == (row, col) {
                     position = line.len();
                 }
-                if !cell.is_wide_continuation() {
-                    line.push_str(if cell.has_contents() {
-                        cell.contents()
-                    } else {
-                        " "
-                    });
-                }
+                line.push_str(self.displayed_text(r, c));
             }
         }
         let separator = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`');
@@ -180,10 +174,24 @@ impl Selection {
             .filter_map(|scheme| token.find(scheme))
             .min()?;
         let mut uri = token[offset..].trim_end_matches(['.', ',', ';', ':', '!']);
-        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
-            while uri.ends_with(close) && uri.matches(close).count() > uri.matches(open).count() {
-                uri = &uri[..uri.len() - 1];
-            }
+        if uri.ends_with([')', ']', '}']) {
+            // Strip unmatched closers from the outside in, keeping balanced URI path components.
+            let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+            let mut excess = pairs.map(|(open, close)| {
+                uri.matches(close)
+                    .count()
+                    .saturating_sub(uri.matches(open).count())
+            });
+            uri = uri.trim_end_matches(|ch| {
+                let Some(index) = pairs.iter().position(|&(_, close)| close == ch) else {
+                    return false;
+                };
+                if excess[index] == 0 {
+                    return false;
+                }
+                excess[index] -= 1;
+                true
+            });
         }
         let link_start = start + offset;
         (position >= link_start && position < link_start + uri.len()).then(|| uri.to_owned())
@@ -213,6 +221,16 @@ mod tests {
         );
     }
     #[test]
+    fn links_discard_nested_surrounding_delimiters_in_any_order() {
+        let mut parser = vt100::Parser::new(3, 24, 0);
+        parser.process(b"See [{(https://example.org/a(b))}].");
+        let body = Rect::new(0, 0, 24, 3);
+        let clicked = |x, y| Selection::new(1, body, parser.screen(), x, y).link();
+        assert_eq!(clicked(10, 0).as_deref(), Some("https://example.org/a(b)"));
+        assert_eq!(clicked(7, 1), None); // the outer closing parenthesis
+    }
+
+    #[test]
     fn selection_survives_widened_scrollback() {
         let mut parser = vt100::Parser::new(4, 40, 100);
         for line in 0..20 {
@@ -223,6 +241,17 @@ mod tests {
         let mut selection = Selection::new(1, Rect::new(1, 3, 80, 4), parser.screen(), 1, 3);
         selection.update(80, 6);
         assert_eq!(selection.text(), "line-11\nline-12\nline-13\nline-14");
+    }
+    #[test]
+    fn clipped_history_glyphs_are_neither_copied_nor_opened() {
+        let mut parser = vt100::Parser::new(2, 5, 3);
+        parser.process("ab\x1b]8;;https://example.org\x07界\x1b]8;;\x07\r\nx\r\ny".as_bytes());
+        parser.screen_mut().set_size(2, 3);
+        parser.screen_mut().set_scrollback(1);
+        let mut selection = Selection::new(1, Rect::new(0, 0, 3, 2), parser.screen(), 2, 0);
+        assert_eq!(selection.link(), None);
+        selection.update(0, 0);
+        assert_eq!(selection.text(), "ab");
     }
     #[test]
     fn highlights_cover_whole_wide_characters_and_full_middle_rows() {

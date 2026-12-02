@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Crit
+Comment=Terminals and coding agents organized by project
+Exec=crit desktop
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true

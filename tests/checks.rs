@@ -350,7 +350,10 @@ fn automatic_release_ignores_reused_window_pid_but_reports_current_owner_cleanup
         .unwrap()
         .parse()
         .unwrap();
-    let directory = native.directory.path().join("state/crit/checks/old-project");
+    let directory = native
+        .directory
+        .path()
+        .join("state/crit/checks/old-project");
     fs::create_dir_all(&directory).unwrap();
     let path = directory.join("view.json");
     let mut entry = serde_json::json!({
@@ -388,6 +391,10 @@ fn automatic_release_ignores_reused_window_pid_but_reports_current_owner_cleanup
     }
 
     entry["owner"]["window_start"] = window_start.into();
+    // A corrupt sibling must not prevent cleanup from reaching this owner's project.
+    let broken = directory.with_file_name("broken-project");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("view.json"), "{").unwrap();
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
@@ -403,6 +410,7 @@ fn automatic_release_ignores_reused_window_pid_but_reports_current_owner_cleanup
         .output()
         .unwrap();
     assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("broken-project"));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("check coordinator absent; runtime cleanup is uncertain")

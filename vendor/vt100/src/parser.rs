@@ -22,7 +22,7 @@ enum OscState {
     /// Directly after an ESC.
     Escape,
     /// Inside an OSC string, with this many bytes of its body seen so far.
-    Osc(usize),
+    Osc { len: usize, possible_status: bool },
     /// Skipping the rest of an OSC string that is longer than `MAX_OSC_LEN`.
     Discard,
 }
@@ -97,7 +97,7 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                 }
                 OscState::Escape => {
                     self.osc = match rest[0] {
-                        b']' => OscState::Osc(0),
+                        b']' => OscState::Osc { len: 0, possible_status: true },
                         // CAN and SUB abort the sequence
                         0x18 | 0x1a => OscState::Ground,
                         // vte keeps waiting for the final byte through other
@@ -107,12 +107,20 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                     };
                     i += 1;
                 }
-                OscState::Osc(len) => {
+                OscState::Osc { len, possible_status } => {
                     let body = rest
                         .iter()
                         .position(|&b| ends_osc(b))
                         .unwrap_or(rest.len());
-                    let room = MAX_OSC_LEN - len;
+                    // Check the short identifier across read boundaries. OSC 7501
+                    // has a tighter 4 KiB wire limit than clipboard transfers.
+                    const STATUS: &[u8] = b"7501;";
+                    let prefix_left = STATUS.len().saturating_sub(len);
+                    let checked = body.min(prefix_left);
+                    let possible_status = possible_status
+                        && (checked == 0 || rest[..checked] == STATUS[len..len + checked]);
+                    let limit = if possible_status { 4092 } else { MAX_OSC_LEN };
+                    let room = limit - len;
                     if body > room {
                         // vte has buffered the body up to the cap by now:
                         // drop that without dispatching it, and skip the rest
@@ -124,7 +132,7 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                         i += room;
                         fed = i;
                     } else if body == rest.len() {
-                        self.osc = OscState::Osc(len + body);
+                        self.osc = OscState::Osc { len: len + body, possible_status };
                         i = bytes.len();
                     } else {
                         self.osc = if rest[body] == ESC {

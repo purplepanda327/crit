@@ -86,11 +86,11 @@ impl Screen {
         }
     }
 
-    /// Resizes the terminal.
+    /// Resizes the terminal to at least one row and one column.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
-        self.grid.set_size(crate::grid::Size { rows, cols });
-        self.alternate_grid
-            .set_size(crate::grid::Size { rows, cols });
+        let size = crate::grid::Size::new(rows, cols);
+        self.grid.set_size(size);
+        self.alternate_grid.set_size(size);
     }
 
     /// Returns the current size of the terminal.
@@ -125,6 +125,12 @@ impl Screen {
         self.grid().scrollback()
     }
 
+    /// Returns the number of retained scrollback rows available on the active screen.
+    #[must_use]
+    pub fn history_rows(&self) -> usize {
+        self.grid().history_rows()
+    }
+
     /// Returns the text contents of the terminal.
     ///
     /// This will not include any formatting information, and will be in plain
@@ -148,6 +154,7 @@ impl Screen {
     ///
     /// Newlines will not be included.
     pub fn rows(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
+        let width = width.min(self.size().1.saturating_sub(start));
         self.grid().visible_rows().map(move |row| {
             let mut contents = String::new();
             row.write_contents(&mut contents, start, width, false);
@@ -169,9 +176,11 @@ impl Screen {
         end_row: u16,
         end_col: u16,
     ) -> String {
+        let (_, cols) = self.size();
+        let start_col = start_col.min(cols);
+        let end_col = end_col.min(cols);
         match start_row.cmp(&end_row) {
             std::cmp::Ordering::Less => {
-                let (_, cols) = self.size();
                 let mut contents = String::new();
                 for (i, row) in self
                     .grid()
@@ -264,13 +273,16 @@ impl Screen {
     // the unwraps in this method shouldn't be reachable
     #[allow(clippy::missing_panics_doc)]
     pub fn rows_formatted(&self, start: u16, width: u16) -> impl Iterator<Item = Vec<u8>> + '_ {
+        let width = width.min(self.size().1.saturating_sub(start));
         let mut wrapping = false;
         self.grid().visible_rows().enumerate().map(move |(i, row)| {
             // number of rows in a grid is stored in a u16 (see Size), so
             // visible_rows can never return enough rows to overflow here
             let i = i.try_into().unwrap();
             let mut contents = vec![];
-            row.write_contents_formatted(&mut contents, start, width, i, wrapping, None, None);
+            if width > 0 {
+                row.write_contents_formatted(&mut contents, start, width, i, wrapping, None, None);
+            }
             if start == 0 && width == self.grid.size().cols {
                 wrapping = row.wrapped();
             }
@@ -296,6 +308,14 @@ impl Screen {
     }
 
     fn write_contents_diff(&self, contents: &mut Vec<u8>, prev: &Self) {
+        if self.size() != prev.size() {
+            // A full redraw resets SGR, which leaves the old OSC 8 link open.
+            if prev.attrs.hyperlink.is_some() {
+                contents.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
+            self.write_contents_formatted(contents);
+            return;
+        }
         if self.hide_cursor() != prev.hide_cursor() {
             crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         }
@@ -321,28 +341,38 @@ impl Screen {
         start: u16,
         width: u16,
     ) -> impl Iterator<Item = Vec<u8>> + 'a {
-        self.grid()
-            .visible_rows()
-            .zip(prev.grid().visible_rows())
-            .enumerate()
-            .map(move |(i, (row, prev_row))| {
-                // number of rows in a grid is stored in a u16 (see Size), so
-                // visible_rows can never return enough rows to overflow here
-                let i = i.try_into().unwrap();
-                let mut contents = vec![];
-                row.write_contents_diff(
-                    &mut contents,
-                    prev_row,
-                    start,
-                    width,
-                    i,
-                    false,
-                    false,
-                    crate::grid::Pos { row: i, col: start },
-                    crate::attrs::Attrs::default(),
-                );
-                contents
-            })
+        let size = self.grid().size();
+        let width = width.min(size.cols.saturating_sub(start));
+        // Compare against the rows the receiver actually has after resizing.
+        // Shrinking can move old rows into history; growing introduces blanks.
+        let previous = if size == prev.grid().size() {
+            std::borrow::Cow::Borrowed(prev.grid())
+        } else {
+            let mut grid = prev.grid().clone();
+            grid.set_size(size);
+            std::borrow::Cow::Owned(grid)
+        };
+        self.grid().visible_rows().enumerate().map(move |(i, row)| {
+            // number of rows in a grid is stored in a u16 (see Size), so
+            // visible_rows can never return enough rows to overflow here
+            let i = i.try_into().unwrap();
+            let mut contents = vec![];
+            if width == 0 {
+                return contents;
+            }
+            row.write_contents_diff(
+                &mut contents,
+                previous.visible_row(i).unwrap(),
+                start,
+                width,
+                i,
+                false,
+                false,
+                crate::grid::Pos { row: i, col: start },
+                crate::attrs::Attrs::default(),
+            );
+            contents
+        })
     }
 
     /// Returns terminal escape sequences sufficient to set the current
@@ -444,6 +474,14 @@ impl Screen {
         (pos.row, pos.col)
     }
 
+    /// Returns the zero-based position for a cursor position report. In
+    /// origin mode the first row of the scrolling region is row zero.
+    #[must_use]
+    pub fn cursor_report_position(&self) -> (u16, u16) {
+        let pos = self.grid().report_pos();
+        (pos.row, pos.col)
+    }
+
     /// Returns terminal escape sequences sufficient to set the current
     /// cursor state of the terminal.
     ///
@@ -488,6 +526,9 @@ impl Screen {
     /// [`visible_rows`](Self::visible_rows) instead.
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&crate::Cell> {
+        if col >= self.size().1 {
+            return None;
+        }
         self.grid().visible_cell(crate::grid::Pos { row, col })
     }
 
@@ -497,6 +538,12 @@ impl Screen {
         self.grid()
             .visible_row(row)
             .is_some_and(crate::row::Row::wrapped)
+    }
+
+    /// Returns the active buffer's history and current rows in order, independent
+    /// of the scrollback offset. The alternate screen has its own buffer.
+    pub fn all_rows(&self) -> impl Iterator<Item = &crate::Row> {
+        self.grid().all_rows()
     }
 
     /// Returns the rows of the terminal from top to bottom, after taking the
@@ -733,6 +780,22 @@ impl Screen {
     }
 
     pub(crate) fn text(&mut self, c: char) {
+        // A printable ASCII character in a normal column affects only that cell. At the
+        // right margin or over a wide glyph, use the wrapping and neighbour handling below.
+        if (' '..='~').contains(&c) {
+            let grid = if self.alternate_screen() {
+                &mut self.alternate_grid
+            } else {
+                &mut self.grid
+            };
+            if let Some(cell) = grid.drawing_cell_mut(grid.pos()) {
+                if !cell.is_wide() && !cell.is_wide_continuation() {
+                    cell.set(c, false, self.attrs.clone());
+                    grid.col_inc(1);
+                    return;
+                }
+            }
+        }
         let pos = self.grid().pos();
         let size = self.grid().size();
 
@@ -912,7 +975,7 @@ impl Screen {
                     // wide character, so it must have the second half of the
                     // wide character after it.
                     .unwrap();
-                next_cell.set(' ', attrs.without_hyperlink());
+                next_cell.set(' ', false, attrs.without_hyperlink());
             }
 
             let continuation_hyperlink = if width > 1 {
@@ -929,7 +992,7 @@ impl Screen {
                 // called col_wrap() immediately before this, which ensures
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
-            cell.set(c, attrs);
+            cell.set(c, width > 1, attrs);
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
@@ -1109,8 +1172,8 @@ impl Screen {
     pub(crate) fn ed(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
         let attrs = self.attrs.without_hyperlink();
         match mode {
-            0 => self.grid_mut().erase_all_forward(attrs),
-            1 => self.grid_mut().erase_all_backward(attrs),
+            0 => self.grid_mut().erase_all_forward(&attrs),
+            1 => self.grid_mut().erase_all_backward(&attrs),
             2 => self.grid_mut().erase_all(attrs),
             3 => self.grid_mut().clear_scrollback(),
             _ => unhandled(self),
@@ -1126,8 +1189,8 @@ impl Screen {
     pub(crate) fn el(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
         let attrs = self.attrs.without_hyperlink();
         match mode {
-            0 => self.grid_mut().erase_row_forward(attrs),
-            1 => self.grid_mut().erase_row_backward(attrs),
+            0 => self.grid_mut().erase_row_forward(&attrs),
+            1 => self.grid_mut().erase_row_backward(&attrs),
             2 => self.grid_mut().erase_row(attrs),
             _ => unhandled(self),
         }
@@ -1171,7 +1234,7 @@ impl Screen {
     // CSI X
     pub(crate) fn ech(&mut self, count: u16) {
         let attrs = self.attrs.without_hyperlink();
-        self.grid_mut().erase_cells(count, attrs);
+        self.grid_mut().erase_cells(count, &attrs);
     }
 
     // CSI d
@@ -1306,7 +1369,7 @@ impl Screen {
                 [n] if (30..=37).contains(n) => {
                     self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }
-                [38, 2, r, g, b] => {
+                [38, 2, r, g, b] | [38, 2, 0, r, g, b] => {
                     self.attrs.fgcolor = crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
                 }
                 [38, 5, i] => {
@@ -1333,7 +1396,7 @@ impl Screen {
                 [n] if (40..=47).contains(n) => {
                     self.attrs.bgcolor = crate::Color::Idx(to_u8!(*n) - 40);
                 }
-                [48, 2, r, g, b] => {
+                [48, 2, r, g, b] | [48, 2, 0, r, g, b] => {
                     self.attrs.bgcolor = crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
                 }
                 [48, 5, i] => {

@@ -1,0 +1,322 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewTabDestination {
+    Home,
+    Folder,
+    NewWorktree,
+    ExistingWorktree,
+}
+
+const DESTINATIONS: &[NewTabDestination] = &[
+    NewTabDestination::Home,
+    NewTabDestination::Folder,
+    NewTabDestination::NewWorktree,
+    NewTabDestination::ExistingWorktree,
+];
+
+pub enum NewTabStep {
+    Destinations,
+    Folder(ProjectPicker),
+    Branch {
+        input: String,
+        request: u64,
+    },
+    Worktrees {
+        request: u64,
+        trees: Option<Vec<Worktree>>,
+        selected: usize,
+    },
+}
+
+pub struct NewTabPicker {
+    pub step: NewTabStep,
+    pub destinations: &'static [NewTabDestination],
+    pub selected: usize,
+    pub programs: Vec<AgentKind>,
+    pub program: usize,
+    pub project_name: Option<String>,
+    pub opening: Option<u64>,
+    pub error: Option<String>,
+    pub(crate) pointer: NewTabPointer,
+    explicit_program: bool,
+    base: PathBuf,
+    repository: Option<worktree::Repository>,
+    origin: String,
+}
+
+enum Outcome {
+    Stay,
+    Opened,
+    Creating,
+}
+
+impl NewTabPicker {
+    pub(super) fn new(app: &mut App) -> Result<Self> {
+        let (programs, program) = app.program_choices()?;
+        let base = app.focused().tree.path.clone();
+        let repository = app
+            .project
+            .repository
+            .as_ref()
+            .map(|repo| worktree::Repository {
+                root: base.clone(),
+                common_dir: repo.common_dir.clone(),
+            });
+        Ok(Self {
+            step: NewTabStep::Destinations,
+            destinations: if repository.is_some() {
+                DESTINATIONS
+            } else {
+                &DESTINATIONS[..2]
+            },
+            selected: 0,
+            programs,
+            program,
+            project_name: repository.as_ref().map(|_| app.project.name.clone()),
+            opening: None,
+            error: None,
+            pointer: Default::default(),
+            explicit_program: false,
+            base,
+            repository,
+            origin: app.focused().tree.id.clone(),
+        })
+    }
+
+    pub fn select_program(&mut self, index: usize) {
+        if self.opening.is_none() && index < self.programs.len() && index != self.program {
+            self.program = index;
+            self.explicit_program = true;
+            self.error = None;
+            self.pointer.invalidate();
+        }
+    }
+
+    pub(super) fn clipboard_request(&self) -> Option<u64> {
+        if self.opening.is_some() {
+            return None;
+        }
+        match &self.step {
+            NewTabStep::Branch { request, .. } => Some(*request),
+            NewTabStep::Folder(picker) => Some(picker.request),
+            _ => None,
+        }
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if self.opening.is_some() {
+            return;
+        }
+        match &mut self.step {
+            NewTabStep::Folder(picker) => picker.paste(text),
+            NewTabStep::Branch { input, .. } => paste_input(input, text, 256),
+            _ => return,
+        }
+        self.pointer.invalidate();
+        self.error = None;
+    }
+
+    fn open_path(&mut self, app: &mut App, path: PathBuf, fresh_tab: bool) -> Result<()> {
+        let request = app.new_request();
+        app.queue_open_path(request, path, Some(self.programs[self.program]), fresh_tab)?;
+        self.opening = Some(request);
+        self.pointer.invalidate();
+        Ok(())
+    }
+
+    fn key(&mut self, app: &mut App, key: KeyEvent) -> Result<Outcome> {
+        if self.opening.is_some() {
+            return Ok(Outcome::Stay);
+        }
+        let clicked_folder = self.pointer.take_folder();
+        if self.error.take().is_some() {
+            self.pointer.invalidate();
+        }
+        let count = self.programs.len();
+        if matches!(key.code, KeyCode::Left | KeyCode::Right) && key.modifiers.is_empty() {
+            let offset = if key.code == KeyCode::Right {
+                1
+            } else {
+                count - 1
+            };
+            self.select_program((self.program + offset) % count);
+            return Ok(Outcome::Stay);
+        }
+        match &mut self.step {
+            NewTabStep::Destinations => {
+                navigate(key, &mut self.selected, self.destinations.len());
+                if key.code == KeyCode::Enter {
+                    self.pointer.invalidate();
+                    match self.destinations[self.selected] {
+                        NewTabDestination::Home => {
+                            self.open_path(app, project_path("~", &self.base)?, true)?;
+                        }
+                        NewTabDestination::Folder => {
+                            let request = app.new_request();
+                            self.step = NewTabStep::Folder(ProjectPicker::new(
+                                self.base.clone(),
+                                &app.jobs,
+                                request,
+                            )?);
+                        }
+                        NewTabDestination::NewWorktree => {
+                            self.step = NewTabStep::Branch {
+                                input: String::new(),
+                                request: app.new_request(),
+                            };
+                        }
+                        NewTabDestination::ExistingWorktree => {
+                            let repository = self
+                                .repository
+                                .clone()
+                                .context("Open a Git project first")?;
+                            let request = app.new_request();
+                            app.jobs
+                                .try_send(Job::List {
+                                    request,
+                                    repository,
+                                    agent: None,
+                                })
+                                .context("command queue is busy")?;
+                            self.step = NewTabStep::Worktrees {
+                                request,
+                                trees: None,
+                                selected: 0,
+                            };
+                        }
+                    }
+                }
+            }
+            NewTabStep::Folder(folder) => {
+                let previous = (folder.selected, folder.input.len());
+                let choice = match (key.code, clicked_folder) {
+                    (KeyCode::Enter, Some(path)) => Some(ProjectSelection::Folder(path)),
+                    _ => folder.key(key)?,
+                };
+                if previous != (folder.selected, folder.input.len()) {
+                    self.pointer.invalidate();
+                }
+                if let Some(ProjectSelection::Folder(path)) = choice {
+                    self.open_path(app, path, false)?;
+                }
+            }
+            NewTabStep::Branch { input, .. } => {
+                if key.code == KeyCode::Enter {
+                    let branch = input.trim();
+                    anyhow::ensure!(!branch.is_empty(), "Enter a branch name");
+                    let repository = self
+                        .repository
+                        .clone()
+                        .context("Open a Git project first")?;
+                    anyhow::ensure!(
+                        project_slots(&app.project, &app.saved_projects).any(
+                            |(_, project)| project.common_dir()
+                                == Some(repository.common_dir.as_path())
+                                && project.workspaces.iter().any(|ws| ws.tree.id == self.origin
+                                    && ws.tree.path == repository.root)
+                        ),
+                        "The original workspace closed or moved. Reopen New tab in the desired checkout."
+                    );
+                    app.accept_agent(
+                        AgentTarget::NewWorktree {
+                            repository,
+                            branch: branch.to_owned(),
+                            split: None,
+                        },
+                        self.programs[self.program],
+                    )?;
+                    self.pointer.invalidate();
+                    return Ok(Outcome::Creating);
+                } else {
+                    edit_input(key, input, 256);
+                }
+            }
+            NewTabStep::Worktrees {
+                trees: Some(trees),
+                selected,
+                ..
+            } => {
+                let previous = *selected;
+                navigate(key, selected, trees.len());
+                if *selected != previous {
+                    self.pointer.invalidate();
+                }
+                if key.code == KeyCode::Enter
+                    && let Some(tree) = trees.get(*selected)
+                {
+                    let project = &self
+                        .repository
+                        .as_ref()
+                        .context("Open a Git project first")?
+                        .common_dir;
+                    let opened = project_slots(&app.project, &app.saved_projects)
+                        .find(|(_, p)| p.common_dir() == Some(project.as_path()))
+                        .is_some_and(|(_, p)| {
+                            p.workspaces
+                                .iter()
+                                .any(|ws| ws.tree.id == tree.id && !ws.sessions.is_empty())
+                        });
+                    let program =
+                        (self.explicit_program || !opened).then_some(self.programs[self.program]);
+                    app.open_checkout(project, tree, program)?;
+                    return Ok(Outcome::Opened);
+                }
+            }
+            NewTabStep::Worktrees { trees: None, .. } => {}
+        }
+        Ok(Outcome::Stay)
+    }
+
+    pub(super) fn worktree_request(&self, project: &Path, request: u64) -> bool {
+        self.repository
+            .as_ref()
+            .is_some_and(|repo| repo.common_dir == project)
+            && matches!(self.step, NewTabStep::Worktrees {request: wanted, trees: None, ..} if wanted == request)
+    }
+}
+
+impl App {
+    pub(super) fn new_tab_key(&mut self, mut picker: NewTabPicker, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            picker.pointer.invalidate();
+            picker.error = None;
+            // Cancel a pending open in place; the request ID prevents its reply stealing focus.
+            if picker.opening.take().is_none() {
+                if matches!(picker.step, NewTabStep::Destinations) {
+                    self.modal = self
+                        .tool_dialog
+                        .take()
+                        .map(|browser| Modal::Overview(*browser));
+                    return;
+                }
+                picker.step = NewTabStep::Destinations;
+            }
+            self.modal = Some(Modal::NewTab(picker));
+            return;
+        }
+
+        match picker.key(self, key) {
+            Ok(Outcome::Creating) => {
+                let project = picker.repository.as_ref().unwrap().common_dir.clone();
+                self.pending_creations.push_back((
+                    project,
+                    picker.origin.clone(),
+                    Modal::NewTab(picker),
+                ));
+                self.tool_dialog = None;
+                return;
+            }
+            Ok(Outcome::Opened) => {
+                self.tool_dialog = None;
+                return;
+            }
+            Ok(Outcome::Stay) => {}
+            Err(error) => {
+                picker.error = Some(format!("{error:#}"));
+                picker.pointer.invalidate();
+            }
+        }
+        self.modal = Some(Modal::NewTab(picker));
+    }
+}

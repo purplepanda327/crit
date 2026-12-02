@@ -15,6 +15,7 @@ async function tui(api) {
   const initial = process.env.CRIT_RESUME_ID;
   let observedSelection = false;
   let selectedBoundary = initial;
+  let deletedRoute;
 
   function routeID() {
     const route = api.ui.router.current();
@@ -73,16 +74,21 @@ async function tui(api) {
     return new Set([...ctx.statuses.keys(), ...[...ctx.blockers.values()].map((r) => r.sessionID)]);
   }
   function state(ctx) {
+    let unknownOwner = false;
     for (const request of ctx.blockers.values()) {
-      if (root(ctx, request.sessionID) === ctx.selected) {
+      const owner = root(ctx, request.sessionID);
+      if (owner === ctx.selected) {
         return ["blocked", request.title || request.message || request.action || "Waiting for user input"];
       }
+      if (!owner) unknownOwner = true;
     }
     if (ctx.errors.has(ctx.selected)) return ["blocked", ctx.errors.get(ctx.selected)];
     for (const id of ctx.statuses.keys()) {
-      if (root(ctx, id) === ctx.selected) return ["working"];
+      const owner = root(ctx, id);
+      if (owner === ctx.selected) return ["working"];
+      if (!owner) unknownOwner = true;
     }
-    if (ctx.hydrated && [...owners(ctx)].every((id) => root(ctx, id) !== undefined)) return ["idle"];
+    if (ctx.hydrated && !unknownOwner) return ["idle"];
     return ["unknown"];
   }
   function report(ctx) {
@@ -94,22 +100,31 @@ async function tui(api) {
   }
   function reconcile(ctx) {
     if (!current(ctx)) return;
+    function select(ancestor) {
+      const selected = ancestor === ctx.boundary ? ctx.boundary : ctx.route;
+      ctx.boundary = selected;
+      ctx.selected = selected;
+      selectedBoundary = selected;
+    }
+    const known = root(ctx, ctx.route);
+    if (known) select(known);
     report(ctx);
+    const unresolved = [...owners(ctx)].filter((id) => !root(ctx, id));
+    if (known && !unresolved.length) return;
     if (ctx.resolving) { ctx.resolveAgain = true; return; }
     ctx.resolving = true;
     void (async () => {
-      const ancestor = await resolveRoot(ctx, ctx.route);
-      if (!current(ctx) || !ancestor) return;
-      const selected = ancestor === ctx.boundary ? ctx.boundary : ctx.route;
-      if (selected !== ctx.selected) {
-        ctx.boundary = selected;
-        ctx.selected = selected;
-        selectedBoundary = selected;
+      if (!known) {
+        const ancestor = await resolveRoot(ctx, ctx.route);
+        if (!current(ctx) || !ancestor) return;
+        select(ancestor);
+        // Identity does not depend on every descendant lookup succeeding.
+        report(ctx);
       }
-      // Identity does not depend on all descendant lifecycle lookups succeeding.
-      report(ctx);
-      await Promise.all([...owners(ctx)].map((id) => resolveRoot(ctx, id)));
-      if (current(ctx)) report(ctx);
+      if (unresolved.length) {
+        await Promise.all(unresolved.map((id) => resolveRoot(ctx, id)));
+        if (current(ctx)) report(ctx);
+      }
     })().catch(() => {}).finally(() => {
       ctx.resolving = false;
       if (ctx.resolveAgain) { ctx.resolveAgain = false; reconcile(ctx); }
@@ -143,6 +158,7 @@ async function tui(api) {
         clearRequests(ctx, (r) => r.sessionID === id);
         if (ctx.selected === id || ctx.boundary === id || (!ctx.selected && ctx.route === id)) {
           ctx.controller.abort();
+          deletedRoute = ctx.route;
           context = undefined;
           selectedBoundary = undefined;
           void reporter.report("unknown", undefined, () => !disposed && context === undefined, null);
@@ -185,6 +201,8 @@ async function tui(api) {
   async function hydrate(ctx) {
     if (!current(ctx) || ctx.loading) return;
     ctx.loading = true;
+    // Only deltas received after this snapshot starts can supersede it.
+    ctx.events = [];
     try {
       const [statuses, permissions, forms] = await Promise.all([
         read(ctx, (options) => api.client.session.active(options)),
@@ -232,6 +250,9 @@ async function tui(api) {
   function syncSelection(reset = false) {
     if (disposed) return;
     const id = routeID();
+    // The router and session cache can lag the deletion event until navigation.
+    if (deletedRoute && id === deletedRoute) return;
+    deletedRoute = undefined;
     if (!reset && id === context?.route) return;
     const boundary = selectedBoundary;
     context?.controller.abort();

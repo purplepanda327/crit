@@ -103,7 +103,7 @@ struct Inner {
     percent: u8,
     /// How many CPUs Crit may use: the share is of these.
     cores: u32,
-    /// `percent` as the key hint shows it.
+    /// `percent` as the Resources panel shows it.
     label: String,
     limited: AtomicBool,
     /// Held while the scope is started, joined or retuned, so that whichever call comes last
@@ -436,7 +436,7 @@ impl Limiter {
         )
     }
 
-    /// The limit's state in the key hint: the share, LOW for the lower priority, or OFF.
+    /// The limit's state in the Resources panel: the share, LOW for the lower priority, or OFF.
     pub fn hint(&self) -> &str {
         match (&self.0.mechanism, self.limited()) {
             (_, false) => "OFF",
@@ -855,11 +855,38 @@ fn release(fifo: &Path, alive: &AtomicBool) -> Result<(), String> {
     }
 }
 
-/// Runs every process of the group that `pid` leads at a lower priority: a pane's own process
-/// leads its group. Children inherit the niceness, and an unprivileged process cannot undo it.
+/// Lowers the pane's threads, including the agent in the foreground process group.
+/// Setting each parent's niceness before listing its children covers later forks by inheritance.
 pub fn lower_priority(pid: u32) {
-    // It fails only for a group that is gone, which needs nothing.
-    unsafe { libc::setpriority(libc::PRIO_PGRP, pid as libc::id_t, NICENESS) };
+    let mut pending = vec![pid];
+    while let Some(process) = pending.pop() {
+        let Ok(tasks) = fs::read_dir(format!("/proc/{process}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Some(tid) = task
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // Threads can vanish while being enumerated. Only adjust this pane's session.
+            if unsafe { libc::getsid(tid as libc::pid_t) } != pid as libc::pid_t {
+                continue;
+            }
+            if unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) } < NICENESS {
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, NICENESS) };
+            }
+            if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                pending.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|child| child.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
 }
 
 /// The agents' scheduling class and timer slack on the calling thread, from which an agent it
@@ -947,7 +974,13 @@ fn reclass(cgroup: &Path, batch: bool) {
     while let Some(cgroup) = cgroups.pop() {
         // A cgroup that is gone holds no thread.
         if let Ok(threads) = fs::read_to_string(cgroup.join("cgroup.threads")) {
-            for tid in threads.lines().filter_map(|tid| tid.parse().ok()) {
+            // A task outside our PID namespace can be reported as 0; to
+            // sched_setscheduler that value means the calling thread.
+            for tid in threads
+                .lines()
+                .filter_map(|tid| tid.parse().ok())
+                .filter(|tid| *tid > 0)
+            {
                 set_class(tid, batch);
             }
         }
@@ -1066,8 +1099,15 @@ pub fn agent_cpus(sys: &Path, percent: u8) -> Option<Vec<u32>> {
 /// `0-3,8,10-11`, in ascending order; `None` for anything else.
 pub fn cpu_list(list: &str) -> Option<Vec<u32>> {
     let mut cpus = Vec::new();
-    for range in list.trim().split(',').filter(|range| !range.is_empty()) {
+    let list = list.trim();
+    if list.is_empty() {
+        return Some(cpus);
+    }
+    for range in list.split(',') {
         let (first, last) = range.split_once('-').unwrap_or((range, range));
+        if !first.bytes().all(|b| b.is_ascii_digit()) || !last.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let (first, last): (u32, u32) = (first.parse().ok()?, last.parse().ok()?);
         if first > last {
             return None;
@@ -1819,7 +1859,9 @@ mod tests {
         assert_eq!(cpu_list("8,0"), Some(vec![0, 8]));
         assert_eq!(cpu_list("3\n"), Some(vec![3]));
         assert_eq!(cpu_list("\n"), Some(Vec::new()));
-        for list in ["a", "3-1", "1-", "-1", "0-3:2/4", "1;2"] {
+        for list in [
+            "a", "3-1", "1-", "-1", "0-3:2/4", "1;2", ",1", "1,", "1,,2", "+2",
+        ] {
             assert_eq!(cpu_list(list), None, "{list:?}");
         }
     }
@@ -2074,17 +2116,18 @@ mod tests {
             tids.join("\n")
         };
         let cgroup = tempfile::tempdir().unwrap();
-        let listed = format!("{}\n{}\nnone\n", threads(normal.id()), i32::MAX);
+        let listed = format!("{}\n{}\nnone\n0\n", threads(normal.id()), i32::MAX);
         fs::write(cgroup.path().join("cgroup.threads"), listed).unwrap();
         fs::create_dir(cgroup.path().join("tools")).unwrap();
         let listed = format!("{}\n", threads(idle.id()));
         fs::write(cgroup.path().join("tools/cgroup.threads"), listed).unwrap();
         let mut seen = Vec::new();
+        let caller = policy(0);
         if checked {
             reclass(cgroup.path(), true);
-            seen.push(classes());
+            seen.push((classes(), policy(0)));
             reclass(cgroup.path(), false);
-            seen.push(classes());
+            seen.push((classes(), policy(0)));
         }
         for child in [&mut normal, &mut idle] {
             child.kill().unwrap();
@@ -2097,8 +2140,8 @@ mod tests {
         assert_eq!(
             seen,
             [
-                (libc::SCHED_BATCH, libc::SCHED_IDLE),
-                (libc::SCHED_OTHER, libc::SCHED_IDLE)
+                ((libc::SCHED_BATCH, libc::SCHED_IDLE), caller),
+                ((libc::SCHED_OTHER, libc::SCHED_IDLE), caller)
             ]
         );
         // Gone threads and cgroups are no error.

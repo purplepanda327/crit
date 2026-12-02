@@ -166,6 +166,23 @@ fn formatted_contents_and_diffs_roundtrip_cell_links() {
 }
 
 #[test]
+fn redraw_after_resize_clears_old_links_and_reaches_new_cells() {
+    let mut parser = Parser::new(2, 3, 0);
+    parser.process(START);
+    parser.process(b"old");
+    let before = parser.screen().clone();
+    let mut replay = Parser::new(2, 3, 0);
+    replay.process(&before.contents_formatted());
+    parser.screen_mut().set_size(3, 6);
+    replay.screen_mut().set_size(3, 6);
+    parser.process(CLOSE);
+    parser.process(b"\x1b[Hnew\x1b[3;5Hx");
+    replay.process(&parser.screen().contents_diff(&before));
+    assert_eq!(replay.screen().contents(), parser.screen().contents());
+    assert_eq!(link(&replay, 0, 0), None);
+}
+
+#[test]
 fn cursor_restore_does_not_resurrect_a_closed_link() {
     let mut parser = Parser::new(5, 40, 0);
     parser.process(

@@ -1,11 +1,17 @@
+mod new_tab;
+
+use crate::dialog_size::{DialogSizes, Layer as DialogLayer};
+use crate::tiles::{Axis, Cut};
 use crate::{
     app::{
-        App, COMMANDS, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker,
-        Scrollbar, SplitDivider, TabHit, Workspace, WorktreeHit, WorktreeHitAction, project_slots,
+        App, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker, Scrollbar,
+        SettingsDialog, SplitDivider, TabHit, Workspace, WorkspaceView, WorktreeHit,
+        WorktreeHitAction, project_slots,
     },
     checks::{Phase, View},
     integration::AgentState,
-    updates::{State as UpdateState, TOOLS as UPDATE_TOOLS},
+    intent::Agent,
+    keys::Action,
 };
 use anyhow::Result;
 use ratatui::{
@@ -14,9 +20,10 @@ use ratatui::{
     layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListState, Paragraph, Wrap},
 };
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -29,11 +36,14 @@ const FG: Color = Color::Rgb(224, 228, 232);
 const BG: Color = Color::Reset;
 const MUTED: Color = Color::Rgb(154, 165, 180);
 const BORDER: Color = Color::Rgb(51, 62, 77);
-const HEADER_DIVIDER: Color = Color::Rgb(112, 114, 116);
+const TOOLBAR: Color = Color::Reset;
+const CHROME_MUTED: Color = Color::Rgb(176, 169, 178);
+const PANE_EDGE_DIM: Color = Color::Rgb(53, 48, 53);
 const SURFACE: Color = Color::Rgb(32, 44, 56);
 const ACCENT: Color = Color::Rgb(144, 191, 255);
 const GREEN: Color = Color::Rgb(165, 214, 179);
 const AMBER: Color = Color::Rgb(232, 188, 128);
+const FAILURE: Color = Color::Rgb(237, 145, 145);
 
 /// Maximum columns for a worktree label. Short names take only the room they need; longer
 /// names scroll through a bounded slot.
@@ -58,11 +68,14 @@ static ANIMATION: LazyLock<Instant> = LazyLock::new(Instant::now);
 fn areas(app: &App, size: Size) -> ([Rect; 2], usize) {
     // The worktree pane takes columns from the content, so a split that no longer
     // fits beside it collapses.
-    let pane = worktree_pane_width(app, size.width);
+    let pane = app.resource_columns(size.width);
     pane_areas(
         app.project.layout,
-        app.project.secondary.is_some(),
-        app.project.split_ratio,
+        app.project.secondary.is_some() && !app.zoomed,
+        match app.project.layout {
+            LayoutMode::Horizontal => app.project.height_ratio,
+            _ => app.project.split_ratio,
+        },
         Size::new(size.width - pane, size.height),
     )
 }
@@ -72,24 +85,38 @@ const WORKTREE_PANE_MIN_WINDOW: u16 = 60;
 /// Columns of a worktree pane cell (🗑 or ×): the glyph and a space on each side.
 const WORKTREE_CELL: u16 = 3;
 
-/// Columns the worktree pane takes from a window `width` wide: none while it is closed or the
-/// window is too narrow, where the terminal keeps the full width and the flag stays set.
-fn worktree_pane_width(app: &App, width: u16) -> u16 {
-    if app.worktree_pane.is_some() && width >= WORKTREE_PANE_MIN_WINDOW {
-        (width / 3).clamp(26, 40)
-    } else {
-        0
+/// Clamp the sidebar to two thirds of the window and leave at least 34 terminal columns.
+pub(crate) fn resource_columns(width: u16, preferred: Option<u16>) -> u16 {
+    if width < WORKTREE_PANE_MIN_WINDOW {
+        return 0;
     }
+    let max = (width - 34).min((u32::from(width) * 2 / 3) as u16);
+    preferred
+        .unwrap_or_else(|| (width / 3).clamp(26, 40))
+        .clamp(26, max)
+}
+
+/// Initial PTY geometry before any split is applied, also used for a full-width pane.
+pub(crate) fn terminal_area(size: Size, sidebar: u16) -> Rect {
+    // Short terminals fit the divider on the tab baseline instead of spending a PTY row.
+    let top = 1 + u16::from(size.height >= 24);
+    Rect::new(
+        0,
+        top,
+        size.width - sidebar,
+        size.height.saturating_sub(top),
+    )
 }
 
 fn pane_areas(layout: LayoutMode, split: bool, split_ratio: u16, size: Size) -> ([Rect; 2], usize) {
-    let main = Rect::new(0, 1, size.width, size.height.saturating_sub(1));
+    let main = terminal_area(size, 0);
     if !split || layout == LayoutMode::Full || size.width < 60 || size.height < 16 {
         return ([main, Rect::default()], 1);
     }
     match layout {
         LayoutMode::Vertical => {
-            let width = SplitDivider::left_width(main.width, split_ratio);
+            let width =
+                Cut::pair(Axis::Columns).position(main.width, split_ratio, &Default::default());
             (
                 [
                     Rect::new(main.x, main.y, width, main.height),
@@ -99,7 +126,8 @@ fn pane_areas(layout: LayoutMode, split: bool, split_ratio: u16, size: Size) -> 
             )
         }
         LayoutMode::Horizontal => {
-            let height = main.height.saturating_sub(1) / 2;
+            let height =
+                Cut::pair(Axis::Rows).position(main.height, split_ratio, &Default::default());
             (
                 [
                     Rect::new(main.x, main.y, main.width, height),
@@ -116,49 +144,129 @@ fn pane_areas(layout: LayoutMode, split: bool, split_ratio: u16, size: Size) -> 
         LayoutMode::Full => ([main, Rect::default()], 1),
     }
 }
-/// Columns kept clear on each side of terminal content.
-/// Crit zeroes Kitty's own padding in its window, so this is the only gap
-/// between text and the window edge; the tab bar still runs edge to edge.
+// Split panes use the side gutters for the scrollbar and draggable divider.
 const MARGIN: u16 = 1;
-// One workspace header row, followed by a thin horizontal divider.
-const HEADER_ROWS: u16 = 2;
-fn body(area: Rect) -> Rect {
+
+fn split_body(area: Rect) -> Rect {
     Rect::new(
         area.x + MARGIN,
-        area.y + area.height.min(HEADER_ROWS),
+        area.y + area.height.min(1),
         area.width.saturating_sub(2 * MARGIN),
-        area.height.saturating_sub(HEADER_ROWS),
+        area.height.saturating_sub(1),
     )
 }
 
-fn split_divider(layout: LayoutMode, panes: [Rect; 2], count: usize) -> Option<SplitDivider> {
-    if layout != LayoutMode::Vertical || count != 2 {
-        return None;
+fn pane_body(tile: &crate::tiles::Tile, count: usize, workspace: &Workspace) -> Rect {
+    let area = tile.area;
+    if count > 1 {
+        split_body(area)
+    } else if workspace
+        .sessions
+        .get(tile.session)
+        .is_some_and(|s| s.state == AgentState::Exited)
+    {
+        // Reserve a status row only after exit, keeping the last transcript visible below it.
+        Rect::new(
+            area.x,
+            area.y + area.height.min(1),
+            area.width,
+            area.height.saturating_sub(1),
+        )
+    } else {
+        area
     }
-    let content = body(panes[0]);
-    if content.height == 0 {
-        return None;
-    }
-    let track = Rect::new(panes[0].right(), content.y, 1, content.height);
-    let grip_height = (2 + track.height % 2).min(track.height);
-    Some(SplitDivider {
-        track,
-        // The hit area also includes the left margin, keeping the rail easy to grab.
-        handle: Rect::new(
-            track.x - MARGIN,
-            track.y + (track.height - grip_height) / 2,
-            2 * MARGIN,
-            grip_height,
-        ),
-        available_width: panes[0].width + panes[1].width,
-    })
 }
 
-fn draw_split_handle(buffer: &mut Buffer, divider: SplitDivider, dragging: bool) {
-    let color = if dragging { ACCENT } else { MUTED };
-    // Recolor the rail's own stroke so the grip stays exactly aligned.
-    for y in divider.handle.y..divider.handle.bottom() {
-        buffer[(divider.track.x, y)].set_symbol("│").set_fg(color);
+fn divider(cut: Cut, body: Rect, before: Rect) -> SplitDivider {
+    let (track, handle) = match cut.axis {
+        Axis::Columns => {
+            let body = split_body(before);
+            let track = Rect::new(before.right(), body.y, 1, body.height);
+            let size = (2 + track.height % 2).min(track.height);
+            (
+                track,
+                Rect::new(
+                    track.x - MARGIN,
+                    track.y + (track.height - size) / 2,
+                    2 * MARGIN,
+                    size,
+                ),
+            )
+        }
+        Axis::Rows => {
+            let track = Rect::new(before.x, before.bottom(), before.width, 1);
+            let size = (4 + track.width % 2).min(track.width);
+            (
+                track,
+                Rect::new(track.x + (track.width - size) / 2, track.y, size, 1),
+            )
+        }
+    };
+    SplitDivider {
+        cut,
+        track,
+        handle,
+        origin: cut.axis.coordinate(body.x, body.y),
+        span: cut.axis.coordinate(body.width, body.height),
+    }
+}
+
+fn split_dividers(out: &mut Vec<SplitDivider>, body: Rect, panes: &[crate::tiles::Tile]) {
+    if panes.len() < 2 {
+        return;
+    }
+    if let [top, bottom, right] = panes
+        && top.area.x == bottom.area.x
+        && right.area.y == top.area.y
+        && right.area.height == body.height
+    {
+        let left = Rect::new(top.area.x, body.y, top.area.width, body.height);
+        out.push(divider(Cut::pair(Axis::Columns), body, left));
+        out.push(divider(Cut::pair(Axis::Rows), body, top.area));
+        return;
+    }
+    // Each grid row spans the available width, including a shorter final row. Rows
+    // with equal track counts share their column boundaries.
+    let rows = panes.chunk_by(|a, b| a.area.y == b.area.y);
+    let total_rows = rows.clone().count() as u16;
+    for (y, row) in rows.enumerate() {
+        for (x, pane) in row.iter().take(row.len() - 1).enumerate() {
+            let cut = Cut {
+                axis: Axis::Columns,
+                tracks: row.len() as u16,
+                edge: x as u16 + 1,
+            };
+            out.push(divider(cut, body, pane.area));
+        }
+        if y + 1 < usize::from(total_rows) {
+            let cut = Cut {
+                axis: Axis::Rows,
+                tracks: total_rows,
+                edge: y as u16 + 1,
+            };
+            let whole_row = Rect::new(body.x, row[0].area.y, body.width, row[0].area.height);
+            out.push(divider(cut, body, whole_row));
+        }
+    }
+}
+
+fn draw_split_divider(buffer: &mut Buffer, d: SplitDivider, dragging: bool) {
+    let grip = if dragging { ACCENT } else { MUTED };
+    match d.cut.axis {
+        Axis::Columns => {
+            for y in d.track.y..d.track.bottom() {
+                let color = if (d.handle.y..d.handle.bottom()).contains(&y) {
+                    grip
+                } else {
+                    PANE_EDGE_DIM
+                };
+                buffer[(d.track.x, y)].set_symbol("│").set_fg(color);
+            }
+        }
+        Axis::Rows => {
+            line_horizontal(buffer, d.track.x, d.track.y, d.track.width, PANE_EDGE_DIM);
+            line_horizontal(buffer, d.handle.x, d.track.y, d.handle.width, grip);
+        }
     }
 }
 
@@ -176,19 +284,78 @@ fn pane_target(project: &Project, pane: usize, count: usize) -> (usize, usize, b
     (workspace, project.pane_session(secondary), secondary)
 }
 
+// Preserve the allocation-free single/split path while drawing arbitrary tiled layouts.
+enum VisiblePanes {
+    Standard {
+        panes: [crate::tiles::Tile; 2],
+        count: usize,
+    },
+    Tiled(Vec<crate::tiles::Tile>),
+}
+
+impl VisiblePanes {
+    fn new(app: &App, size: Size) -> Self {
+        use crate::tiles::Tile;
+        if app.project.tiled {
+            let area = terminal_area(size, app.resource_columns(size.width));
+            let focus = (app.focused_index(), app.focused_session_index());
+            if !app.zoomed {
+                return Self::Tiled(crate::tiles::visible(&app.project, focus, area));
+            }
+            return Self::Standard {
+                panes: [
+                    Tile {
+                        area,
+                        workspace: focus.0,
+                        session: focus.1,
+                        secondary: app.project.focus_secondary,
+                    },
+                    Tile::default(),
+                ],
+                count: 1,
+            };
+        }
+        let (regions, count) = areas(app, size);
+        let mut panes = [Tile::default(); 2];
+        for i in 0..count {
+            let (workspace, session, secondary) = pane_target(&app.project, i, count);
+            panes[i] = Tile {
+                workspace,
+                session,
+                secondary,
+                area: regions[i],
+            };
+        }
+        Self::Standard { panes, count }
+    }
+
+    fn panes(&self) -> &[crate::tiles::Tile] {
+        match self {
+            Self::Standard { panes, count } => &panes[..*count],
+            Self::Tiled(panes) => panes,
+        }
+    }
+}
+
 /// Sizes the sessions the next frame draws and lists them in `app.next_panes`, so that the frame
-/// can be held for them before it has drawn and filled `app.panes`.
-pub fn resize_sessions(app: &mut App, size: Size) -> Result<()> {
+/// can be held before painting. Returns whether the last frame drew these same pane bodies.
+pub fn resize_sessions(app: &mut App, size: Size) -> Result<bool> {
     app.next_panes.clear();
     // Nothing is drawn below the minimum; keep the last usable PTY size.
     if size.width < 30 || size.height < 10 {
-        return Ok(());
+        return Ok(false);
     }
-    let (areas, count) = areas(app, size);
-    for (pane, area) in areas.iter().enumerate().take(count) {
-        let (index, selected, _) = pane_target(&app.project, pane, count);
-        let rect = body(*area);
+    let placements = VisiblePanes::new(app, size);
+    let panes = placements.panes();
+    let mut already_drawn = !panes.is_empty() && app.panes.len() == panes.len();
+    for (slot, tile) in panes.iter().enumerate() {
+        let (index, selected) = (tile.workspace, tile.session);
         let workspace = &mut app.project.workspaces[index];
+        let rect = pane_body(tile, panes.len(), workspace);
+        already_drawn = already_drawn
+            && app.panes.get(slot).is_some_and(|last| {
+                last.workspace == index && last.session == selected && last.body == rect
+            });
         if let Some(session) = workspace.sessions.get_mut(selected) {
             let keep = match &mut app.selection {
                 Some(selection) if selection.session == session.id && selection.body != rect => {
@@ -205,23 +372,30 @@ pub fn resize_sessions(app: &mut App, size: Size) -> Result<()> {
                 app.selection = None;
             }
             session.resize(rect.height, rect.width)?;
-            app.next_panes.push((index, selected));
+            if !matches!(&app.modal, Some(Modal::Find(find)) if find.session == session.id) {
+                app.next_panes.push((index, selected));
+            }
         }
     }
-    Ok(())
+    Ok(already_drawn)
 }
 
-/// Draws the whole window. Returns how long until the tab bar's animations (a working mark's
-/// spinner, a blinking decision mark, a scrolling label) next change, so the main loop can
-/// draw again then; `None` while nothing on the bar moves, as in a window without focus.
+/// Draws the whole window and returns the next animation deadline, if anything is moving.
 pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
-    app.split_divider = None;
+    draw_window(frame, app, false)
+}
+
+pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Option<Duration> {
+    app.dialogs.begin(DialogLayer::current(
+        app.alert.is_some(),
+        app.modal.as_ref(),
+    ));
+    app.tab_motion.revealing = false;
+    app.split_dividers.clear();
     let bounds = frame.area();
     app.interaction_visible = bounds.width >= 30 && bounds.height >= 10;
-    frame
-        .buffer_mut()
-        .set_style(bounds, Style::default().fg(FG).bg(BG));
     app.tab_hits.clear();
+    app.chrome_hits.clear();
     app.worktree_hits.clear();
     app.worktree_area = None;
     app.panes.clear();
@@ -234,41 +408,57 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
         );
         return None;
     }
-    let (regions, count) = areas(app, Size::new(bounds.width, bounds.height));
-    let primary = pane_target(&app.project, 0, count).0;
-    app.acknowledge_viewed(primary);
-    if count == 2 {
-        let secondary = pane_target(&app.project, 1, count).0;
-        if secondary != primary {
-            app.acknowledge_viewed(secondary);
+    if let Some(modal) = &app.modal
+        && !matches!(modal, Modal::Find(_) | Modal::Overview(_))
+        && (modal.dashboard_background().is_some()
+            || app.tool_dialog.is_some()
+            || matches!(modal, Modal::Cleanup(_) | Modal::StopService(_)))
+    {
+        if let Some(browser) = modal.dashboard_background().or(app.tool_dialog.as_deref()) {
+            crate::overview::draw(frame, app, browser);
         }
+        match modal {
+            Modal::Cleanup(cleanup) => crate::overview::draw_cleanup(frame, app, cleanup),
+            Modal::StopService(dialog) => crate::overview::draw_service_stop(frame, app, dialog),
+            _ => draw_modal(frame, app, modal),
+        }
+        if let Some(alert) = &app.alert {
+            draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+        }
+        return None;
     }
-    let width = draw_key_mode(
-        frame,
-        app.native_keys,
-        Some(app.limiter.hint()),
-        app.worktree_pane.is_some(),
-    );
-    let tick = draw_tabs(frame, app, bounds.width.saturating_sub(width));
-    let pane_width = worktree_pane_width(app, bounds.width);
-    let content_width = bounds.width - pane_width;
-    app.split_divider = split_divider(app.project.layout, regions, count);
-    if app.split_divider.is_none() {
+    if let Some(Modal::Overview(browser)) = &app.modal {
+        let tick = crate::overview::draw(frame, app, browser);
+        if let Some(alert) = &app.alert {
+            draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+            return None;
+        }
+        return tick;
+    }
+    let placements = VisiblePanes::new(app, Size::new(bounds.width, bounds.height));
+    let panes = placements.panes();
+    for tile in panes {
+        app.acknowledge_viewed(tile.workspace, tile.session);
+    }
+    let tick = draw_tabs(frame, app, native_palette);
+    let content = terminal_area(bounds.as_size(), app.resource_columns(bounds.width));
+    let pane_width = bounds.width - content.width;
+    split_dividers(&mut app.split_dividers, content, panes);
+    if let Some(drag) = app.split_drag
+        && !app.split_dividers.iter().any(|d| d.cut == drag.cut)
+    {
         app.finish_split_drag();
     }
-    if count == 2 && app.project.layout == LayoutMode::Horizontal {
-        line_horizontal(
-            frame.buffer_mut(),
-            0,
-            regions[0].bottom(),
-            content_width,
-            BORDER,
-        );
-    }
-    for (pane, area) in regions.iter().copied().enumerate().take(count) {
-        let (index, selected, secondary) = pane_target(&app.project, pane, count);
-        let focused = count == 1 || secondary == app.project.focus_secondary;
-        let pane_body = body(area);
+    let active = (app.focused_index(), app.focused_session_index());
+    for tile in panes {
+        let (index, selected, secondary, area) =
+            (tile.workspace, tile.session, tile.secondary, tile.area);
+        let focused = if app.project.tiled {
+            (index, selected) == active
+        } else {
+            panes.len() == 1 || secondary == app.project.focus_secondary
+        };
+        let pane_body = pane_body(tile, panes.len(), &app.project.workspaces[index]);
         let scrollbar = draw_workspace(
             frame,
             &app.project.workspaces[index],
@@ -283,202 +473,780 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
             workspace: index,
             session: selected,
             secondary,
+            area,
             body: pane_body,
             scrollbar,
         });
-        if area.height >= HEADER_ROWS && (pane == 0 || app.project.layout == LayoutMode::Horizontal)
-        {
-            // Span both side-by-side panes, including their shared separator.
-            line_horizontal(
-                frame.buffer_mut(),
-                bounds.x,
-                area.y + 1,
-                content_width,
-                HEADER_DIVIDER,
-            );
-        }
     }
-    if let Some(divider) = app.split_divider {
-        // Keep the whole separator on the same column, including the header and its rule.
-        for y in regions[1].y..divider.track.bottom() {
-            frame.buffer_mut()[(divider.track.x, y)]
-                .set_symbol("│")
-                .set_fg(BORDER);
-        }
-        draw_split_handle(frame.buffer_mut(), divider, app.split_drag.is_some());
+    for &d in &app.split_dividers {
+        draw_split_divider(
+            frame.buffer_mut(),
+            d,
+            app.split_drag.is_some_and(|drag| drag.cut == d.cut),
+        );
     }
     if pane_width > 0 {
-        draw_worktree_pane(frame, app, pane_width, regions[count - 1].bottom());
+        draw_worktree_pane(
+            frame,
+            app,
+            Rect::new(content.right(), content.y, pane_width, content.height),
+        );
     }
     if let Some(alert) = &app.alert {
-        draw_alert(frame, alert.title, &alert.text);
-    } else if let Some(modal) = &app.modal {
+        draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+    } else if let Some(Modal::Find(find)) = &app.modal {
+        if let Some(pane) = app.panes.iter().find(|pane| {
+            app.project.workspaces[pane.workspace]
+                .sessions
+                .get(pane.session)
+                .is_some_and(|session| session.id == find.session)
+        }) {
+            let first_visible = if native_palette { content.y } else { bounds.y };
+            draw_find(frame, find, pane.body, first_visible);
+        }
+    } else if let Some(modal) = &app.modal
+        && !(native_palette && !app.native_keys && matches!(modal, Modal::Commands(_)))
+    {
         draw_modal(frame, app, modal);
     }
     tick
 }
 
-/// Every open project contributes a name cell and one cell per session instance, in
-/// opening order, so other projects and instances stay visible and clickable. Cells are
-/// staged in `tab_hits` (capacity reused across frames) and trimmed to the
-/// visible window around the focused tab. Labels take up to `LABEL_WIDTH` columns, with
-/// the status immediately after the name; a long label scrolls through its slot.
-/// Returns how long until a mark or label drawn here next changes, `None` when none moves, as in
-/// a window without focus.
-fn draw_tabs(frame: &mut Frame, app: &mut App, width: u16) -> Option<Duration> {
+pub(crate) const TAB_REVEAL: Duration = Duration::from_millis(200);
+const MARKER_FADE: Duration = Duration::from_millis(120);
+
+#[derive(Default)]
+pub struct TabMotion {
+    view: Option<(u64, usize, Option<usize>)>,
+    started: Option<Duration>,
+    // Whether the last frame painted an unfinished RGB reveal.
+    revealing: bool,
+}
+
+impl TabMotion {
+    pub fn revealing(&self) -> bool {
+        self.revealing
+    }
+
+    fn elapsed(&mut self, view: (u64, usize, Option<usize>), now: Duration) -> Duration {
+        if self.view != Some(view) {
+            self.started = self.view.is_some().then_some(now);
+            self.view = Some(view);
+        }
+        if let Some(start) = self.started {
+            let elapsed = now.saturating_sub(start);
+            if elapsed < TAB_REVEAL {
+                return elapsed;
+            }
+        }
+        self.started = None;
+        TAB_REVEAL
+    }
+}
+
+fn ease_out(elapsed: Duration, duration: Duration) -> f32 {
+    let remaining = 1.0 - (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.0);
+    1.0 - remaining * remaining
+}
+
+pub(crate) fn tab_color(colors: crate::kitty::WindowColors, foreground_weight: u16) -> Color {
+    let [r, g, b] = std::array::from_fn(|i| {
+        (((256 - foreground_weight) * u16::from(colors.background[i])
+            + foreground_weight * u16::from(colors.foreground[i])
+            + 128)
+            / 256) as u8
+    });
+    Color::Rgb(r, g, b)
+}
+
+/// Paint selection over the finished text so the advancing edge never clips its label.
+pub(crate) fn paint_tab_reveal(
+    buffer: &mut Buffer,
+    area: Rect,
+    colors: Option<crate::kitty::WindowColors>,
+    elapsed: Duration,
+) -> Option<Duration> {
+    if area.is_empty() {
+        return None;
+    }
+    let origin = (area.x, area.y);
+    let Some(colors) = colors else {
+        // Terminals without RGB can still fade the marker from faint to normal.
+        let faint = Duration::from_millis(65);
+        if elapsed < faint {
+            buffer[origin].set_style(Style::default().dim());
+            return Some(faint - elapsed);
+        }
+        return None;
+    };
+    let mut full = area.width;
+    let mut marker_ink = 256;
+    if elapsed < TAB_REVEAL {
+        // The ▎ marker occupies the first quarter of its cell. Start the fill there:
+        // at time zero the marker is the only visible part of the highlight.
+        const RAIL_WIDTH: f32 = 0.25;
+        let t = elapsed.as_secs_f32() / TAB_REVEAL.as_secs_f32();
+        let progress = t * t * (3.0 - 2.0 * t);
+        let extent = RAIL_WIDTH + (f32::from(area.width) - RAIL_WIDTH) * progress;
+        full = 0;
+        while full < area.width {
+            let x = area.x + full;
+            let glyph_width = buffer[(x, area.y)]
+                .symbol()
+                .width()
+                .max(1)
+                .min(usize::from(area.width - full)) as u16;
+            let start = if full == 0 {
+                RAIL_WIDTH
+            } else {
+                f32::from(full)
+            };
+            let end = f32::from(full + glyph_width);
+            if extent < end {
+                // Tint the fractional leading cell (or the entire wide grapheme) in
+                // proportion to its covered width. Its existing text stays readable.
+                let tint = (32.0 * (extent - start) / (end - start)).round() as u16;
+                if tint > 0 {
+                    let edge = Rect::new(x, area.y, glyph_width, area.height);
+                    buffer.set_style(edge, Style::default().bg(tab_color(colors, tint)));
+                }
+                break;
+            }
+            full += glyph_width;
+        }
+        marker_ink = 64 + (192.0 * ease_out(elapsed, MARKER_FADE)).round() as u16;
+    }
+    if full > 0 {
+        buffer.set_style(
+            Rect {
+                width: full,
+                ..area
+            },
+            Style::default().bg(tab_color(colors, 32)),
+        );
+    }
+    buffer[origin].set_fg(tab_color(colors, marker_ink));
+    (elapsed < TAB_REVEAL).then(|| (TAB_REVEAL - elapsed).min(Duration::from_millis(16)))
+}
+
+/// Walk out from the focused workspace so offscreen tabs have no hit areas.
+fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration> {
+    let cols = frame.area().width;
+    let controls = draw_toolbar(frame, app.native_keys, Some(&mut app.chrome_hits));
+    let width = cols - controls;
     let focused = app.focused_index();
     let focused_session = app.focused_session_index();
     let App {
         project,
         saved_projects,
         tab_hits,
-        window_focused,
+        tab_views,
+        tab_motion,
+        window_colors,
         ..
     } = app;
-    let mut focused_cell = 0;
-    for (slot, open) in project_slots(project, saved_projects) {
-        let separator = 2 * u16::from(!tab_hits.is_empty());
-        tab_hits.push(TabHit {
-            area: Rect::new(0, 0, (open.name.width() as u16 + 3).min(23) + separator, 1),
-            project: slot,
-            workspace: None,
-            session: None,
-        });
-        for (index, workspace) in open.workspaces.iter().enumerate() {
-            for session in 0..workspace.sessions.len().max(1) {
-                let instance = workspace.sessions.get(session);
-                if slot.is_none() && index == focused && session == focused_session {
-                    focused_cell = tab_hits.len();
-                }
-                let suffix_width = instance.map_or(0, |instance| {
-                    instance.kind.len() + instance.id.checked_ilog10().unwrap_or(0) as usize + 6
-                });
-                tab_hits.push(TabHit {
-                    area: Rect::new(
-                        0,
-                        0,
-                        tab_cell_width(workspace.label()) + suffix_width as u16,
-                        1,
-                    ),
-                    project: slot,
-                    workspace: Some(index),
-                    session: instance.map(|_| session),
-                });
-            }
-        }
+    let project = &*project;
+    let saved_projects = saved_projects.as_slice();
+    if tab_views.is_empty() {
+        *tab_views = workspace_views(project, saved_projects);
     }
-    let mut start = focused_cell;
-    let mut used = tab_hits[start].area.width;
-    while start > 0 && used + tab_hits[start - 1].area.width < width.saturating_sub(4) {
-        start -= 1;
-        used += tab_hits[start].area.width;
-    }
+    let first =
+        tab_views.partition_point(|view| (view.order, view.workspace) < (project.order, focused));
+    let offset = tab_views[first..]
+        .iter()
+        .take_while(|view| view.order == project.order && view.workspace == focused)
+        .position(|view| view.contains(focused_session))?;
+    let focus = first + offset;
+    let layout = TabWindow::new(tab_views, focus, width);
+    let padding = if layout.spacious { 2 } else { 1 };
     let mut x = 0;
-    if start > 0 {
-        frame.render_widget(
-            Paragraph::new("‹").style(Style::default().fg(MUTED)),
-            Rect::new(0, 0, 1, 1),
-        );
-        x = 2;
-    }
-    // A window without focus, as behind a game, is watched little: its bar holds still, each
-    // animation at its first frame (the spinner's first dots, a filled decision mark, a label
-    // at its start), and asks for no frame of its own.
-    let animated = *window_focused;
-    let clock = if animated {
-        ANIMATION.elapsed()
-    } else {
-        Duration::ZERO
-    };
-    let mut tick: Option<Duration> = None;
-    let mut end = start;
-    for (cell, hit) in tab_hits.iter_mut().enumerate().skip(start) {
-        let cell_width = hit.area.width.min(width.saturating_sub(x));
-        // Keep a cramped first cell (the focused tab at minimum width) clickable.
-        if cell > start && cell_width < hit.area.width.min(5) {
-            break;
-        }
-        hit.area = Rect::new(x, 0, cell_width, 1);
-        let current = hit.project.is_none();
-        let open = hit.project.map_or(&*project, |slot| &saved_projects[slot]);
-        let (line, style) = match hit.workspace {
-            None => (
-                Line::from(vec![
-                    Span::styled(
-                        if cell > 0 { " │" } else { "" },
-                        Style::default().fg(BORDER),
-                    ),
-                    Span::styled(
-                        format!(" {}", open.name),
-                        Style::default().fg(if current { FG } else { MUTED }).bold(),
-                    ),
-                    // Sets the name apart from its first tab; `│` is between projects.
-                    Span::styled(" ·", Style::default().fg(BORDER)),
-                ]),
-                Style::default().bg(BG),
-            ),
-            Some(index) => {
-                let workspace = &open.workspaces[index];
-                let session = hit.session.and_then(|index| workspace.sessions.get(index));
-                let state = session.map_or(AgentState::Unknown, |session| session.state);
-                let completed =
-                    state == AgentState::Idle && session.is_some_and(|session| session.completed);
-                let (mark, color, mark_tick) = tab_mark(state, completed, clock);
-                let (label, label_tick) = ticker(workspace.label(), LABEL_WIDTH, clock);
-                tick = [tick, mark_tick, label_tick].into_iter().flatten().min();
-                let selected =
-                    current && index == focused && hit.session.unwrap_or(0) == focused_session;
-                let mut spans = vec![Span::raw(" "), Span::raw(label)];
-                if let Some(session) = session {
-                    spans.push(Span::raw(format!(" · {} #{}", session.kind, session.id)));
-                }
-                spans.push(Span::styled(format!(" {mark}"), Style::default().fg(color)));
-                (
-                    Line::from(spans),
-                    Style::default()
-                        .fg(if selected { ACCENT } else { MUTED })
-                        .bg(BG),
-                )
-            }
+    let mut add = |index: usize, span: u16, overflow| {
+        let view = &tab_views[index];
+        let open = view.project.map_or(project, |slot| &saved_projects[slot]);
+        let secondary = open.layout != LayoutMode::Full && open.focus_secondary;
+        let remembered = if secondary {
+            open.secondary.unwrap_or(open.active)
+        } else {
+            open.active
         };
-        frame.render_widget(Paragraph::new(line).style(style), hit.area);
-        x += cell_width;
-        end = cell + 1;
-        if x >= width.saturating_sub(2) {
-            break;
+        let session = if remembered == view.workspace && view.contains(open.pane_session(secondary))
+        {
+            None
+        } else {
+            view.session
+        };
+        tab_hits.push(TabHit {
+            area: Rect::new(x, 0, span, 1),
+            view: index,
+            compact: layout.compact,
+            abbreviated: layout.abbreviates(view, index == focus),
+            active: index == focus,
+            project: view.project,
+            workspace: view.workspace,
+            session,
+            overflow,
+        });
+        x += span;
+    };
+    if layout.start > 0 {
+        add(
+            layout.start - 1,
+            layout.edge(layout.start),
+            Some((true, layout.start)),
+        );
+    }
+    for (offset, view) in tab_views[layout.start..layout.end].iter().enumerate() {
+        let index = layout.start + offset;
+        add(index, layout.tab_width(view, index == focus), None);
+    }
+    let after = tab_views.len() - layout.end;
+    if after > 0 {
+        add(layout.end, layout.edge(after), Some((false, after)));
+    }
+    if desktop {
+        return None;
+    }
+    // Crossterm's empty SGR color sequence under NO_COLOR would reset text weight.
+    let monochrome = crossterm::style::Colored::ansi_color_disabled_memoized();
+    let palette = window_colors.filter(|_| !monochrome);
+    let line = palette.map(|colors| tab_color(colors, 59));
+    let ink = |color| {
+        if monochrome {
+            Style::default()
+        } else {
+            Style::default().fg(color)
+        }
+    };
+    let clock = ANIMATION.elapsed();
+    let mut tick = None;
+    for hit in tab_hits {
+        if let Some((before, count)) = hit.overflow {
+            let text = if layout.counts {
+                if before {
+                    format!("‹{count} ")
+                } else {
+                    format!(" {count}›")
+                }
+            } else if before {
+                "‹ ".into()
+            } else {
+                " ›".into()
+            };
+            frame.render_widget(Paragraph::new(text).style(ink(MUTED)), hit.area);
+            continue;
+        }
+        let open = hit.project.map_or(project, |slot| &saved_projects[slot]);
+        let workspace = &open.workspaces[hit.workspace];
+        let view = &tab_views[hit.view];
+        let label_width = usize::from(hit.area.width.saturating_sub(layout.chrome()));
+        let (label, label_tick) = view_label(
+            view,
+            label_width,
+            hit.abbreviated,
+            clock,
+            hit.active && !layout.compact,
+        );
+        let (mark, color, mark_tick) = workspace_mark(workspace, view, clock);
+        tick = [tick, label_tick, mark_tick].into_iter().flatten().min();
+        let selected = hit.active;
+        let label_style = if selected {
+            Style::default().bold()
+        } else if let Some(colors) = palette {
+            Style::default().fg(tab_color(colors, 205))
+        } else {
+            Style::default()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(if selected { "▎" } else { " " }),
+                Span::raw(if padding == 2 { " " } else { "" }),
+                Span::styled(label, label_style),
+                Span::raw(if layout.chrome() == 2 { "" } else { " " }),
+                Span::styled(mark, ink(color)),
+            ])),
+            hit.area,
+        );
+        if selected {
+            let elapsed = tab_motion.elapsed((view.order, view.workspace, view.session), clock);
+            let focus_tick = paint_tab_reveal(frame.buffer_mut(), hit.area, palette, elapsed);
+            tab_motion.revealing = palette.is_some() && focus_tick.is_some();
+            tick = [tick, focus_tick].into_iter().flatten().min();
         }
     }
-    tab_hits.truncate(end);
-    tab_hits.drain(..start);
-    tick.filter(|_| animated)
+    let buffer = frame.buffer_mut();
+    if terminal_area(buffer.area.as_size(), 0).y > 1 {
+        let style = line.map_or_else(
+            || Style::default().dim(),
+            |color| Style::default().fg(color),
+        );
+        for x in 0..cols {
+            buffer[(x, 1)].set_symbol("─").set_style(style);
+        }
+    } else {
+        let mut style = Style::default().underlined();
+        if let Some(color) = line {
+            style = style.underline_color(color);
+        }
+        buffer.set_style(Rect::new(0, 0, cols, 1), style);
+    }
+    tick
 }
 
-/// A label's leading space, one gap and one reserved status column. The next tab or project
-/// separator supplies the trailing gutter, so adjacent tabs do not double their padding.
-fn tab_cell_width(label: &str) -> u16 {
-    (1 + label.width().min(LABEL_WIDTH) + 2) as u16
+/// Center a contiguous range on the active view. Locally bounded scans keep a
+/// large catalog cheap to paint. Each overflow control targets its nearest hidden view.
+struct TabWindow {
+    start: usize,
+    end: usize,
+    width: u16,
+    spacious: bool,
+    compact: bool,
+    crowded: bool,
+    workspace: (u64, usize),
+    counts: bool,
+    focus_limit: u16,
+    focus_width: u16,
 }
 
-/// The mark of a tab, its colour and the time until it changes. Completion is an
-/// acknowledgment flag, separate from live status: idle sessions do not notify by default.
-fn tab_mark(
-    state: AgentState,
-    completed: bool,
+impl TabWindow {
+    fn new(views: &[WorkspaceView], focus: usize, width: u16) -> Self {
+        let fits = |padding: usize| {
+            let mut occupied = 0;
+            views.iter().all(|view| {
+                occupied += view.title_width.min(32) + padding;
+                occupied <= usize::from(width)
+            })
+        };
+        let spacious = width >= 110 && fits(5);
+        let crowded = !spacious && !fits(3);
+        let mut layout = Self {
+            start: focus,
+            end: focus + 1,
+            width,
+            spacious,
+            compact: !spacious && (width < 85 || crowded),
+            crowded,
+            workspace: (views[focus].order, views[focus].workspace),
+            counts: width >= 44,
+            focus_limit: 32,
+            focus_width: 0,
+        };
+        let edges = |layout: &Self, start, end| layout.edge(start) + layout.edge(views.len() - end);
+        layout.focus_limit = width
+            .saturating_sub(edges(&layout, focus, focus + 1) + layout.chrome())
+            .clamp(1, 32);
+        layout.focus_width = layout.tab_width(&views[focus], true);
+        let mut used = layout.focus_width;
+        loop {
+            let left = layout.start.checked_sub(1);
+            let right = (layout.end < views.len()).then_some(layout.end);
+            // The other agent in this checkout is the most useful immediate neighbor.
+            let sibling = |i: usize| layout.workspace == (views[i].order, views[i].workspace);
+            let first_step_prefers_left = layout.end - layout.start == 1
+                && left.is_some_and(sibling)
+                && !right.is_some_and(sibling);
+            let candidates =
+                if first_step_prefers_left || focus - layout.start < layout.end - focus - 1 {
+                    [left, right]
+                } else {
+                    [right, left]
+                };
+            let Some((next_start, next_end, tab)) =
+                candidates.into_iter().flatten().find_map(|index| {
+                    let start = layout.start.min(index);
+                    let end = layout.end.max(index + 1);
+                    let tab = layout.tab_width(&views[index], false);
+                    (u32::from(used) + u32::from(tab) + u32::from(edges(&layout, start, end))
+                        <= u32::from(width))
+                    .then_some((start, end, tab))
+                })
+            else {
+                break;
+            };
+            layout.start = next_start;
+            layout.end = next_end;
+            used += tab;
+        }
+        layout
+    }
+
+    fn chrome(&self) -> u16 {
+        if self.spacious {
+            5
+        } else if self.width < 40 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn abbreviates(&self, view: &WorkspaceView, focused: bool) -> bool {
+        self.crowded
+            && self.width < 40
+            && usize::from(self.focus_width + self.chrome()) + view.title_width
+                > usize::from(self.width)
+            && !focused
+            && self.workspace == (view.order, view.workspace)
+            && view.suffix_start.is_some()
+    }
+
+    fn tab_width(&self, view: &WorkspaceView, focused: bool) -> u16 {
+        let limit = if focused {
+            self.focus_limit
+        } else if !self.compact
+            || (self.width >= 40 && self.workspace == (view.order, view.workspace))
+        {
+            32
+        } else if self.width < 65 {
+            12
+        } else {
+            LABEL_WIDTH as u16
+        };
+        let width = if self.abbreviates(view, focused) {
+            view.suffix()
+                .map_or(view.title_width, UnicodeWidthStr::width)
+        } else {
+            view.title_width
+        };
+        width.min(usize::from(limit)) as u16 + self.chrome()
+    }
+
+    fn edge(&self, count: usize) -> u16 {
+        if count == 0 {
+            return 0;
+        }
+        if self.counts {
+            3 + count.ilog10() as u16
+        } else {
+            2
+        }
+    }
+}
+
+fn view_label(
+    view: &WorkspaceView,
+    width: usize,
+    abbreviated: bool,
+    clock: Duration,
+    scroll: bool,
+) -> (Cow<'_, str>, Option<Duration>) {
+    if abbreviated && let Some(suffix) = view.suffix() {
+        return if suffix.width() <= width {
+            (Cow::Borrowed(suffix), None)
+        } else {
+            (Cow::Owned(middle_ellipsis(suffix, width)), None)
+        };
+    }
+    if view.title_width <= width {
+        return (Cow::Borrowed(&view.title), None);
+    }
+    if scroll && view.short_title.is_none() && view.suffix_start.is_none() {
+        return ticker(&view.title, width, clock);
+    }
+    let label = view.label();
+    if label.width() <= width {
+        (Cow::Borrowed(label), None)
+    } else {
+        (Cow::Owned(middle_ellipsis(label, width)), None)
+    }
+}
+
+/// Only ambiguous names need additional context. Cache the catalog across PTY redraws.
+fn workspace_titles(project: &Project, saved: &[Project]) -> HashMap<(u64, usize), String> {
+    fn name<'a>(project: &'a Project, workspace: &'a Workspace) -> &'a str {
+        if workspace.custom_name.is_none()
+            && matches!(workspace.label(), "main" | "master" | "terminal")
+        {
+            &project.name
+        } else {
+            workspace.label()
+        }
+    }
+    let mut first_project = HashMap::new();
+    for (_, open) in project_slots(project, saved) {
+        for workspace in &open.workspaces {
+            first_project
+                .entry(name(open, workspace))
+                .and_modify(|order| {
+                    if *order != Some(open.order) {
+                        *order = None;
+                    }
+                })
+                .or_insert(Some(open.order));
+        }
+    }
+    let mut titles = HashMap::new();
+    let mut counts = HashMap::new();
+    for (_, open) in project_slots(project, saved) {
+        for (index, workspace) in open.workspaces.iter().enumerate() {
+            let label = name(open, workspace);
+            let base = if first_project[label].is_none() && label != open.name {
+                format!("{label} · {}", open.name)
+            } else if first_project[label].is_none()
+                && let Some(parent) = workspace.tree.path.parent().and_then(Path::file_name)
+            {
+                format!("{}/{label}", parent.to_string_lossy())
+            } else {
+                label.to_owned()
+            };
+            let count = counts.entry(base.clone()).or_insert(0);
+            *count += 1;
+            let title = if *count == 1 {
+                base
+            } else {
+                format!("{base} · {count}")
+            };
+            titles.insert((open.order, index), title);
+        }
+    }
+    titles
+}
+
+/// A paired split is a single view even when it is parked behind another session.
+fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
+    let names = workspace_titles(project, saved);
+    let mut views = Vec::new();
+    for (slot, open) in project_slots(project, saved) {
+        for (index, work) in open.workspaces.iter().enumerate() {
+            let base = &names[&(open.order, index)];
+            let mut add = |session, peer, suffix: Option<String>| {
+                let mut title = base.clone();
+                let suffix_start = suffix.map(|suffix| {
+                    title.push_str(" · ");
+                    let start = title.len();
+                    title.push_str(&suffix);
+                    start
+                });
+                views.push(WorkspaceView {
+                    project: slot,
+                    order: open.order,
+                    workspace: index,
+                    session,
+                    peer,
+                    title_width: title.width(),
+                    title,
+                    short_title: None,
+                    suffix_start,
+                });
+            };
+            if open.tiled || work.sessions.len() < 2 {
+                add(None, None, None);
+                continue;
+            }
+            let positions: HashMap<_, _> = work
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.id, i))
+                .collect();
+            let mut peers = vec![None; work.sessions.len()];
+            let mut pairs = 0;
+            let visible = (open.active == index)
+                .then(|| open.terminal_split())
+                .flatten();
+            for split in visible.iter().chain(&work.terminal_splits) {
+                if let (Some(&a), Some(&b)) = (
+                    positions.get(&split.primary),
+                    positions.get(&split.secondary),
+                ) && a != b
+                    && peers[a].is_none()
+                    && peers[b].is_none()
+                {
+                    peers[a] = Some(b);
+                    peers[b] = Some(a);
+                    pairs += 1;
+                }
+            }
+            if work.sessions.len() - pairs == 1 {
+                add(None, None, None);
+                continue;
+            }
+            let name = |at: usize| {
+                work.sessions[at]
+                    .label
+                    .as_deref()
+                    .unwrap_or(&work.sessions[at].kind)
+            };
+            let mut occurrences = HashMap::new();
+            for at in 0..work.sessions.len() {
+                *occurrences.entry(name(at)).or_insert(0) += 1;
+            }
+            let display = |at: usize| {
+                let label = name(at);
+                if occurrences[label] > 1 {
+                    format!("{label} #{}", work.sessions[at].id)
+                } else {
+                    label.to_owned()
+                }
+            };
+            for (at, peer) in peers.into_iter().enumerate() {
+                if peer.is_some_and(|p| p < at) {
+                    continue;
+                }
+                let mut suffix = display(at);
+                if let Some(p) = peer {
+                    suffix.push_str(" + ");
+                    suffix.push_str(&display(p));
+                }
+                add(Some(at), peer, Some(suffix));
+            }
+        }
+    }
+    // Long siblings can have exactly the same first 18 cells. Keep their
+    // distinguishing end in sight as soon as the terminal opens or loses focus.
+    let mut prefixes = HashMap::new();
+    for view in views.iter().filter(|v| v.title_width > LABEL_WIDTH) {
+        let (prefix, _) = ticker(&view.title, LABEL_WIDTH, Duration::ZERO);
+        *prefixes.entry(prefix.into_owned()).or_insert(0) += 1;
+    }
+    let mut compact_counts = HashMap::new();
+    for view in views.iter_mut().filter(|v| v.title_width > LABEL_WIDTH) {
+        let (prefix, _) = ticker(&view.title, LABEL_WIDTH, Duration::ZERO);
+        if prefixes[prefix.as_ref()] > 1 {
+            let short = middle_ellipsis(&view.title, LABEL_WIDTH);
+            *compact_counts.entry(short.clone()).or_insert(0) += 1;
+            view.short_title = Some(short);
+        }
+    }
+    for (index, view) in views.iter_mut().enumerate() {
+        if let Some(short) = &view.short_title
+            && compact_counts[short] > 1
+        {
+            let number = format!(" · {}", index + 1);
+            view.short_title =
+                Some(middle_ellipsis(&view.title, LABEL_WIDTH - number.width()) + &number);
+        }
+    }
+    views
+}
+
+pub(crate) fn middle_ellipsis(label: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if label.width() <= width {
+        return label.to_owned();
+    }
+    let head = (width - 1) / 2;
+    let mut prefix = String::new();
+    let mut used = 0;
+    for c in label.graphemes(true) {
+        if used + c.width() > head {
+            break;
+        }
+        prefix.push_str(c);
+        used += c.width();
+    }
+    prefix.push('…');
+    let mut start = label.len();
+    for (index, c) in label.grapheme_indices(true).rev() {
+        if used + 1 + c.width() > width {
+            break;
+        }
+        used += c.width();
+        start = index;
+    }
+    prefix.push_str(&label[start..]);
+    prefix
+}
+
+/// One indicator per visible tab, including a pair of terminals sharing one tab.
+#[derive(Clone, Copy, Hash)]
+pub(crate) enum TabIndicator {
+    Working,
+    Blocked,
+    Done,
+    Error { unread: bool },
+}
+
+impl TabIndicator {
+    fn for_session(session: &crate::terminal::Session) -> Option<Self> {
+        use crate::program_status::State;
+        if let Some(report) = &session.program_status {
+            return match report.state {
+                State::Working => Some(Self::Working),
+                State::Blocked => Some(Self::Blocked),
+                State::Done if session.program_unread => Some(Self::Done),
+                State::Error => Some(Self::Error {
+                    unread: session.program_unread,
+                }),
+                _ => None,
+            };
+        }
+        match session.state {
+            AgentState::Working => Some(Self::Working),
+            AgentState::Blocked => Some(Self::Blocked),
+            AgentState::Idle if session.completed => Some(Self::Done),
+            _ => None,
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Blocked | Self::Error { .. } => 3,
+            Self::Done => 2,
+            Self::Working => 1,
+        }
+    }
+
+    fn appearance(self) -> (&'static str, &'static [&'static str], Duration, Color) {
+        match self {
+            Self::Working => ("working", &SPINNER, SPINNER_STEP, ACCENT),
+            Self::Blocked => ("blocked", &["◆", "◇"], BLINK_STEP, AMBER),
+            Self::Done => ("done", &["✓"], Duration::ZERO, GREEN),
+            Self::Error { unread } => (
+                "error",
+                if unread { &["!"] } else { &["×"] },
+                Duration::ZERO,
+                FAILURE,
+            ),
+        }
+    }
+}
+
+// The desktop clock plays the same glyphs at the same pace without an IPC message per frame.
+impl serde::Serialize for TabIndicator {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let (state, frames, step, _) = self.appearance();
+        let mut mark = serializer.serialize_struct("TabIndicator", 3)?;
+        mark.serialize_field("state", state)?;
+        mark.serialize_field("frames", frames)?;
+        mark.serialize_field("step_ms", &(step.as_millis() as u64))?;
+        mark.end()
+    }
+}
+
+pub(crate) fn tab_indicator(workspace: &Workspace, view: &WorkspaceView) -> Option<TabIndicator> {
+    match view.session {
+        Some(first) => workspace
+            .sessions
+            .get(first)
+            .into_iter()
+            .chain(view.peer.and_then(|i| workspace.sessions.get(i)))
+            .filter_map(TabIndicator::for_session)
+            .max_by_key(|mark| mark.priority()),
+        None => workspace
+            .sessions
+            .iter()
+            .filter_map(TabIndicator::for_session)
+            .max_by_key(|mark| mark.priority()),
+    }
+}
+
+fn workspace_mark(
+    workspace: &Workspace,
+    view: &WorkspaceView,
     clock: Duration,
 ) -> (&'static str, Color, Option<Duration>) {
-    match state {
-        AgentState::Working => {
-            let (frame, next) = phase(clock, SPINNER_STEP);
-            (SPINNER[frame % SPINNER.len()], ACCENT, Some(next))
-        }
-        AgentState::Blocked => {
-            let (frame, next) = phase(clock, BLINK_STEP);
-            (if frame % 2 == 0 { "◆" } else { "◇" }, AMBER, Some(next))
-        }
-        AgentState::Idle if completed => ("✓", GREEN, None),
-        AgentState::Idle => (" ", MUTED, None),
-        AgentState::Unknown => ("○", MUTED, None),
-        AgentState::Exited => ("×", MUTED, None),
+    let Some(indicator) = tab_indicator(workspace, view) else {
+        return ("", MUTED, None);
+    };
+    let (_, frames, step, ink) = indicator.appearance();
+    if step.is_zero() {
+        (frames[0], ink, None)
+    } else {
+        let (index, next) = phase(clock, step);
+        (frames[index % frames.len()], ink, Some(next))
     }
 }
 
@@ -507,6 +1275,22 @@ fn ticker(label: &str, width: usize, clock: Duration) -> (Cow<'_, str>, Option<D
     } else {
         phase(at - TICKER_DWELL, TICKER_STEP)
     };
+    // During the initial dwell the slot is a prefix.
+    // Borrow its graphemes directly unless a wide character leaves a blank at the right edge.
+    if offset == 0 {
+        let mut remaining = width;
+        for (end, grapheme) in label.grapheme_indices(true) {
+            let columns = grapheme.width();
+            if columns > remaining {
+                let mut prefix = Cow::Borrowed(&label[..end]);
+                if remaining > 0 {
+                    prefix.to_mut().extend(std::iter::repeat_n(' ', remaining));
+                }
+                return (prefix, Some(next));
+            }
+            remaining -= columns;
+        }
+    }
     // The text that goes round: the label, the gap, and the label again for the wrap.
     let band = format!("{label}{TICKER_GAP}{label}");
     let mut shown = String::with_capacity(width * 4);
@@ -592,17 +1376,26 @@ fn check_phase(phase: &Phase) -> (&'static str, Color) {
     }
 }
 
-/// Worktree membership comes from the project view, never from open tabs or focus.
-fn check_row<'a>(view: Option<&'a View>, path: &Path) -> (Option<&'a Phase>, Option<usize>) {
-    let Some(view) = view else {
-        return (None, None);
-    };
-    let owner = view.active.as_ref().filter(|entry| entry.worktree == path);
-    let queued = view.queue.iter().position(|entry| entry.worktree == path);
-    (owner.map(|_| &view.phase), queued.map(|index| index + 1))
+type TreeCheck<'a> = (Option<&'a Phase>, Option<usize>);
+
+/// Multiple requests from the same checkout share its first FIFO position on the tree row.
+fn tree_checks(view: Option<&View>) -> HashMap<&Path, TreeCheck<'_>> {
+    let mut positions: HashMap<&Path, TreeCheck<'_>> = HashMap::new();
+    if let Some(view) = view {
+        if let Some(owner) = &view.active {
+            positions.entry(&owner.worktree).or_default().0 = Some(&view.phase);
+        }
+        for (index, entry) in view.queue.iter().enumerate() {
+            positions
+                .entry(&entry.worktree)
+                .or_default()
+                .1
+                .get_or_insert(index + 1);
+        }
+    }
+    positions
 }
 
-/// Logical resource rows are visited twice (count, then draw), without a per-frame inventory.
 enum ResourceRow<'a> {
     Project(&'a Project),
     External(&'a View),
@@ -610,8 +1403,8 @@ enum ResourceRow<'a> {
     Owner(&'a crate::checks::Entry),
     Queue(usize, &'a crate::checks::Entry),
     Blocked(&'a View),
-    Tree(&'a Project, usize, Option<&'a View>),
-    Workspace(&'a Project, &'a Workspace),
+    Tree(&'a Project, usize, bool, TreeCheck<'a>),
+    Workspace(&'a Project, &'a Workspace, u64),
     Session(&'a crate::terminal::Session),
 }
 
@@ -636,72 +1429,82 @@ fn visit_resource_rows<'a>(
     checks: &'a [View],
     mut visit: impl FnMut(ResourceRow<'a>),
 ) {
+    let mut checks_by_project = HashMap::new();
+    for view in checks {
+        checks_by_project
+            .entry(view.project.as_path())
+            .or_insert((view, false));
+    }
     for (_, project) in project_slots(current, saved) {
         let check = project.repository.as_ref().and_then(|repository| {
-            checks
-                .iter()
-                .find(|view| view.project == repository.common_dir)
+            checks_by_project
+                .get_mut(repository.common_dir.as_path())
+                .map(|(view, local)| {
+                    *local = true;
+                    *view
+                })
         });
         visit(ResourceRow::Project(project));
         if project.repository.is_some() {
             visit_check_rows(check, &mut visit);
         }
+        let positions = tree_checks(check);
+        let mut workspaces: HashMap<&str, Vec<&Workspace>> = HashMap::new();
+        for workspace in &project.workspaces {
+            workspaces
+                .entry(&workspace.tree.id)
+                .or_default()
+                .push(workspace);
+        }
         for (index, tree) in project.trees.iter().enumerate() {
-            let live = project.workspaces.iter().any(|workspace| {
-                workspace.tree.id == tree.id
-                    && workspace
-                        .sessions
-                        .iter()
-                        .any(|session| session.alive.load(Ordering::Acquire))
-            });
-            let (owner, queued) = check_row(check, &tree.path);
-            if !live && owner.is_none() && queued.is_none() {
+            let group = workspaces.remove(tree.id.as_str());
+            let mut sessions = group
+                .iter()
+                .flatten()
+                .flat_map(|workspace| &workspace.sessions)
+                .filter(|session| session.alive.load(Ordering::Acquire))
+                .peekable();
+            let check = positions
+                .get(tree.path.as_path())
+                .copied()
+                .unwrap_or_default();
+            if sessions.peek().is_none() && check == (None, None) {
                 continue;
             }
-            visit(ResourceRow::Tree(project, index, check));
-            for workspace in project
-                .workspaces
-                .iter()
-                .filter(|workspace| workspace.tree.id == tree.id)
-            {
-                for session in workspace
-                    .sessions
-                    .iter()
-                    .filter(|session| session.alive.load(Ordering::Acquire))
-                {
-                    visit(ResourceRow::Session(session));
-                }
+            visit(ResourceRow::Tree(project, index, group.is_some(), check));
+            for session in sessions {
+                visit(ResourceRow::Session(session));
             }
         }
         // Non-Git folders and workspaces missing from refreshed checkout metadata still own PTYs.
-        for workspace in project.workspaces.iter().filter(|workspace| {
-            workspace
-                .sessions
-                .iter()
-                .any(|session| session.alive.load(Ordering::Acquire))
-                && !project
-                    .trees
-                    .iter()
-                    .any(|tree| tree.id == workspace.tree.id)
-        }) {
-            visit(ResourceRow::Workspace(project, workspace));
-            for session in workspace
+        if workspaces.is_empty() {
+            continue;
+        }
+        for workspace in project
+            .workspaces
+            .iter()
+            .filter(|workspace| workspaces.contains_key(workspace.tree.id.as_str()))
+        {
+            let mut live = workspace
                 .sessions
                 .iter()
                 .filter(|session| session.alive.load(Ordering::Acquire))
-            {
+                .peekable();
+            let Some(first) = live.peek() else { continue };
+            let target = workspace
+                .sessions
+                .get(workspace.selected)
+                .filter(|session| session.alive.load(Ordering::Acquire))
+                .map_or(first.id, |session| session.id);
+            visit(ResourceRow::Workspace(project, workspace, target));
+            for session in live {
                 visit(ResourceRow::Session(session));
             }
         }
     }
     for view in checks.iter().filter(|view| {
         (view.phase != Phase::Stopped || view.active.is_some() || !view.queue.is_empty())
-            && !project_slots(current, saved).any(|(_, project)| {
-                project
-                    .repository
-                    .as_ref()
-                    .is_some_and(|repository| repository.common_dir == view.project)
-            })
+            && !checks_by_project[view.project.as_path()].1
     }) {
         visit(ResourceRow::External(view));
         visit_check_rows(Some(view), &mut visit);
@@ -709,7 +1512,7 @@ fn visit_resource_rows<'a>(
 }
 
 /// F2's workspace-wide inventory. Every group, check and session shares the same scroll window.
-fn draw_worktree_pane(frame: &mut Frame, app: &mut App, width: u16, bottom: u16) {
+fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focused_index();
     let App {
         project,
@@ -725,17 +1528,18 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, width: u16, bottom: u16)
         .workspaces
         .get(focused)
         .map(|workspace| workspace.tree.path.as_path());
-    let area = Rect::new(
-        frame.area().width - width,
-        1,
-        width,
-        bottom.saturating_sub(1),
-    );
     *worktree_area = Some(area);
+    let grip_start = area.y + area.height.saturating_sub(3) / 2;
+    let grip_color = if app.resources_drag { ACCENT } else { MUTED };
     let inner = Rect::new(area.x + 1, area.y, area.width - 1, area.height);
     let buffer = frame.buffer_mut();
     for y in area.y..area.bottom() {
-        buffer[(area.x, y)].set_symbol("│").set_fg(BORDER);
+        let color = if (grip_start..grip_start.saturating_add(3)).contains(&y) {
+            grip_color
+        } else {
+            BORDER
+        };
+        buffer[(area.x, y)].set_symbol("│").set_fg(color);
     }
     if inner.is_empty() {
         return;
@@ -749,50 +1553,75 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, width: u16, bottom: u16)
     let mut total = 0;
     let mut projects = 0;
     let mut sessions = 0;
-    visit_resource_rows(project, saved_projects, checks, |row| {
-        total += 1;
-        match row {
-            ResourceRow::Project(_) | ResourceRow::External(_) => projects += 1,
-            ResourceRow::Session(_) => sessions += 1,
-            _ => {}
-        }
-    });
-    put_clipped(
-        buffer,
-        inner.x,
-        inner.y,
-        &format!(" Resources · {projects}P {sessions}S"),
-        close.x - inner.x,
-        Style::default().fg(FG).bold(),
-    );
-    buffer.set_string(close.x, inner.y, " × ", muted);
     let list = Rect::new(
         inner.x,
         inner.y + 1,
         inner.width,
         inner.height.saturating_sub(1),
     );
-    let (first, count, above, below) =
-        worktree_window(total, usize::from(list.height), pane.scroll);
+    let capacity = usize::from(list.height);
+    let mut rows = VecDeque::new();
+    let mut buffered_start = 0;
+    visit_resource_rows(project, saved_projects, checks, |row| {
+        match row {
+            ResourceRow::Project(_) | ResourceRow::External(_) => projects += 1,
+            ResourceRow::Session(_) => sessions += 1,
+            _ => {}
+        }
+        // Keep a single viewport, including the last page if rows have disappeared
+        // since the previous frame. Later rows contribute only to the header and overflow count.
+        if capacity > 0 && total < pane.scroll.saturating_add(capacity) {
+            if rows.len() == capacity {
+                rows.pop_front();
+                buffered_start += 1;
+            }
+            rows.push_back(row);
+        }
+        total += 1;
+    });
+    let cpu = app.limiter.hint();
+    let room = close.x - inner.x;
+    let summary = format!(" Resources · {projects}P {sessions}S · CPU {cpu}");
+    let summary = if summary.width() <= usize::from(room) {
+        summary
+    } else {
+        format!(" Resources · CPU {cpu}")
+    };
+    put_clipped(
+        buffer,
+        inner.x,
+        inner.y,
+        &summary,
+        close.x - inner.x,
+        Style::default().fg(FG).bold(),
+    );
+    buffer.set_string(close.x, inner.y, " × ", muted);
+    let (first, count, above, below) = worktree_window(total, capacity, pane.scroll);
     pane.scroll = first;
+    let max_scroll = worktree_window(total, capacity, usize::MAX).0;
+    pane.max_scroll = Some(max_scroll);
     let mut y = list.y;
     if above {
         buffer.set_stringn(
             list.x + 1,
             y,
-            format!("↑ {first} more"),
+            format!("↑ Previous · {first} more"),
             usize::from(list.width - 1),
-            muted,
+            Style::default().fg(ACCENT),
         );
+        // The first page holds an extra resource because it has no previous-page control.
+        let previous = if first < capacity {
+            0
+        } else {
+            first - (capacity - 2)
+        };
+        worktree_hits.push(WorktreeHit {
+            area: Rect::new(list.x, y, list.width, 1),
+            action: WorktreeHitAction::ScrollTo(previous),
+        });
         y += 1;
     }
-    let mut index = 0;
-    visit_resource_rows(project, saved_projects, checks, |row| {
-        let visible = index >= first && index - first < count;
-        index += 1;
-        if !visible {
-            return;
-        }
+    for row in rows.into_iter().skip(first - buffered_start).take(count) {
         draw_resource_row(
             buffer,
             Rect::new(list.x, y, list.width, 1),
@@ -801,15 +1630,19 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, width: u16, bottom: u16)
             worktree_hits,
         );
         y += 1;
-    });
+    }
     if below {
         buffer.set_stringn(
             list.x + 1,
             y,
-            format!("↓ {} more", total - first - count),
+            format!("↓ Next · {} more", total - first - count),
             usize::from(list.width - 1),
-            muted,
+            Style::default().fg(ACCENT),
         );
+        worktree_hits.push(WorktreeHit {
+            area: Rect::new(list.x, y, list.width, 1),
+            action: WorktreeHitAction::ScrollTo((first + count).min(max_scroll)),
+        });
     }
 }
 
@@ -871,7 +1704,7 @@ fn draw_resource_row(
             AMBER,
             None,
         ),
-        ResourceRow::Workspace(project, workspace) => (
+        ResourceRow::Workspace(project, workspace, target) => (
             format!(
                 "  {}",
                 if project.repository.is_none() {
@@ -881,29 +1714,20 @@ fn draw_resource_row(
                 }
             ),
             FG,
-            Some(WorktreeHitAction::Project(project.order)),
+            Some(WorktreeHitAction::Session(target)),
         ),
         ResourceRow::Session(session) => {
-            let state = if session.state == AgentState::Unknown && !session.has_output() {
-                "starting"
-            } else {
-                state_name(session.state)
-            };
+            let state = state_name(session);
             (
                 format!("   {} #{} · {state}", session.kind, session.id),
-                state_color(session.state),
+                display_color(session),
                 Some(WorktreeHitAction::Session(session.id)),
             )
         }
-        ResourceRow::Tree(project, index, check) => {
+        ResourceRow::Tree(project, index, open, (owner, queued)) => {
             let tree = &project.trees[index];
             let text = Rect::new(area.x, area.y, area.width - WORKTREE_CELL, 1);
             let trash = Rect::new(text.right(), area.y, WORKTREE_CELL, 1);
-            let (owner, queued) = check_row(check, &tree.path);
-            let open = project
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.tree.id == tree.id);
             let markers = [
                 (open, " ●", GREEN),
                 (tree.is_main, " main", MUTED),
@@ -1021,76 +1845,72 @@ fn draw_workspace(
     show_cursor: bool,
     selection: Option<&crate::selection::Selection>,
 ) -> Option<Scrollbar> {
-    if area.height < 2 || area.width < 3 {
+    if area.is_empty() {
         return None;
     }
-    let exited = workspace
-        .sessions
-        .get(selected)
-        .filter(|session| session.state == AgentState::Exited);
-    let mut header = Vec::new();
-    let label = Span::styled(
-        format!(" {}{} ", if focused { "› " } else { "" }, workspace.label()),
-        Style::default()
-            .fg(if focused { ACCENT } else { FG })
-            .bold(),
-    );
-    if let Some(session) = workspace.sessions.get(selected) {
-        // Each instance owns a top-level tab; the pane header describes only this instance.
-        let name = if session.state == AgentState::Unknown && !session.has_output() {
-            "starting"
+    if area.y < body.y {
+        let session = workspace.sessions.get(selected);
+        if area.x == body.x {
+            if let Some(session) = session {
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        " F1 new session  ·  Exited ({})",
+                        session.message.as_deref().unwrap_or("finished")
+                    ))
+                    .style(Style::default().fg(AMBER)),
+                    Rect::new(area.x, area.y, area.width, 1),
+                );
+            }
         } else {
-            state_name(session.state)
-        };
-        header.push(Span::styled(
-            format!(" {} #{} · {name} ", session.kind, session.id),
-            Style::default().fg(state_color(session.state)),
-        ));
+            draw_pane_header(frame, session, area, focused);
+        }
     }
-    let selected_width = header.iter().map(Span::width).sum::<usize>();
-    let label_width = label
-        .width()
-        .min(usize::from(area.width).saturating_sub(selected_width)) as u16;
-    let session_width = area.width - label_width;
-    if let Some(session) = exited {
-        header.push(Span::styled(
-            format!(
-                " Exited ({}) · F1 restart ",
-                session.message.as_deref().unwrap_or("finished")
-            ),
-            Style::default().fg(AMBER),
-        ));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(label)),
-        Rect::new(area.x, area.y, label_width, 1),
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(header)),
-        Rect::new(area.x + label_width, area.y, session_width, 1),
-    );
     if let Some(session) = workspace.sessions.get(selected) {
-        let mut parser = session.parser.lock();
-        // Clear while holding the parser lock: output after this frame must wake us.
-        session.dirty.store(false, Ordering::Release);
         let selection =
             selection.filter(|selection| selection.session == session.id && selection.body == body);
-        let scrollbar = scrollbar(parser.screen_mut(), body);
-        let screen = parser.screen();
-        if !body.is_empty() {
-            let buffer = frame.buffer_mut();
-            let rows = body.y..body.bottom();
-            match selection {
-                Some(selection) => {
-                    for ((cells, highlight), y) in selection.rows().zip(rows) {
-                        copy_row(buffer, body, y, cells.iter(), highlight);
+        let scrollbar = {
+            let parser = session.parser.lock();
+            // Clear under the lock so output parsed after this snapshot wakes us again.
+            session.dirty.store(false, Ordering::Release);
+            let screen = parser.screen();
+            if selection.is_none() && !body.is_empty() {
+                for (row, y) in screen.visible_rows().zip(body.y..body.bottom()) {
+                    copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
+                }
+            }
+            if focused
+                && show_cursor
+                && session.state != AgentState::Exited
+                && selection.is_none()
+                && !screen.hide_cursor()
+                && screen.scrollback() == 0
+            {
+                let (row, col) = screen.cursor_position();
+                // Pending wrap parks the cursor at `cols`; show it on the last column.
+                let col = col.min(screen.size().1.saturating_sub(1));
+                if row < body.height && col < body.width {
+                    frame.set_cursor_position((body.x + col, body.y + row));
+                }
+            }
+            let track_x = body.right().min(area.right() - 1);
+            let bar = scrollbar(screen, body, track_x);
+            if let Some(bar) = bar
+                && (track_x >= body.right() || selection.is_none())
+            {
+                for y in bar.thumb.y..bar.thumb.bottom() {
+                    if bar.has_space(screen, body, y) {
+                        frame.buffer_mut()[(track_x, y)]
+                            .set_symbol("┃")
+                            .set_fg(MUTED);
                     }
                 }
-                None => {
-                    for (row, y) in screen.visible_rows().zip(rows) {
-                        copy_row(buffer, body, y, row.cells(), 0..0);
-                    }
-                }
+            }
+            bar
+        };
+        // A frozen selection owns its cells. New output can be parsed as we paint them.
+        if let Some(selection) = selection.filter(|_| !body.is_empty()) {
+            for ((cells, highlight), y) in selection.rows().zip(body.y..body.bottom()) {
+                copy_row(frame.buffer_mut(), body, y, cells.iter(), highlight);
             }
         }
         // The copy loop blanked the body; until the program paints, say what it is waiting for.
@@ -1104,38 +1924,98 @@ fn draw_workspace(
                 Style::default().fg(MUTED),
             );
         }
-        if focused
-            && show_cursor
-            && selection.is_none()
-            && !screen.hide_cursor()
-            && screen.scrollback() == 0
-        {
-            let (row, col) = screen.cursor_position();
-            // Pending wrap parks the cursor at `cols`; show it on the last column.
-            let col = col.min(screen.size().1.saturating_sub(1));
-            if row < body.height && col < body.width {
-                frame.set_cursor_position((body.x + col, body.y + row));
-            }
-        }
-        if let Some(bar) = scrollbar {
-            // Only the thumb is drawn: a full-height track would read as another rail
-            // beside the split divider. The track stays clickable.
-            for y in bar.thumb.y..bar.thumb.bottom() {
-                frame.buffer_mut()[(bar.track.x, y)]
-                    .set_symbol("┃")
-                    .set_fg(MUTED);
-            }
-        }
         return scrollbar;
     } else {
         frame.render_widget(
-            Paragraph::new("No session open. F1 → ask to start OMP, OpenCode, or a shell.")
+            Paragraph::new("No session open. Choose “New agent / shell session” from the ⋯ menu.")
                 .style(Style::default().fg(MUTED))
                 .wrap(Wrap { trim: false }),
             body,
         );
     }
     None
+}
+
+fn draw_pane_header(
+    frame: &mut Frame,
+    session: Option<&crate::terminal::Session>,
+    area: Rect,
+    focused: bool,
+) {
+    let mut title = Vec::new();
+    let color = if focused { Color::Reset } else { CHROME_MUTED };
+    title.push(Span::styled(
+        if focused { " › " } else { "   " },
+        Style::default().fg(color),
+    ));
+    if let Some(session) = session {
+        let label = session.label.as_deref().unwrap_or(&session.kind);
+        title.push(Span::styled(label, Style::default().fg(color)));
+        if session.label.is_none() {
+            title.push(Span::styled(
+                format!(" #{}", session.id),
+                Style::default().fg(MUTED),
+            ));
+        }
+        if session.state == AgentState::Exited {
+            title.push(Span::styled(
+                format!(
+                    "  Exited ({}) · F1 for a new session",
+                    session.message.as_deref().unwrap_or("finished")
+                ),
+                Style::default().fg(AMBER),
+            ));
+        } else {
+            let status = state_name(session);
+            if !matches!(status, "idle" | "running" | "unknown" | "starting") {
+                title.push(Span::styled(
+                    format!("  {status}"),
+                    Style::default().fg(display_color(session)),
+                ));
+            }
+            let mut detail = String::new();
+            append_program_detail(&mut detail, session);
+            if !detail.is_empty() {
+                title.push(Span::raw(detail));
+            }
+        }
+    } else {
+        title.push(Span::styled("Terminal", Style::default().fg(color)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(title)),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+}
+
+pub(crate) fn append_program_detail(line: &mut String, session: &crate::terminal::Session) {
+    use std::fmt::Write;
+    let Some(report) = &session.program_status else {
+        return;
+    };
+    let detail = &report.detail;
+    let label = session.label.as_deref().unwrap_or(&session.kind);
+    if let Some(kind) = detail.kind {
+        line.push_str("  ");
+        line.push_str(kind);
+    }
+    if let Some(progress) = detail.progress {
+        let _ = write!(line, "  {progress}%");
+    }
+    for text in [
+        detail
+            .title
+            .as_deref()
+            .or(detail.app.as_deref())
+            .filter(|text| !text.eq_ignore_ascii_case(label)),
+        detail.message.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        line.push_str("  ");
+        line.push_str(text);
+    }
 }
 
 /// Copies one row of a pane's terminal cells into row `y` of `body`, as far as the body is
@@ -1145,7 +2025,7 @@ fn draw_workspace(
 /// draws under a pane's body before this. So a blank is left alone, as setting a symbol is the
 /// costliest step here and most cells of a screen are usually blank, and the colours and
 /// modifiers are assigned outright rather than merged in from a `Style`.
-fn copy_row<'a>(
+pub(crate) fn copy_row<'a>(
     buffer: &mut Buffer,
     body: Rect,
     y: u16,
@@ -1161,10 +2041,22 @@ fn copy_row<'a>(
             target.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
             continue;
         }
-        let symbol = cell.contents();
-        if symbol.len() > 3 && !cell.is_wide() && symbol.contains('\u{fe0f}') {
+        // History keeps wider rows across a resize. Half a wide glyph at the
+        // pane's right edge must not paint over its scrollbar or divider.
+        let symbol = if cell.is_wide() && col == body.width - 1 {
+            ""
+        } else {
+            cell.contents()
+        };
+        // Most nonblank cells contain a single ASCII byte. With its length known
+        // here the terminal buffer can copy that byte directly into its inline string.
+        if let [byte] = symbol.as_bytes() {
+            if *byte != b' ' {
+                target.set_symbol(symbol);
+            }
+        } else if symbol.len() > 3 && !cell.is_wide() && symbol.contains('\u{fe0f}') {
             set_symbol_without_vs16(target, symbol);
-        } else if !symbol.is_empty() && symbol != " " {
+        } else if !symbol.is_empty() {
             target.set_symbol(symbol);
         }
         let mut modifier = Modifier::empty();
@@ -1184,8 +2076,8 @@ fn copy_row<'a>(
             target.fg = SURFACE;
             target.bg = ACCENT;
         } else {
-            target.fg = vt_color(cell.fgcolor(), FG);
-            target.bg = vt_color(cell.bgcolor(), BG);
+            target.fg = vt_color(cell.fgcolor());
+            target.bg = vt_color(cell.bgcolor());
             if cell.inverse() {
                 modifier |= Modifier::REVERSED;
             }
@@ -1207,14 +2099,16 @@ fn set_symbol_without_vs16(target: &mut ratatui::buffer::Cell, symbol: &str) {
     target.set_symbol(std::str::from_utf8(&text[..len]).unwrap_or(" "));
 }
 
-fn scrollbar(screen: &mut vt100::Screen, body: Rect) -> Option<Scrollbar> {
-    if body.is_empty() || screen.alternate_screen() {
+fn scrollbar(screen: &vt100::Screen, body: Rect, track_x: u16) -> Option<Scrollbar> {
+    if body.is_empty()
+        || screen.alternate_screen()
+        || (track_x < body.right()
+            && screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+    {
         return None;
     }
     let offset = screen.scrollback();
-    screen.set_scrollback(usize::MAX);
-    let max_offset = screen.scrollback();
-    screen.set_scrollback(offset);
+    let max_offset = screen.history_rows();
     if max_offset == 0 {
         return None;
     }
@@ -1223,14 +2117,26 @@ fn scrollbar(screen: &mut vt100::Screen, body: Rect) -> Option<Scrollbar> {
     let travel = body.height - height;
     let top = ((max_offset - offset) * usize::from(travel) / max_offset) as u16;
     Some(Scrollbar {
-        track: Rect::new(body.right(), body.y, 1, body.height),
-        thumb: Rect::new(body.right(), body.y + top, 1, height),
+        track: Rect::new(track_x, body.y, 1, body.height),
+        thumb: Rect::new(track_x, body.y + top, 1, height),
         max_offset,
     })
 }
 
-/// The colour of a session's state in a workspace header: the colours of `tab_mark`, except
+/// The colour of a session's state in a workspace header: the colours of its tab indicator, except
 /// that a ready session is muted here, where every idle shell would otherwise stand out.
+fn display_color(session: &crate::terminal::Session) -> Color {
+    use crate::program_status::State;
+    match session.program_status.as_ref().map(|r| r.state) {
+        Some(State::Done) => GREEN,
+        Some(State::Error) => FAILURE,
+        Some(State::Working) => ACCENT,
+        Some(State::Blocked) => AMBER,
+        Some(State::Idle) => MUTED,
+        None => state_color(session.state),
+    }
+}
+
 fn state_color(state: AgentState) -> Color {
     match state {
         AgentState::Working => ACCENT,
@@ -1238,8 +2144,22 @@ fn state_color(state: AgentState) -> Color {
         AgentState::Idle | AgentState::Unknown | AgentState::Exited => MUTED,
     }
 }
-fn state_name(state: AgentState) -> &'static str {
-    match state {
+pub(crate) fn state_name(session: &crate::terminal::Session) -> &'static str {
+    use crate::program_status::State;
+    if let Some(report) = &session.program_status {
+        return match report.state {
+            State::Idle => "idle",
+            State::Working => "working",
+            State::Blocked => "blocked",
+            State::Done => "done",
+            State::Error => "error",
+        };
+    }
+    match session.state {
+        AgentState::Unknown if !session.has_output() => "starting",
+        AgentState::Unknown if matches!(session.kind.as_str(), "codex" | "claude" | "gemini") => {
+            "running"
+        }
         AgentState::Working => "working",
         AgentState::Blocked => "input",
         AgentState::Idle => "idle",
@@ -1257,9 +2177,9 @@ fn starting_line(kind: &str, saved_chat: bool) -> String {
         _ => format!("Starting {kind}…"),
     }
 }
-fn vt_color(color: vt100::Color, default: Color) -> Color {
+fn vt_color(color: vt100::Color) -> Color {
     match color {
-        vt100::Color::Default => default,
+        vt100::Color::Default => Color::Reset,
         vt100::Color::Idx(index) => Color::Indexed(index),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
@@ -1270,104 +2190,61 @@ fn line_horizontal(buffer: &mut Buffer, x: u16, y: u16, width: u16, color: Color
     }
 }
 
-/// Draws the right-aligned shortcut strip without taking the tabs' last 15 columns.
-/// Navigation is muted; values stay readable, an open worktree pane gets the accent,
-/// and disabled CPU limits or native key routing get the warning color.
-fn draw_key_mode(
+/// Only the window-level menu and new-tab button share the workspace strip.
+fn draw_toolbar(
     frame: &mut Frame,
     native_keys: bool,
-    cpu: Option<&str>,
-    worktrees_open: bool,
+    hits: Option<&mut Vec<(Rect, Action)>>,
 ) -> u16 {
     let bounds = frame.area();
-    let (cpu_state, cpu_color) = match cpu {
-        Some("OFF") => ("Off", AMBER),
-        Some("LOW") => ("Low", FG),
-        Some(state) => (state, FG),
-        None => ("", FG),
-    };
-    let trees_color = if worktrees_open { ACCENT } else { MUTED };
-    let full = [
-        (" F1 Ask  ", MUTED),
-        ("F2 Resources", trees_color),
-        ("   F3 CPU ", MUTED),
-        (cpu_state, cpu_color),
-        ("   F12 ", MUTED),
-        ("Crit keys ", FG),
-    ];
-    let short = [
-        (" F1  ", MUTED),
-        ("F2", trees_color),
-        ("  F3 CPU ", MUTED),
-        (cpu_state, cpu_color),
-        ("  F12 ", MUTED),
-    ];
-    let keys = [
-        (" F1 ", MUTED),
-        ("F2", trees_color),
-        (" F3", if cpu == Some("OFF") { AMBER } else { MUTED }),
-        (" F12 ", MUTED),
-    ];
-    let mode = [
-        (" F12 ", MUTED),
-        (
-            if native_keys {
-                if bounds.width < 31 {
-                    "Kitty "
-                } else {
-                    "Kitty keys "
-                }
-            } else {
-                "Crit keys "
-            },
-            if native_keys { AMBER } else { FG },
-        ),
-    ];
-    let columns = |parts: &[(&str, Color)]| {
-        parts
-            .iter()
-            .map(|(text, _)| text.width() as u16)
-            .sum::<u16>()
-    };
-    let (parts, used): (&[(&str, Color)], u16) = if native_keys || cpu.is_none() {
-        (&mode, columns(&mode))
-    } else {
-        let full_width = columns(&full);
-        if full_width * 2 <= bounds.width {
-            (&full, full_width)
-        } else {
-            let short_width = columns(&short);
-            if short_width + 15 <= bounds.width {
-                (&short, short_width)
-            } else {
-                (&keys, columns(&keys))
-            }
+    if native_keys {
+        let hint = " Kitty keys ";
+        let width = (hint.len() as u16).min(bounds.width);
+        frame.buffer_mut().set_stringn(
+            bounds.right() - width,
+            bounds.y,
+            hint,
+            usize::from(width),
+            Style::default().fg(AMBER),
+        );
+        if let Some(hits) = hits {
+            hits.push((
+                Rect::new(bounds.right() - width, bounds.y, width, 1),
+                Action::ToggleNative,
+            ));
         }
-    };
-    let mut x = bounds.right().saturating_sub(used);
-    let buffer = frame.buffer_mut();
-    for &(text, color) in parts {
-        x = buffer
-            .set_stringn(
-                x,
-                bounds.y,
-                text,
-                usize::from(bounds.right() - x),
-                Style::default().fg(color).bg(BG),
-            )
-            .0;
+        return width;
     }
-    used
+    let Some(hits) = hits else { return 0 };
+    let mut right = bounds.right();
+    for (label, action) in [(" + ", Action::NewTab), (" ⋯ ", Action::Palette)] {
+        let width = (label.width() as u16).min(right - bounds.x);
+        if width == 0 {
+            break;
+        }
+        right -= width;
+        let rect = Rect::new(right, bounds.y, width, 1);
+        frame.buffer_mut().set_stringn(
+            right,
+            bounds.y,
+            label,
+            usize::from(width),
+            Style::default().fg(CHROME_MUTED),
+        );
+        hits.push((rect, action));
+    }
+    bounds.right() - right
 }
 
 /// Draws a centered message without changing the terminal layout.
-pub fn draw_alert(frame: &mut Frame, title: &str, text: &str) {
+pub fn draw_alert(frame: &mut Frame, dialogs: &DialogSizes, title: &'static str, text: &str) {
     let bounds = frame.area();
     let width = bounds.width.saturating_sub(6).min(74);
     let mut rows = 0_u16;
     message_chunks(text, width, |_| rows = rows.saturating_add(1));
     let inner = modal_area_in(
         frame,
+        dialogs,
         bounds,
         title,
         Size::new(width + 2, rows.saturating_add(4)),
@@ -1391,116 +2268,63 @@ pub fn draw_alert(frame: &mut Frame, title: &str, text: &str) {
     );
 }
 
-pub fn draw_startup_updates(
-    frame: &mut Frame,
-    states: &[UpdateState; UPDATE_TOOLS.len()],
-    tick: usize,
-) {
+pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
+    const LABEL: &str = "Checking for updates...";
+    const WAVE: u16 = 12;
+    const GAP: u16 = 2;
     let bounds = frame.area();
     if bounds.is_empty() {
         return;
     }
-    let buffer = frame.buffer_mut();
-    buffer.set_style(bounds, Style::default().fg(FG).bg(BG));
-    let width = bounds.width.min(48);
-    let x = bounds.x + (bounds.width - width) / 2;
-    let y = bounds.y + bounds.height.saturating_sub(7) / 2;
-    buffer.set_stringn(
-        x,
-        y,
-        "crit",
-        width as usize,
-        Style::default().fg(ACCENT).bold(),
-    );
-    if width > 4 {
-        let checking = states.iter().any(|state| *state == UpdateState::Checking);
-        let label = if !checking {
-            " is ready"
-        } else if width >= 43 {
-            " is checking for updates"
+
+    let label_width = LABEL.len() as u16;
+    let wave_width =
+        if bounds.width >= 30 && (bounds.height > 1 || bounds.width >= label_width + GAP + WAVE) {
+            WAVE
         } else {
-            " is checking"
+            1
         };
-        buffer.set_stringn(
-            x + 4,
-            y,
-            label,
-            (width - 4) as usize,
-            Style::default().fg(FG),
+    let combined = label_width + GAP + wave_width;
+    let (x, y) = if combined <= bounds.width {
+        let x = bounds.x + (bounds.width - combined) / 2;
+        let y = bounds.y + bounds.height / 2;
+        frame.buffer_mut().set_string(x, y, LABEL, Style::default());
+        (x + label_width + GAP, y)
+    } else {
+        let y = bounds.y + bounds.height.saturating_sub(2) / 2;
+        frame.render_widget(
+            Paragraph::new(LABEL).centered(),
+            Rect::new(bounds.x, y, bounds.width, 1),
         );
-    }
-    if width >= 30 {
-        let start = x + width - 13;
-        let head = if tick < 12 { tick } else { 23 - tick };
-        // The original travelling wave, not a percentage or simulated download bar.
-        for column in 0_usize..12 {
-            let (glyph, color) = match column.abs_diff(head) {
+        if bounds.height == 1 {
+            return;
+        }
+        (bounds.x + (bounds.width - wave_width) / 2, y + 1)
+    };
+
+    let buffer = frame.buffer_mut();
+    if wave_width == 1 {
+        const FRAMES: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
+        buffer[(x, y)].set_symbol(FRAMES[tick % 4]).set_fg(ACCENT);
+    } else {
+        let step = tick % 24;
+        let head = if step < 12 { step } else { 23 - step };
+        for column in 0..WAVE {
+            let (glyph, ink) = match usize::from(column).abs_diff(head) {
                 0 => ("⣿", ACCENT),
                 1 => ("⣶", Color::Rgb(120, 162, 220)),
                 2 => ("⣤", Color::Rgb(85, 118, 164)),
                 3 => ("⣀", Color::Rgb(60, 80, 110)),
                 _ => ("·", BORDER),
             };
-            buffer[(start + column as u16, y)]
-                .set_symbol(glyph)
-                .set_fg(color);
+            buffer[(x + column, y)].set_symbol(glyph).set_fg(ink);
         }
-    } else if width > 17 {
-        const FRAMES: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
-        buffer[(x + width - 1, y)]
-            .set_symbol(FRAMES[tick % FRAMES.len()])
-            .set_fg(ACCENT);
-    }
-    for (index, state) in states.iter().enumerate() {
-        let row = y + 2 + index as u16;
-        if row >= bounds.bottom() || width < 3 {
-            break;
-        }
-        let (mark, text, color) = match state {
-            UpdateState::Checking => ("›", "checking", ACCENT),
-            UpdateState::Ready => ("✓", "ready", GREEN),
-            UpdateState::Failed => ("!", "using installed version", AMBER),
-            UpdateState::Missing => ("·", "not installed", MUTED),
-        };
-        buffer.set_stringn(
-            x + 2,
-            row,
-            mark,
-            (width - 2) as usize,
-            Style::default().fg(color),
-        );
-        if width > 5 {
-            buffer.set_stringn(
-                x + 5,
-                row,
-                UPDATE_TOOLS[index].0,
-                (width - 5) as usize,
-                Style::default().fg(FG),
-            );
-        }
-        if width > 15 {
-            buffer.set_stringn(
-                x + 15,
-                row,
-                text,
-                (width - 15) as usize,
-                Style::default().fg(color),
-            );
-        }
-    }
-    if y + 5 < bounds.bottom() {
-        buffer.set_stringn(
-            x,
-            y + 5,
-            "esc quit · ctrl+c quit",
-            width as usize,
-            Style::default().fg(MUTED),
-        );
     }
 }
 
 pub fn draw_project_chooser(
     frame: &mut Frame,
+    dialogs: &DialogSizes,
     picker: &ProjectPicker,
     error: Option<&str>,
     native_keys: bool,
@@ -1517,7 +2341,7 @@ pub fn draw_project_chooser(
         );
         return;
     }
-    let mode_width = draw_key_mode(frame, native_keys, None, false);
+    let mode_width = draw_toolbar(frame, native_keys, None);
     frame.render_widget(
         Paragraph::new(" crit · start").style(Style::default().fg(FG).bold()),
         Rect::new(0, 0, bounds.width.saturating_sub(mode_width), 1),
@@ -1525,12 +2349,13 @@ pub fn draw_project_chooser(
     let available = bounds;
     let inner = modal_area_in(
         frame,
+        dialogs,
         available,
         " new terminal / open project ",
         Size::new(76, 22),
     );
     if let Some(error) = error {
-        draw_alert(frame, "Error", error);
+        draw_alert(frame, dialogs, "Error", error);
     } else {
         project_folder(frame, inner, picker);
     }
@@ -1544,28 +2369,34 @@ fn project_folder(frame: &mut Frame, inner: Rect, picker: &ProjectPicker) {
         );
         return;
     }
-    let compact = inner.height < 8;
-    if !compact {
+    let show_intro = inner.height >= 9;
+    let show_base = inner.height >= 11;
+    if show_intro {
+        let full_hint = "Type to filter projects, or enter any folder path:";
+        let compact_hint = "Filter or enter a folder path";
+        let width = usize::from(inner.width);
         frame.render_widget(
-            Paragraph::new(if picker.terminal_path.is_some() {
-                "New terminal, or filter projects / enter any folder:"
+            Paragraph::new(if width >= full_hint.len() {
+                full_hint
+            } else if width >= compact_hint.len() {
+                compact_hint
             } else {
-                "Type to filter projects, or enter any folder path:"
+                "Filter or enter a path"
             }),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
     }
+    let input_y = inner.y + u16::from(show_intro);
     input_line(
         frame,
-        Rect::new(
-            inner.x,
-            inner.y + if compact { 0 } else { 2 },
-            inner.width,
-            1,
-        ),
+        Rect::new(inner.x, input_y, inner.width, 1),
         &picker.input,
         !picker.pending,
     );
+    let list_y = input_y + 2;
+    let footer_y = inner.bottom() - 1 - u16::from(show_base);
+    let list = Rect::new(inner.x, list_y, inner.width, footer_y - list_y);
+    let rows = picker.visible_rows(usize::from(list.height));
     let status = if picker.pending {
         "Opening project..."
     } else if picker.searching {
@@ -1574,58 +2405,61 @@ fn project_folder(frame: &mut Frame, inner: Rect, picker: &ProjectPicker) {
         "New terminal or detected Git projects"
     } else if picker.projects.is_empty() {
         "No nearby projects found. Enter a folder above."
-    } else if picker.visible_projects().len() == 0 {
-        "No matching projects. Edit the search or enter a folder path."
+    } else if picker.visible_projects(0).len() == 0 {
+        "No matches. Edit the search or enter a folder path."
     } else {
         "Detected projects"
     };
     frame.render_widget(
-        Paragraph::new(status).style(Style::default().fg(MUTED)),
-        Rect::new(
-            inner.x,
-            inner.y + if compact { 1 } else { 4 },
-            inner.width,
-            1,
-        ),
+        Paragraph::new(if picker.row_count() > rows.len() && !picker.pending {
+            Cow::Owned(format!(
+                "{}/{}  {status}",
+                picker.selected + 1,
+                picker.row_count()
+            ))
+        } else {
+            Cow::Borrowed(status)
+        })
+        .style(Style::default().fg(MUTED)),
+        Rect::new(inner.x, input_y + 1, inner.width, 1),
     );
-    choice_list(
+    let terminal_row = usize::from(picker.shows_terminal());
+    let label_width = usize::from(list.width.saturating_sub(2)); // Highlight marker.
+    draw_choice_rows(
         frame,
-        Rect::new(
-            inner.x,
-            inner.y + if compact { 2 } else { 5 },
-            inner.width,
-            inner.height - if compact { 3 } else { 8 },
-        ),
+        list,
         picker
             .terminal_path
             .as_ref()
-            .filter(|_| picker.shows_terminal())
-            .map(|path| format!("New terminal  {}", path.display()))
+            .filter(|_| terminal_row == 1 && rows.start == 0)
+            .map(|path| project_row_label("New terminal", Some(path), label_width))
             .into_iter()
-            .chain(picker.visible_projects().map(|path| {
-                format!(
-                    "{}  {}",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    path.display(),
-                )
-            })),
-        picker.selected,
+            .chain(
+                picker
+                    .visible_projects(rows.start.saturating_sub(terminal_row))
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        project_row_label(&name, path.parent(), label_width)
+                    }),
+            )
+            .take(rows.len()),
+        picker.selected.saturating_sub(rows.start),
     );
+    let controls = if inner.width >= 68 {
+        "↑↓ select · PgUp/PgDn page · Enter open · Esc cancel · Ctrl+U clear"
+    } else if inner.width >= 40 {
+        "↑↓ select · PgUp/PgDn · Enter open · Esc"
+    } else {
+        "↑↓ choose · Enter · Esc"
+    };
     frame.render_widget(
-        Paragraph::new(if compact {
-            "↑↓ choose · Enter · Esc"
-        } else {
-            "↑/↓ select · Enter open · Esc cancel · Ctrl+U clear"
-        })
-        .style(Style::default().fg(MUTED)),
-        Rect::new(
-            inner.x,
-            inner.bottom() - if compact { 1 } else { 2 },
-            inner.width,
-            1,
-        ),
+        Paragraph::new(controls).style(Style::default().fg(MUTED)),
+        Rect::new(inner.x, footer_y, inner.width, 1),
     );
-    if !compact {
+    if show_base {
         frame.render_widget(
             Paragraph::new(format!(
                 "Paths: absolute, ~/ or relative to {}",
@@ -1637,51 +2471,121 @@ fn project_folder(frame: &mut Frame, inner: Rect, picker: &ProjectPicker) {
     }
 }
 
-fn intent_dialog(frame: &mut Frame, inner: Rect, dialog: &IntentDialog) {
-    if inner.height < 14 || inner.width < 3 {
-        frame.render_widget(
-            Paragraph::new("Enlarge the terminal to ask Crit. F2: manual controls. Esc: close.")
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
+/// Keep the nearest parent directories visible when several projects share a basename.
+fn project_row_label(name: &str, location: Option<&Path>, width: usize) -> String {
+    let mut label = name.replace(char::is_control, "�");
+    let (shown, cut) = clip_width(&label, width);
+    if cut {
+        label.truncate(shown.len());
+        if width > 0 {
+            label.push('…');
+        }
+        return label;
     }
-    frame.render_widget(
-        Paragraph::new("Describe what you want. Crit handles the workspace."),
-        Rect::new(inner.x, inner.y, inner.width, 2),
-    );
-    frame.render_widget(
-        Paragraph::new("Haiku 5.5 · current project and focused workspace")
+    let available = width.saturating_sub(label.width() + 2);
+    let Some(location) = location.filter(|_| available > 0) else {
+        return label;
+    };
+    let mut location = location.to_string_lossy();
+    if location.contains(char::is_control) {
+        location = Cow::Owned(location.replace(char::is_control, "�"));
+    }
+    label.push_str("  ");
+    if location.width() <= available {
+        label.push_str(&location);
+    } else {
+        label.push('…');
+        let mut remaining = available - 1;
+        let mut start = location.len();
+        for (offset, grapheme) in location.grapheme_indices(true).rev() {
+            let Some(next) = remaining.checked_sub(grapheme.width()) else {
+                break;
+            };
+            remaining = next;
+            start = offset;
+        }
+        label.push_str(&location[start..]);
+    }
+    label
+}
+
+fn intent_dialog(frame: &mut Frame, inner: Rect, dialog: &IntentDialog) {
+    let compact = inner.height < 14 || inner.width < 40;
+    let question = dialog.question();
+    let example = if dialog.ask_enabled {
+        "Start a branch for login fixes in a separate worktree.\nShow this workspace’s logs."
+    } else {
+        "Type /setting to choose this profile’s agents. Ctrl+Shift+P opens commands."
+    };
+    let (prompt, prompt_y, prompt_height, input_y, status_y) = if compact {
+        let prompt_height = if question.is_some() { 3 } else { 1 };
+        let input_y = inner.y + prompt_height;
+        (
+            question.unwrap_or(if dialog.ask_enabled {
+                "Ask about this workspace or type /setting"
+            } else {
+                "/setting for agent settings"
+            }),
+            inner.y,
+            prompt_height,
+            input_y,
+            input_y + 1,
+        )
+    } else {
+        frame.render_widget(
+            Paragraph::new(if dialog.ask_enabled {
+                "Describe a workspace action or type /setting."
+            } else {
+                "Crit commands"
+            }),
+            Rect::new(inner.x, inner.y, inner.width, 2),
+        );
+        frame.render_widget(
+            Paragraph::new(if dialog.ask_enabled {
+                "Ask Crit · Haiku 5.5 through OMP"
+            } else {
+                "Natural-language requests require OMP."
+            })
             .style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, inner.y + 2, inner.width, 2),
-    );
-    let prompt = dialog.question().unwrap_or(
-        "Start a branch for login fixes in a separate worktree.\nOpen the API project with OpenCode.\nShow this workspace's logs.",
-    );
+            Rect::new(inner.x, inner.y + 2, inner.width, 2),
+        );
+        (
+            question.unwrap_or(example),
+            inner.y + 4,
+            4,
+            inner.y + 9,
+            inner.y + 11,
+        )
+    };
     frame.render_widget(
         Paragraph::new(prompt)
-            .style(Style::default().fg(if dialog.question().is_some() {
-                ACCENT
-            } else {
-                MUTED
-            }))
+            .style(Style::default().fg(if question.is_some() { ACCENT } else { MUTED }))
             .wrap(Wrap { trim: false }),
-        Rect::new(inner.x, inner.y + 4, inner.width, 4),
+        Rect::new(inner.x, prompt_y, inner.width, prompt_height),
     );
     input_line(
         frame,
-        Rect::new(inner.x, inner.y + 9, inner.width, 1),
+        Rect::new(inner.x, input_y, inner.width, 1),
         &dialog.input,
-        !dialog.pending,
+        dialog.editable(),
     );
-    let status_area = Rect::new(inner.x, inner.y + 11, inner.width, inner.height - 13);
+    let status_area = Rect::new(
+        inner.x,
+        status_y,
+        inner.width,
+        inner.bottom() - status_y - if compact { 1 } else { 2 },
+    );
     if let Some(error) = &dialog.error {
         draw_message(frame, error, status_area);
     } else {
-        let status = if dialog.loading {
-            "Finding projects and worktrees..."
+        let status = if dialog.loading && !dialog.editable() {
+            "Waiting for projects before sending…"
+        } else if dialog.loading {
+            "Finding projects and worktrees…"
         } else if dialog.pending {
             "Interpreting with Haiku 5.5... Esc cancels."
+        } else if compact || !dialog.ask_enabled {
+            ""
         } else {
             "Enter to act · destructive actions still require confirmation."
         };
@@ -1693,21 +2597,30 @@ fn intent_dialog(frame: &mut Frame, inner: Rect, dialog: &IntentDialog) {
         );
     }
     frame.render_widget(
-        Paragraph::new("Enter send · Esc cancel · Ctrl+U clear · F2 manual controls")
-            .style(Style::default().fg(MUTED)),
+        Paragraph::new(if inner.width < 58 {
+            "Enter send · Esc close"
+        } else {
+            "Enter send · Esc cancel · Ctrl+U clear"
+        })
+        .style(Style::default().fg(MUTED)),
         Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
     );
 }
 
-fn modal_area_in(frame: &mut Frame, bounds: Rect, title: &str, desired: Size) -> Rect {
-    let width = bounds.width.saturating_sub(4).min(desired.width);
-    let height = bounds.height.saturating_sub(2).min(desired.height);
-    let area = Rect::new(
-        bounds.x + (bounds.width - width) / 2,
-        bounds.y + (bounds.height - height) / 2,
-        width,
-        height,
-    );
+pub(crate) fn draw_dialog_grip(frame: &mut Frame, area: Rect) {
+    if !area.is_empty() {
+        frame.buffer_mut()[(area.right() - 1, area.bottom() - 1)].set_symbol("◢");
+    }
+}
+
+fn modal_area_in(
+    frame: &mut Frame,
+    dialogs: &DialogSizes,
+    bounds: Rect,
+    title: &'static str,
+    desired: Size,
+) -> Rect {
+    let area = dialogs.bounds(bounds, title, desired);
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1716,10 +2629,11 @@ fn modal_area_in(frame: &mut Frame, bounds: Rect, title: &str, desired: Size) ->
         .border_style(Style::default().fg(ACCENT));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    draw_dialog_grip(frame, area);
     inner
 }
 
-fn draw_split_picker(frame: &mut Frame, bounds: Rect, selected: usize) {
+fn draw_split_picker(frame: &mut Frame, dialogs: &DialogSizes, bounds: Rect, selected: usize) {
     let choices = ["New worktree", "Split terminal"];
     let controls = "↑/↓ select · Enter · Esc";
     let width = choices
@@ -1730,6 +2644,7 @@ fn draw_split_picker(frame: &mut Frame, bounds: Rect, selected: usize) {
         .max(controls.width());
     let inner = modal_area_in(
         frame,
+        dialogs,
         bounds,
         " split ",
         Size::new(width as u16 + 2, choices.len() as u16 + 3),
@@ -1742,8 +2657,9 @@ fn draw_split_picker(frame: &mut Frame, bounds: Rect, selected: usize) {
             inner.width,
             inner.height.saturating_sub(1),
         ),
-        choices,
+        &choices,
         selected,
+        |choice| *choice,
     );
     frame.render_widget(
         Paragraph::new(controls).style(Style::default().fg(MUTED)),
@@ -1751,26 +2667,110 @@ fn draw_split_picker(frame: &mut Frame, bounds: Rect, selected: usize) {
     );
 }
 
+pub fn draw_settings(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog) {
+    let bounds = frame.area();
+    if bounds.width < 30 || bounds.height < 10 {
+        frame.render_widget(Paragraph::new("Enlarge to 30×10 or press Esc"), bounds);
+        return;
+    }
+    let inner = modal_area_in(
+        frame,
+        dialogs,
+        bounds,
+        " Crit settings · agents ",
+        Size::new(68, 15),
+    );
+    let mut top = inner.y;
+    if inner.height >= 9 {
+        frame.render_widget(
+            Paragraph::new(dialog.path.to_string_lossy().replace(char::is_control, "�"))
+                .style(Style::default().fg(MUTED)),
+            Rect::new(inner.x, top, inner.width, 1),
+        );
+        top += 2;
+    }
+    let footer = inner.bottom() - 2;
+    let status_height = if dialog.error.is_some() {
+        2
+    } else {
+        u16::from(footer - top > Agent::ALL_AGENTS.len() as u16)
+    };
+    choice_list(
+        frame,
+        Rect::new(inner.x, top, inner.width, footer - top - status_height),
+        &Agent::ALL_AGENTS,
+        dialog.selected,
+        |&agent| {
+            format!(
+                "[{}] {}{}",
+                if dialog.draft.allows(agent) { "x" } else { " " },
+                agent.label(),
+                if dialog.draft.default_agent() == agent {
+                    "  (default)"
+                } else {
+                    ""
+                }
+            )
+        },
+    );
+    if let Some(error) = &dialog.error {
+        frame.render_widget(
+            Paragraph::new(error.as_str())
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(AMBER)),
+            Rect::new(inner.x, footer - status_height, inner.width, status_height),
+        );
+    } else if status_height > 0 {
+        frame.render_widget(
+            Paragraph::new(if dialog.draft.enabled.is_empty() {
+                "Terminal is the default."
+            } else {
+                "Terminal is always available."
+            })
+            .style(Style::default().fg(MUTED)),
+            Rect::new(inner.x, footer - 1, inner.width, 1),
+        );
+    }
+    let controls = if inner.width < 36 {
+        "↑↓ move · Space toggle\nD default · ↵ save · Esc"
+    } else {
+        "↑/↓ select · Space toggle · D default\nEnter save · Esc cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(controls).style(Style::default().fg(ACCENT)),
+        Rect::new(inner.x, footer, inner.width, 2),
+    );
+}
+
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     let available = frame.area();
     let (title, desired_height) = match modal {
+        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) => {
+            unreachable!("overview draws the full frame")
+        }
+        Modal::Rename { .. } => (" Rename ", 6),
+        Modal::CloseGroup { .. } => (" Close ", 7),
+        Modal::Settings(dialog) => return draw_settings(frame, &app.dialogs, dialog),
+        Modal::Find(_) => unreachable!("Find draws over the searched pane"),
         Modal::Intent(_) => (" ask Crit ", 22),
-        Modal::Commands { .. } => (" manual controls ", 24),
-        Modal::NewTab { choices, .. } => (" new tab ", choices.len() as u16 + 4),
+        Modal::Commands(_) => (" command palette · manual controls ", 24),
+        Modal::NewTab(picker) => return new_tab::draw(frame, app, picker),
         Modal::OpenProject(_) => (" open project ", 22),
         Modal::Loading { .. } => (" opening ", 7),
         Modal::SwitchProject { .. } => (
             " switch project ",
-            (app.saved_projects.len() as u16 + 4).min(20),
+            app.saved_projects.len().min(16) as u16 + 4,
         ),
         Modal::NewWorktree { split: None, .. } => (" new worktree tab ", 12),
         Modal::NewWorktree { .. } => (" new worktree in split ", 12),
-        Modal::ChooseAgent { .. } => (" choose agent ", 8),
+        Modal::ChooseAgent { choices, .. } => (" choose agent ", choices.len() as u16 + 4),
         Modal::OpenWorktree { trees, .. } => {
-            (" open existing worktree ", (trees.len() as u16 + 4).min(20))
+            (" open existing worktree ", trees.len().min(16) as u16 + 4)
         }
-        Modal::Split { selected, .. } => return draw_split_picker(frame, available, *selected),
-        Modal::Preview { urls, .. } => (" open endpoint ", (urls.len() as u16 + 4).min(20)),
+        Modal::Split { selected, .. } => {
+            return draw_split_picker(frame, &app.dialogs, available, *selected);
+        }
+        Modal::Preview { urls, .. } => (" open endpoint ", urls.len().min(16) as u16 + 4),
         Modal::Confirm(_) => (" confirm ", 9),
         Modal::Removal { error, .. } => (
             if error.is_some() {
@@ -1794,6 +2794,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         );
         let inner = modal_area_in(
             frame,
+            &app.dialogs,
             available,
             " close tab ",
             Size::new(width as u16 + 2, choices.len() as u16 + 4),
@@ -1815,8 +2816,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 inner.width,
                 inner.bottom().saturating_sub(top + 1),
             ),
-            choices,
+            &choices,
             *selected,
+            |choice| *choice,
         );
         frame.render_widget(
             Paragraph::new(controls).style(Style::default().fg(MUTED)),
@@ -1863,8 +2865,39 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     } else {
         Size::new(76, desired_height)
     };
-    let inner = modal_area_in(frame, available, title, desired);
+    let inner = modal_area_in(frame, &app.dialogs, available, title, desired);
     match modal {
+        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) => {
+            unreachable!("overview draws the full frame")
+        }
+        Modal::Rename { input, .. } => {
+            input_line(frame, inner, input, true);
+            frame.render_widget(
+                Paragraph::new("Ctrl+U clear · Enter save · Esc cancel")
+                    .style(Style::default().fg(MUTED)),
+                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+            );
+        }
+        Modal::CloseGroup { name, sessions, .. } => {
+            draw_confirmation(
+                frame,
+                inner,
+                &if sessions.is_empty() {
+                    format!("Close {name} in Crit? Files and Git worktrees stay on disk.")
+                } else {
+                    format!(
+                        "Close {name} in Crit? {} {} will end. Files and Git worktrees stay on disk.",
+                        sessions.len(),
+                        if sessions.len() == 1 {
+                            "process"
+                        } else {
+                            "processes"
+                        }
+                    )
+                },
+            );
+        }
+        Modal::Settings(_) | Modal::Find(_) => unreachable!("rendered above"),
         Modal::Intent(dialog) => intent_dialog(frame, inner, dialog),
         Modal::Removal { error, .. } => {
             let failed = error.is_some();
@@ -1893,37 +2926,49 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
             );
         }
-        Modal::Commands { selected } => {
-            choice_list(
-                frame,
-                Rect::new(
-                    inner.x,
-                    inner.y,
-                    inner.width,
-                    inner.height.saturating_sub(2),
-                ),
-                COMMANDS.iter().map(|(label, _)| (*label).to_owned()),
-                *selected,
+        Modal::Commands(palette) => {
+            let input = Rect::new(inner.x, inner.y, inner.width, 1);
+            input_line(frame, input, &palette.query, true);
+            if palette.query.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("Search commands…").style(Style::default().fg(MUTED)),
+                    Rect::new(inner.x + 2, inner.y, inner.width.saturating_sub(2), 1),
+                );
+            }
+            let results = Rect::new(
+                inner.x,
+                inner.y + 1,
+                inner.width,
+                inner.height.saturating_sub(2),
             );
+            if palette.matches.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No matching commands").style(Style::default().fg(MUTED)),
+                    results,
+                );
+            } else {
+                choice_list(
+                    frame,
+                    results,
+                    &palette.matches,
+                    palette.selected,
+                    |(label, _)| *label,
+                );
+            }
             frame.render_widget(
-                Paragraph::new("↑/↓ choose · Enter run · F1 ask Crit · Esc close")
-                    .style(Style::default().fg(MUTED)),
+                Paragraph::new(if inner.width < 48 {
+                    "↑↓ · Enter · Esc"
+                } else {
+                    "↑/↓ choose · Enter run · Esc close"
+                })
+                .style(Style::default().fg(MUTED)),
                 Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
             );
         }
-        Modal::NewTab {
-            choices, selected, ..
-        } => choice_list(
-            frame,
-            inner,
-            choices.iter().map(|(label, _)| label.clone()),
-            *selected,
-        ),
+        Modal::NewTab(_) => unreachable!("new tab draws its own launcher"),
         Modal::OpenProject(picker) => project_folder(frame, inner, picker),
-        Modal::SwitchProject { selected } => choice_list(
-            frame,
-            inner,
-            app.saved_projects.iter().map(|project| {
+        Modal::SwitchProject { selected } => {
+            menu_list(frame, inner, &app.saved_projects, *selected, |project| {
                 format!(
                     "{}  {}  ({} sessions)",
                     project.name,
@@ -1934,9 +2979,8 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                         .map(|w| w.sessions.len())
                         .sum::<usize>(),
                 )
-            }),
-            *selected,
-        ),
+            })
+        }
         Modal::NewWorktree { input, split, .. } => {
             let outcome = match split {
                 Some(LayoutMode::Vertical) => "opens it side by side with",
@@ -1969,7 +3013,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
             );
         }
-        Modal::ChooseAgent { selected, .. } => {
+        Modal::ChooseAgent {
+            choices, selected, ..
+        } => {
             choice_list(
                 frame,
                 Rect::new(
@@ -1978,8 +3024,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     inner.width,
                     inner.height.saturating_sub(1),
                 ),
-                ["OMP", "OpenCode", "Terminal"],
+                choices,
                 *selected,
+                |choice| choice.label(),
             );
             frame.render_widget(
                 Paragraph::new("↑/↓ select · Enter · Esc").style(Style::default().fg(MUTED)),
@@ -1988,23 +3035,17 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         }
         Modal::OpenWorktree {
             trees, selected, ..
-        } => choice_list(
-            frame,
-            inner,
-            trees
-                .iter()
-                .map(|tree| format!("{}  {}", tree.label(), tree.path.display())),
-            *selected,
-        ),
+        } => menu_list(frame, inner, trees, *selected, |tree| {
+            project_row_label(tree.label(), Some(&tree.path), usize::from(inner.width - 2))
+        }),
         Modal::Split { .. } => {
             unreachable!("split dialogs are rendered above")
         }
-        Modal::Preview { urls, selected } => choice_list(
-            frame,
-            inner,
-            urls.iter().map(|(name, url)| format!("{name}  {url}")),
-            *selected,
-        ),
+        Modal::Preview { urls, selected } => {
+            menu_list(frame, inner, urls, *selected, |(name, url)| {
+                format!("{name}  {url}")
+            })
+        }
         Modal::Confirm(confirm) => {
             let named;
             let message = match confirm {
@@ -2014,6 +3055,19 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 Confirm::CloseWorktree { .. } => unreachable!("close tab is rendered above"),
                 Confirm::CloseSession => {
                     "End the focused session?\nA tab left empty closes, like a Kitty window.\nIts check turn ends; checkouts and volumes remain."
+                }
+                Confirm::OverviewStop { compose, path, .. } => {
+                    let path = middle_ellipsis(&path.to_string_lossy(), usize::from(inner.width));
+                    named = if *compose {
+                        format!(
+                            "Stop this Compose project?\n{path}\nContainers and networks are removed. Named volumes stay."
+                        )
+                    } else {
+                        format!(
+                            "Release the check turn?\n{path}\nOwned checks stop before the next queued turn."
+                        )
+                    };
+                    &named
                 }
                 Confirm::StopEnvironment => {
                     "Release your project check turn?\nOwned checks stop before the next queued turn.\nCheckouts and volumes remain."
@@ -2038,6 +3092,99 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             draw_confirmation(frame, inner, message);
         }
     }
+}
+
+fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visible: u16) {
+    if body.is_empty() {
+        return;
+    }
+    // Reuse the pane header when visible. The native toolbar clips that row in a full pane,
+    // so reserve a row in the search snapshot without resizing the running terminal.
+    let bar = Rect::new(
+        body.x,
+        body.y.saturating_sub(1).max(first_visible),
+        body.width,
+        1,
+    );
+    let body = Rect::new(
+        body.x,
+        bar.bottom(),
+        body.width,
+        body.bottom().saturating_sub(bar.bottom()),
+    );
+    let (top, left) = find.viewport(usize::from(body.height), usize::from(body.width));
+    frame.render_widget(Clear, body);
+    frame
+        .buffer_mut()
+        .set_style(body, Style::default().fg(FG).bg(BG));
+    for (index, y) in (top..).zip(body.y..body.bottom()) {
+        let Some(cells) = find.cells(index) else {
+            break;
+        };
+        let mut visible = cells.iter().skip(left);
+        // A different row can have a wide glyph straddling the panned left edge.
+        let clipped = usize::from(
+            visible
+                .clone()
+                .next()
+                .is_some_and(vt100::Cell::is_wide_continuation),
+        );
+        if clipped != 0 {
+            visible.next();
+        }
+        let row = Rect::new(body.x + clipped as u16, y, body.width - clipped as u16, 1);
+        if !row.is_empty() {
+            copy_row(frame.buffer_mut(), row, y, visible, 0..0);
+        }
+        find.highlights(index, left, usize::from(body.width), |columns, current| {
+            for col in columns {
+                let cell = &mut frame.buffer_mut()[(body.x + col as u16, y)];
+                cell.fg = SURFACE;
+                cell.bg = if current { AMBER } else { ACCENT };
+                cell.modifier.remove(Modifier::REVERSED);
+            }
+        });
+    }
+    frame.render_widget(Clear, bar);
+    frame
+        .buffer_mut()
+        .set_style(bar, Style::default().fg(FG).bg(TOOLBAR));
+    let (selected, total) = find.count();
+    let count = if find.query.is_empty() {
+        String::new()
+    } else {
+        format!("{selected}/{total} ")
+    };
+    let hints = if bar.width >= 55 {
+        "↵ next  ⇧↵ prev  Esc close "
+    } else {
+        ""
+    };
+    let status = format!("{count}{hints}");
+    let width = status.width().min(usize::from(bar.width.saturating_sub(9))) as u16;
+    let label = " Find ";
+    frame.buffer_mut().set_stringn(
+        bar.x,
+        bar.y,
+        label,
+        usize::from(bar.width),
+        Style::default().fg(ACCENT),
+    );
+    let start = bar.x + (label.len() as u16).min(bar.width);
+    let status_x = bar.right() - width;
+    input_line(
+        frame,
+        Rect::new(start, bar.y, status_x.saturating_sub(start), 1),
+        &find.query,
+        true,
+    );
+    frame.buffer_mut().set_stringn(
+        status_x,
+        bar.y,
+        status,
+        usize::from(width),
+        Style::default().fg(MUTED),
+    );
 }
 
 fn input_line(frame: &mut Frame, area: Rect, input: &str, show_cursor: bool) {
@@ -2154,13 +3301,61 @@ fn draw_message(frame: &mut Frame, message: &str, area: Rect) {
         );
     }
 }
-fn choice_list<'a>(
+fn menu_list<'a, T, S: Into<Cow<'a, str>>>(
     frame: &mut Frame,
     area: Rect,
-    items: impl IntoIterator<Item = impl Into<ListItem<'a>>>,
+    items: &'a [T],
+    selected: usize,
+    label: impl FnMut(&'a T) -> S,
+) {
+    let list = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+    choice_list(frame, list, items, selected, label);
+    let controls = if items.len() > usize::from(list.height) {
+        Cow::Owned(format!("↑↓ Enter Esc · {}/{}", selected + 1, items.len()))
+    } else {
+        Cow::Borrowed("↑↓ choose · Enter · Esc")
+    };
+    frame.render_widget(
+        Paragraph::new(controls).style(Style::default().fg(MUTED)),
+        Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+    );
+}
+
+fn choice_list<'a, T, S: Into<Cow<'a, str>>>(
+    frame: &mut Frame,
+    area: Rect,
+    items: &'a [T],
+    selected: usize,
+    label: impl FnMut(&'a T) -> S,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let height = usize::from(area.height);
+    let selected = selected.min(items.len().saturating_sub(1));
+    let first = (selected / height * height).min(items.len().saturating_sub(height));
+    draw_choice_rows(
+        frame,
+        area,
+        items[first..].iter().take(height).map(label),
+        selected.saturating_sub(first),
+    );
+}
+
+fn draw_choice_rows<'a>(
+    frame: &mut Frame,
+    area: Rect,
+    items: impl IntoIterator<Item = impl Into<Cow<'a, str>>>,
     selected: usize,
 ) {
-    let list = List::new(items)
+    let rows = items.into_iter().map(|label| {
+        let mut label = label.into();
+        if label.contains(char::is_control) {
+            label = Cow::Owned(label.replace(char::is_control, "�"));
+        }
+        Line::from(Span::raw(label))
+    });
+    let list = List::new(rows)
         .highlight_style(Style::default().fg(ACCENT).bg(BG))
         .highlight_symbol("› ");
     let mut state = ListState::default().with_selected(Some(selected));
@@ -2185,6 +3380,7 @@ mod tests {
             branch: format!("branch-{session}"),
             revision: "abcdef".into(),
             automatic: true,
+            requested_at: 0,
         }
     }
 
@@ -2197,35 +3393,32 @@ mod tests {
             queue: vec![
                 check_entry("/repo/waiting", 2),
                 check_entry("/repo/owner", 3),
+                check_entry("/repo/waiting", 4),
             ],
             environment: None,
             error: None,
         };
+        let rows = tree_checks(Some(&view));
         assert_eq!(
-            check_row(Some(&view), Path::new("/repo/owner")),
+            rows[Path::new("/repo/owner")],
             (Some(&Phase::Starting), Some(2))
         );
-        assert_eq!(
-            check_row(Some(&view), Path::new("/repo/waiting")),
-            (None, Some(1))
-        );
-        assert_eq!(
-            check_row(Some(&view), Path::new("/repo/unrequested")),
-            (None, None)
-        );
+        assert_eq!(rows[Path::new("/repo/waiting")], (None, Some(1)));
+        assert!(!rows.contains_key(Path::new("/repo/unrequested")));
         for phase in [Phase::Active, Phase::Stopping, Phase::Blocked] {
             view.phase = phase;
             assert_eq!(
-                check_row(Some(&view), Path::new("/repo/owner")).0,
+                tree_checks(Some(&view))[Path::new("/repo/owner")].0,
                 Some(&view.phase)
             );
         }
-        assert_eq!(check_row(None, Path::new("/repo/owner")), (None, None));
+        assert!(tree_checks(None).is_empty());
     }
 
     #[test]
     fn resource_inventory_keeps_project_order_and_external_check_owners_without_focus() {
         let make_project = |order| Project {
+            custom_name: false,
             repository: None,
             name: format!("project-{order}"),
             workspaces: vec![test_workspace()],
@@ -2233,9 +3426,12 @@ mod tests {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             split_ratio: crate::restore::default_split_ratio(),
+            height_ratio: crate::restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order,
         };
         let mut first = make_project(10);
@@ -2272,8 +3468,8 @@ mod tests {
             visit_resource_rows(current, saved, &checks, |row| {
                 rows.push(match row {
                     ResourceRow::Project(project) => (0, project.order),
-                    ResourceRow::Tree(project, index, _) => (1, project.order + index as u64),
-                    ResourceRow::Workspace(project, _) => (2, project.order),
+                    ResourceRow::Tree(project, index, ..) => (1, project.order + index as u64),
+                    ResourceRow::Workspace(project, ..) => (2, project.order),
                     ResourceRow::Check(Some(view)) => (3, u64::from(view.phase == Phase::Stopped)),
                     ResourceRow::External(_) => (4, 0),
                     ResourceRow::Owner(entry) => (5, entry.owner.session),
@@ -2310,7 +3506,7 @@ mod tests {
             draw_resource_row(
                 &mut buffer,
                 area,
-                ResourceRow::Tree(&first, 0, Some(&checks[0])),
+                ResourceRow::Tree(&first, 0, true, (None, None)),
                 None,
                 &mut hits,
             );
@@ -2347,6 +3543,7 @@ mod tests {
         dormant.id = "dormant".into();
         dormant.path = "/repo/dormant".into();
         let project = Project {
+            custom_name: false,
             repository: Some(crate::worktree::Repository {
                 root: "/repo".into(),
                 common_dir: "/repo/.git".into(),
@@ -2357,9 +3554,12 @@ mod tests {
             active: 0,
             secondary: None,
             secondary_session: None,
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Full,
             split_ratio: crate::restore::default_split_ratio(),
+            height_ratio: crate::restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order: 0,
         };
         let mut view = View {
@@ -2373,7 +3573,7 @@ mod tests {
         let visible = |view: &View| {
             let mut paths = Vec::new();
             visit_resource_rows(&project, &[], std::slice::from_ref(view), |row| {
-                if let ResourceRow::Tree(project, index, _) = row {
+                if let ResourceRow::Tree(project, index, ..) = row {
                     paths.push(project.trees[index].path.clone());
                 }
             });
@@ -2420,6 +3620,9 @@ mod tests {
 
     fn test_workspace() -> Workspace {
         Workspace {
+            instance: 1,
+            services: Default::default(),
+            custom_name: None,
             tree: crate::worktree::Worktree {
                 id: "terminal:test".into(),
                 path: ".".into(),
@@ -2452,6 +3655,7 @@ mod tests {
     #[test]
     fn pane_targets_keep_shared_workspace_sessions_independent_when_collapsed() {
         let mut project = Project {
+            custom_name: false,
             repository: None,
             name: "test".into(),
             workspaces: vec![test_workspace()],
@@ -2459,9 +3663,12 @@ mod tests {
             active: 0,
             secondary: Some(0),
             secondary_session: Some(1),
+            tiled: false,
             focus_secondary: false,
             layout: LayoutMode::Vertical,
             split_ratio: crate::restore::default_split_ratio(),
+            height_ratio: crate::restore::default_split_ratio(),
+            grid_sizes: Default::default(),
             order: 0,
         };
         for layout in [LayoutMode::Vertical, LayoutMode::Horizontal] {
@@ -2500,7 +3707,7 @@ mod tests {
         workspace.tree.path = directory.path().to_owned();
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let panes = [Rect::new(0, 1, 100, 12), Rect::new(100, 1, 100, 12)];
-        let bodies = panes.map(body);
+        let bodies = panes.map(split_body);
         for id in 1..=2 {
             workspace.sessions.push(
                 crate::terminal::Session::spawn(
@@ -2556,6 +3763,11 @@ mod tests {
             for (selected, pane) in panes.iter().enumerate() {
                 let header = row_text(buffer, *pane, pane.y);
                 assert_eq!(header.contains('›'), selected == focused);
+                let content = bodies[selected];
+                for x in [content.x, content.right() - 1] {
+                    let cell = &buffer[(x, content.y)];
+                    assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+                }
                 assert!(!workspace.sessions[selected].dirty.load(Ordering::Acquire));
             }
             assert!(row_text(buffer, bodies[0], bodies[0].y).starts_with("first transcript"));
@@ -2671,7 +3883,7 @@ mod tests {
     fn vs16_emoji_keep_their_single_vt100_column() {
         let directory = tempfile::tempdir().unwrap();
         let area = Rect::new(0, 1, 40, 6);
-        let content = body(area);
+        let content = split_body(area);
         let (workspace, _rx) = cat_workspace(directory.path(), content);
         workspace.sessions[0]
             .parser
@@ -2697,7 +3909,7 @@ mod tests {
     fn cursor_stays_visible_in_pending_wrap_column() {
         let directory = tempfile::tempdir().unwrap();
         let area = Rect::new(0, 1, 12, 6);
-        let content = body(area);
+        let content = split_body(area);
         assert_eq!(content.width, 10);
         let (workspace, _rx) = cat_workspace(directory.path(), content);
         workspace.sessions[0].parser.lock().process(b"0123456789");
@@ -2719,11 +3931,47 @@ mod tests {
     }
 
     #[test]
+    fn narrowed_history_clips_wide_glyphs_at_the_pane_edge() {
+        let mut parser = vt100::Parser::new(2, 5, 3);
+        parser.process("ab界\r\nx\r\ny".as_bytes());
+        parser.screen_mut().set_size(2, 3);
+        parser.screen_mut().set_scrollback(1);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 1));
+        buffer[(3, 0)].set_symbol("┃");
+        let row = parser.screen().visible_rows().next().unwrap();
+        copy_row(&mut buffer, Rect::new(0, 0, 3, 1), 0, row.cells(), 0..0);
+        assert_eq!(buffer[(1, 0)].symbol(), "b");
+        assert_eq!(buffer[(2, 0)].symbol(), " ");
+        assert_eq!(buffer[(3, 0)].symbol(), "┃");
+    }
+
+    #[test]
+    fn pane_rows_preserve_terminal_defaults_and_application_colors() {
+        let mut parser = vt100::Parser::new(1, 5, 0);
+        parser.process(b"D\x1b[7mR\x1b[0;34;48;2;1;2;3mA\x1b[39;49mZ");
+        let area = Rect::new(0, 0, 5, 1);
+        let mut buffer = Buffer::empty(area);
+        buffer.set_style(area, Style::default().fg(FG).bg(SURFACE));
+        let row = parser.screen().visible_rows().next().unwrap();
+        copy_row(&mut buffer, area, 0, row.cells(), 0..0);
+        for x in [0, 1, 3, 4] {
+            let cell = &buffer[(x, 0)];
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+            assert_eq!(cell.modifier.contains(Modifier::REVERSED), x == 1);
+        }
+        let explicit = &buffer[(2, 0)];
+        assert_eq!(
+            (explicit.fg, explicit.bg),
+            (Color::Indexed(4), Color::Rgb(1, 2, 3))
+        );
+    }
+
+    #[test]
     fn blank_terminal_setup_does_not_hide_first_real_output() {
         use std::time::{Duration, Instant};
         let directory = tempfile::tempdir().unwrap();
         let area = Rect::new(0, 1, 100, 6);
-        let content = body(area);
+        let content = split_body(area);
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let spawn = |kind: &str, chat: Option<&str>, program: &str, args: &[&str]| {
             let mut workspace = test_workspace();
@@ -2750,7 +3998,16 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(100, 7)).unwrap();
             terminal
                 .draw(|frame| {
-                    draw_workspace(frame, workspace, 0, area, body(area), true, true, None);
+                    draw_workspace(
+                        frame,
+                        workspace,
+                        0,
+                        area,
+                        split_body(area),
+                        true,
+                        true,
+                        None,
+                    );
                 })
                 .unwrap();
             terminal.backend().buffer().clone()
@@ -2794,7 +4051,7 @@ mod tests {
             let mut selected_rows = Vec::new();
             for selected in 0..2 {
                 terminal
-                    .draw(|frame| draw_split_picker(frame, bounds, selected))
+                    .draw(|frame| draw_split_picker(frame, &Default::default(), bounds, selected))
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 let row = (0..bounds.bottom())
@@ -2814,6 +4071,7 @@ mod tests {
     fn pane_bodies_fill_available_height_without_covering_headers() {
         for size in [
             Size::new(30, 10),
+            Size::new(80, 23),
             Size::new(59, 24),
             Size::new(80, 24),
             Size::new(240, 80),
@@ -2825,13 +4083,23 @@ mod tests {
             ] {
                 let (panes, count) =
                     pane_areas(layout, true, crate::restore::default_split_ratio(), size);
-                for pane in panes.into_iter().take(count) {
-                    let content = body(pane);
-                    assert!(content.right() <= size.width);
-                    assert!(content.y > pane.y);
-                    assert!(content.bottom() <= size.height);
+                let top = if size.height < 24 { 1 } else { 2 };
+                assert_eq!(panes[0].y, top);
+                let workspace = test_workspace();
+                for area in panes.into_iter().take(count) {
+                    let tile = crate::tiles::Tile {
+                        area,
+                        ..Default::default()
+                    };
+                    let content = pane_body(&tile, count, &workspace);
+                    if count == 1 {
+                        assert_eq!(content, Rect::new(0, top, size.width, size.height - top));
+                    } else {
+                        assert_eq!(content.y, area.y + 1);
+                        assert_eq!(content.bottom(), area.bottom());
+                        assert_eq!(content.width, area.width - 2);
+                    }
                 }
-                assert_eq!(body(panes[count - 1]).bottom(), size.height);
             }
         }
     }
@@ -2843,8 +4111,9 @@ mod tests {
             let size = Size::new(width, 24);
             for ratio in [0, 1, scale / 4, scale / 2, 3 * scale / 4, scale, u16::MAX] {
                 let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
-                let divider = split_divider(LayoutMode::Vertical, panes, count).unwrap();
-                let [left, right] = panes.map(body);
+                assert_eq!(count, 2);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
+                let [left, right] = panes.map(split_body);
                 assert_eq!(count, 2);
                 assert_eq!(panes[0].x, 0);
                 assert_eq!(panes[0].width + panes[1].width, size.width);
@@ -2854,7 +4123,7 @@ mod tests {
                 assert_eq!(left.y, right.y);
                 assert_eq!(left.height, right.height);
                 assert_eq!(left.bottom(), size.height);
-                assert_eq!(divider.available_width, size.width);
+                assert_eq!(divider.span, size.width);
                 assert_eq!(
                     divider.track,
                     Rect::new(panes[0].right(), left.y, 1, left.height)
@@ -2888,14 +4157,15 @@ mod tests {
                 Size::new(160, 24),
             ] {
                 let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
-                let divider = split_divider(LayoutMode::Vertical, panes, count).unwrap();
+                assert_eq!(count, 2);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
                 let desired = u32::from(size.width) * u32::from(ratio);
                 let actual = u32::from(panes[0].width) * scale;
                 assert!(actual.abs_diff(desired) <= scale / 2);
                 for pane in panes {
-                    let content = body(pane);
+                    let content = split_body(pane);
                     assert_eq!(content.width + 2 * MARGIN, pane.width);
-                    assert_eq!(content.y, pane.y + HEADER_ROWS);
+                    assert_eq!(content.y, pane.y + 1);
                     assert_eq!(content.bottom(), size.height);
                     assert_eq!(divider.track.y, content.y);
                     assert_eq!(divider.track.height, content.height);
@@ -2905,7 +4175,7 @@ mod tests {
     }
 
     #[test]
-    fn divider_stays_hidden_and_ratios_do_not_change_other_layouts() {
+    fn collapsed_and_full_panes_ignore_the_split_ratio() {
         for size in [
             Size::new(30, 10),
             Size::new(59, 24),
@@ -2918,10 +4188,7 @@ mod tests {
                 LayoutMode::Vertical,
             ] {
                 for split in [false, true] {
-                    if layout == LayoutMode::Vertical
-                        && split
-                        && size.width >= 60
-                        && size.height >= 16
+                    if layout != LayoutMode::Full && split && size.width >= 60 && size.height >= 16
                     {
                         continue;
                     }
@@ -2930,15 +4197,9 @@ mod tests {
                     for ratio in [0, 2_500, 7_500, u16::MAX] {
                         let (panes, count) = pane_areas(layout, split, ratio, size);
                         assert_eq!((panes, count), baseline);
-                        assert!(split_divider(layout, panes, count).is_none());
+                        assert_eq!(count, 1);
                         if count == 1 {
-                            assert_eq!(
-                                panes,
-                                [
-                                    Rect::new(0, 1, size.width, size.height - 1),
-                                    Rect::default()
-                                ]
-                            );
+                            assert_eq!(panes, [terminal_area(size, 0), Rect::default()]);
                         } else {
                             assert_eq!(count, 2);
                             assert_eq!(panes[0].width, size.width);
@@ -2956,20 +4217,20 @@ mod tests {
     fn scrollbar_measurement_preserves_history_view_and_hides_on_alternate_screen() {
         let mut parser = vt100::Parser::new(8, 30, 32);
         let body = Rect::new(1, 2, 30, 8);
-        assert!(scrollbar(parser.screen_mut(), body).is_none());
+        assert!(scrollbar(parser.screen(), body, body.right()).is_none());
         for row in 0..70 {
             parser.process(format!("line-{row}\r\n").as_bytes());
         }
         parser.screen_mut().set_scrollback(15);
         let contents = parser.screen().contents();
-        let bar = scrollbar(parser.screen_mut(), body).unwrap();
+        let bar = scrollbar(parser.screen(), body, body.right()).unwrap();
         assert_eq!(bar.max_offset, 32);
         assert_eq!(parser.screen().scrollback(), 15);
         assert_eq!(parser.screen().contents(), contents);
         assert!(bar.thumb.y > bar.track.y);
         assert!(bar.thumb.bottom() < bar.track.bottom());
         parser.process(b"\x1b[?1049h");
-        assert!(scrollbar(parser.screen_mut(), body).is_none());
+        assert!(scrollbar(parser.screen(), body, body.right()).is_none());
     }
 
     #[test]
@@ -2998,7 +4259,13 @@ mod tests {
         terminal
             .draw(|frame| {
                 let bounds = frame.area();
-                let inner = modal_area_in(frame, bounds, " confirm ", Size::new(76, 9));
+                let inner = modal_area_in(
+                    frame,
+                    &Default::default(),
+                    bounds,
+                    " confirm ",
+                    Size::new(76, 9),
+                );
                 draw_confirmation(frame, inner, &"Long destructive consequences ".repeat(20));
                 let buffer = frame.buffer_mut();
                 assert_eq!(buffer[(inner.x, inner.bottom() - 1)].fg, AMBER);
@@ -3053,19 +4320,34 @@ mod tests {
     #[test]
     fn list_keeps_selected_item_visible_after_overflow() {
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        let mut formatted = Vec::new();
+        let choices: Vec<_> = (0..4000).collect();
         terminal
             .draw(|frame| {
-                choice_list(
-                    frame,
-                    Rect::new(2, 2, 24, 3),
-                    (0..30).map(|index| format!("item {index}")),
-                    29,
-                )
+                menu_list(frame, Rect::new(2, 2, 24, 4), &choices, 3999, |&index| {
+                    formatted.push(index);
+                    format!("item {index}\ncontinued")
+                })
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        assert!((2..5).any(|row| buffer[(2, row)].symbol() == "›"));
-        assert!((2..5).any(|row| buffer[(4, row)].fg == ACCENT));
+        assert_eq!(formatted, [3997, 3998, 3999]);
+        assert!(row_text(buffer, buffer.area, 4).contains("› item 3999�continued"));
+        assert_eq!(buffer[(4, 4)].fg, ACCENT);
+        assert!(row_text(buffer, buffer.area, 5).contains("↑↓ Enter Esc · 4000/4000"));
+    }
+
+    #[test]
+    fn project_picker_labels_keep_parent_suffixes_on_one_line() {
+        let first = Path::new("/very/long/shared/path/界面");
+        let second = Path::new("/very/long/shared/path/文書");
+        assert_eq!(project_row_label("cli", Some(first), 10), "cli  …界面");
+        assert_eq!(project_row_label("cli", Some(second), 9), "cli  …書");
+        assert_eq!(project_row_label("界面-tools", Some(first), 5), "界面…");
+        assert_eq!(
+            project_row_label("cli\napp", Some(Path::new("/work\rdir")), 30),
+            "cli�app  /work�dir"
+        );
     }
 
     #[test]
@@ -3074,7 +4356,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
             let diagnostic = format!("{}原因: 界e\u{301}", "checking\n".repeat(100));
             terminal
-                .draw(|frame| draw_alert(frame, "Error", &diagnostic))
+                .draw(|frame| draw_alert(frame, &Default::default(), "Error", &diagnostic))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let rows: Vec<_> = (0..size.height)
@@ -3094,30 +4376,91 @@ mod tests {
     }
 
     #[test]
-    fn key_hint_preserves_the_tab_slot_across_compaction_boundaries() {
-        let tab = "visible-tab....";
-        for width in 30..=140 {
+    fn startup_wave_bounces_and_keeps_the_label_at_narrow_widths() {
+        let rows = |width, height, tick| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw_startup_updates(frame, tick))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..height)
+                .map(|y| row_text(buffer, buffer.area, y).trim().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(80, 10, 0), ["Checking for updates...  ⣿⣶⣤⣀········"]);
+        assert_eq!(rows(80, 10, 11), ["Checking for updates...  ········⣀⣤⣶⣿"]);
+        assert_eq!(rows(80, 10, 12), rows(80, 10, 11));
+        assert_eq!(rows(80, 10, 23), rows(80, 10, 0));
+        assert_eq!(rows(30, 4, 0), ["Checking for updates...", "⣿⣶⣤⣀········"]);
+        assert_eq!(rows(28, 1, 1), ["Checking for updates...  ⣤"]);
+        assert_eq!(rows(23, 1, 1), ["Checking for updates..."]);
+    }
+
+    #[test]
+    fn selected_tab_uses_the_renderers_own_colors() {
+        let foreground = [224, 216, 208];
+        let background = [32, 24, 16];
+        for (fg, bg, tint) in [
+            (foreground, background, Color::Rgb(56, 48, 40)),
+            (background, foreground, Color::Rgb(200, 192, 184)),
+        ] {
+            let colors = crate::kitty::WindowColors {
+                foreground: fg,
+                background: bg,
+            };
+            assert_eq!(tab_color(colors, 32), tint);
+            let [r, g, b] = fg;
+            assert_eq!(tab_color(colors, 256), Color::Rgb(r, g, b));
+        }
+    }
+
+    #[test]
+    fn workspace_toolbar_leaves_room_for_tabs_and_has_only_two_controls() {
+        for width in [30, 60, 100, 160] {
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
-            for (native_keys, cpu) in [
-                (false, None),
-                (false, Some("50%")),
-                (false, Some("100%")),
-                (true, Some("50%")),
-            ] {
-                let mut used = 0;
+            for (native, interactive, expected) in
+                [(false, false, 0), (false, true, 6), (true, true, 12)]
+            {
+                let mut hits = Vec::new();
                 terminal
                     .draw(|frame| {
-                        frame.buffer_mut().set_string(0, 0, tab, Style::default());
-                        used = draw_key_mode(frame, native_keys, cpu, false);
+                        assert_eq!(
+                            draw_toolbar(frame, native, interactive.then_some(&mut hits)),
+                            expected
+                        );
                     })
                     .unwrap();
-                assert!(width - used >= 15, "width {width}, native {native_keys}");
-                let buffer = terminal.backend().buffer();
-                for (column, character) in tab.char_indices() {
+                assert!(width - expected >= 15);
+                let row: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                if interactive && !native {
+                    assert_eq!(row.trim(), "⋯  +");
                     assert_eq!(
-                        buffer[(column as u16, 0)].symbol(),
-                        &tab[column..column + character.len_utf8()]
+                        hits,
+                        [
+                            (Rect::new(width - 3, 0, 3, 1), Action::NewTab),
+                            (Rect::new(width - 6, 0, 3, 1), Action::Palette)
+                        ]
                     );
+                } else {
+                    if interactive && native {
+                        assert_eq!(
+                            hits,
+                            [(
+                                Rect::new(width - expected, 0, expected, 1),
+                                Action::ToggleNative
+                            )]
+                        );
+                    } else {
+                        assert!(hits.is_empty());
+                    }
+                    assert_eq!(row.trim(), if native { "Kitty keys" } else { "" });
                 }
             }
         }
@@ -3163,6 +4506,131 @@ mod tests {
                 assert!(seen.iter().all(|&shown| shown) || capacity == 0);
             }
         }
+    }
+
+    #[test]
+    fn tab_reveal_retargets_immediately_and_sleeps_when_settled() {
+        let mut motion = TabMotion::default();
+        let first = (2, 0, Some(0));
+        let next = (2, 0, Some(1));
+        let ms = Duration::from_millis;
+        assert_eq!(motion.elapsed(first, ms(0)), TAB_REVEAL);
+        assert_eq!(motion.elapsed(next, ms(100)), ms(0));
+        assert_eq!(motion.elapsed(next, ms(139)), ms(39));
+        assert_eq!(motion.elapsed(first, ms(140)), ms(0));
+        assert_eq!(motion.elapsed(first, ms(170)), ms(30));
+        assert_eq!(motion.elapsed(first, ms(140) + TAB_REVEAL), TAB_REVEAL);
+        assert_eq!(motion.elapsed(next, ms(400)), ms(0));
+        assert_eq!(motion.elapsed(next, ms(500)), ms(100));
+    }
+
+    #[test]
+    fn bar_fades_while_fill_expands_only_inside_its_tab() {
+        let room = Rect::new(0, 0, 24, 1);
+        let tab = Rect::new(2, 0, 20, 1);
+        let palette = crate::kitty::WindowColors {
+            foreground: [255; 3],
+            background: [0; 3],
+        };
+        let mut previous = [0; 20];
+        let mut previous_ink = 0;
+        let mut positions = 0;
+        for time in (0..=208).step_by(16) {
+            let mut buffer = Buffer::empty(room);
+            buffer[(tab.x, 0)].set_symbol("▎");
+            buffer[(tab.x + 3, 0)].set_symbol("界");
+            let elapsed = Duration::from_millis(time);
+            let tick = paint_tab_reveal(&mut buffer, tab, Some(palette), elapsed);
+            assert_eq!(tick.is_some(), elapsed < TAB_REVEAL);
+            let weights = std::array::from_fn(|i| match buffer[(tab.x + i as u16, 0)].bg {
+                Color::Reset => 0,
+                Color::Rgb(r, g, b) if r == g && g == b && r <= 32 => r,
+                other => panic!("unexpected highlight color {other:?}"),
+            });
+            assert!(weights.windows(2).all(|pair| pair[0] >= pair[1]));
+            assert!(
+                weights
+                    .iter()
+                    .zip(previous)
+                    .all(|(&now, before)| now >= before)
+            );
+            assert_eq!(weights[3], weights[4], "wide glyph split at {time} ms");
+            if time == 0 {
+                assert_eq!(weights, [0; 20]);
+            }
+            if time == 16 {
+                assert!((1..32).contains(&weights[0]) && weights[1] == 0);
+            }
+            if elapsed >= TAB_REVEAL {
+                assert_eq!(weights, [32; 20]);
+            }
+            positions += usize::from(weights != previous);
+            previous = weights;
+            for x in [0, 1, tab.right(), room.right() - 1] {
+                assert_eq!(buffer[(x, 0)].bg, Color::Reset);
+            }
+            let marker = &buffer[(tab.x, 0)];
+            assert_eq!(marker.symbol(), "▎");
+            let Color::Rgb(ink, _, _) = marker.fg else {
+                panic!("missing marker ink")
+            };
+            if elapsed < MARKER_FADE {
+                assert!(ink > previous_ink);
+            }
+            if elapsed >= MARKER_FADE {
+                assert_eq!(ink, 255);
+            }
+            previous_ink = ink;
+        }
+        assert!(positions >= 12);
+        let mut buffer = Buffer::empty(room);
+        assert_eq!(
+            paint_tab_reveal(&mut buffer, tab, None, Duration::ZERO),
+            Some(Duration::from_millis(65))
+        );
+        assert!(buffer[(tab.x, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(buffer[(tab.x, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn tab_windows_balance_neighbors_and_disclose_every_hidden_view() {
+        let views = (0..61)
+            .map(|i| {
+                let title = format!("crit · codex #{i:02}");
+                WorkspaceView {
+                    project: None,
+                    order: 0,
+                    workspace: 0,
+                    session: Some(i),
+                    peer: None,
+                    title_width: title.width(),
+                    title,
+                    suffix_start: Some(8),
+                    short_title: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        for width in [24, 44, 74, 124, 194] {
+            for focus in [0, 1, 30, 59, 60] {
+                let window = TabWindow::new(&views, focus, width);
+                assert!((window.start..window.end).contains(&focus));
+                let occupied: u16 = (window.start..window.end)
+                    .map(|i| window.tab_width(&views[i], i == focus))
+                    .sum();
+                assert!(
+                    occupied + window.edge(window.start) + window.edge(61 - window.end) <= width
+                );
+                assert!(window.compact);
+                if focus == 30 {
+                    assert!((focus - window.start).abs_diff(window.end - focus - 1) <= 1);
+                }
+                let available = (window.tab_width(&views[focus], true) - window.chrome()) as usize;
+                let (label, _) = view_label(&views[focus], available, false, Duration::ZERO, false);
+                assert_eq!(label, views[focus].title);
+            }
+        }
+        assert!(TabWindow::new(&views[..3], 0, 140).spacious);
+        assert!(TabWindow::new(&views[..3], 0, 64).compact);
     }
 
     #[test]

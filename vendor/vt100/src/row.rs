@@ -73,12 +73,24 @@ impl Row {
         self.wrapped = false;
     }
 
-    pub(crate) fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        let wide = self.cells[usize::from(i)].is_wide();
-        self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
-        if i == self.cols() - if wide { 2 } else { 1 } {
+    pub(crate) fn erase(&mut self, cols: std::ops::Range<u16>, attrs: &crate::attrs::Attrs) {
+        if cols.is_empty() {
+            return;
+        }
+        // Only the two boundaries can leave half a wide glyph outside the cleared range.
+        let last = cols.end - 1;
+        if self.cells[usize::from(cols.start)].is_wide_continuation() {
+            self.clear_wide(cols.start);
+        }
+        let wide_end = self.cells[usize::from(last)].is_wide();
+        if wide_end {
+            self.clear_wide(last);
+        }
+        if usize::from(cols.end) + usize::from(wide_end) == self.cells.len() {
             self.wrapped = false;
+        }
+        for cell in &mut self.cells[usize::from(cols.start)..usize::from(cols.end)] {
+            cell.clear(attrs.without_hyperlink());
         }
     }
 
@@ -132,13 +144,14 @@ impl Row {
     /// character.
     pub(crate) fn has_text(&self, width: u16) -> bool {
         let mut prev_was_wide = false;
-        self.cells().take(usize::from(width)).any(|cell| {
+        self.cells().zip(0..width).any(|(cell, col)| {
             if prev_was_wide {
                 prev_was_wide = false;
                 return false;
             }
             prev_was_wide = cell.is_wide();
-            cell.contents().chars().any(|c| !c.is_whitespace())
+            cell.has_contents_within(col, width)
+                && cell.contents().chars().any(|c| !c.is_whitespace())
         })
     }
 
@@ -152,6 +165,7 @@ impl Row {
         let mut prev_was_wide = false;
 
         let mut prev_col = start;
+        let end = start.saturating_add(width);
         for (col, cell) in self
             .cells()
             .enumerate()
@@ -166,7 +180,7 @@ impl Row {
 
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
-            if cell.has_contents() {
+            if cell.has_contents_within(col, end) {
                 for _ in 0..(col - prev_col) {
                     contents.push(' ');
                 }
@@ -193,6 +207,7 @@ impl Row {
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
         let default_cell = crate::Cell::new();
+        let end = start.saturating_add(width);
 
         let mut prev_pos = prev_pos.unwrap_or_else(|| {
             if wrapping {
@@ -235,9 +250,10 @@ impl Row {
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
             let pos = crate::grid::Pos { row, col };
+            let has_contents = cell.has_contents_within(col, end);
 
             if let Some((prev_col, attrs)) = erase {
-                if cell.has_contents() || cell.attrs() != attrs {
+                if has_contents || cell.attrs() != attrs {
                     let new_pos = crate::grid::Pos { row, col: prev_col };
                     if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
                         if new_pos.col > 0 {
@@ -261,7 +277,7 @@ impl Row {
 
             if cell != &default_cell {
                 let attrs = cell.attrs();
-                if cell.has_contents() {
+                if has_contents {
                     if pos != prev_pos {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
@@ -303,7 +319,7 @@ impl Row {
                 attrs.write_escape_code_diff(contents, &prev_attrs);
                 prev_attrs = attrs.clone();
             }
-            crate::term::ClearRowForward.write_buf(contents);
+            self.write_erase_to(contents, prev_col, end);
         }
 
         (prev_pos, prev_attrs)
@@ -328,6 +344,7 @@ impl Row {
 
         let first_cell = &self.cells[usize::from(start)];
         let prev_first_cell = &prev.cells[usize::from(start)];
+        let end = start.saturating_add(width);
         if wrapping
             && !prev_wrapping
             && first_cell == prev_first_cell
@@ -374,9 +391,10 @@ impl Row {
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
             let pos = crate::grid::Pos { row, col };
+            let has_contents = cell.has_contents_within(col, end);
 
             if let Some((prev_col, attrs)) = erase {
-                if cell.has_contents() || cell.attrs() != attrs {
+                if has_contents || cell.attrs() != attrs {
                     let new_pos = crate::grid::Pos { row, col: prev_col };
                     if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
                         if new_pos.col > 0 {
@@ -400,7 +418,7 @@ impl Row {
 
             if cell != prev_cell {
                 let attrs = cell.attrs();
-                if cell.has_contents() {
+                if has_contents {
                     if pos != prev_pos {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
@@ -441,7 +459,7 @@ impl Row {
                 attrs.write_escape_code_diff(contents, &prev_attrs);
                 prev_attrs = attrs.clone();
             }
-            crate::term::ClearRowForward.write_buf(contents);
+            self.write_erase_to(contents, prev_col, end);
         }
 
         // if this row is going from wrapped to not wrapped, we need to erase
@@ -449,7 +467,7 @@ impl Row {
         // wrapped, we need to redraw the last character without erasing it to
         // position the cursor after the end of the line correctly so that
         // drawing the next line can just start writing and be wrapped.
-        if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped) {
+        if self.wrapped != prev.wrapped && start == 0 && width == self.cols() {
             let end_pos = if self.cells[usize::from(self.cols() - 1)].is_wide_continuation() {
                 crate::grid::Pos {
                     row,
@@ -479,5 +497,13 @@ impl Row {
         }
 
         (prev_pos, prev_attrs)
+    }
+
+    fn write_erase_to(&self, contents: &mut Vec<u8>, from: u16, end: u16) {
+        if end >= self.cols() {
+            crate::term::ClearRowForward.write_buf(contents);
+        } else {
+            crate::term::EraseChar::new(end - from).write_buf(contents);
+        }
     }
 }

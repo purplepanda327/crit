@@ -35,7 +35,7 @@ export default Plugin.define({
       if (process.env.CRIT_ENV === "1") event.env.CRIT_AGENT_PID = String(process.pid);
     });
     const system = (event) => {
-      const notes = [process.env.CRIT_ENV === "1" && process.env.CRIT_BIN && CHECK_INSTRUCTIONS,
+      const notes = [checks && CHECK_INSTRUCTIONS,
         process.env.CRIT_SANDBOX_NOTE];
       for (const note of notes) {
         if (note && !event.system.some((part) => part.type === "text" && part.text === note)) {
@@ -45,9 +45,8 @@ export default Plugin.define({
     };
     for (const kind of ["context", "compaction", "generate", "title"]) await ctx.session.hook(kind, system);
 
-    async function selectCheckSession(sessionID, session) {
-      if (!checks || session.parentID) return;
-      if (checkSession && checkSession !== sessionID) await checks.finish(checkDirectory);
+    async function selectCheckSession(sessionID, session, finish) {
+      if (checkSession && checkSession !== sessionID && await finish(checkDirectory) === false) return;
       checkSession = sessionID;
       checkDirectory = session.location?.directory || directory;
     }
@@ -60,7 +59,7 @@ export default Plugin.define({
         async execute({ action }, tool) {
           const session = await ctx.session.get({ sessionID: tool.sessionID });
           if (!session || session.parentID) throw new Error("crit_check belongs to the pane's root session");
-          await selectCheckSession(tool.sessionID, session);
+          await selectCheckSession(tool.sessionID, session, checks.finish);
           return { content: await checks.execute(action, {
             cwd: checkDirectory, signal: tool.signal,
             progress: (text) => tool.progress({ title: "Crit check", progress: text }),
@@ -69,6 +68,7 @@ export default Plugin.define({
       }));
     }
     const reporter = !claimed && ownsLocalLifecycle() ? createReporter() : undefined;
+    if (!reporter && !checks) return () => {};
     if (reporter) claimed = true;
     let selected = process.env.CRIT_RESUME_ID || undefined;
     let state = "unknown";
@@ -89,7 +89,7 @@ export default Plugin.define({
       if (!reporter) return;
       const generation = epoch;
       const request = selected && [...blockers.values()].find((request) => root(request.sessionID) === selected);
-      const working = [...running].some((id) => root(id) === selected);
+      const working = selected && [...running].some((id) => root(id) === selected);
       return reporter.report(request ? "blocked" : error ? "blocked" : working ? "working" : state,
         request ? request.title || request.message || request.action || "Waiting for user input" : error,
         () => !disposed && generation === epoch, selected ?? null);
@@ -98,8 +98,8 @@ export default Plugin.define({
     await ctx.session.hook("prompt", async ({ sessionID }) => {
       const session = await ctx.session.get({ sessionID });
       if (!session) return;
-      if (session.parentID) { parents.set(sessionID, session.parentID); return; }
-      await selectCheckSession(sessionID, session);
+      if (session.parentID) { if (reporter) parents.set(sessionID, session.parentID); return; }
+      if (checks) await selectCheckSession(sessionID, session, checks.finishLifecycle);
       if (!reporter) return;
       if (selected !== sessionID) { epoch += 1; blockers.clear(); running.clear(); }
       selected = sessionID;
@@ -114,7 +114,7 @@ export default Plugin.define({
           (id === checkSession && ["session.execution.succeeded", "session.execution.failed",
             "session.execution.interrupted", "session.deleted", "session.idle"].includes(event.type)) ||
           (id === checkSession && event.type === "session.status" && data.status.type === "idle"))) {
-        await checks.finish(checkDirectory);
+        await checks.finishLifecycle(checkDirectory);
       }
       if (!reporter) return;
       if (event.type === "session.created") {
@@ -134,6 +134,13 @@ export default Plugin.define({
         case "permission.replied": blockers.delete(`permission:${data.requestID}`); break;
         case "form.replied":
         case "form.cancelled": blockers.delete(`form:${data.id}`); break;
+        case "session.tool.success":
+        case "session.tool.failed":
+          for (const [key, request] of blockers) {
+            if (request.sessionID === id && request.source?.type === "tool" &&
+                request.source.messageID === data.assistantMessageID && request.source.id === data.id) blockers.delete(key);
+          }
+          break;
         case "session.execution.started": running.add(id); if (id === selected) { error = undefined; state = "working"; } break;
         case "session.status":
           if (["busy", "retry"].includes(data.status.type)) {
@@ -168,7 +175,7 @@ export default Plugin.define({
     })().catch(async (cause) => {
       if (controller.signal.aborted) return;
       console.error("Crit OpenCode event stream failed", cause);
-      await checks?.finish(checkDirectory);
+      await checks?.finishLifecycle(checkDirectory);
       state = "unknown"; running.clear(); blockers.clear(); error = undefined;
       await publish();
     });
@@ -176,7 +183,7 @@ export default Plugin.define({
       disposed = true;
       controller.abort();
       await events;
-      await checks?.finish(checkDirectory);
+      await checks?.finishLifecycle(checkDirectory);
       if (reporter) { claimed = false; await reporter.report("unknown"); }
     };
   },

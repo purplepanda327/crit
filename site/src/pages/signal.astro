@@ -2,7 +2,7 @@
 import PreviewLayout from '../layouts/PreviewLayout.astro';
 ---
 
-<PreviewLayout title="Signal — Separate work. One terminal." theme="signal" description="Crit is a worktree-first terminal workspace for OMP, OpenCode, and shells. Separate branches. Keep your context.">
+<PreviewLayout title="Signal — Separate work. One terminal." theme="signal" description="Crit is a worktree-first terminal workspace for coding agents and shells. Separate branches. Keep your context.">
   <div class="signal-page">
     <header class="masthead wrap">
       <a class="wordmark" href="#main" aria-label="Crit home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>crit<span class="wordmark-dot">.</span></a>
@@ -16,7 +16,7 @@ import PreviewLayout from '../layouts/PreviewLayout.astro';
           <h1 id="hero-title">Separate<br />work.<br /><span>One terminal.</span></h1>
           <p class="hero-description">A place for every branch. A shell for every idea.<br class="desktop-break" /> Bring your agents and your worktrees together—without mixing them up.</p>
           <div class="hero-actions"><a class="primary-button" href="#start">Get started <span aria-hidden="true">↗</span></a><a class="text-link" href="#workspace">Explore the workspace <span aria-hidden="true">↓</span></a></div>
-          <p class="hero-fine">OMP / OPENCODE / YOUR SHELL <span>APACHE-2.0</span></p>
+          <p class="hero-fine">CODING AGENTS / YOUR SHELL <span>APACHE-2.0</span></p>
         </div>
 
         <div class="hero-instrument" id="workspace">
@@ -44,19 +44,19 @@ import PreviewLayout from '../layouts/PreviewLayout.astro';
               </div>
             </div>
           </div>
-          <div class="demo-controls"><button type="button" id="focus-shell"><kbd>Ctrl</kbd><span>+</span><kbd>D</kbd><span class="demo-button-label">Focus the shell</span><span aria-hidden="true">↗</span></button><p id="demo-status" aria-live="polite">Select a branch. Keep the contexts separate.</p></div>
+          <div class="demo-controls"><button type="button" id="focus-shell"><kbd>Ctrl</kbd><span>+</span><kbd>Shift</kbd><span>+</span><kbd>]</kbd><span class="demo-button-label">Focus the shell</span><span aria-hidden="true">↗</span></button><p id="demo-status" aria-live="polite">Select a branch. Keep the contexts separate.</p></div>
           <div class="instrument-coordinate" aria-hidden="true">BRANCH ≠ CONTEXT SWITCH</div>
         </div>
       </section>
 
-      <div class="compatibility wrap"><p>YOUR TOOLS.<br /><strong>MORE ROOM TO WORK.</strong></p><div><span>OMP</span><span>OpenCode</span><span class="shell-tool"><span aria-hidden="true">›_</span> Shells</span><span class="git-tool"><span aria-hidden="true">⑂</span> Git worktrees</span></div><span class="compatibility-note">Not another coding agent.<br />The workspace around yours.</span></div>
+      <div class="compatibility wrap"><p>YOUR TOOLS.<br /><strong>MORE ROOM TO WORK.</strong></p><div><span>OMP</span><span>Codex</span><span>Claude Code</span><span>Gemini CLI</span><span>OpenCode</span><span class="shell-tool"><span aria-hidden="true">›_</span> Shells</span><span class="git-tool"><span aria-hidden="true">⑂</span> Git worktrees</span></div><span class="compatibility-note">Not another coding agent.<br />The workspace around yours.</span></div>
 
       <section class="workflow wrap section" id="workflow" aria-labelledby="workflow-title">
         <div class="section-intro"><p class="eyebrow">01 / KEEP YOUR CONTEXT</p><h2 id="workflow-title">More than one task.<br /><span>Less than one mess.</span></h2><p>Give parallel work a place of its own. Move between branches, agents, and shells without turning your terminal into a guessing game.</p></div>
         <div class="workflow-rows">
-          <article><span class="step-number">01</span><div><h3>Branch out. Literally.</h3><p>Each branch gets a Git worktree. Choose a folder or branch first—including an existing worktree—then OMP, OpenCode or Terminal. Coding sessions stay independent; creating, opening and restoring checkouts never starts containers.</p></div><span class="row-art branch-art" aria-hidden="true">main <i>┬── feat/auth</i><i>└── fix/api</i></span></article>
+          <article><span class="step-number">01</span><div><h3>Branch out. Literally.</h3><p>Ctrl+Shift+T opens New tab. Use ↑/↓ to choose where to work and ←/→ to choose the program. Enter opens Home immediately. A folder or worktree opens after you choose a path or branch. Esc goes back.</p></div><span class="row-art branch-art" aria-hidden="true">main <i>┬── feat/auth</i><i>└── fix/api</i></span></article>
           <article><span class="step-number">02</span><div><h3>Close one tier at a time.</h3><p>Ctrl+D goes to whatever has focus, as in Kitty: the agent quits on it and its pane closes, a split’s survivor goes full width, an empty tab closes. Open the split menu with Ctrl+Shift+, or Ctrl+Shift+. and choose Split terminal for a shell beside the agent, which stays alive.</p></div><span class="row-art key-art" aria-hidden="true"><kbd>Ctrl</kbd><span>+</span><kbd>D</kbd></span></article>
-          <article><span class="step-number">03</span><div><h3>Pick up where you left it.</h3><p>Switch projects without closing their sessions. Exit, then reopen Crit: your saved workspace and the same OMP/OpenCode chats return. Shells start fresh; old processes do not survive.</p></div><span class="row-art session-art" aria-hidden="true"><i></i> SAME CHAT</span></article>
+          <article><span class="step-number">03</span><div><h3>Pick up where you left it.</h3><p>Switch projects with your sessions still running. After a restart, enabled agents resume their saved chats and shells start fresh. For a persistent workspace, run crit attach and disconnect with Ctrl+B then d.</p></div><span class="row-art session-art" aria-hidden="true"><i></i> SAME CHAT</span></article>
         </div>
       </section>
 
@@ -67,10 +67,10 @@ import PreviewLayout from '../layouts/PreviewLayout.astro';
         </div>
       </section>
 
-      <section class="controls-section wrap section" aria-labelledby="controls-title"><div><p class="eyebrow">03 / TWO WAYS IN</p><h2 id="controls-title">Ask naturally.<br /><span>Or take the controls.</span></h2></div><div class="control-options"><article><kbd>F1</kbd><div><h3>Ask Crit</h3><p>Use the natural-language launcher to tell Crit what you need. Requires authenticated OMP.</p></div></article><article><kbd>F1 → F2</kbd><div><h3>Manual controls</h3><p>Open direct controls without a model. F2 alone groups live agents, shells, worktrees and check ownership across this window’s projects, independent of the selected tab. Idle live sessions count; exited panes do not.</p></div></article></div></section>
+      <section class="controls-section wrap section" aria-labelledby="controls-title"><div><p class="eyebrow">03 / TWO WAYS IN</p><h2 id="controls-title">Ask naturally.<br /><span>Or take the controls.</span></h2></div><div class="control-options"><article><kbd>F1</kbd><div><h3>Ask Crit</h3><p>Ask Crit to open a project, start a worktree or show logs. Enable and authenticate OMP to send a request.</p></div></article><article><kbd>F4</kbd><div><h3>Workspace dashboard</h3><p>Browse projects, workspaces and live previews. Press t for tools to manage services and checks. Ctrl+Shift+P opens the searchable command palette.</p></div></article></div></section>
 
-      <section class="start-section wrap" id="start" aria-labelledby="start-title"><div class="start-copy"><p class="eyebrow">04 / MAKE ROOM</p><h2 id="start-title">Your next branch<br />starts here<span>.</span></h2><p>Open source. Apache-2.0.<br />Built for the work already on your terminal.</p></div><div class="install-panel"><div class="install-header"><span>BUILD FROM SOURCE</span><button type="button" id="copy-install">Copy commands <span aria-hidden="true">⧉</span></button></div><p class="install-context">From the root of a local Crit checkout:</p><pre><code id="install-commands">cargo install --path .
-crit</code></pre><p class="install-requirements">You’ll need <strong>Rust / Cargo</strong> and <strong>Git</strong>. Have OMP or OpenCode available when you use them. Docker Compose is optional.</p><details><summary>Using Kitty? <span aria-hidden="true">+</span></summary><div><p>For optional Kitty integration, run:</p><code>crit setup kitty</code><p>Then reload your Kitty configuration.</p></div></details><p class="copy-status" id="copy-status" aria-live="polite">Two commands. Your own local checkout.</p></div></section>
+      <section class="start-section wrap" id="start" aria-labelledby="start-title"><div class="start-copy"><p class="eyebrow">04 / MAKE ROOM</p><h2 id="start-title">Your next branch<br />starts here<span>.</span></h2><p>Open source. Apache-2.0.<br />Built for the work already on your terminal.</p></div><div class="install-panel"><div class="install-header"><span>BUILD FROM SOURCE</span><button type="button" id="copy-install">Copy commands <span aria-hidden="true">⧉</span></button></div><p class="install-context">From the root of a local Crit checkout:</p><pre><code id="install-commands">cargo install --locked --path .
+crit</code></pre><p class="install-requirements">You’ll need <strong>Rust / Cargo</strong> and <strong>Git</strong>. Choose installed agents with <code>crit settings</code>. Docker Compose is optional.</p><details><summary>Using Kitty? <span aria-hidden="true">+</span></summary><div><p>For optional Kitty integration, run:</p><code>crit setup kitty</code><p>Then reload your Kitty configuration.</p></div></details><p class="copy-status" id="copy-status" aria-live="polite">Two commands. Your own local checkout.</p></div></section>
     </main>
     <footer class="wrap footer"><a class="wordmark" href="#main">crit<span class="wordmark-dot">.</span></a><p>Separate work. Stay in your flow.</p><a href="#start">Build from source <span aria-hidden="true">↗</span></a><span>CONCEPT 01 / SIGNAL</span></footer>
   </div>
@@ -129,7 +129,7 @@ crit</code></pre><p class="install-requirements">You’ll need <strong>Rust / Ca
   document.getElementById('copy-install')?.addEventListener('click', async () => {
     try {
       if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText('cargo install --path .\ncrit');
+      await navigator.clipboard.writeText('cargo install --locked --path .\ncrit');
       text('copy-status', 'Copied. Run these from your local Crit checkout.');
     } catch {
       text('copy-status', 'Clipboard unavailable. Select and copy the commands above.');
@@ -220,7 +220,7 @@ crit</code></pre><p class="install-requirements">You’ll need <strong>Rust / Ca
   .compatibility { padding: 29px 0; display: flex; align-items: center; border-block: 1px solid var(--line); gap: 44px; }
   .compatibility > p { font: 8px/1.8 var(--font-mono); color: #8b9382; margin: 0; min-width: 140px; letter-spacing: .5px; }
   .compatibility strong { color: #bec6b4; font-weight: 400; }
-  .compatibility > div { flex: 1; display: flex; justify-content: space-around; gap: 25px; align-items: center; color: #c1c7b9; font: 500 19px var(--font-display); }
+  .compatibility > div { flex: 1; display: flex; flex-wrap: wrap; justify-content: space-around; gap: 25px; align-items: center; color: #c1c7b9; font: 500 19px var(--font-display); }
   .shell-tool { font-family: var(--font-mono); font-size: 16px; }
   .shell-tool > span, .git-tool > span { color: #79876b; margin-right: 4px; }
   .compatibility-note { font-size: 9px; line-height: 1.7; color: #7e8874; border-left: 1px solid var(--line); padding-left: 29px; }

@@ -64,7 +64,9 @@ impl Grid {
     }
 
     pub fn set_size(&mut self, size: Size) {
-        if size.cols != self.size.cols {
+        let previous_width = self.size.cols;
+        let width_changed = size.cols != previous_width;
+        if width_changed {
             for row in &mut self.rows {
                 row.wrap(false);
             }
@@ -98,20 +100,25 @@ impl Grid {
         }
 
         self.size = size;
-        // every visible row must span size.cols, including scrollback rows
-        // that were written when the grid was narrower. history is only ever
-        // padded, never truncated, when the grid gets narrower.
-        for row in &mut self.scrollback {
-            if row.cols() < size.cols {
+        // History is never truncated: only a wider screen can expose missing columns.
+        if size.cols > previous_width {
+            for row in &mut self.scrollback {
+                if row.cols() < size.cols {
+                    row.resize(size.cols, crate::Cell::new());
+                }
+            }
+        }
+        if width_changed {
+            for row in &mut self.rows {
                 row.resize(size.cols, crate::Cell::new());
             }
         }
-        for row in &mut self.rows {
-            row.resize(size.cols, crate::Cell::new());
+        // The alternate grid has no rows until a program first enters it.
+        if !self.rows.is_empty() {
+            self.rows.resize_with(usize::from(size.rows), || {
+                crate::row::Row::new(size.cols, crate::attrs::Attrs::default())
+            });
         }
-        self.rows.resize_with(usize::from(size.rows), || {
-            crate::row::Row::new(size.cols, crate::attrs::Attrs::default())
-        });
 
         if self.scroll_bottom >= size.rows {
             self.scroll_bottom = size.rows - 1;
@@ -122,13 +129,15 @@ impl Grid {
 
         self.row_clamp_top(false);
         self.row_clamp_bottom(false);
-        self.col_clamp();
+        // A cursor at cols is waiting to wrap. A height-only resize leaves
+        // the right margin in place, including for a saved cursor.
+        if width_changed {
+            self.col_clamp();
+            self.saved_pos.col = self.saved_pos.col.min(size.cols - 1);
+        }
 
         if self.saved_pos.row > self.size.rows - 1 {
             self.saved_pos.row = self.size.rows - 1;
-        }
-        if self.saved_pos.col > self.size.cols - 1 {
-            self.saved_pos.col = self.size.cols - 1;
         }
     }
 
@@ -136,14 +145,20 @@ impl Grid {
         self.pos
     }
 
-    pub fn set_pos(&mut self, mut pos: Pos) {
-        if self.origin_mode {
-            pos.row = pos.row.saturating_add(self.scroll_top);
+    pub fn report_pos(&self) -> Pos {
+        Pos {
+            row: if self.origin_mode {
+                self.pos.row.saturating_sub(self.scroll_top)
+            } else {
+                self.pos.row
+            },
+            col: self.pos.col.min(self.size.cols - 1),
         }
-        self.pos = pos;
-        self.row_clamp_top(self.origin_mode);
-        self.row_clamp_bottom(self.origin_mode);
-        self.col_clamp();
+    }
+
+    pub fn set_pos(&mut self, pos: Pos) {
+        self.row_set(pos.row);
+        self.col_set(pos.col);
     }
 
     pub fn save_cursor(&mut self) {
@@ -154,6 +169,10 @@ impl Grid {
     pub fn restore_cursor(&mut self) {
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
+    }
+
+    pub fn all_rows(&self) -> impl Iterator<Item = &crate::Row> {
+        self.scrollback.iter().chain(&self.rows)
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -217,6 +236,10 @@ impl Grid {
 
     pub fn scrollback_len(&self) -> usize {
         self.scrollback_len
+    }
+
+    pub fn history_rows(&self) -> usize {
+        self.scrollback.len()
     }
 
     pub fn scrollback(&self) -> usize {
@@ -462,7 +485,7 @@ impl Grid {
         }
     }
 
-    pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_all_forward(&mut self, attrs: &crate::attrs::Attrs) {
         let pos = self.pos;
         for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
             row.clear(attrs.without_hyperlink());
@@ -471,7 +494,7 @@ impl Grid {
         self.erase_row_forward(attrs);
     }
 
-    pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_all_backward(&mut self, attrs: &crate::attrs::Attrs) {
         let pos = self.pos;
         for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
             row.clear(attrs.without_hyperlink());
@@ -484,22 +507,14 @@ impl Grid {
         self.current_row_mut().clear(attrs);
     }
 
-    pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in pos.col..size.cols {
-            row.erase(col, attrs.without_hyperlink());
-        }
+    pub fn erase_row_forward(&mut self, attrs: &crate::attrs::Attrs) {
+        let cols = self.pos.col..self.size.cols;
+        self.current_row_mut().erase(cols, attrs);
     }
 
-    pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in 0..=pos.col.min(size.cols - 1) {
-            row.erase(col, attrs.without_hyperlink());
-        }
+    pub fn erase_row_backward(&mut self, attrs: &crate::attrs::Attrs) {
+        let end = self.pos.col.saturating_add(1).min(self.size.cols);
+        self.current_row_mut().erase(0..end, attrs);
     }
 
     pub fn insert_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
@@ -536,13 +551,9 @@ impl Grid {
         row.resize(size.cols, crate::Cell::blank(attrs));
     }
 
-    pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols)) {
-            row.erase(col, attrs.without_hyperlink());
-        }
+    pub fn erase_cells(&mut self, count: u16, attrs: &crate::attrs::Attrs) {
+        let cols = self.pos.col..self.pos.col.saturating_add(count).min(self.size.cols);
+        self.current_row_mut().erase(cols, attrs);
     }
 
     pub fn insert_lines(&mut self, count: u16, attrs: crate::attrs::Attrs) {
@@ -641,15 +652,12 @@ impl Grid {
         self.row_clamp_bottom(in_scroll_region);
     }
 
-    pub fn row_inc_scroll(&mut self, count: u16, attrs: crate::attrs::Attrs) -> u16 {
+    pub fn row_inc_scroll(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
         if in_scroll_region {
             self.scroll_up(lines, attrs);
-            lines
-        } else {
-            0
         }
     }
 
@@ -674,8 +682,12 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
-        self.pos.row = i;
-        self.row_clamp();
+        self.pos.row = if self.origin_mode {
+            i.saturating_add(self.scroll_top)
+        } else {
+            i
+        };
+        self.row_clamp_bottom(self.origin_mode);
     }
 
     pub fn col_inc(&mut self, count: u16) {
@@ -693,7 +705,7 @@ impl Grid {
 
     pub fn col_tab(&mut self) {
         self.pos.col -= self.pos.col % 8;
-        self.pos.col += 8;
+        self.pos.col = self.pos.col.saturating_add(8);
         self.col_clamp();
     }
 
@@ -704,20 +716,12 @@ impl Grid {
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool, attrs: crate::attrs::Attrs) {
         if self.pos.col > self.size.cols - width {
-            let prev_pos = self.pos;
+            // Mark this row before scrolling it into history. At the bottom
+            // of the screen outside a scrolling region the row stays put.
+            let advances = self.pos.row < self.size.rows - 1 || self.in_scroll_region();
+            self.current_row_mut().wrap(wrap && advances);
             self.pos.col = 0;
-            let scrolled = self.row_inc_scroll(1, attrs);
-            let new_pos = self.pos;
-            // when the previous row has scrolled off the top of the grid (a
-            // one-row grid or scroll region) there is no row left to mark
-            if let Some(prev_row) = prev_pos.row.checked_sub(scrolled) {
-                self.drawing_row_mut(prev_row)
-                    // we assume self.pos.row is always valid, and so
-                    // prev_row must be valid because it is always less than
-                    // or equal to self.pos.row
-                    .unwrap()
-                    .wrap(wrap && prev_row + 1 == new_pos.row);
-            }
+            self.row_inc_scroll(1, attrs);
         }
     }
 
@@ -746,12 +750,6 @@ impl Grid {
         }
     }
 
-    fn row_clamp(&mut self) {
-        if self.pos.row > self.size.rows - 1 {
-            self.pos.row = self.size.rows - 1;
-        }
-    }
-
     fn col_clamp(&mut self) {
         if self.pos.col > self.size.cols - 1 {
             self.pos.col = self.size.cols - 1;
@@ -763,6 +761,15 @@ impl Grid {
 pub struct Size {
     pub rows: u16,
     pub cols: u16,
+}
+
+impl Size {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            rows: rows.max(1),
+            cols: cols.max(1),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]

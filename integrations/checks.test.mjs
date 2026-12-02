@@ -45,6 +45,7 @@ if (args[1] === "acquire") {
   }
 } else if (args[1] === "release") {
   if (!args.includes("--automatic")) process.exit(11);
+  if (state.failRelease) { process.stderr.write("temporarily unavailable"); process.exit(13); }
   state.releases++; state.active = false; state.queued = false; save(state);
   process.stdout.write(JSON.stringify(state));
 } else if (args[1] === "status") {
@@ -105,6 +106,23 @@ test("finish drains a queued acquisition before a subsequent turn can acquire", 
   assert.equal(state.active, false);
   assert.equal(state.queued, false);
   assert.ok(state.releases >= 1);
+});
+
+test("cancelling a second acquire preserves an already-held automatic turn", async (t) => {
+  const f = await fixture(t);
+  await f.client.execute("acquire", { cwd: f.directory });
+  await writeFile(path.join(f.directory, "state.json"), JSON.stringify({ ...await f.state(), wait: true }));
+  const waiting = ready();
+  const controller = new AbortController();
+  const repeated = f.client.execute("acquire", { cwd: f.directory, signal: controller.signal, progress: waiting.progress });
+  const rejected = assert.rejects(repeated, /cancel repeat/);
+  await waiting.promise;
+  controller.abort(new Error("cancel repeat"));
+  await rejected;
+  assert.equal((await f.state()).active, true);
+  assert.equal((await f.state()).releases, 0);
+  await f.client.finish(f.directory);
+  assert.equal((await f.state()).releases, 1);
 });
 
 test("exact argument boundaries and owner identity survive acquisition, manual turn survives finish", async (t) => {
@@ -287,6 +305,21 @@ test("OpenCode abort signal interrupts a native tool queued on the CLI", async (
   await host.dispose();
 });
 
+test("OpenCode keeps processing lifecycle events after a transient check cleanup failure", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t, { failRelease: true });
+  await launchEnv(t, f.env);
+  const warnings = t.mock.method(console, "warn", () => {});
+  const host = await openCodeHost(f);
+  const tool = { sessionID: "root", progress: () => {} };
+  await host.tool.execute({ action: "acquire" }, tool);
+  await host.emit("session.idle", { sessionID: "root" });
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.equal((await f.state()).active, true);
+  await writeFile(path.join(f.directory, "state.json"), JSON.stringify({ ...await f.state(), failRelease: false }));
+  await host.emit("session.idle", { sessionID: "root" });
+  assert.equal((await f.state()).active, false);
+});
+
 test("OMP session shutdown cancels an outstanding queued native tool", async (t) => {
   const f = await fixture(t, { wait: true });
   await launchEnv(t, f.env);
@@ -322,5 +355,9 @@ test("OpenCode private server accepts an unclaimed TUI owner snapshot but exclud
   process.env.CRIT_AGENT_PID = String(process.pid + 1);
   const nested = await openCodeHost(f);
   assert.equal(nested.tool, undefined, "inherited ownership cannot be claimed by a nested OpenCode");
+  const prompt = { system: [] };
+  await nested.hooks.get("context")(prompt);
+  assert.ok(!prompt.system.some((part) => part.text === CHECK_INSTRUCTIONS));
+  assert.equal(nested.hooks.has("prompt"), false, "a nested process needs no session lookup");
   await nested.dispose();
 });

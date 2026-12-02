@@ -8,7 +8,7 @@
 
 use crate::{restore, worktree};
 use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -18,7 +18,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long scratch may sit untouched before a pass removes it.
@@ -61,8 +60,11 @@ struct Root {
     path: PathBuf,
     /// `/tmp` is RAM-backed, so the agents' note says what files there cost.
     tmp_is_ram: bool,
-    /// All windows, including those that do not own the saved snapshot, protect this root.
-    _lease: Option<fs::File>,
+    /// Shared directory locks for this window's workspaces survive suspension
+    /// and protect scratch even if its checkout disappears between daily passes.
+    active: parking_lot::Mutex<HashMap<PathBuf, ScratchLock>>,
+    /// Dropped after the workspace locks, when a full cleanup can proceed.
+    lease: Option<ScratchLock>,
 }
 
 /// A workspace's directory in the sandbox, and the system-prompt note that sends agents there.
@@ -173,7 +175,8 @@ impl Sandbox {
         Some(Self(Arc::new(Root {
             path,
             tmp_is_ram,
-            _lease: Some(lease),
+            lease: Some(lease),
+            active: Default::default(),
         })))
     }
 
@@ -186,7 +189,8 @@ impl Sandbox {
             Some(path) => Ok(Self(Arc::new(Root {
                 path,
                 tmp_is_ram: is_ram(Path::new(TMP)),
-                _lease: None,
+                lease: None,
+                active: Default::default(),
             }))),
             None => Err(reasons.join("; ")),
         }
@@ -198,7 +202,8 @@ impl Sandbox {
         Self(Arc::new(Root {
             path: root.to_owned(),
             tmp_is_ram,
-            _lease: None,
+            lease: None,
+            active: Default::default(),
         }))
     }
 
@@ -212,35 +217,59 @@ impl Sandbox {
         let (dir, folder) = self.directory(folder)?;
         // Not recursive: only startup makes the root, after checking it. A root that has gone
         // since is not quietly made again, by whoever asks first, without those checks.
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {}
-            // Through a symlink, scratch would land where cleaning never looks.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(&dir)?.is_dir() {
-                    return Err(io::Error::other(format!(
-                        "{} is not a directory",
-                        dir.display()
-                    )));
-                }
+        loop {
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+            let Some(guard) = lock_directory(&dir, true)? else {
+                // Another process finished removing this workspace while we waited.
+                continue;
+            };
+            match read_marker(&dir) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if fs::read_dir(&dir)?.next().is_some() {
+                        // A second window might have just finished the first stamp.
+                        read_marker(&dir)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            stamp(&dir, &folder)?;
+            if self.0.lease.is_some() {
+                self.0.active.lock().insert(folder.clone(), guard);
+            }
+            break;
         }
-        stamp(&dir, &folder)?;
         Ok(Scratch {
             note: note(&dir, self.0.tmp_is_ram),
             dir,
         })
     }
 
+    /// Release workspace locks for tabs closed since the previous pass.
+    /// Called while the UI collects its open paths, before dispatch to the worker.
+    pub fn retain_open(&self, open: &[PathBuf]) {
+        let open: HashSet<_> = open.iter().collect();
+        self.0
+            .active
+            .lock()
+            .retain(|folder, _| open.contains(folder));
+    }
+
     /// Removes the scratch of the workspace in `folder`, exactly its directory, as when its
     /// checkout is deleted. Nothing to remove is no error.
     pub fn remove_workspace(&self, folder: &Path) -> io::Result<()> {
-        let (dir, _) = self.directory(folder)?;
-        match fs::symlink_metadata(&dir) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-            Ok(_) => delete(&dir, fs::symlink_metadata(self.root())?.dev()).1,
-        }
+        let (dir, folder) = self.directory(folder)?;
+        self.0.active.lock().remove(&folder);
+        let device = match fs::symlink_metadata(self.root()) {
+            Ok(metadata) => metadata.dev(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        delete_workspace(&dir, device, &mut CleanReport::default())
     }
 
     /// The pass a window runs, at startup and then daily, at idle priority. It first stamps
@@ -269,22 +298,33 @@ impl Sandbox {
     /// directory without a readable marker is left alone and listed in `errors`. The error is
     /// the root's: it could not be read.
     pub fn clean(&self, open: &[PathBuf]) -> io::Result<CleanReport> {
-        self.clean_at(open, unix_now())
+        self.clean_at(open, &[], unix_now())
     }
 
     /// `clean` as if it were `now`, in seconds since the epoch.
-    fn clean_at(&self, open: &[PathBuf], now: i64) -> io::Result<CleanReport> {
+    fn clean_at(&self, open: &[PathBuf], saved: &[PathBuf], now: i64) -> io::Result<CleanReport> {
         let cutoff = now.saturating_sub(AGE.as_secs() as i64);
-        let open: HashSet<PathBuf> = open
-            .iter()
-            .filter_map(|folder| self.directory(folder).ok())
-            .map(|(dir, _)| dir)
-            .collect();
+        let directories = |folders: &[PathBuf]| -> HashSet<PathBuf> {
+            folders
+                .iter()
+                .filter_map(|folder| self.directory(folder).ok())
+                .map(|(dir, _)| dir)
+                .collect()
+        };
+        let open = directories(open);
+        let saved = directories(saved);
         let mut report = CleanReport::default();
         let (device, directories, helpers) = self.entries(&mut report.errors)?;
         for dir in directories {
             let open = open.contains(&dir);
-            if let Err(error) = clean_workspace(&dir, device, cutoff, open, &mut report) {
+            if let Err(error) = clean_workspace(
+                &dir,
+                device,
+                cutoff,
+                open,
+                saved.contains(&dir),
+                &mut report,
+            ) {
                 report.errors.push(format!("{}: {error}", dir.display()));
             }
         }
@@ -301,17 +341,8 @@ impl Sandbox {
         let mut report = CleanReport::default();
         let (device, directories, helpers) = self.entries(&mut report.errors)?;
         for dir in directories {
-            if let Err(error) = read_marker(&dir) {
-                report
-                    .errors
-                    .push(format!("{}: no readable {MARKER}: {error}", dir.display()));
-                continue;
-            }
-            let (bytes, result) = delete(&dir, device);
-            report.removed_bytes += bytes;
-            match result {
-                Ok(()) => report.removed_workspaces += 1,
-                Err(error) => report.errors.push(format!("{}: {error}", dir.display())),
+            if let Err(error) = delete_workspace(&dir, device, &mut report) {
+                report.errors.push(format!("{}: {error}", dir.display()));
             }
         }
         for path in helpers {
@@ -416,7 +447,18 @@ impl Sandbox {
     }
 }
 
-fn lease(root: &Path, exclusive: bool) -> io::Result<fs::File> {
+#[derive(Debug)]
+struct ScratchLock(fs::File);
+
+impl Drop for ScratchLock {
+    fn drop(&mut self) {
+        // A concurrent fork can still have a copy of this open file
+        // description. Release ownership without waiting for the child to exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lease(root: &Path, exclusive: bool) -> io::Result<ScratchLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -437,7 +479,41 @@ fn lease(root: &Path, exclusive: bool) -> io::Result<fs::File> {
     if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(file)
+    Ok(ScratchLock(file))
+}
+
+/// Serialize stamping and deletion across Crit windows and cleanup commands. A
+/// cleaner may unlink a directory between open and lock, leaving a stale fd.
+fn lock_directory(path: &Path, shared: bool) -> io::Result<Option<ScratchLock>> {
+    let directory = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if shared {
+        directory.lock_shared()?;
+    } else {
+        directory.try_lock().map_err(io::Error::from)?;
+    }
+    let guard = ScratchLock(directory);
+    Ok((guard.0.metadata()?.nlink() != 0).then_some(guard))
+}
+
+fn delete_workspace(dir: &Path, device: u64, report: &mut CleanReport) -> io::Result<()> {
+    let Some(_guard) = lock_directory(dir, false)? else {
+        return Ok(());
+    };
+    read_marker(dir)
+        .map_err(|error| io::Error::new(error.kind(), format!("no readable {MARKER}: {error}")))?;
+    let (bytes, result) = delete(dir, device);
+    report.removed_bytes += bytes;
+    result?;
+    report.removed_workspaces += 1;
+    Ok(())
 }
 
 /// Where the root may go, in order: `$CRIT_SANDBOX`, on any filesystem; `$TMPDIR/crit-<user>`,
@@ -664,34 +740,23 @@ fn is_workspace_name(name: &OsStr) -> bool {
 /// Whether `dir` is a workspace's directory in a sandbox: named as one, with its marker.
 fn is_workspace_directory(dir: &Path) -> bool {
     dir.file_name().is_some_and(is_workspace_name)
-        && fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|marker| marker.is_file())
+        && fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+        && read_marker(dir).is_ok()
 }
 
 /// Writes `folder` to `dir`'s marker through a rename, so that a pass reading it at the same
 /// time finds the whole path, never a torn one it could take for a folder that is gone.
 fn stamp(dir: &Path, folder: &Path) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let temporary = dir.join(format!(
-        "{MARKER}.{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut content = folder.as_os_str().as_bytes().to_vec();
-    content.push(b'\n');
-    let result = (|| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temporary)?
-            .write_all(&content)?;
-        fs::rename(&temporary, dir.join(MARKER))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    // An interrupted first stamp must leave the new workspace empty and
+    // retryable. The root's regular helper cleanup collects abandoned temporaries.
+    let root = dir
+        .parent()
+        .ok_or_else(|| io::Error::other("workspace has no sandbox root"))?;
+    let mut temporary = tempfile::Builder::new().prefix(MARKER).tempfile_in(root)?;
+    temporary.write_all(folder.as_os_str().as_bytes())?;
+    temporary.write_all(b"\n")?;
+    temporary.persist(dir.join(MARKER))?;
+    Ok(())
 }
 
 /// The folder `dir`'s marker names, as `stamp` wrote it.
@@ -713,6 +778,9 @@ fn read_marker(dir: &Path) -> io::Result<PathBuf> {
         .map(|path| PathBuf::from(OsStr::from_bytes(path)))
         .filter(|path| path.is_absolute())
         .ok_or_else(|| invalid("does not name a folder"))?;
+    if dir.file_name() != Some(OsStr::new(&directory_name(&path))) {
+        return Err(invalid("does not match its workspace directory"));
+    }
     Ok(path)
 }
 
@@ -736,10 +804,17 @@ fn clean_workspace(
     device: u64,
     cutoff: i64,
     open: bool,
+    saved: bool,
     report: &mut CleanReport,
 ) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(dir)?;
-    if !metadata.is_dir() || metadata.dev() != device {
+    let guard = match lock_directory(dir, false) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let metadata = guard.0.metadata()?;
+    if metadata.dev() != device {
         return Err(io::Error::other(
             "not a directory on the sandbox's filesystem",
         ));
@@ -781,7 +856,7 @@ fn clean_workspace(
         kept |= !clean_entry(&path, device, cutoff, report);
     }
     // (c) An empty directory of a workspace that nothing has used for `AGE`.
-    if kept {
+    if kept || saved {
         return Ok(());
     }
     fs::remove_file(&marker)?;
@@ -905,6 +980,15 @@ fn delete(path: &Path, device: u64) -> (u64, io::Result<()>) {
 /// A tree with another filesystem mounted inside is refused whole, as removing it would empty
 /// that filesystem. A removal that fails midway counts the space of what did go.
 fn delete_surveyed(path: &Path, tree: &Tree, device: u64) -> (u64, io::Result<()>) {
+    if let Some(error) = &tree.error {
+        return (
+            0,
+            Err(io::Error::new(
+                error.kind(),
+                format!("cannot survey entire tree: {error}"),
+            )),
+        );
+    }
     if tree.foreign {
         return (
             0,
@@ -1115,7 +1199,7 @@ pub fn clean_command(all: bool) -> Result<()> {
         sandbox.clear()
     } else {
         // Read without the lock, which a running window holds; unreadable, it keeps nothing.
-        let open: Vec<PathBuf> = restore::peek()
+        let saved: Vec<PathBuf> = restore::peek()
             .ok()
             .flatten()
             .map(|snapshot| {
@@ -1127,7 +1211,9 @@ pub fn clean_command(all: bool) -> Result<()> {
                     .collect()
             })
             .unwrap_or_default();
-        sandbox.clean(&open)
+        // Live windows refresh their markers. A saved tab can outlive its
+        // window indefinitely; keep its directory, but age its unused files.
+        sandbox.clean_at(&[], &saved, unix_now())
     }
     .with_context(|| format!("cleaning sandbox {root}"))?;
     for error in &report.errors {
@@ -1481,6 +1567,46 @@ mod tests {
     }
 
     #[test]
+    fn scratch_operations_preserve_nonempty_unmarked_and_mismarked_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox::at(root.path(), false);
+        let scratch = sandbox.workspace(folder.path()).unwrap().dir;
+        fs::write(scratch.join("keep"), "keep").unwrap();
+        fs::remove_file(scratch.join(MARKER)).unwrap();
+        for mismarked in [false, true] {
+            if mismarked {
+                fs::write(scratch.join(MARKER), b"/wrong-workspace\n").unwrap();
+            }
+            assert!(sandbox.workspace(folder.path()).is_err());
+            assert!(sandbox.remove_workspace(folder.path()).is_err());
+            assert!(!is_workspace_directory(&scratch));
+            assert_eq!(sandbox.clear().unwrap().errors.len(), 1);
+            assert_eq!(fs::read(scratch.join("keep")).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn clear_leaves_an_incompletely_surveyed_workspace_intact() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let sandbox = Sandbox::at(root.path(), false);
+        let scratch = sandbox.workspace(folder.path()).unwrap().dir;
+        let hidden = scratch.join("unreadable");
+        fs::create_dir(&hidden).unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        let report = sandbox.clear().unwrap();
+        if hidden.exists() {
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(scratch.join(MARKER).is_file());
+        assert_eq!((report.removed_workspaces, report.errors.len()), (0, 1));
+    }
+
+    #[test]
     fn the_note_names_the_directory_and_what_ram_costs() {
         let note_on_disk = note(Path::new("/var/tmp/crit-u/app-0123"), false);
         assert_eq!(
@@ -1548,7 +1674,7 @@ mod tests {
         fs::write(own_fresh.join("entry"), "fresh").unwrap();
         touch(&own_fresh.join("entry"), fresh);
 
-        let report = sandbox.clean_at(&[open_folder], now).unwrap();
+        let report = sandbox.clean_at(&[open_folder], &[], now).unwrap();
         assert_eq!(
             (report.removed_workspaces, report.removed_entries),
             (2, 4),
@@ -1577,7 +1703,7 @@ mod tests {
 
         // Again, nothing is left to remove.
         let report = sandbox
-            .clean_at(&[folders.path().join("open-idle")], now)
+            .clean_at(&[folders.path().join("open-idle")], &[], now)
             .unwrap();
         assert_eq!(report.summary(), None, "{report:?}");
     }
@@ -1649,6 +1775,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let first = lease(root.path(), false).unwrap();
         let second = lease(root.path(), false).unwrap();
+        let _inherited = second.0.try_clone().unwrap();
         assert_eq!(
             lease(root.path(), true).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -1677,11 +1804,58 @@ mod tests {
         let cache = scratch.dir.join("read-only-cache");
         fs::write(&cache, "still used").unwrap();
         let now = unix_now() + 60 * DAY;
-        sandbox.clean_at(&[folder.path().to_owned()], now).unwrap();
+        sandbox
+            .clean_at(&[folder.path().to_owned()], &[], now)
+            .unwrap();
         assert_eq!(fs::read_to_string(&cache).unwrap(), "still used");
         touch(&scratch.dir.join(MARKER), now - DAY);
-        sandbox.clean_at(&[], now).unwrap();
+        sandbox.clean_at(&[], &[], now).unwrap();
         assert_eq!(fs::read_to_string(&cache).unwrap(), "still used");
+        sandbox
+            .clean_at(&[], &[folder.path().to_owned()], now + 60 * DAY)
+            .unwrap();
+        assert!(!cache.exists());
+        assert!(scratch.dir.join(MARKER).is_file());
+    }
+
+    #[test]
+    fn stale_scratch_stays_until_the_last_window_releases_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let window = || {
+            let mut sandbox = Sandbox::at(root.path(), false);
+            Arc::get_mut(&mut sandbox.0).unwrap().lease = Some(lease(root.path(), false).unwrap());
+            sandbox
+        };
+        let first = window();
+        let second = window();
+        let cleaner = Sandbox::at(root.path(), false);
+        let scratch = first.workspace(folder.path()).unwrap().dir;
+        second.workspace(folder.path()).unwrap();
+        let old = scratch.join("read-only-cache");
+        fs::write(&old, "still in use").unwrap();
+        let path = folder.path().to_owned();
+        let saved = std::slice::from_ref(&path);
+        // A concurrent fork duplicates the open file description until the
+        // child execs, even with close-on-exec set on the descriptor.
+        let _inherited = second.0.active.lock()[&path].0.try_clone().unwrap();
+        folder.close().unwrap();
+        let future = unix_now() + 60 * DAY;
+        first.retain_open(&[]);
+        second.retain_open(saved);
+        cleaner.clean_at(&[], saved, future).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"still in use");
+        cleaner.clean_at(&[], &[], future).unwrap();
+        assert!(old.is_file());
+        drop(second);
+        assert_eq!(
+            cleaner
+                .clean_at(&[], saved, future)
+                .unwrap()
+                .removed_workspaces,
+            1
+        );
+        assert!(!scratch.exists());
     }
 
     #[test]

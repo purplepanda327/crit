@@ -2,11 +2,12 @@
 name = "crit"
 version = "0.1.0"
 edition = "2024"
-description = "A worktree-first terminal for OMP and OpenCode"
+description = "A worktree-first terminal for coding agents"
 license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 jsonc-parser = { version = "0.29", features = ["serde"] }
 libc = "0.2"
@@ -16,6 +17,7 @@ portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 semver = "1"
 rusqlite = { version = "0.39", features = ["bundled"] }
+rustix = { version = "1", features = ["net"] }
 unicode-segmentation = "1"
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 unicode-width = "0.2"

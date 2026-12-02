@@ -1,6 +1,8 @@
 use crate::{
+    codex_chat,
     event::Event,
     integration::{self, AgentState, Resume},
+    intent::Agent,
     keys, kitty,
     limits::Limiter,
     sandbox::Sandbox,
@@ -16,7 +18,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
         Arc, LazyLock,
@@ -215,18 +217,29 @@ const RESIZE_QUIET: Duration = Duration::from_millis(30);
 /// replies in order, and only the writer thread ever blocks on the PTY.
 enum Input {
     Bytes(Vec<u8>),
-    /// An OSC 11 query; the writer thread asks Kitty so parsing never waits on it.
+    /// An OSC 10 or 11 query, resolved off the reader thread.
+    DefaultColor(ColorQuery),
+}
+
+#[derive(Clone, Copy)]
+enum ColorQuery {
+    Foreground,
     Background,
+    Both,
 }
 
 pub type Parser = vt100::Parser<Responses>;
 
 pub struct Session {
+    pub label: Option<String>,
     pub id: u64,
     pub kind: String,
+    pub launch_cwd: PathBuf,
     pub state: AgentState,
     /// A completed turn not yet viewed in its tab while the window is focused. Not persisted.
     pub completed: bool,
+    pub program_status: Option<crate::program_status::Summary>,
+    pub program_unread: bool,
     pub message: Option<String>,
     pub resume: Option<String>,
     pub parser: Arc<Mutex<Parser>>,
@@ -243,7 +256,7 @@ pub struct Session {
     /// The app's open synchronized update, shared with the parser's callbacks.
     sync: Arc<AtomicU64>,
     /// When the pane last changed size while it showed something, as `clock` stamps it; 0 while
-    /// no resize waits for its app to repaint. Only the UI thread writes it, see `settling`.
+    /// no resize waits for its app to repaint. Only the UI thread writes it, see `resize_hold`.
     resized: AtomicU64,
     /// When the reader last processed output since that resize, as `clock` stamps it; 0: none.
     quiet_since: Arc<AtomicU64>,
@@ -271,11 +284,7 @@ impl Session {
         let (program, args, extra_env) = if let Some((program, args)) = command {
             (program, args, Vec::new())
         } else if kind == "shell" {
-            (
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                vec!["-i".into()],
-                Vec::new(),
-            )
+            crate::native_chat::shell_command(socket, id)
         } else {
             integration::command(kind, id, socket, resume, scratch.as_ref())?
         };
@@ -283,6 +292,14 @@ impl Session {
         // the scope/priority. The existing gate execs it without changing its PID.
         let window = std::process::id();
         let executable = format!("/proc/{window}/exe");
+        let initial_resume = match resume {
+            Some(Resume::Chat(identity)) => Some(identity.to_owned()),
+            _ if kind == "gemini" => args
+                .windows(2)
+                .find(|a| a[0] == "--session-id")
+                .map(|a| a[1].clone()),
+            _ => None,
+        };
         let mut supervised = vec![
             "__pane".into(),
             "--parent".into(),
@@ -313,7 +330,7 @@ impl Session {
         #[cfg(not(test))]
         let launcher = executable.clone();
         let (program, args, gate) = match limiter {
-            Some(limiter) if matches!(kind, "omp" | "opencode") => {
+            Some(limiter) if Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell) => {
                 limiter.prepare(id, launcher.clone(), supervised, cwd)
             }
             _ => (launcher, supervised, None),
@@ -395,7 +412,15 @@ impl Session {
             }
         };
         let (input, queue) = std::sync::mpsc::sync_channel(INPUT_QUEUE);
-        let responses = Responses::new(input.clone());
+        let mut responses = Responses::new(input.clone());
+        responses.track_codex = kind == "codex";
+        if kind == "shell"
+            && let Some(fd) = pair.master.as_raw_fd()
+        {
+            // This copy lives as long as the parser/reader, even if the session is dropped first.
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            responses.shell_pty = borrowed.try_clone_to_owned().ok();
+        }
         let sync = responses.sync.clone();
         let parser = Arc::new(Mutex::new(Parser::new_with_callbacks(
             rows, cols, 512, responses,
@@ -405,6 +430,7 @@ impl Session {
         let output = Arc::new(AtomicBool::new(false));
         let quiet_since = Arc::new(AtomicU64::new(0));
         let reader_parser = parser.clone();
+        let reader_cwd = cwd.to_owned();
         let reader_dirty = dirty.clone();
         let reader_output = output.clone();
         let reader_quiet = quiet_since.clone();
@@ -431,7 +457,7 @@ impl Session {
                         Ok(count) => {
                             // Only the UI thread writes to the outer terminal, so
                             // hand it the copy once the parser lock is released.
-                            let copy = {
+                            let (copy, title, status, wake) = {
                                 let mut parser = reader_parser.lock();
                                 parser.process(&buffer[..count]);
                                 // A resized pane is drawn once its app's output has gone quiet.
@@ -445,16 +471,50 @@ impl Session {
                                     painted = true;
                                     reader_output.store(true, Ordering::Release);
                                 }
-                                parser.callbacks_mut().clipboard.take()
+                                let callbacks = parser.callbacks_mut();
+                                let finished = callbacks.wake_on_sync_end
+                                    && callbacks.sync.load(Ordering::Acquire) == 0;
+                                if finished {
+                                    callbacks.wake_on_sync_end = false;
+                                }
+                                // Resize and draw re-arm the notification under this same lock.
+                                let wake = !reader_dirty.swap(true, Ordering::AcqRel) || finished;
+                                let title = std::mem::take(&mut callbacks.codex_changed)
+                                    .then(|| callbacks.codex_title.clone())
+                                    .flatten();
+                                (
+                                    callbacks.clipboard.take(),
+                                    title,
+                                    callbacks.status.notify(),
+                                    wake,
+                                )
                             };
+                            if status {
+                                let _ = tx.send(Event::ProgramStatus(id));
+                            }
+                            if let Some((hint, group)) = title {
+                                // Resolving a truncated thread ID can touch the native index.
+                                // Keep that work, and potentially blocking sends, outside the parser lock.
+                                let identity = hint.resolve(&reader_cwd, group);
+                                if let Some(id) = &identity
+                                    && matches!(hint, codex_chat::Title::Prefix(_))
+                                {
+                                    // Each PTY has exactly one reader. Until this thread reads the
+                                    // next chunk the latest title cannot move to a different chat.
+                                    reader_parser.lock().callbacks_mut().codex_title =
+                                        Some((codex_chat::Title::Exact(id.clone()), group));
+                                }
+                                let _ = tx.send(Event::ChatIdentity {
+                                    session: id,
+                                    identity,
+                                });
+                            }
                             if let Some((ty, data)) = copy {
                                 let _ = tx.send(Event::Clipboard { ty, data });
                             }
-                            // Wakes the UI once per frame: the flag stays set until a frame has
-                            // drawn the pane. A full queue is waited out, as dropping the wake-up
-                            // would leave the pane stale until the app wrote again. Only this
-                            // thread waits, and it holds no lock, so the UI never waits on it.
-                            if !reader_dirty.swap(true, Ordering::AcqRel) {
+                            // Wait out a full queue after releasing the lock. Losing this
+                            // notification could leave the pane stale until its next output.
+                            if wake {
                                 let _ = tx.send(Event::Dirty(id));
                             }
                         }
@@ -494,19 +554,20 @@ impl Session {
             limiter.start(gate, id, pid, alive.clone(), limit_tx);
         }
         Ok(Self {
+            label: None,
             id,
             kind: kind.into(),
+            launch_cwd: cwd.to_owned(),
             state: if kind == "shell" {
                 AgentState::Idle
             } else {
                 AgentState::Unknown
             },
             completed: false,
+            program_status: None,
+            program_unread: false,
             message: None,
-            resume: match resume {
-                Some(Resume::Chat(identity)) => Some(identity.to_owned()),
-                _ => None,
-            },
+            resume: initial_resume,
             parser,
             dirty,
             alive,
@@ -520,6 +581,21 @@ impl Session {
             resized: AtomicU64::new(0),
             quiet_since,
         })
+    }
+
+    pub fn refresh_program_status(&mut self, exited: bool) {
+        let mut parser = self.parser.lock();
+        let records = &mut parser.callbacks_mut().status;
+        if exited || !self.alive.load(Ordering::Acquire) {
+            records.prompt();
+        }
+        let current = records.current();
+        if current != self.program_status {
+            self.program_unread = current
+                .as_ref()
+                .is_some_and(|report| report.state.finished());
+            self.program_status = current;
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -536,11 +612,12 @@ impl Session {
             })?;
             parser.screen_mut().set_size(size.0, size.1);
             self.size = size;
-            self.dirty.store(true, Ordering::Release);
             // A pane with something on it is drawn again once its app has repainted at the new
             // size. One that has painted nothing shows a placeholder, and its first frame must
             // not wait.
             if self.has_output() {
+                // The first output at the new size can shorten the wait for a silent pane.
+                self.dirty.store(false, Ordering::Release);
                 // Output from before the resize is not the app's answer to it.
                 self.quiet_since.store(0, Ordering::Release);
                 self.resized.store(clock(), Ordering::Release);
@@ -626,44 +703,44 @@ impl Session {
         self.send(bytes)
     }
 
-    /// Whether the app in this pane is partway through a synchronized update (DEC mode 2026),
-    /// so that drawing now would show half a repaint. Stops being true `SYNC_HOLD` after the
-    /// update began: an app that never ends it must not freeze the pane.
-    pub fn synchronized(&self) -> bool {
-        held(self.sync.load(Ordering::Acquire), clock())
+    /// Time until the pane can be drawn if its program writes nothing more.
+    /// Drags and tab reveals at already-painted sizes wait only on synchronized updates.
+    pub fn frame_hold(&self, sync_only: bool) -> Duration {
+        let now = clock();
+        let mut sync_wait = sync_remaining(self.sync.load(Ordering::Acquire), now);
+        if !sync_wait.is_zero() {
+            let mut parser = self.parser.lock();
+            let callbacks = parser.callbacks_mut();
+            sync_wait = sync_remaining(callbacks.sync.load(Ordering::Acquire), clock());
+            // Arm under the parser lock so the end of the update cannot race the wait.
+            callbacks.wake_on_sync_end = !sync_wait.is_zero();
+        }
+        if sync_only {
+            sync_wait
+        } else {
+            sync_wait.max(self.resize_hold(now))
+        }
     }
 
-    /// Whether the app in this pane has yet to repaint after the pane changed size, so that
-    /// drawing now would show its old content cut to the new grid. The app is waited for until
-    /// its output has been quiet for `RESIZE_QUIET`, or for `RESIZE_SILENT_MAX` if it paints
-    /// nothing, as `sleep` and `cat` do not. Output that follows within `RESIZE_SETTLE_MAX`, such
-    /// as a settle pass, is waited out the same way. The resize is then forgotten, so that
-    /// later output never holds a frame.
-    pub fn settling(&self) -> bool {
-        self.settling_at(clock())
-    }
-
-    /// `settling` as of `now`.
-    fn settling_at(&self, now: u64) -> bool {
+    /// Wait for the first repaint or a quiet period after the last burst. Later
+    /// bursts can hold another frame until the overall resize deadline expires.
+    fn resize_hold(&self, now: u64) -> Duration {
         let resized = self.resized.load(Ordering::Acquire);
         if resized == 0 {
-            return false;
+            return Duration::ZERO;
         }
         let quiet_since = self.quiet_since.load(Ordering::Acquire);
         let since = |stamp: u64| Duration::from_millis(now.saturating_sub(stamp));
-        if since(resized) >= RESIZE_SETTLE_MAX
-            || (quiet_since == 0 && since(resized) >= RESIZE_SILENT_MAX)
-        {
+        let remaining = RESIZE_SETTLE_MAX.saturating_sub(since(resized));
+        let wait = if quiet_since == 0 {
+            RESIZE_SILENT_MAX.saturating_sub(since(resized))
+        } else {
+            RESIZE_QUIET.saturating_sub(since(quiet_since))
+        };
+        if remaining.is_zero() || (quiet_since == 0 && wait.is_zero()) {
             self.resized.store(0, Ordering::Release);
-            return false;
         }
-        quiet_since == 0 || since(quiet_since) < RESIZE_QUIET
-    }
-
-    /// Whether drawing this pane now would show it half done: its app is partway through a
-    /// synchronized update, or has yet to repaint after a resize.
-    pub fn holds_frame(&self) -> bool {
-        self.synchronized() || self.settling()
+        remaining.min(wait)
     }
 
     /// Whether the program in this pane has painted anything yet: a visible character on its
@@ -692,15 +769,30 @@ impl Session {
         self.pid
     }
 
-    /// The agent whose TUI this pane's shell runs in the foreground, if any.
-    pub fn foreground_agent(&self) -> Option<&'static str> {
+    /// The foreground process group to inspect for an interactive agent during a checkpoint.
+    pub fn foreground_group(&self) -> Option<libc::pid_t> {
         let group = self.master.process_group_leader()?;
-        let shell = self.pid? as libc::pid_t;
-        // The shell at its own prompt runs no agent; a group outside the pane is not its own.
-        if group == shell || unsafe { libc::getsid(group) } != shell {
+        let supervisor = self.pid? as libc::pid_t;
+        // The supervisor leads the terminal session. Its own group is never an agent.
+        if group == supervisor || unsafe { libc::getsid(group) } != supervisor {
             return None;
         }
-        integration::adopted_agent(group)
+        Some(group)
+    }
+
+    /// Snapshot the parser's latest title even if its queued UI event is still pending on quit.
+    pub fn codex_identity(&self) -> Option<String> {
+        let captured = self.parser.lock().callbacks().codex_title.clone();
+        match captured {
+            Some((hint, Some(group)))
+                if self.kind == "shell" && self.foreground_group() == Some(group) =>
+            {
+                hint.resolve(&self.launch_cwd, Some(group))
+            }
+            Some((hint, None)) if self.kind == "codex" => hint.resolve(&self.launch_cwd, None),
+            _ if self.kind == "codex" => self.resume.clone(),
+            _ => None,
+        }
     }
 
     /// Queue bytes for the PTY without waiting on the child. A full queue means
@@ -816,14 +908,36 @@ fn write_mouse(
     }
 }
 
+pub(crate) struct ProcessStat {
+    pub(crate) parent: u32,
+    pub(crate) zombie: bool,
+    pub(crate) start: u64,
+}
+
+pub(crate) fn process_stat(pid: u32) -> Result<ProcessStat> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    // Linux comm is an arbitrary byte string and may itself contain ')'.
+    let end = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .context("invalid process stat")?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
+    let state = fields.next().context("missing process state")?;
+    let parent = fields.next().context("missing parent pid")?.parse()?;
+    let start = fields
+        .nth(17)
+        .context("missing process start time")?
+        .parse()?;
+    Ok(ProcessStat {
+        parent,
+        zombie: state == "Z",
+        start,
+    })
+}
+
 /// Linux start ticks pin identities across process-ID reuse.
 pub fn process_start(pid: u32) -> Result<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    stat.rsplit_once(')')
-        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-        .context("invalid process stat")?
-        .parse()
-        .context("invalid process start time")
+    Ok(process_stat(pid)?.start)
 }
 
 fn pidfd(pid: u32) -> Result<OwnedFd> {
@@ -832,6 +946,16 @@ fn pidfd(pid: u32) -> Result<OwnedFd> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Signal only the same live program we just identified in this pane.
+pub fn request_exit(pid: u32, start: u64, group: libc::pid_t) -> bool {
+    let Ok(fd) = pidfd(pid) else { return false };
+    if process_start(pid).ok() != Some(start) || unsafe { libc::getpgid(pid as i32) } != group {
+        return false;
+    }
+    signal_fd(&fd, libc::SIGTERM);
+    true
 }
 
 fn signal_fd(fd: &OwnedFd, signal: i32) {
@@ -868,7 +992,7 @@ fn wait_readable(fd: &OwnedFd, timeout: i32) -> std::io::Result<()> {
 /// dies, even session-detached descendants become immediate children; SIGCHLD
 /// wakes the cleanup loop to signal and reap the next generation. Never walk a
 /// racy numeric-PID ancestry chain into an unrelated, reused process.
-fn signal_descendants(parent: u32, signal: i32) {
+pub(crate) fn signal_descendants(parent: u32, signal: i32) {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
         return;
     };
@@ -880,22 +1004,10 @@ fn signal_descendants(parent: u32, signal: i32) {
             .split_whitespace()
             .filter_map(|pid| pid.parse::<u32>().ok())
         {
-            let Ok(start) = process_start(child) else {
-                continue;
-            };
             let Ok(fd) = pidfd(child) else { continue };
-            // A PID that disappeared and was reused since reading children is not ours.
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) else {
-                continue;
-            };
-            let owned = stat.rsplit_once(')').is_some_and(|(_, fields)| {
-                fields
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|p| p.parse::<u32>().ok())
-                    == Some(parent)
-            });
-            if !owned || process_start(child).ok() != Some(start) {
+            // Check ownership after pinning the signal target. Only this
+            // supervisor can reap its children, and it does not reap during this scan.
+            if !process_stat(child).is_ok_and(|stat| stat.parent == parent) {
                 continue;
             }
             if signal == libc::SIGKILL {
@@ -1211,15 +1323,38 @@ fn kill_and_reap(pid: Option<u32>) {
 /// is never joined. It ends when the queue closes or the PTY rejects a write,
 /// and it alone drops the writer, whose drop writes to the PTY.
 fn write_pty(mut writer: Box<dyn Write + Send>, queue: Receiver<Input>) {
+    // Apps often request both colors together. Query the renderer just once per
+    // burst, while allowing a later request to pick up a terminal theme change.
+    let mut palette: Option<(Instant, Option<kitty::WindowColors>)> = None;
     for input in queue {
         let written = match input {
             Input::Bytes(bytes) => writer.write_all(&bytes),
-            Input::Background => {
-                let Some(rgb) = kitty::background() else {
+            Input::DefaultColor(query) => {
+                let colors = match palette {
+                    Some((when, colors)) if when.elapsed() < Duration::from_millis(500) => colors,
+                    _ => {
+                        let colors = kitty::window_colors();
+                        palette = Some((Instant::now(), colors));
+                        colors
+                    }
+                };
+                let Some(colors) = colors else {
                     continue;
                 };
-                let [red, green, blue] = rgb.map(|component| u16::from(component) * 257);
-                write!(writer, "\x1b]11;rgb:{red:04x}/{green:04x}/{blue:04x}\x1b\\")
+                let mut reply = |code: u8, rgb: [u8; 3]| {
+                    let [red, green, blue] = rgb.map(|component| u16::from(component) * 257);
+                    write!(
+                        writer,
+                        "\x1b]{code};rgb:{red:04x}/{green:04x}/{blue:04x}\x1b\\"
+                    )
+                };
+                match query {
+                    ColorQuery::Foreground => reply(10, colors.foreground),
+                    ColorQuery::Background => reply(11, colors.background),
+                    ColorQuery::Both => {
+                        reply(10, colors.foreground).and_then(|()| reply(11, colors.background))
+                    }
+                }
             }
         };
         if written.and_then(|()| writer.flush()).is_err() {
@@ -1236,28 +1371,46 @@ fn clock() -> u64 {
     START.elapsed().as_millis() as u64 + 1
 }
 
-/// Whether an update begun at `stamp` (0: none open) still holds the frame at `now`.
-fn held(stamp: u64, now: u64) -> bool {
-    stamp != 0 && Duration::from_millis(now.saturating_sub(stamp)) < SYNC_HOLD
+fn sync_remaining(stamp: u64, now: u64) -> Duration {
+    if stamp == 0 {
+        Duration::ZERO
+    } else {
+        SYNC_HOLD.saturating_sub(Duration::from_millis(now.saturating_sub(stamp)))
+    }
 }
 
 pub struct Responses {
     input: SyncSender<Input>,
     keyboard: [KeyboardModes; 2],
+    status: crate::program_status::Records,
+    track_codex: bool,
+    shell_pty: Option<OwnedFd>,
+    // A shell can run multiple Codex processes over its lifetime. Record which job emitted
+    // each title so a later foreground agent cannot inherit an earlier chat's identity.
+    codex_title: Option<(codex_chat::Title, Option<libc::pid_t>)>,
+    codex_changed: bool,
     /// The latest OSC 52 copy since the reader last looked.
     clipboard: Option<(Vec<u8>, Vec<u8>)>,
     /// When the app began the synchronized update it has not ended yet, as `clock` stamps it;
     /// 0 while none is open. The UI thread reads it to hold the pane's frame.
     sync: Arc<AtomicU64>,
+    /// An open update has actually delayed a frame. Wake it once when the update ends.
+    wake_on_sync_end: bool,
 }
 
 impl Responses {
     fn new(input: SyncSender<Input>) -> Self {
         Self {
             input,
+            track_codex: false,
+            shell_pty: None,
+            codex_title: None,
+            codex_changed: false,
             keyboard: [KeyboardModes::default(); 2],
+            status: Default::default(),
             clipboard: None,
             sync: Arc::new(AtomicU64::new(0)),
+            wake_on_sync_end: false,
         }
     }
     fn keyboard_flags(&self, alternate_screen: bool) -> u16 {
@@ -1297,6 +1450,31 @@ impl KeyboardModes {
 // Parsing runs under the pane's parser lock, so nothing here may block: replies
 // are queued with `try_send` and dropped when the child is not reading.
 impl vt100::Callbacks for Responses {
+    fn terminal_reset(&mut self) {
+        self.status.clear();
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, bytes: &[u8]) {
+        if !self.track_codex && self.shell_pty.is_none() {
+            return;
+        }
+        let Some(hint) = codex_chat::Title::parse(bytes) else {
+            return;
+        };
+        let group = self
+            .shell_pty
+            .as_ref()
+            .map(|fd| unsafe { libc::tcgetpgrp(fd.as_raw_fd()) });
+        if group.is_some_and(|group| group <= 0) {
+            return;
+        }
+        let next = Some((hint, group));
+        if next != self.codex_title {
+            self.codex_title = next;
+            self.codex_changed = true;
+        }
+    }
+
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
         // Clipboard queries intentionally keep the trait's no-op implementation.
         // Parsing must not write to stdout; the reader loop forwards the latest
@@ -1316,9 +1494,7 @@ impl vt100::Callbacks for Responses {
         let keyboard = &mut self.keyboard[usize::from(screen.alternate_screen())];
         let reply = match (first, second, c) {
             (None, None, 'n') if p == 6 => {
-                let (row, column) = screen.cursor_position();
-                // a pending wrap leaves the cursor one past the last column
-                let column = column.min(screen.size().1.saturating_sub(1));
+                let (row, column) = screen.cursor_report_position();
                 format!("\x1b[{};{}R", row + 1, column + 1).into_bytes()
             }
             (None, None, 'n') if p == 5 => b"\x1b[0n".to_vec(),
@@ -1398,8 +1574,18 @@ impl vt100::Callbacks for Responses {
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         let input = match params {
-            [b"11", b"?"] => Input::Background,
-            [b"10", b"?"] => Input::Bytes(b"\x1b]10;rgb:e0e0/e4e4/e8e8\x1b\\".to_vec()),
+            [b"7501", b"?"] => Input::Bytes(b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\".to_vec()),
+            [b"7501", report] => {
+                self.status.report(report);
+                return;
+            }
+            [b"133", b"A", ..] => {
+                self.status.prompt();
+                return;
+            }
+            [b"11", b"?"] => Input::DefaultColor(ColorQuery::Background),
+            [b"10", b"?"] => Input::DefaultColor(ColorQuery::Foreground),
+            [b"10", b"?", b"?"] => Input::DefaultColor(ColorQuery::Both),
             _ => return,
         };
         let _ = self.input.try_send(input);
@@ -1525,7 +1711,7 @@ mod tests {
         }
     }
 
-    const DETACHED_IGNORING_CHILD: &str = r#"setsid /bin/sh -c 'trap "" HUP TERM; echo $$ > "$1"; while :; do sleep 60; done' pane-detached "$1" &
+    const DETACHED_IGNORING_CHILD: &str = r#"setsid /bin/sh -c 'trap "" HUP TERM; printf "pane)\377" > /proc/self/comm; echo $$ > "$1"; while :; do sleep 60; done' pane-detached "$1" &
            while [ ! -s "$1" ]; do sleep 0.01; done;"#;
 
     #[test]
@@ -1611,13 +1797,64 @@ mod tests {
         )
     }
 
+    #[test]
+    fn status_queries_resets_and_oversized_fragmented_reports_are_bounded() {
+        use crate::program_status::State;
+        let (mut parser, queue) = response_parser();
+        parser.process(b"\x1b]7501;?\x07");
+        let Input::Bytes(reply) = queue.try_recv().unwrap() else {
+            panic!("expected a fixed reply")
+        };
+        assert_eq!(reply, b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\");
+        parser.process(b"\x1b]75");
+        parser.process(b"01;state=working\x07\x1b[?1049h");
+        assert!(parser.callbacks_mut().status.current().unwrap().state == State::Working);
+        parser.process(b"\x1b]750");
+        parser.process(b"1;state=clear:ignored=");
+        for _ in 0..5 {
+            parser.process(&[b'x'; 1024]);
+        }
+        parser.process(b"\x07safe-text");
+        assert!(parser.screen().contents().contains("safe-text"));
+        assert!(parser.callbacks_mut().status.current().unwrap().state == State::Working);
+        parser.process(b"\x1b[?1049l\x1b]133;A\x07");
+        assert!(parser.callbacks_mut().status.current().is_none());
+        parser.process(b"\x1b]7501;state=error\x07\x1b[!p");
+        assert!(parser.callbacks_mut().status.current().unwrap().state == State::Error);
+        parser.process(b"\x1bc");
+        assert!(parser.callbacks_mut().status.current().is_none());
+    }
+
+    #[test]
+    fn codex_titles_survive_split_reads_and_follow_chat_switches() {
+        let (mut parser, _) = response_parser();
+        parser.callbacks_mut().track_codex = true;
+        let a = "01a2344b-ab39-7823-be7c-63d86de42a86";
+        let b = "01a2344c-4969-78ee-9ac9-90379a2a5401";
+        parser.process(b"\x1b]0;cod");
+        parser.process(format!("ex | {a}\x07").as_bytes());
+        assert_eq!(
+            parser.callbacks().codex_title,
+            Some((codex_chat::Title::Exact(a.into()), None))
+        );
+        parser.callbacks_mut().codex_changed = false;
+        parser.process(b"\x1b]0;unrelated shell title\x07");
+        assert!(!parser.callbacks().codex_changed);
+        parser.process(format!("\x1b]2;codex | {}...\x1b\\", &b[..29]).as_bytes());
+        assert!(parser.callbacks().codex_changed);
+        assert_eq!(
+            parser.callbacks().codex_title,
+            Some((codex_chat::Title::Prefix(b[..29].into()), None))
+        );
+    }
+
     /// Everything the parser has queued for the child so far, in order.
     fn queued(queue: &Receiver<Input>) -> Vec<u8> {
         queue
             .try_iter()
             .flat_map(|input| match input {
                 Input::Bytes(bytes) => bytes,
-                Input::Background => Vec::new(),
+                Input::DefaultColor(_) => Vec::new(),
             })
             .collect()
     }
@@ -1682,30 +1919,41 @@ mod tests {
     }
 
     #[test]
+    fn cursor_addressing_and_reports_follow_the_active_origin() {
+        let (mut parser, queue) = response_parser();
+        parser.process(b"\x1b[5;8r\x1b[?6h\x1b[2;3f\x1b[6n");
+        assert_eq!(parser.screen().cursor_position(), (5, 2));
+        assert_eq!(queued(&queue), b"\x1b[2;3R");
+        parser.process(b"\x1b[99d\x1b[6n");
+        assert_eq!(parser.screen().cursor_position(), (7, 2));
+        assert_eq!(queued(&queue), b"\x1b[4;3R");
+    }
+
+    #[test]
     fn synchronized_output_is_advertised_and_tracked() {
         let (mut parser, queue) = response_parser();
         let stamp = |parser: &Parser| parser.callbacks().sync.load(Ordering::Acquire);
         // Supported from the start, with no update open.
         parser.process(b"\x1b[?2026$p");
         assert_eq!(queued(&queue), b"\x1b[?2026;2$y");
-        assert!(!held(stamp(&parser), clock()));
+        assert!(sync_remaining(stamp(&parser), clock()).is_zero());
 
         parser.process(b"\x1b[?2026h\x1b[?2026$p");
         assert_eq!(queued(&queue), b"\x1b[?2026;1$y");
         let begun = stamp(&parser);
-        assert!(held(begun, begun));
+        assert_eq!(sync_remaining(begun, begun), SYNC_HOLD);
         // A begin while an update is open keeps its stamp, so an app that never ends its
         // update cannot keep renewing the hold.
         parser.callbacks().sync.store(5, Ordering::Release);
         parser.process(b"\x1b[?2026h");
         assert_eq!(stamp(&parser), 5);
         // The hold runs out once the update is `SYNC_HOLD` old.
-        assert!(held(5, 5 + 99));
-        assert!(!held(5, 5 + 100));
+        assert_eq!(sync_remaining(5, 5 + 99), Duration::from_millis(1));
+        assert!(sync_remaining(5, 5 + 100).is_zero());
 
         parser.process(b"\x1b[?2026l\x1b[?2026$p");
         assert_eq!(queued(&queue), b"\x1b[?2026;2$y");
-        assert!(!held(stamp(&parser), clock()));
+        assert!(sync_remaining(stamp(&parser), clock()).is_zero());
 
         // The mode may sit anywhere in a list of private modes.
         parser.process(b"\x1b[?25;2026h");
@@ -1728,52 +1976,52 @@ mod tests {
         // The reader stamps the output it processes, before the pane counts as painted.
         assert_ne!(session.quiet_since.load(Ordering::Acquire), 0);
         // Nothing waits until the pane changes size, and its own size is no change.
-        assert!(!session.settling());
+        assert!(session.resize_hold(clock()).is_zero());
         session.resize(24, 80).unwrap();
-        assert!(!session.settling());
+        assert!(session.resize_hold(clock()).is_zero());
         // A resize waits for the app's answer: what it wrote before is not one.
         session.resize(10, 40).unwrap();
         assert_eq!(session.quiet_since.load(Ordering::Acquire), 0);
-        assert!(session.settling());
+        assert!(!session.resize_hold(clock()).is_zero());
         // Once its output has been quiet the pane is drawn.
         session.note_output();
         std::thread::sleep(Duration::from_millis(40));
-        assert!(!session.settling());
+        assert!(session.resize_hold(clock()).is_zero());
         // Each resize starts a new wait.
         session.resize(12, 50).unwrap();
         assert_eq!(session.quiet_since.load(Ordering::Acquire), 0);
-        assert!(session.settling());
+        assert!(!session.resize_hold(clock()).is_zero());
 
         // The wait at `now`, for a resize stamped 1000 and the app's last output since (0: none).
         let waits = |session: &Session, quiet_since: u64, now: u64| {
             session.resized.store(1_000, Ordering::Release);
             session.quiet_since.store(quiet_since, Ordering::Release);
-            session.settling_at(now)
+            session.resize_hold(now).as_millis()
         };
         // An app that has not answered is waited for, but `sleep` and `cat` never will.
-        assert!(waits(&session, 0, 1_000));
-        assert!(waits(&session, 0, 1_000 + 79));
-        assert!(!waits(&session, 0, 1_000 + 80));
+        assert_eq!(waits(&session, 0, 1_000), 80);
+        assert_eq!(waits(&session, 0, 1_000 + 79), 1);
+        assert_eq!(waits(&session, 0, 1_000 + 80), 0);
         // Such an app is forgotten, and its later output holds nothing.
         assert_eq!(session.resized.load(Ordering::Acquire), 0);
         session.quiet_since.store(1_200, Ordering::Release);
-        assert!(!session.settling_at(1_200));
+        assert!(session.resize_hold(1_200).is_zero());
         // Output is waited out until it has been quiet for 30 ms.
-        assert!(waits(&session, 1_010, 1_010));
-        assert!(waits(&session, 1_010, 1_010 + 29));
-        assert!(!waits(&session, 1_010, 1_010 + 30));
+        assert_eq!(waits(&session, 1_010, 1_010), 30);
+        assert_eq!(waits(&session, 1_010, 1_010 + 29), 1);
+        assert_eq!(waits(&session, 1_010, 1_010 + 30), 0);
         // The app's next pass, as OMP's settle pass 140 ms on, is waited out the same way.
         session.quiet_since.store(1_150, Ordering::Release);
-        assert!(session.settling_at(1_150));
-        assert!(session.settling_at(1_150 + 29));
-        assert!(!session.settling_at(1_150 + 30));
+        assert!(!session.resize_hold(1_150).is_zero());
+        assert!(!session.resize_hold(1_150 + 29).is_zero());
+        assert!(session.resize_hold(1_150 + 30).is_zero());
         // An app that never stops writing is let through 400 ms after the resize.
-        assert!(waits(&session, 1_399, 1_399));
-        assert!(!waits(&session, 1_399, 1_400));
+        assert_eq!(waits(&session, 1_399, 1_399), 1);
+        assert_eq!(waits(&session, 1_399, 1_400), 0);
         assert_eq!(session.resized.load(Ordering::Acquire), 0);
         // Without a resize there is nothing to wait for.
         session.quiet_since.store(1_400, Ordering::Release);
-        assert!(!session.settling_at(1_400));
+        assert!(session.resize_hold(1_400).is_zero());
     }
 
     #[test]
@@ -1782,12 +2030,12 @@ mod tests {
         let mut session = spawn_program("/bin/sleep", &["30"], tx);
         // A pane that has painted nothing shows a placeholder; its first frame must not wait.
         session.resize(10, 40).unwrap();
-        assert!(!session.settling());
-        assert!(!session.holds_frame());
+        assert!(session.resize_hold(clock()).is_zero());
+        assert!(session.frame_hold(false).is_zero());
         session.mark_output();
         session.resize(12, 50).unwrap();
-        assert!(session.settling());
-        assert!(session.holds_frame());
+        assert!(!session.resize_hold(clock()).is_zero());
+        assert!(!session.frame_hold(false).is_zero());
     }
 
     #[test]
@@ -1961,11 +2209,18 @@ mod tests {
     #[test]
     fn osc_colour_queries_are_queued_for_the_writer_thread() {
         let (mut parser, queue) = response_parser();
-        parser.process(b"\x1b]11;?\x07\x1b]10;?\x07");
-        assert!(matches!(queue.try_recv(), Ok(Input::Background)));
+        parser.process(b"\x1b]11;?\x07\x1b]10;?\x07\x1b]10;?;?\x07");
         assert!(matches!(
             queue.try_recv(),
-            Ok(Input::Bytes(bytes)) if bytes == b"\x1b]10;rgb:e0e0/e4e4/e8e8\x1b\\"
+            Ok(Input::DefaultColor(ColorQuery::Background))
+        ));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Input::DefaultColor(ColorQuery::Foreground))
+        ));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Input::DefaultColor(ColorQuery::Both))
         ));
         assert!(queue.try_recv().is_err());
     }
@@ -1994,6 +2249,49 @@ mod tests {
                 Err(_) => panic!("the OSC 52 copy was not forwarded as an event"),
             }
         }
+    }
+
+    #[test]
+    fn held_frame_wakes_on_sync_end_and_first_output_after_resize() {
+        let (tx, events) = std::sync::mpsc::sync_channel(16);
+        let mut session = spawn_program(
+            "/bin/sh",
+            &[
+                "-c",
+                r"stty -echo; printf ready; read first; printf '\033[?2026l'; read second; printf resized; exec sleep 30",
+            ],
+            tx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.has_output() {
+            assert!(Instant::now() < deadline, "the child never became ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // No frame clears the dirty flag between the two writes of the synchronized update.
+        session.parser.lock().process(b"\x1b[?2026h");
+        assert!(session.dirty.load(Ordering::Acquire));
+        assert!(!session.frame_hold(false).is_zero());
+        session.send(b"\n".to_vec()).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Dirty(1))
+        ));
+        assert!(session.frame_hold(false).is_zero());
+
+        session.resize(12, 40).unwrap();
+        session.send(b"\n".to_vec()).unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Dirty(1))
+        ));
+        assert!(
+            session
+                .parser
+                .lock()
+                .screen()
+                .contents()
+                .contains("resized")
+        );
     }
 
     #[test]
@@ -2186,6 +2484,7 @@ mod tests {
                 .unwrap()
             };
             let agent = spawn("omp");
+            let codex = spawn("codex");
             let shell = spawn("shell");
             limiter.set_limited(false);
             let unlimited = spawn("opencode");
@@ -2193,6 +2492,7 @@ mod tests {
             assert_eq!(class(0), Some(libc::SCHED_OTHER));
             for (session, expected, slack) in [
                 (&agent, libc::SCHED_BATCH, "slack 1000000"),
+                (&codex, libc::SCHED_BATCH, "slack 1000000"),
                 (&shell, libc::SCHED_OTHER, "slack 50000"),
                 (&unlimited, libc::SCHED_OTHER, "slack 50000"),
             ] {

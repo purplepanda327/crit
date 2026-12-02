@@ -12,6 +12,7 @@ export function createReporter() {
   let pending;
   let draining;
   let previous;
+  let selection;
   let resume = process.env.CRIT_RESUME_ID
     ? { status: "selected", identity: process.env.CRIT_RESUME_ID } : { status: "unknown" };
 
@@ -29,6 +30,7 @@ export function createReporter() {
       const client = net.createConnection(socketPath);
       client.on("connect", () => {
         if (!next.current()) return finish(false);
+        if (next.selection && !next.selection.current()) next.resume = resume;
         // Keep Rust's entire u64 range intact rather than rounding through Number.
         client.write(`{"session":${session},"state":${JSON.stringify(next.state)},"message":${JSON.stringify(next.message)},"resume":${JSON.stringify(next.resume)}}\n`);
       });
@@ -48,14 +50,16 @@ export function createReporter() {
       const next = pending;
       pending = undefined;
       if (!next.current()) continue;
-      next.resume = next.identity === undefined ? resume
-        : typeof next.identity === "string" && next.identity
-          ? { status: "selected", identity: next.identity } : { status: "clear" };
+      next.resume = next.selection?.current() ? next.selection.resume : resume;
       if (previous?.state === next.state && previous?.message === next.message &&
-          previous?.resume.status === next.resume.status && previous?.resume.identity === next.resume.identity) continue;
+          previous?.resume.status === next.resume.status && previous?.resume.identity === next.resume.identity) {
+        if (selection === next.selection) selection = undefined;
+        continue;
+      }
       if (await send(next)) {
-        previous = next;
+        previous = { state: next.state, message: next.message, resume: next.resume };
         resume = next.resume;
+        if (selection === next.selection) selection = undefined;
         failures = 0;
       } else {
         previous = undefined;
@@ -75,14 +79,21 @@ export function createReporter() {
     // Crit's strict JSON parser rejects lone surrogates, so never cut a pair in half.
     let text = typeof message === "string" ? message.toWellFormed() : null;
     if (text?.length > 512) text = text.slice(0, /[\uD800-\uDBFF]/.test(text[511]) ? 511 : 512);
-    pending = { state, message: text, current, identity };
+    // A status-only report can replace a pending status while the socket is
+    // busy. Keep the outstanding chat selection and its own validity guard.
+    if (identity !== undefined) selection = {
+      current,
+      resume: typeof identity === "string" && identity ? { status: "selected", identity } : { status: "clear" },
+    };
+    pending = { state, message: text, current, selection };
+    return flush();
+  }
+
+  function flush() {
     if (!draining) {
       draining = drain().finally(() => {
         draining = undefined;
-        if (pending) {
-          const next = pending;
-          void report(next.state, next.message, next.current, next.identity);
-        }
+        if (pending) return flush();
       });
     }
     return draining;

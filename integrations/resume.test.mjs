@@ -118,6 +118,12 @@ test("OMP same-directory switches, lazy durability and child isolation", async (
     assert.equal(fixture.reports.at(-1).identity, file);
     await handlers.get("agent_start")({}, ctx);
     assert.equal(fixture.reports.at(-1).state, "working");
+    const oldEnd = handlers.get("agent_end")({ messages: [
+      { role: "assistant", stopReason: "error", errorMessage: "previous turn" },
+    ] }, ctx);
+    await handlers.get("agent_start")({}, ctx);
+    await oldEnd;
+    assert.equal(fixture.reports.at(-1).state, "working", "an older finishing turn cannot overwrite a new one");
     await handlers.get("session_shutdown")({}, ctx);
   } finally {
     if (previousOwner === undefined) delete process.env.OMPCODE;
@@ -152,6 +158,9 @@ test("V2 TUI root boundaries, plugin overlays, reconnect, selection and disposal
   await go(sessionRoute("root-b"));
   assert.equal(fixture.reports.at(-1).identity, "root-b");
   host.fire("session.deleted", { sessionID: "root-b" });
+  assert.equal(fixture.reports.at(-1).identity, null);
+  host.fire("session.idle", { sessionID: "root-b" });
+  host.fire("server.connected", {}); await settle();
   assert.equal(fixture.reports.at(-1).identity, null);
   await dispose();
   assert.equal(host.events.size, 0);
@@ -226,6 +235,24 @@ test("V2 execution errors survive idle until the next execution", async () => {
   await dispose();
 });
 
+test("a fresh TUI snapshot supersedes permission events from a failed earlier snapshot", async () => {
+  const fixture = await hook("opencode-tui.js");
+  const host = tuiApi(sessionRoute("root"), new Map([["root", { id: "root" }]]));
+  let fail;
+  host.api.client.session.active = () => new Promise((_resolve, reject) => { fail = reject; });
+  const dispose = await fixture.module.default.setup(host.api);
+  host.fire("permission.asked", { sessionID: "root", id: "old", title: "Old request" });
+  fail(new Error("disconnected")); await settle();
+  host.api.client.session.active = async () => ({});
+  host.fire("session.idle", { sessionID: "root" }); await settle();
+  assert.equal(fixture.reports.at(-1).state, "idle");
+  const count = fixture.reports.length;
+  host.fire("session.execution.started", { sessionID: "root" }); await settle();
+  assert.equal(fixture.reports.at(-1).state, "working");
+  assert.equal(fixture.reports.length, count + 1, "cached session state is reported once per event");
+  await dispose();
+});
+
 test("V2 local server selection, descendants, errors and unload lifecycle", async () => {
   const previousArgs = process.argv;
   process.argv = ["node", "opencode", "run", "hello"];
@@ -245,8 +272,16 @@ test("V2 local server selection, descendants, errors and unload lifecycle", asyn
     assert.equal(fixture.reports.at(-1).message, "Quota exceeded");
     await host.emit("session.execution.started", { sessionID: "root" });
     assert.equal(fixture.reports.at(-1).state, "working");
+    const request = { sessionID: "root", id: "p", title: "Choose", source: { type: "tool", messageID: "m", id: "call" } };
+    await host.emit("permission.asked", request);
+    assert.equal(fixture.reports.at(-1).state, "blocked");
+    await host.emit("session.tool.success", { sessionID: "root", assistantMessageID: "m", id: "call" });
+    assert.equal(fixture.reports.at(-1).state, "working");
+    await host.emit("session.created", { sessionID: "active-child", parentID: "root" });
+    await host.emit("session.execution.started", { sessionID: "active-child" });
     await host.emit("session.deleted", { sessionID: "root" });
     assert.equal(fixture.reports.at(-1).identity, null);
+    assert.equal(fixture.reports.at(-1).state, "unknown");
     await dispose();
     assert.equal(fixture.reports.at(-1).state, "unknown");
   } finally { process.argv = previousArgs; }

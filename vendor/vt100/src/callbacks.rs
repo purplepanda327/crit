@@ -1,6 +1,8 @@
 /// This trait is used by the parser to handle extra escape sequences that
 /// don't have an impact on the terminal screen directly.
 pub trait Callbacks {
+    /// A full terminal reset (RIS) was received.
+    fn terminal_reset(&mut self) {}
     /// This callback is called when the terminal requests an audible bell
     /// (typically with `^G`).
     fn audible_bell(&mut self, _: &mut crate::Screen) {}

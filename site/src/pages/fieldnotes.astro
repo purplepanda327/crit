@@ -103,7 +103,7 @@ const requests: Request[] = [
     projects: [critProject('feat/login-fixes')],
     panes: [loginPane([{ kind: 'omp', state: 'working', active: true }], ompLines)],
     note:
-      'A fresh checkout from the focused HEAD, in its own tab. Choose a folder or branch first, including an existing worktree, then OMP, OpenCode or Terminal. Creating, opening or restoring a checkout never starts the checking runtime.',
+      'A fresh checkout from the focused HEAD, in its own tab. In New tab, choose the destination and program together. Creating, opening or restoring a checkout never starts the checking runtime.',
   },
   {
     id: 'project',
@@ -204,7 +204,7 @@ const requests: Request[] = [
     projects: [critProject('feat/login-fixes')],
     panes: [loginPane([{ kind: 'omp', state: 'working', active: true }], ompLines)],
     note:
-      'Press F2 inside the launcher and the same actions appear as a plain list: Up, Down, Enter. Nothing is sent anywhere. The list is the whole vocabulary Ask Crit can choose from.',
+      'Press F2 inside the launcher and the same actions appear as a plain list: Up, Down, Enter. Nothing is sent anywhere. You can also open the command palette directly with Ctrl+Shift+P.',
   },
 ];
 const manualItems = [
@@ -218,12 +218,12 @@ const manualItems = [
   'Full width',
   'Start project services (Compose)',
   'Stop project services (Compose)',
-  'Project service status / logs (Compose)',
+  'Project service logs (Compose)',
   'Show Crit artifact locations',
-  'Request checking turn',
-  'Release / cancel checking turn',
-  'Checking status / queue',
-  'Checking logs',
+  'Request check environment',
+  'Release check environment',
+  'Check environment status',
+  'Check environment logs',
   'Open preview endpoint',
   'Remove worktree (clean only)',
 ];
@@ -265,20 +265,20 @@ const checkCommands = [
 ];
 
 const boundaries = [
-  ['Not a coding agent.', 'Crit launches OMP and OpenCode and keeps their sessions in order. It does not replace them, and Ask Crit never writes code.'],
+  ['Not a coding agent.', 'Crit launches your enabled coding CLIs and keeps their sessions in order. Ask Crit handles workspace commands.'],
   ['Not an editor.', 'Your editor stays yours. Crit is the terminal around the work, not the place you type it.'],
-  ['Not a daemon.', 'Exiting stops owned agent and shell processes and cancels checking turns. Queue drain leaves zero managed containers; code and volumes stay. Restoration starts no runtime.'],
+  ['Session lifetime.', 'F10 ends the workspace and its processes. If you start it with crit attach, Ctrl+B then d disconnects your terminal and lets the workspace keep running.'],
   ['Not a sandbox.', 'The shared runtime is local development convenience, not a security boundary. Configured bind mounts still share whatever they point at.'],
 ];
 
 const guide = [
   {
     q: 'Which tools does Crit launch?',
-    a: 'OMP, OpenCode 2 and plain shells. On every startup, the window owning the saved workspace checks for updates in parallel. Crit waits for checks and any necessary installs before restoring or launching agents, so the first panes use the updated tools. OMP installs only newer builds; Crit checks official @opencode/cli and platform-package release metadata first and never crosses a major version. These metadata checks honor environment proxies (including SOCKS with proxy-side DNS) and NO_PROXY exclusions; a failed proxy connection is not retried directly. Failed checks or updates show a diagnostic and startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
+    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. At startup, the window owning the saved workspace handles Codex updates and checks OpenCode according to its update policy. OMP, native Claude and the Gemini npm CLI handle their own checks. Crit reports available upgrades for supported system packages. Release metadata requests honor environment proxies and NO_PROXY. If an update fails, startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
   },
   {
     q: 'What does Ask Crit send, and where?',
-    a: 'F1 goes through your authenticated OMP installation, currently with Haiku 5.5. Crit sends your request history plus project and worktree names and paths, never source files, with a 64 KiB cap on context plus conversation. No model runs while the launcher is idle, and each request has a 50-second local deadline. Prefer not to use a model at all? Press F1, then F2 for the same actions.',
+    a: 'When OMP is enabled, F1 can use your authenticated OMP installation, currently with Haiku 5.5. Crit sends your request history plus project and worktree names and paths, never source files, with a 64 KiB cap on context plus conversation. No model runs while the launcher is idle, and each request has a 50-second local deadline. Prefer not to use a model at all? Press F1, then F2 for the same actions.',
   },
   {
     q: 'Can Ask Crit run shell commands?',
@@ -290,7 +290,7 @@ const guide = [
   },
   {
     q: 'What happens when I exit Crit?',
-    a: 'Exiting stops Crit’s agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes remain. The next launch restores saved projects, worktrees, splits and OMP/OpenCode chats, including background sessions, without starting a runtime. Shells reopen fresh; running processes and unsent input do not survive. Closed tabs stay closed. Use crit --fresh to start a new saved workspace.',
+    a: 'Exiting stops Crit’s agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes remain. The next launch restores saved projects, worktrees and splits. Enabled OMP, Codex, Claude Code, Gemini CLI and OpenCode panes reopen their saved chats, including background sessions. Shells start fresh. Use crit attach and detach when you want running processes to survive a disconnect. Closed tabs stay closed. Use crit --fresh to start a new saved workspace.',
   },
   {
     q: 'Do I need Kitty?',
@@ -310,11 +310,11 @@ const steps = [
   {
     title: 'Build and install from your local checkout',
     body: 'Crit is built from source with Cargo. Run this inside the Crit repository you have on disk; there is no one-line public download.',
-    command: 'cargo install --path .',
+    command: 'cargo install --locked --path .',
   },
   {
     title: 'Open a terminal and start it',
-    body: 'Run it from any folder. Choose New terminal or a Git project, then press F1 and say what you want.',
+    body: 'Run it from any folder. On first launch, choose New terminal or open a folder. Press F4 to browse the workspace.',
     command: 'crit',
   },
   {
@@ -330,12 +330,14 @@ const steps = [
 ];
 const prerequisites = [
   ['Rust toolchain with Cargo, and Git', 'to build from source'],
-  ['OMP and/or OpenCode', 'when you use them; Ask Crit needs an authenticated OMP installation'],
+  ['Your preferred agent CLI', 'enable it in crit settings. Ask Crit uses authenticated OMP'],
   ['Docker Compose', 'optional, for ordinary project services or coordinated shared checks'],
   ['Kitty', 'optional, only for the shortcut integration'],
+  ['GTK 3, VTE 2.91 and Python PyGObject', 'for the optional Linux window opened by crit desktop'],
+  ['tmux', 'for persistent sessions with crit attach'],
 ];
 ---
-<PreviewLayout title="Fieldnotes" theme="fieldnotes" description="Crit gives every branch its own worktree, tab and agent, with a shell available from the split menu. Field notes on a worktree-first terminal for OMP, OpenCode and your shell.">
+<PreviewLayout title="Fieldnotes" theme="fieldnotes" description="Crit gives every branch its own worktree, tab and agent, with a shell available from the split menu. Field notes on a worktree-first terminal for coding agents and your shell.">
   <div class="fn" id="top">
     <header class="fn-masthead fn-wrap">
       <a class="fn-brand" href="#top">
@@ -350,7 +352,7 @@ const prerequisites = [
 
     <main id="main" class="fn-wrap">
       <section class="fn-hero" aria-labelledby="hero-title">
-        <p class="fn-kicker"><span>№ 02 · Field notes</span><span>A terminal for OMP, OpenCode &amp; your shell</span></p>
+        <p class="fn-kicker"><span>№ 02 · Field notes</span><span>A terminal for coding agents &amp; your shell</span></p>
         <div class="fn-hero-main">
           <h1 id="hero-title" class="fn-h1">A little room to <em>branch out.</em></h1>
           <p class="fn-deck">Crit is a worktree-first terminal workspace. Each branch gets its own checkout, its own tab and its own agent session, and a shell is available from the split menu. It is the room around the tools you already run, not another editor and not another agent.</p>
@@ -377,7 +379,7 @@ const prerequisites = [
           description="Illustrative Crit workspace: project crit with tabs main, feat/login-fixes and fix/flaky-ci, a second project portfolio, and two worktrees split side by side"
         />
         <ol class="fn-legend">
-          <li><span class="fn-legend-num">1</span><span>One compact tab per worktree, each a real checkout on disk. A compact status column follows the name: a baseline-aligned braille spinner (<code>⢲</code>) while working, a blinking <code>◆</code> for a decision, and a green <code>✓</code> for an unread completed turn. Viewing the tab in the focused window clears its check automatically; a turn finishing while already visible is read immediately. Short names stay compact; long branch names scroll through a bounded slot.</span></li>
+          <li><span class="fn-legend-num">1</span><span>Independent sessions have their own tabs. Paired terminals share a tab. The mark beside the name shows a baseline-aligned braille spinner (<code>⢲</code>) while working, a blinking <code>◆</code> for a decision, and a green <code>✓</code> for an unread completed turn. Viewing the tab in the focused window clears its check automatically; a turn finishing while already visible is read immediately. Short names stay compact; long branch names scroll through a bounded slot.</span></li>
           <li><span class="fn-legend-num">2</span><span>An agent and a shell share the worktree. <kbd>Ctrl+Shift+,</kbd>, then <b>Split terminal</b>, opens the shell beside the agent; the agent keeps working.</span></li>
           <li><span class="fn-legend-num">3</span><span>Two coding worktrees side by side; one shared checking runtime. The login branch owns it while the CI branch waits in the FIFO queue.</span></li>
         </ol>
@@ -398,9 +400,10 @@ const prerequisites = [
           </figure>
         </div>
         <aside class="fn-margin" aria-label="Shortcuts for rooms">
-          <p><kbd>Ctrl+Shift+T</kbd><br />Choose Home, open folder, new worktree, or existing worktree, then OMP / OpenCode / Terminal. Esc cancels; switching existing tabs keeps their sessions running.</p>
-          <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Split side by side, or top and bottom. Choose New worktree for a separate checkout or Split terminal for a shell in the same folder. <kbd>F2</kbd> opens and manages registered checkouts, not local branches without checkouts.</p>
+          <p><kbd>Ctrl+Shift+T</kbd><br />Use ↑/↓ for the destination and ←/→ for the program. Enter opens Home immediately. Folder, branch and worktree details stay in the same panel. Esc goes back.</p>
+          <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Split side by side, or top and bottom. Choose New worktree for a separate checkout or Split terminal for a shell in the same folder. Choose Open worktree in New tab to open a registered checkout.</p>
           <p><kbd>F2</kbd><br />See live agents and shells across all this window’s projects, including background tabs and folders outside Git. Sessions stay grouped by project when you switch tabs; click one to focus its existing process. Idle live sessions count; exited panes do not. This is an inventory, not sampled CPU/RAM usage.</p>
+          <p><kbd>F4</kbd><br />Browse projects, workspaces and live previews. Use <kbd>t</kbd> for tools, including Compose services and checks, or <kbd>d</kbd> to select linked worktrees for cleanup. Drag the panel dividers to resize them.</p>
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
           <p>The terminal owns the bottom row. Routine closes, F3 toggles, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
@@ -469,7 +472,7 @@ const prerequisites = [
           <h2 id="shell-title" class="fn-h2">The shell is never far.</h2>
           <p class="fn-lead">Agents are good company until you need to run one command yourself. Crit’s split menu opens a shell beside the agent in the same worktree.</p>
           <div class="fn-prose">
-            <p>Inside an OMP or OpenCode session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens the split menu. Choose <b>Split terminal</b> for a shell in the same worktree beside the agent, which keeps running exactly where you left it. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that fails stays on screen with its exit status.</p>
+            <p>Inside an agent session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens the split menu. Choose <b>Split terminal</b> for a shell in the same worktree beside the agent, which keeps running exactly where you left it. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that fails stays on screen with its exit status.</p>
           </div>
           <dl class="fn-ledger" aria-label="What Ctrl+D does">
             {ledger.map(([where, what]) => (
@@ -603,7 +606,7 @@ API_URL = "api:8000"</code></pre>
     <footer class="fn-footer">
       <div class="fn-wrap fn-footer-grid">
         <div>
-          <p class="fn-footer-brand"><span class="fn-brand-name">Crit</span> <span class="fn-footer-tag">worktree-first terminals for OMP, OpenCode and your shell</span></p>
+          <p class="fn-footer-brand"><span class="fn-brand-name">Crit</span> <span class="fn-footer-tag">worktree-first terminals for coding agents and your shell</span></p>
           <p class="fn-footer-small">Apache-2.0 · built from a local checkout · Design study 02, Fieldnotes</p>
         </div>
         <nav class="fn-footer-nav" aria-label="Footer">

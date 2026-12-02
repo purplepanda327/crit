@@ -1,3 +1,4 @@
+pub(crate) mod services;
 use crate::terminal::output_within;
 use crate::worktree::Worktree;
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -54,9 +56,26 @@ pub struct Service {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Port {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
     pub host: u16,
     pub container: u16,
     pub protocol: String,
+}
+
+impl Port {
+    pub fn tcp_endpoint(&self) -> Option<SocketAddr> {
+        if self.host == 0 || self.protocol != "tcp" {
+            return None;
+        }
+        let ip = match self.address {
+            Some(IpAddr::V6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(ip) => ip,
+        };
+        Some(SocketAddr::new(ip, self.host))
+    }
 }
 
 const COMPOSE_FILES: [&str; 4] = [
@@ -316,7 +335,12 @@ fn manifest(worktree: &Worktree) -> Result<Manifest> {
             continue;
         }
         let config = load_manifest(&file)?;
-        if config.pointer("/x-crit/worktree").and_then(Value::as_str) == path.to_str() {
+        if config
+            .pointer("/x-crit/worktree")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            == Some(path.as_path())
+        {
             let repository = config
                 .pointer("/x-crit/repository")
                 .and_then(Value::as_str)
@@ -1226,6 +1250,19 @@ fn validate_links(config: &Value, links: &Links) -> Result<Vec<String>> {
                 required.insert(dependency.to_owned());
             }
         }
+        for key in ["links", "volumes_from"] {
+            if let Some(entries) = service.get(key).and_then(Value::as_array) {
+                for entry in entries {
+                    let entry = entry
+                        .as_str()
+                        .with_context(|| format!("{key} entry must be a string"))?;
+                    // Compose accepts "service:alias" for links and "service:ro"
+                    // for volumes_from. Unowned container mounts are rejected by govern.
+                    let dependency = entry.split_once(':').map_or(entry, |(name, _)| name);
+                    required.insert(dependency.to_owned());
+                }
+            }
+        }
         if let Some(variables) = links.get(name) {
             required.extend(variables.values().map(|link| link.source.clone()));
         }
@@ -1306,32 +1343,18 @@ fn save(manifest: &Manifest, config: &Value) -> Result<()> {
         .parent()
         .context("generated manifest has no parent")?;
     fs::create_dir_all(directory).with_context(|| format!("create {}", directory.display()))?;
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temporary = directory.join(format!(
-        ".compose-{}-{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        serde_json::to_writer_pretty(&mut file, &Escaped(config))
-            .context("serialize generated Compose configuration")?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, &manifest.path)
-            .with_context(|| format!("persist {}", manifest.path.display()))?;
-        fs::File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".compose-")
+        .tempfile_in(directory)?;
+    serde_json::to_writer_pretty(&mut temporary, &Escaped(config))
+        .context("serialize generated Compose configuration")?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(&manifest.path)
+        .with_context(|| format!("persist {}", manifest.path.display()))?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 fn command(manifest: &Manifest) -> Command {
@@ -1357,6 +1380,10 @@ fn read_status(manifest: &Manifest) -> Result<Environment> {
 }
 
 fn parse_status(project: &str, bytes: &[u8]) -> Result<Environment> {
+    service_status(project, status_rows(bytes)?)
+}
+
+fn status_rows(bytes: &[u8]) -> Result<Vec<Value>> {
     let text = std::str::from_utf8(bytes)
         .context("Docker Compose status was not UTF-8")?
         .trim();
@@ -1377,6 +1404,10 @@ fn parse_status(project: &str, bytes: &[u8]) -> Result<Environment> {
             })
             .collect::<Result<Vec<_>>>()?
     };
+    Ok(rows)
+}
+
+fn service_status(project: &str, rows: Vec<Value>) -> Result<Environment> {
     let mut services: BTreeMap<String, Service> = BTreeMap::new();
     for row in rows {
         let name = row
@@ -1414,7 +1445,17 @@ fn parse_status(project: &str, bytes: &[u8]) -> Result<Environment> {
                 if host == &Value::from(0) || host.as_str() == Some("0") {
                     continue;
                 }
+                let address = publisher
+                    .get("URL")
+                    .and_then(Value::as_str)
+                    .filter(|addr| !addr.is_empty())
+                    .map(|addr| {
+                        addr.parse::<IpAddr>()
+                            .context("invalid Docker published bind address")
+                    })
+                    .transpose()?;
                 let port = Port {
+                    address,
                     host: number(host, "published host port")?,
                     container: number(
                         publisher
@@ -1436,7 +1477,12 @@ fn parse_status(project: &str, bytes: &[u8]) -> Result<Environment> {
     }
     for service in services.values_mut() {
         service.ports.sort_by(|a, b| {
-            (&a.container, &a.protocol, &a.host).cmp(&(&b.container, &b.protocol, &b.host))
+            (a.container, &a.protocol, a.host, a.address).cmp(&(
+                b.container,
+                &b.protocol,
+                b.host,
+                b.address,
+            ))
         });
     }
     Ok(Environment {
@@ -1469,11 +1515,11 @@ fn wire(
             link.source,
             source.state
         );
-        let ports: BTreeSet<u16> = source
+        let ports: BTreeSet<SocketAddr> = source
             .ports
             .iter()
-            .filter(|port| port.container == link.port && port.protocol == "tcp")
-            .map(|port| port.host)
+            .filter(|port| port.container == link.port)
+            .filter_map(Port::tcp_endpoint)
             .collect();
         ensure!(
             ports.len() == 1,
@@ -1483,10 +1529,7 @@ fn wire(
             ports.len()
         );
         let host = ports.first().expect("exactly one published port");
-        values.insert(
-            variable.clone(),
-            Value::String(format!("http://127.0.0.1:{host}")),
-        );
+        values.insert(variable.clone(), Value::String(format!("http://{host}")));
     }
     let service = config
         .get_mut("services")
@@ -1642,7 +1685,8 @@ pub fn preflight(repository: &crate::worktree::Repository) -> Result<()> {
             || path_label
             || files
             || mounts
-            || label(&resource, "io.crit.repository") == repository.common_dir.to_str();
+            || label(&resource, "io.crit.repository").map(Path::new)
+                == Some(repository.common_dir.as_path());
         if same
             && !config
                 .as_ref()
@@ -2235,6 +2279,32 @@ mod tests {
     }
 
     #[test]
+    fn published_addresses_keep_distinct_endpoints_and_read_legacy_state() {
+        let hosts = ["0.0.0.0", "127.0.0.2", "::", "2001:db8::2"];
+        let publishers = hosts.map(|host| json!({"URL":host,"PublishedPort":4000,"TargetPort":80}));
+        let env =
+            service_status("qa", vec![json!({"Service":"web","Publishers":publishers})]).unwrap();
+        let addresses = env.services[0]
+            .ports
+            .iter()
+            .filter_map(Port::tcp_endpoint)
+            .map(|addr| addr.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            addresses,
+            [
+                "127.0.0.1:4000",
+                "127.0.0.2:4000",
+                "[::1]:4000",
+                "[2001:db8::2]:4000"
+            ]
+        );
+        let legacy: Port =
+            serde_json::from_value(json!({"host":4000, "container":80,"protocol":"tcp"})).unwrap();
+        assert_eq!(legacy.tcp_endpoint().unwrap().to_string(), "127.0.0.1:4000");
+    }
+
+    #[test]
     fn status_accepts_arrays_object_lines_and_exposed_ports() {
         let first = json!({"Service": "api", "State": "running", "Health": "healthy", "Publishers": [
             {"TargetPort": 8000, "PublishedPort": 32100, "Protocol": "tcp"},
@@ -2252,6 +2322,7 @@ mod tests {
         assert_eq!(
             from_array.services[0].ports,
             vec![Port {
+                address: None,
                 host: 32100,
                 container: 8000,
                 protocol: "tcp".to_owned()
@@ -2296,6 +2367,7 @@ mod tests {
                 health: String::new(),
                 exit_code: 0,
                 ports: vec![Port {
+                    address: None,
                     host: 32123,
                     container: 8000,
                     protocol: "tcp".to_owned(),
@@ -2312,7 +2384,7 @@ mod tests {
 
     #[test]
     fn browser_links_reject_missing_ports_sources_and_combined_cycles() {
-        let (mut config, mut links) = linked_config();
+        let (config, mut links) = linked_config();
         links
             .get_mut("web")
             .unwrap()
@@ -2338,13 +2410,20 @@ mod tests {
                 .contains("missing source")
         );
         let (_, links) = linked_config();
-        config["services"]["api"]["depends_on"] = json!({"web": {}});
-        assert!(
-            validate_links(&config, &links)
-                .unwrap_err()
-                .to_string()
-                .contains("cycle")
-        );
+        for (key, dependency) in [
+            ("depends_on", json!({"web": {}})),
+            ("links", json!(["web:frontend"])),
+            ("volumes_from", json!(["web:ro"])),
+        ] {
+            let mut config = config.clone();
+            config["services"]["api"][key] = dependency;
+            assert!(
+                validate_links(&config, &links)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cycle")
+            );
+        }
     }
 
     #[test]

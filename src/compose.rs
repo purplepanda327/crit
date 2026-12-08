@@ -2,12 +2,16 @@ pub(crate) mod services;
 use crate::terminal::output_within;
 use crate::worktree::Worktree;
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(target_os = "linux", test))]
+use serde::Serializer;
+#[cfg(any(target_os = "linux", test))]
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
+#[cfg(any(target_os = "linux", test))]
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -87,7 +91,21 @@ const COMPOSE_FILES: [&str; 4] = [
 
 #[derive(Debug)]
 struct Link {
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "managed checking links are only consumed by the Linux coordinator"
+        )
+    )]
     source: String,
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "managed checking links are only consumed by the Linux coordinator"
+        )
+    )]
     port: u16,
 }
 
@@ -97,6 +115,13 @@ type Links = BTreeMap<String, BTreeMap<String, Link>>;
 struct Settings {
     files: Option<Vec<PathBuf>>,
     links: Links,
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "the checking budget is only used by the Linux coordinator"
+        )
+    )]
     budget: Budget,
 }
 
@@ -649,15 +674,7 @@ fn copy_local_file(source: &Path, target: &Path, relative: &Path) -> Result<()> 
     let result = (|| -> Result<()> {
         std::io::copy(&mut input, &mut output)?;
         output.sync_all()?;
-        let result = unsafe {
-            libc::renameat2(
-                directory.as_raw_fd(),
-                temporary.as_ptr(),
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
+        let result = publish_local_file(directory.as_raw_fd(), &temporary, &name);
         if result < 0 {
             return Err(std::io::Error::last_os_error())
                 .context("publish local Compose input without replacing existing file");
@@ -670,6 +687,64 @@ fn copy_local_file(source: &Path, target: &Path, relative: &Path) -> Result<()> 
     }
     result.with_context(|| format!("copy local Compose input {}", relative.display()))?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn publish_local_file(
+    directory: std::os::fd::RawFd,
+    source: &std::ffi::CStr,
+    target: &std::ffi::CStr,
+) -> i32 {
+    unsafe {
+        libc::renameat2(
+            directory,
+            source.as_ptr(),
+            directory,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+use link_local_file as publish_local_file;
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn link_local_file(
+    directory: std::os::fd::RawFd,
+    source: &std::ffi::CStr,
+    target: &std::ffi::CStr,
+) -> i32 {
+    // Publishing a hard link refuses any existing destination atomically. The
+    // caller unlinks the staging name under the same checked directory FD.
+    unsafe { libc::linkat(directory, source.as_ptr(), directory, target.as_ptr(), 0) }
+}
+
+#[cfg(test)]
+#[test]
+fn portable_local_publication_refuses_existing_destinations() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = fs::File::open(temp.path()).unwrap();
+    let staged = temp.path().join("staged");
+    let destination = temp.path().join("destination");
+    fs::write(&staged, b"new").unwrap();
+    fs::write(&destination, b"old").unwrap();
+    assert_eq!(
+        link_local_file(directory.as_raw_fd(), c"staged", c"destination"),
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"old");
+    fs::remove_file(&destination).unwrap();
+    assert_eq!(
+        link_local_file(directory.as_raw_fd(), c"staged", c"destination"),
+        0
+    );
+    fs::remove_file(&staged).unwrap();
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
 }
 
 fn config_command(worktree: &Worktree, files: &[PathBuf], project: &str) -> Result<Command> {
@@ -686,6 +761,7 @@ fn config_command(worktree: &Worktree, files: &[PathBuf], project: &str) -> Resu
     Ok(command)
 }
 
+#[cfg(target_os = "linux")]
 fn resolved(worktree: &Worktree, settings: &Settings, manifest: &Manifest) -> Result<Value> {
     let files = compose_files(worktree, settings)?;
     for file in &files {
@@ -709,6 +785,7 @@ fn resolved(worktree: &Worktree, settings: &Settings, manifest: &Manifest) -> Re
     Ok(config)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn memory_bytes(value: &Value) -> Result<u64> {
     if let Some(bytes) = value.as_u64() {
         return Ok(bytes);
@@ -736,6 +813,7 @@ fn memory_bytes(value: &Value) -> Result<u64> {
     Ok(bytes.floor() as u64)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn cpu_limit(value: &Value) -> Result<f64> {
     let cpus = value
         .as_f64()
@@ -745,6 +823,7 @@ fn cpu_limit(value: &Value) -> Result<f64> {
     Ok(cpus)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn owner_context(value: &Value, checkout: &Path) -> Result<()> {
     let context = value.as_str().context("build context must be a string")?;
     if context.contains("://")
@@ -757,6 +836,7 @@ fn owner_context(value: &Value, checkout: &Path) -> Result<()> {
     owner_path(Path::new(context), checkout)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn owner_path(path: &Path, checkout: &Path) -> Result<()> {
     let path = crate::worktree::canonical_path(path)?;
     ensure!(
@@ -773,6 +853,7 @@ fn owner_path(path: &Path, checkout: &Path) -> Result<()> {
 /// and half physical RAM clamped to 1024..=8192 MiB (RAM discovery
 /// fallback: 4096 MiB, giving a 2048 MiB budget). One equal share per service, never above stricter
 /// explicit service limits. This does not budget the Docker build daemon.
+#[cfg(any(target_os = "linux", test))]
 fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()> {
     let discovered = crate::worktree::discover(&worktree.path)?;
     let registered = crate::worktree::list(&discovered)?;
@@ -985,6 +1066,7 @@ fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()>
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn object_mut<'a>(value: &'a mut Value, description: &str) -> Result<&'a mut Map<String, Value>> {
     value.as_object_mut().with_context(|| {
         format!("{description} must be an object in resolved Compose configuration")
@@ -1001,6 +1083,7 @@ fn number(value: &Value, description: &str) -> Result<u16> {
     Ok(number)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn absolute_value(value: &mut Value, directory: &Path, description: &str) -> Result<()> {
     let path = value
         .as_str()
@@ -1017,6 +1100,7 @@ fn absolute_value(value: &mut Value, directory: &Path, description: &str) -> Res
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn build_context(value: &mut Value, directory: &Path) -> Result<()> {
     let context = value.as_str().context("build context must be a string")?;
     if !context.contains("://")
@@ -1029,6 +1113,7 @@ fn build_context(value: &mut Value, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn isolate(config: &mut Value, project: &str, directory: &Path) -> Result<()> {
     let root = object_mut(config, "Compose configuration")?;
     root.insert("name".to_owned(), Value::String(project.to_owned()));
@@ -1175,6 +1260,7 @@ fn services(config: &Value) -> Result<&Map<String, Value>> {
         .context("resolved Compose configuration has no services")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn validate_links(config: &Value, links: &Links) -> Result<Vec<String>> {
     let services = services(config)?;
     for (target, variables) in links {
@@ -1310,8 +1396,10 @@ fn validate_links(config: &Value, links: &Links) -> Result<Vec<String>> {
 
 // `config --format json` has already interpolated the original project. Escape
 // literal dollars on serialization, without copying the complete manifest.
+#[cfg(any(target_os = "linux", test))]
 struct Escaped<'a>(&'a Value);
 
+#[cfg(any(target_os = "linux", test))]
 impl Serialize for Escaped<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.0 {
@@ -1337,6 +1425,7 @@ impl Serialize for Escaped<'_> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn save(manifest: &Manifest, config: &Value) -> Result<()> {
     let directory = manifest
         .path
@@ -1491,6 +1580,7 @@ fn service_status(project: &str, rows: Vec<Value>) -> Result<Environment> {
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn wire(
     config: &mut Value,
     target: &str,
@@ -1707,6 +1797,7 @@ pub fn preflight(repository: &crate::worktree::Repository) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn cleanup(manifest: &Manifest) -> Result<()> {
     let config = persisted(manifest)?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -1771,6 +1862,7 @@ fn cleanup(manifest: &Manifest) -> Result<()> {
 
 /// Removes only resources authenticated against the durable managed manifest.
 /// Named and anonymous data volumes are intentionally never removed.
+#[cfg(target_os = "linux")]
 pub fn recover(worktree: &Worktree) -> Result<()> {
     let manifest = manifest(worktree)?;
     if manifest.path.is_file() {
@@ -1781,6 +1873,7 @@ pub fn recover(worktree: &Worktree) -> Result<()> {
 
 /// Compose's short bind syntax otherwise lets a rootful daemon create root-owned
 /// directories in the checkout. An omitted create_host_path also defaults to true.
+#[cfg(any(target_os = "linux", test))]
 fn prepare_bind_mounts(config: &mut Value) -> Result<()> {
     let services = object_mut(
         config.get_mut("services").context("missing services")?,
@@ -1825,6 +1918,7 @@ fn prepare_bind_mounts(config: &mut Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub fn up(worktree: &Worktree) -> Result<Environment> {
     preflight(&crate::worktree::discover(&worktree.path)?)?;
     let manifest = manifest(worktree)?;
@@ -1924,6 +2018,7 @@ pub fn up(worktree: &Worktree) -> Result<Environment> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn status(worktree: &Worktree) -> Result<Environment> {
     status_manifest(manifest(worktree)?)
 }
@@ -1943,6 +2038,7 @@ fn status_manifest(manifest: Manifest) -> Result<Environment> {
     read_status(&manifest)
 }
 
+#[cfg(target_os = "linux")]
 pub fn down(worktree: &Worktree) -> Result<Environment> {
     let manifest = manifest(worktree)?;
     if manifest.path.is_file() {

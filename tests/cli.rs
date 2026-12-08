@@ -186,6 +186,7 @@ fn persistent_workspace_cli_rejects_nested_or_malformed_launches_before_starting
     assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn native_window_help_and_theme_validation_work_without_a_display_or_python() {
     let run = |args: &[&str]| {
@@ -288,6 +289,7 @@ esac
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn builtin_update_watchdog_reaps_adopted_processes_and_preserves_exit_status() {
     let dir = tempfile::tempdir().unwrap();

@@ -9,6 +9,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
@@ -182,15 +183,21 @@ fn read_theme(
     Ok(())
 }
 
+fn color_socket_address(socket: &str) -> Result<SocketAddr> {
+    if let Some(_name) = socket.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        return Ok(SocketAddr::from_abstract_name(_name)?);
+        #[cfg(not(target_os = "linux"))]
+        bail!("Abstract Kitty sockets are unavailable on macOS; use a filesystem socket");
+    }
+    Ok(SocketAddr::from_pathname(socket)?)
+}
+
 fn query_window_colors(socket: &str, window: u64) -> Result<WindowColors> {
     let socket = socket
         .strip_prefix("unix:")
         .context("not a Unix Kitty socket")?;
-    let address = if let Some(name) = socket.strip_prefix('@') {
-        SocketAddr::from_abstract_name(name)?
-    } else {
-        SocketAddr::from_pathname(socket)?
-    };
+    let address = color_socket_address(socket)?;
     let mut stream = UnixStream::connect_addr(&address)?;
     let deadline = Instant::now() + Duration::from_millis(150);
     stream.set_write_timeout(Some(Duration::from_millis(150)))?;

@@ -25,7 +25,21 @@ pub enum Event {
         session: u64,
         identity: Option<String>,
     },
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "Claude live checkpoints require the Linux process reporter"
+        )
+    )]
     ClaudeChatChanged(u64),
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "Gemini live checkpoints require the Linux process reporter"
+        )
+    )]
     GeminiChatChanged {
         session: u64,
         pid: u32,
@@ -100,6 +114,13 @@ pub enum Event {
         path: PathBuf,
         result: Result<Vec<crate::compose::Service>, String>,
     },
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the checks watcher is Linux-only until macOS has one"
+        )
+    )]
     ChecksChanged(Vec<View>),
     CheckResult {
         tree: String,
@@ -111,6 +132,7 @@ pub enum Event {
     CpuLimit(String),
     /// A pass over the sandbox ended: what it removed, or why the sandbox could not be read.
     SandboxCleaned(Result<CleanReport, String>),
+    LinkedJobsChanged,
     Error(String),
     Shutdown,
 }

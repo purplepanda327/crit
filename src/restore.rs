@@ -127,6 +127,8 @@ pub struct SavedSession {
     pub cwd: Option<PathBuf>,
     pub kind: String,
     pub resume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
 }
 
 /// A pre-upgrade Crit process can only checkpoint a shell. The deployer may identify
@@ -301,6 +303,11 @@ impl Snapshot {
                     }
                     for (session_index, session) in workspace.sessions.iter().enumerate() {
                         valid_label(session.label.as_deref())?;
+                        if let Some(job) = &session.job
+                            && !crate::link::JobId::valid(job)
+                        {
+                            bail!("session {session_index} has an invalid Crit job ID");
+                        }
                         if let Some(cwd) = &session.cwd {
                             valid_path(cwd).context("invalid agent launch directory")?;
                         }
@@ -651,18 +658,21 @@ mod tests {
                             source: Some("/missing/project/source".into()),
                             sessions: vec![
                                 SavedSession {
+                                    job: None,
                                     label: None,
                                     cwd: None,
                                     kind: "omp".into(),
                                     resume: Some("/missing/chats/first.jsonl".into()),
                                 },
                                 SavedSession {
+                                    job: None,
                                     label: None,
                                     cwd: None,
                                     kind: "omp".into(),
                                     resume: Some("/missing/chats/second.jsonl".into()),
                                 },
                                 SavedSession {
+                                    job: None,
                                     label: None,
                                     cwd: None,
                                     kind: "shell".into(),
@@ -678,12 +688,14 @@ mod tests {
                             source: None,
                             sessions: vec![
                                 SavedSession {
+                                    job: None,
                                     label: None,
                                     cwd: None,
                                     kind: "opencode".into(),
                                     resume: Some("ses_distinct_chat".into()),
                                 },
                                 SavedSession {
+                                    job: None,
                                     label: None,
                                     cwd: None,
                                     kind: "omp".into(),
@@ -846,6 +858,7 @@ mod tests {
                 let workspace = &mut project.workspaces[0];
                 for _ in 0..2 {
                     workspace.sessions.push(SavedSession {
+                        job: None,
                         label: None,
                         cwd: None,
                         kind: "shell".into(),
@@ -892,6 +905,7 @@ mod tests {
         let workspace = &mut valid.projects[0].workspaces[0];
         for _ in 0..2 {
             workspace.sessions.push(SavedSession {
+                job: None,
                 label: None,
                 cwd: None,
                 kind: "shell".into(),
@@ -1249,12 +1263,39 @@ mod tests {
     }
 
     #[test]
+    fn saved_job_identity_is_optional_but_must_be_lowercase_hex() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_in(directory.path()).unwrap();
+        let mut saved = snapshot();
+        store.save(&saved).unwrap();
+        let bytes = std::fs::read(directory.path().join(SNAPSHOT_FILE)).unwrap();
+        assert!(!String::from_utf8(bytes).unwrap().contains("\"job\""));
+        assert_eq!(store.load().unwrap(), Some(saved.clone()));
+
+        saved.projects[0].workspaces[0].sessions[0].job =
+            Some("0123456789abcdef0123456789abcdef".into());
+        store.save(&saved).unwrap();
+        assert_eq!(store.load().unwrap(), Some(saved.clone()));
+        saved.projects[0].workspaces[0].sessions[0].job =
+            Some("0123456789ABCDEF0123456789ABCDEF".into());
+        let error = store.save(&saved).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid Crit job ID"));
+        assert_eq!(
+            store.load().unwrap().unwrap().projects[0].workspaces[0].sessions[0]
+                .job
+                .as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
     fn native_agent_panes_round_trip_with_or_without_an_exact_chat() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_in(directory.path()).unwrap();
         let mut saved = snapshot();
         for kind in ["codex", "claude", "gemini"] {
             saved.projects[0].workspaces[0].sessions[0] = SavedSession {
+                job: None,
                 label: None,
                 cwd: None,
                 kind: kind.into(),

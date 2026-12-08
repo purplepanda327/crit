@@ -36,13 +36,16 @@ const MARKER_LIMIT: u64 = 4097;
 const TMP: &str = "/tmp";
 
 /// `statfs` types of the filesystems that keep their files in memory.
+#[cfg(target_os = "linux")]
 const TMPFS_MAGIC: u32 = 0x0102_1994;
+#[cfg(target_os = "linux")]
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
 
 /// How full a RAM-backed `/tmp` may be before startup says so.
 const TMP_WARNING_BYTES: u64 = 1 << 30;
 
 /// How many of the largest entries in a RAM-backed `/tmp` `crit sandbox status` lists.
+#[cfg(target_os = "linux")]
 const TMP_LISTED: usize = 8;
 
 /// The digest that ends a workspace directory's name, as `worktree::digest` makes it.
@@ -116,9 +119,11 @@ impl CleanReport {
 struct Candidate {
     path: PathBuf,
     /// Named by `CRIT_SANDBOX`: it may be on any filesystem.
+    #[cfg(any(target_os = "linux", test))]
     explicit: bool,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backing {
     Disk,
@@ -131,6 +136,8 @@ impl Sandbox {
     /// a `CRIT_SANDBOX` that cannot be used, and why there is no sandbox when scratch then stays
     /// in RAM.
     pub fn open(warnings: &mut Vec<String>) -> Option<Self> {
+        #[cfg(not(target_os = "linux"))]
+        warnings.push("macOS does not check scratch for RAM-backed filesystems or give the background cleaner Linux's idle priority.".into());
         let tmp = Path::new(TMP);
         let tmp_is_ram = is_ram(tmp);
         if tmp_is_ram
@@ -388,14 +395,17 @@ impl Sandbox {
     /// largest first, for `crit sandbox status`.
     fn describe(&self, out: &mut String) {
         let root = self.root();
+        #[cfg(target_os = "linux")]
         let backing = match backing(root) {
             Ok(Backing::Disk) => "disk-backed",
             Ok(Backing::Ram) => "RAM-backed",
             Err(_) => "backing unknown",
         };
-        let free = statfs(root).map_or_else(
+        #[cfg(not(target_os = "linux"))]
+        let backing = "backing unknown";
+        let free = free_bytes(root).map_or_else(
             |error| format!("free space unknown: {error}"),
-            |stats| format!("{} free", size(stats.f_bavail * stats.f_frsize as u64)),
+            |bytes| format!("{} free", size(bytes)),
         );
         let _ = writeln!(out, "Sandbox {} ({backing}, {free})", root.display());
         let mut errors = Vec::new();
@@ -533,6 +543,7 @@ fn candidates(env: impl Fn(&str) -> Option<OsString>, reasons: &mut Vec<String>)
     match value("CRIT_SANDBOX") {
         Some(path) if path.is_absolute() => candidates.push(Candidate {
             path,
+            #[cfg(any(target_os = "linux", test))]
             explicit: true,
         }),
         Some(path) => reasons.push(format!(
@@ -550,11 +561,13 @@ fn candidates(env: impl Fn(&str) -> Option<OsString>, reasons: &mut Vec<String>)
         };
         candidates.push(Candidate {
             path,
+            #[cfg(any(target_os = "linux", test))]
             explicit: false,
         });
     }
     candidates.push(Candidate {
         path: Path::new("/var/tmp").join(&leaf),
+        #[cfg(any(target_os = "linux", test))]
         explicit: false,
     });
     if let Some(cache) =
@@ -562,6 +575,7 @@ fn candidates(env: impl Fn(&str) -> Option<OsString>, reasons: &mut Vec<String>)
     {
         candidates.push(Candidate {
             path: cache.join("crit/sandbox"),
+            #[cfg(any(target_os = "linux", test))]
             explicit: false,
         });
     }
@@ -605,6 +619,7 @@ fn choose(candidates: &[Candidate], create: bool, reasons: &mut Vec<String>) -> 
 fn prepare(candidate: &Candidate, create: bool) -> Result<(), String> {
     let path = &candidate.path;
     let shown = path.display();
+    #[cfg(target_os = "linux")]
     if !candidate.explicit {
         match backing(path) {
             Ok(Backing::Disk) => {}
@@ -653,6 +668,7 @@ fn prepare(candidate: &Candidate, create: bool) -> Result<(), String> {
 
 /// What holds the files under `path`, judged by its nearest existing ancestor (itself, if it
 /// exists).
+#[cfg(target_os = "linux")]
 fn backing(path: &Path) -> io::Result<Backing> {
     let mut path = path;
     let stats = loop {
@@ -671,16 +687,62 @@ fn backing(path: &Path) -> io::Result<Backing> {
 }
 
 /// Whether the files under `path` are kept in memory; one that cannot be inspected is not.
+#[cfg(target_os = "linux")]
 fn is_ram(path: &Path) -> bool {
     backing(path).is_ok_and(|backing| backing == Backing::Ram)
 }
 
 /// The space in use on the filesystem that holds `path`.
-fn used_bytes(path: &Path) -> io::Result<u64> {
-    let stats = statfs(path)?;
-    Ok(stats.f_blocks.saturating_sub(stats.f_bfree) * stats.f_frsize as u64)
+#[cfg(not(target_os = "linux"))]
+fn is_ram(_path: &Path) -> bool {
+    // No POSIX memory-backing query. Status describes the backing as unknown.
+    false
 }
 
+fn used_bytes(path: &Path) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stats = statfs(path)?;
+        Ok(stats.f_blocks.saturating_sub(stats.f_bfree) * stats.f_frsize as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (total, free, _) = filesystem_space(path)?;
+        Ok(total.saturating_sub(free))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn free_bytes(path: &Path) -> io::Result<u64> {
+    let stats = statfs(path)?;
+    Ok(stats.f_bavail * stats.f_frsize as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_bytes(path: &Path) -> io::Result<u64> {
+    filesystem_space(path).map(|(_, _, available)| available)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn filesystem_space(path: &Path) -> io::Result<(u64, u64, u64)> {
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(name.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stats = unsafe { stats.assume_init() };
+    fn bytes(blocks: impl Into<u64>, unit: u64) -> u64 {
+        blocks.into().saturating_mul(unit)
+    }
+    Ok((
+        bytes(stats.f_blocks, stats.f_frsize),
+        bytes(stats.f_bfree, stats.f_frsize),
+        bytes(stats.f_bavail, stats.f_frsize),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn statfs(path: &Path) -> io::Result<libc::statfs> {
     let name = CString::new(path.as_os_str().as_bytes())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1016,6 +1078,7 @@ fn delete_surveyed(path: &Path, tree: &Tree, device: u64) -> (u64, io::Result<()
 /// Lowers the calling thread to the lowest CPU priority (nice 19) and the idle I/O class, for
 /// work that must never compete with a game or the agents. On Linux both act on the calling
 /// thread alone; a call that fails leaves it at its priority, which only costs speed.
+#[cfg(target_os = "linux")]
 pub fn idle_priority() {
     // `IOPRIO_WHO_PROCESS` with ID 0 names the calling thread; `IOPRIO_CLASS_IDLE` goes in the
     // class bits, above the 13 data bits.
@@ -1056,6 +1119,7 @@ fn size(bytes: u64) -> String {
 }
 
 /// How long ago, in its largest whole unit: `40s`, `12m`, `5h`, `3d`.
+#[cfg(any(target_os = "linux", test))]
 fn age(seconds: i64) -> String {
     match seconds.max(0) {
         seconds @ 0..60 => format!("{seconds}s"),
@@ -1120,12 +1184,19 @@ pub fn status() -> String {
             );
         }
     }
+    #[cfg(target_os = "linux")]
     describe_tmp(Path::new(TMP), &mut out);
+    #[cfg(not(target_os = "linux"))]
+    let _ = writeln!(
+        out,
+        "RAM-backed filesystem detection for /tmp is unavailable on macOS."
+    );
     out
 }
 
 /// `tmp`'s use and its largest top-level entries owned by this user, when it is RAM-backed.
 /// Crit lists them only: it did not make them, so it never deletes them.
+#[cfg(target_os = "linux")]
 fn describe_tmp(tmp: &Path, out: &mut String) {
     if !is_ram(tmp) {
         return;
@@ -1429,6 +1500,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn portable_filesystem_space_reports_accessible_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let (total, free, available) = filesystem_space(directory.path()).unwrap();
+        assert!(total > 0 && total >= free && free >= available);
+        assert_eq!(
+            filesystem_space(&directory.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_crit_sandbox_may_be_in_ram() {
         let shm = Path::new("/dev/shm");
@@ -1882,7 +1967,7 @@ mod tests {
             assert_eq!(age(seconds), shown);
         }
     }
-
+    #[cfg(target_os = "linux")]
     #[test]
     fn idle_priority_lowers_only_the_calling_thread() {
         let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };

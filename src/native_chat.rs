@@ -29,15 +29,19 @@ pub fn new_uuid() -> Result<String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 use anyhow::Context;
+use std::{env, path::Path};
+#[cfg(target_os = "linux")]
 use std::{
-    env, fs,
+    fs,
     io::{self, Write},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
 pub fn gemini_env(socket: &Path, session: u64) -> Result<Vec<(String, String)>> {
     if crate::updates::locate("gemini")?.is_some() {
         crate::gemini_chat::install_hooks()?;
@@ -55,6 +59,7 @@ pub fn gemini_env(socket: &Path, session: u64) -> Result<Vec<(String, String)>> 
     ])
 }
 
+#[cfg(target_os = "linux")]
 fn marker(socket: &Path, pid: u32, start: u64) -> Option<PathBuf> {
     Some(
         socket
@@ -65,16 +70,19 @@ fn marker(socket: &Path, pid: u32, start: u64) -> Option<PathBuf> {
 }
 
 /// A hook belongs to one native Gemini process, even if the shell later runs another CLI.
+#[cfg(target_os = "linux")]
 pub fn gemini_identity(socket: &Path, pid: u32) -> Option<String> {
     gemini_identity_at(socket, pid, crate::terminal::process_start(pid).ok()?)
 }
 
+#[cfg(target_os = "linux")]
 pub fn gemini_identity_at(socket: &Path, pid: u32, start: u64) -> Option<String> {
     let id = fs::read_to_string(marker(socket, pid, start)?).ok()?;
     is_uuid(&id).then_some(id)
 }
 
 /// Hooks must give Gemini a neutral reply even when Crit is already shutting down.
+#[cfg(target_os = "linux")]
 pub fn hook() -> Result<()> {
     let mut input = io::stdin().lock();
     let id = match env::var("GEMINI_SESSION_ID").ok().filter(|s| is_uuid(s)) {
@@ -99,6 +107,7 @@ pub fn hook() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn record_gemini(id: &str) -> Result<()> {
     let socket = PathBuf::from(env::var_os("CRIT_SOCKET").context("missing pane socket")?);
     let session: u64 = env::var("CRIT_SESSION")?.parse()?;
@@ -114,6 +123,7 @@ fn record_gemini(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn window_socket(socket: &Path) -> Result<UnixStream> {
     use rustix::net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
@@ -145,6 +155,7 @@ pub(crate) fn window_socket(socket: &Path) -> Result<UnixStream> {
 /// A launch-scoped Claude hook wakes the owning window on a chat change. The
 /// window obtains the UUID from the foreground process, even if a background fork
 /// or nested Claude process fired the hook.
+#[cfg(target_os = "linux")]
 pub fn claude_checkpoint() -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Hook {
@@ -182,6 +193,7 @@ pub fn claude_checkpoint() -> Result<()> {
 }
 
 /// Only the window that owns the socket writes to its private runtime directory.
+#[cfg(target_os = "linux")]
 pub fn store_gemini(socket: &Path, pid: u32, start: u64, id: &str) -> Result<()> {
     anyhow::ensure!(
         crate::terminal::process_start(pid)? == start,
@@ -198,6 +210,33 @@ pub fn store_gemini(socket: &Path, pid: u32, start: u64, id: &str) -> Result<()>
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn gemini_identity(_socket: &Path, _pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hook() -> Result<()> {
+    anyhow::bail!("Live Gemini chat hooks are unavailable on macOS")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn claude_checkpoint() -> Result<()> {
+    anyhow::bail!("Live Claude checkpoints are unavailable on macOS")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn shell_agent(_args: &[std::ffi::OsString]) -> Result<()> {
+    anyhow::bail!("Automatic shell agent tracking is unavailable on macOS")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn shell_command(_socket: &Path, _session: u64) -> crate::integration::Launch {
+    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    (shell, vec!["-i".into()], Vec::new())
+}
+
+#[cfg(target_os = "linux")]
 pub fn shell_command(socket: &Path, session: u64) -> crate::integration::Launch {
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut args = vec!["-i".into()];
@@ -221,6 +260,7 @@ pub fn shell_command(socket: &Path, session: u64) -> crate::integration::Launch 
 }
 
 /// Wrappers apply the same per-launch tracking to agents started manually in a Crit shell.
+#[cfg(target_os = "linux")]
 fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
     use crate::{intent::Agent, settings::Settings};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -278,6 +318,7 @@ fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
 }
 
 /// Option names before the end-of-options marker, including the name in `--key=value`.
+#[cfg(target_os = "linux")]
 pub fn option_names<'a>(args: &'a [&str]) -> impl Iterator<Item = &'a str> {
     args.iter()
         .copied()
@@ -285,6 +326,7 @@ pub fn option_names<'a>(args: &'a [&str]) -> impl Iterator<Item = &'a str> {
         .map(|arg| arg.split_once('=').map_or(arg, |(name, _)| name))
 }
 
+#[cfg(target_os = "linux")]
 pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
     use std::io::IsTerminal;
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
@@ -364,7 +406,7 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
     Err(command.args(args).exec().into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

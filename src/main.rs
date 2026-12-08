@@ -15,9 +15,12 @@ mod integration;
 mod intent;
 mod keys;
 mod kitty;
+#[cfg_attr(not(target_os = "linux"), path = "limits/macos.rs")]
 mod limits;
+mod link;
 mod native_chat;
 mod overview;
+mod platform;
 mod program_status;
 mod restore;
 mod sandbox;
@@ -50,6 +53,12 @@ USAGE
   crit check acquire|request|release|cancel|status|restart|logs [--repo PATH]
   crit check release --automatic [--repo PATH]
   crit check exec [--repo PATH] -- PROGRAM [ARGS...]
+  crit link [status]
+  crit link init [--work]
+  crit link invite LABEL
+  crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
+  crit link unpair LABEL
+  crit link serve
   crit setup kitty|agents|all
   crit keys
   crit sandbox [status|clean [--all]]
@@ -103,6 +112,21 @@ AGENT SETTINGS
   are disabled. Crit uses the CLI already installed on the profile's PATH.
   Preferences live in $XDG_CONFIG_HOME/crit/settings.json, falling back to
   ~/.config/crit/settings.json. Workbox uses its own copy in its work home.
+
+LINKED ENVIRONMENTS
+  In F4, Personal and Work show linked jobs from those profiles. A row shows
+  the owner's label and job state (or Waiting for LABEL if unreachable), plus
+  a short pane description. Rows are read-only. Only the window that owns
+  the saved workspace publishes; other windows can still see linked jobs.
+  Jobs stay in their own environments. Copy files yourself with ssh/scp.
+
+  Run crit link init once per profile; use --work in Workbox. On the receiving
+  profile run crit link invite LABEL, then use its one-time CODE on the
+  connecting profile. For example:
+    Desktop → Workbox: crit link pair Workbox --code CODE -- workbox crit link serve
+    MacBook → desktop: crit link pair Linux --code CODE --ssh desktop
+    MacBook → Workbox: crit link pair Workbox --code CODE --ssh workbox
+  Labels are local to each profile. Run crit link status to see peer job status.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,
@@ -596,6 +620,7 @@ fn run() -> Result<()> {
         Some("check") => {
             return checks::cli(&raw[1..], &std::env::current_dir().unwrap_or_default());
         }
+        Some("link") => return link::cli(&raw[1..]),
         _ => {}
     }
     let mut args = std::env::args_os().skip(1);

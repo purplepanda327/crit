@@ -1,9 +1,19 @@
 //! Run the optional native window without imposing a graphical dependency on the TUI.
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
+#[cfg(not(target_os = "linux"))]
+pub fn run(_args: &[OsString]) -> Result<()> {
+    bail!("The native GTK desktop window is unavailable on macOS; run crit in a terminal")
+}
+
+#[cfg(target_os = "linux")]
 pub fn run(args: &[OsString]) -> Result<()> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!(

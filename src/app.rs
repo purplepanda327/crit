@@ -10,7 +10,7 @@ use crate::{
     integration::{self, AgentState},
     intent::{self, Agent as AgentKind, Command as IntentCommand, Plan},
     keys::{self, Action},
-    kitty, limits, restore,
+    kitty, limits, link, restore,
     sandbox::{self, Sandbox},
     selection::Selection,
     settings::Settings,
@@ -48,7 +48,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1090,6 +1090,9 @@ pub struct App {
     pub native_keys: bool,
     pub overview_sidebar: bool,
     pub overview_sizes: crate::overview::Sizes,
+    pub(crate) remote_jobs: Vec<crate::overview::RemoteJob>,
+    link: Option<WindowLink>,
+    link_ids: LinkIds,
     pub resource_width: Option<u16>,
     /// The agent CPU limit (F3), saved with the workspace like `native_keys`.
     pub limiter: limits::Limiter,
@@ -1152,6 +1155,191 @@ pub struct App {
     sandbox_cleaning: bool,
     /// When the next pass over the sandbox is due.
     sandbox_due: Instant,
+}
+
+type LinkIds = HashMap<u64, PaneJob>;
+
+#[derive(Default)]
+struct PaneJob {
+    id: Option<link::JobId>,
+    reporting_group: Option<libc::pid_t>,
+    seen: bool,
+}
+
+struct WindowLink {
+    state_dir: PathBuf,
+    publisher: Option<link::Runtime>,
+    published: Option<Vec<link::Published>>,
+    next_publish: Instant,
+    next_refresh: Instant,
+}
+
+impl WindowLink {
+    const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn open(
+        config_dir: &Path,
+        owns_workspace: bool,
+        tx: &SyncSender<Event>,
+        warnings: &mut Vec<String>,
+    ) -> Option<Self> {
+        let state_dir = match restore::state_directory() {
+            Ok(directory) => directory,
+            Err(_) => return None, // Workspace startup reports this error.
+        };
+        let publisher = if owns_workspace {
+            let tx = tx.clone();
+            match link::Runtime::start(config_dir, &state_dir, move || {
+                let _ = tx.try_send(Event::LinkedJobsChanged);
+            }) {
+                Ok(publisher) => publisher,
+                Err(error) => {
+                    warnings.push(format!("Linked jobs unavailable: {error:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let now = Instant::now();
+        Some(Self {
+            state_dir,
+            publisher,
+            published: None,
+            next_publish: now,
+            next_refresh: now,
+        })
+    }
+}
+
+fn published_state(is_agent: bool, reported: bool, state: &str) -> Option<link::JobState> {
+    use link::JobState::*;
+    if !is_agent && !reported {
+        return None;
+    }
+    match state {
+        "working" | "running" | "starting" => Some(Running),
+        "input" | "blocked" | "error" => Some(Waiting),
+        "idle" | "done" => Some(Idle),
+        "unknown" if is_agent => Some(Idle),
+        _ => None,
+    }
+}
+
+fn job_description(label: Option<&str>, program: &str, project: &str, workspace: &str) -> String {
+    let clean = |c: &char| !c.is_control();
+    if let Some(label) = label {
+        return label.chars().filter(clean).take(96).collect();
+    }
+    let (separator, suffix) = if workspace == project {
+        ("", "")
+    } else {
+        (" / ", workspace)
+    };
+    program
+        .chars()
+        .chain(" · ".chars())
+        .chain(project.chars())
+        .chain(separator.chars())
+        .chain(suffix.chars())
+        .filter(clean)
+        .take(96)
+        .collect()
+}
+
+fn live_link_pane(pane: &Session) -> bool {
+    pane.state != AgentState::Exited && pane.alive.load(Ordering::Acquire)
+}
+
+fn collect_link_jobs(
+    project: &Project,
+    ids: &mut LinkIds,
+    work: bool,
+    jobs: &mut Vec<link::Published>,
+) -> Result<bool> {
+    let mut assigned = false;
+    for workspace in &project.workspaces {
+        let label = workspace.label();
+        for pane in &workspace.sessions {
+            let mut existing = ids.get_mut(&pane.id);
+            if let Some(job) = &mut existing {
+                job.seen = true;
+            }
+            if !live_link_pane(pane) {
+                continue;
+            }
+            let is_agent =
+                AgentKind::from_kind(&pane.kind).is_some_and(|agent| agent != AgentKind::Shell);
+            let reported = pane.kind == "shell"
+                && (pane.program_status.is_some()
+                    || existing.as_mut().is_some_and(|job| {
+                        // A foreground agent's last report must not follow the shell prompt.
+                        job.reporting_group = job.reporting_group.filter(|&group| {
+                            pane.state != AgentState::Unknown
+                                && pane.foreground_group() == Some(group)
+                        });
+                        job.reporting_group.is_some()
+                    }));
+            let Some(state) = published_state(is_agent, reported, ui::state_name(pane)) else {
+                continue;
+            };
+            let job = match existing {
+                Some(job) => job,
+                None => ids.entry(pane.id).or_insert_with(|| PaneJob {
+                    seen: true,
+                    ..PaneJob::default()
+                }),
+            };
+            let id = match &job.id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = link::JobId::random()?;
+                    job.id = Some(id.clone());
+                    assigned = true;
+                    id
+                }
+            };
+            let program = if pane.kind == "shell" {
+                pane.program_status
+                    .as_ref()
+                    .and_then(|report| report.detail.app.as_deref())
+                    .unwrap_or(&pane.kind)
+            } else {
+                &pane.kind
+            };
+            jobs.push(link::Published {
+                id,
+                state,
+                work,
+                description: Some(job_description(
+                    pane.label.as_deref(),
+                    program,
+                    &project.name,
+                    label,
+                )),
+            });
+        }
+    }
+    Ok(assigned)
+}
+
+fn remote_rows(peers: Vec<link::PeerView>) -> Vec<crate::overview::RemoteJob> {
+    peers
+        .into_iter()
+        .flat_map(|peer| {
+            peer.jobs
+                .into_iter()
+                .map(move |job| crate::overview::RemoteJob {
+                    id: job.id.to_string(),
+                    owner: peer.label.clone(),
+                    reachable: peer.reachable,
+                    state: job.state,
+                    work: job.work,
+                    description: job.description,
+                })
+        })
+        .collect()
 }
 
 enum Job {
@@ -1251,6 +1439,106 @@ fn environment_summary(label: &str, environment: &compose::Environment) -> Strin
 }
 
 impl App {
+    pub(crate) fn set_remote_jobs(&mut self, mut jobs: Vec<crate::overview::RemoteJob>) -> bool {
+        jobs.sort_unstable_by(|left, right| {
+            (&left.owner, &left.id).cmp(&(&right.owner, &right.id))
+        });
+        if jobs == self.remote_jobs {
+            return false;
+        }
+        self.remote_jobs = jobs;
+        self.reconcile_overview_jobs();
+        true
+    }
+
+    fn overview_visible(&self) -> bool {
+        self.modal.as_ref().is_some_and(|modal| {
+            matches!(modal, Modal::Overview(_)) || modal.dashboard_background().is_some()
+        })
+    }
+
+    fn refresh_link_jobs(&mut self) -> bool {
+        let Some(window) = &mut self.link else {
+            return false;
+        };
+        window.next_refresh = Instant::now() + WindowLink::REFRESH_INTERVAL;
+        let config_dir = self.settings_path.parent().unwrap();
+        match link::view(config_dir, &window.state_dir, SystemTime::now()) {
+            Ok(peers) => self.set_remote_jobs(remote_rows(peers)),
+            Err(_) => false,
+        }
+    }
+
+    fn publish_link_jobs(&mut self) -> Result<()> {
+        let Some(window) = &mut self.link else {
+            return Ok(());
+        };
+        let Some(publisher) = &window.publisher else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now < window.next_publish {
+            return Ok(());
+        }
+        window.next_publish = now + WindowLink::PUBLISH_INTERVAL;
+        let work = publisher.work();
+        let mut jobs = Vec::new();
+        for project in std::iter::once(&self.project).chain(&self.saved_projects) {
+            self.state_dirty |= collect_link_jobs(project, &mut self.link_ids, work, &mut jobs)?;
+        }
+        self.link_ids.retain(|_, job| std::mem::take(&mut job.seen));
+        jobs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        if window.published.as_ref() != Some(&jobs) {
+            publisher.publish(&jobs)?;
+            window.published = Some(jobs);
+        }
+        Ok(())
+    }
+
+    fn finish_link(&mut self) -> Result<()> {
+        let Some(window) = &mut self.link else {
+            return Ok(());
+        };
+        let (Some(runtime), Some(jobs)) = (&window.publisher, &mut window.published) else {
+            return Ok(());
+        };
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        // Closing the last pane can quit before the next scheduled publication.
+        // Remove departures without regenerating jobs still open at shutdown.
+        let remaining: HashSet<_> = std::iter::once(&self.project)
+            .chain(&self.saved_projects)
+            .flat_map(|project| &project.workspaces)
+            .flat_map(|workspace| &workspace.sessions)
+            .filter(|pane| live_link_pane(pane))
+            .filter_map(|pane| self.link_ids.get(&pane.id)?.id.as_ref())
+            .collect();
+        let before = jobs.len();
+        jobs.retain(|job| remaining.contains(&job.id));
+        if jobs.len() != before {
+            runtime.publish(jobs)?;
+        }
+        Ok(())
+    }
+
+    fn maintain_link(&mut self) -> bool {
+        if let Err(error) = self.publish_link_jobs() {
+            self.link.as_mut().unwrap().publisher = None;
+            self.show_error(format!("Could not publish linked jobs: {error:#}"));
+            return true;
+        }
+        if self.overview_visible()
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|window| Instant::now() >= window.next_refresh)
+        {
+            return self.refresh_link_jobs();
+        }
+        false
+    }
+
     pub fn check_status(&self) -> Option<&checks::View> {
         let project = self.project.common_dir()?;
         self.checks.iter().find(|view| view.project == project)
@@ -1289,7 +1577,20 @@ impl App {
                     .any(|project| project.repository.is_some())))
         .then(|| self.metadata_checked + self.metadata_interval());
         let clean = (self.sandbox.is_some() && !self.sandbox_cleaning).then_some(self.sandbox_due);
-        poll.into_iter().chain(clean).min()
+        let publish = self
+            .link
+            .as_ref()
+            .and_then(|window| window.publisher.as_ref().map(|_| window.next_publish));
+        let refresh = self
+            .link
+            .as_ref()
+            .filter(|_| self.overview_visible())
+            .map(|window| window.next_refresh);
+        poll.into_iter()
+            .chain(clean)
+            .chain(publish)
+            .chain(refresh)
+            .min()
     }
 
     /// Polls Git once `metadata_interval` has passed since the last poll.
@@ -1568,7 +1869,8 @@ impl App {
         std::thread::Builder::new()
             .name("open-link".into())
             .spawn(move || {
-                let result = std::process::Command::new("xdg-open")
+                let opener = crate::platform::OPEN_URL;
+                let result = std::process::Command::new(opener)
                     .arg(&uri)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -1577,7 +1879,7 @@ impl App {
                 let error = match result {
                     Ok(status) if status.success() => return,
                     Ok(status) => format!("Opening link failed ({status}): {uri}"),
-                    Err(error) => format!("Could not open link with xdg-open: {error}"),
+                    Err(error) => format!("Could not open link with {opener}: {error}"),
                 };
                 let _ = tx.send(Event::Error(error));
             })?;
@@ -1690,6 +1992,11 @@ impl App {
             resume,
             cwd: (native && cwd != workspace && cwd.is_absolute() && cwd.to_str().is_some())
                 .then(|| cwd.to_owned()),
+            job: self
+                .link_ids
+                .get(&pane.id)
+                .and_then(|job| job.id.as_ref())
+                .map(ToString::to_string),
         }
     }
 
@@ -1894,36 +2201,43 @@ impl App {
     fn checkpoint_on_exit(
         &self,
         store: Option<&restore::Store>,
-        events: &mpsc::Receiver<Event>,
+        _events: &mpsc::Receiver<Event>,
     ) -> Result<()> {
         let Some(store) = store else { return Ok(()) };
-        let mut clients = Vec::new();
-        let mut snapshot = self.snapshot_observing(|indices, pane, saved, process| {
-            if saved.kind == "gemini"
-                && let Some(client) = process.filter(|p| p.kind == "gemini")
-                && let Ok(start) = crate::terminal::process_start(client.pid)
-                && let Some(group) = pane.foreground_group()
+        #[cfg(not(target_os = "linux"))]
+        let snapshot = self.snapshot();
+        #[cfg(target_os = "linux")]
+        let snapshot = {
+            let mut clients = Vec::new();
+            let mut snapshot = self.snapshot_observing(|indices, pane, saved, process| {
+                if saved.kind == "gemini"
+                    && let Some(client) = process.filter(|p| p.kind == "gemini")
+                    && let Ok(start) = crate::terminal::process_start(client.pid)
+                    && let Some(group) = pane.foreground_group()
+                {
+                    clients.push((indices, client.pid, start, group));
+                }
+            });
+            clients
+                .retain(|&(_, pid, start, group)| crate::terminal::request_exit(pid, start, group));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline
+                && clients.iter().any(|&(_, pid, start, _)| {
+                    crate::terminal::process_stat(pid).is_ok_and(|p| !p.zombie && p.start == start)
+                })
             {
-                clients.push((indices, client.pid, start, group));
+                // Drain notifications so the integration server can acknowledge each closing CLI.
+                // An exit during this phase must not remove a pane from the frozen topology.
+                let _ = _events.recv_timeout(Duration::from_millis(25));
             }
-        });
-        clients.retain(|&(_, pid, start, group)| crate::terminal::request_exit(pid, start, group));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline
-            && clients.iter().any(|&(_, pid, start, _)| {
-                crate::terminal::process_stat(pid).is_ok_and(|p| !p.zombie && p.start == start)
-            })
-        {
-            // Drain notifications so the integration server can acknowledge each closing CLI.
-            // An exit during this phase must not remove a pane from the frozen topology.
-            let _ = events.recv_timeout(Duration::from_millis(25));
-        }
-        for ((project, workspace, session), pid, start, _) in clients {
-            if let Some(id) = crate::native_chat::gemini_identity_at(&self.socket, pid, start) {
-                snapshot.projects[project].workspaces[workspace].sessions[session].resume =
-                    Some(id);
+            for ((project, workspace, session), pid, start, _) in clients {
+                if let Some(id) = crate::native_chat::gemini_identity_at(&self.socket, pid, start) {
+                    snapshot.projects[project].workspaces[workspace].sessions[session].resume =
+                        Some(id);
+                }
             }
-        }
+            snapshot
+        };
         if self.last_saved.as_ref() != Some(&snapshot) {
             store
                 .save(&snapshot)
@@ -2488,6 +2802,7 @@ impl App {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn end_check(&mut self, session: u64, automatic_before: Option<u64>) {
         // Pane death also wakes the coordinator through its pidfd. An idle
         // agent stays alive, so its lifecycle event needs an authoritative scan.
@@ -2740,14 +3055,17 @@ impl App {
     /// Closing the last project ends Crit; saved metadata never revives a check turn.
     fn close_tab(&mut self, slot: Option<usize>, index: usize) {
         self.workspace_changed();
-        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
-        let sessions: Vec<_> = project.workspaces[index]
-            .sessions
-            .iter()
-            .map(|s| s.id)
-            .collect();
-        for id in sessions {
-            self.end_check(id, None);
+        #[cfg(target_os = "linux")]
+        {
+            let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+            let sessions: Vec<_> = project.workspaces[index]
+                .sessions
+                .iter()
+                .map(|s| s.id)
+                .collect();
+            for id in sessions {
+                self.end_check(id, None);
+            }
         }
         let project = self.project_mut(slot);
         if project.workspaces.len() > 1 {
@@ -2788,7 +3106,9 @@ impl App {
         workspace: usize,
         session: usize,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
         let id = self.project_mut(slot).workspaces[workspace].sessions[session].id;
+        #[cfg(target_os = "linux")]
         self.end_check(id, None);
         let focused = slot.is_none()
             && workspace == self.focused_index()
@@ -2854,6 +3174,7 @@ impl App {
         session.state = AgentState::Exited;
         session.completed = false;
         session.message = Some(code);
+        #[cfg(target_os = "linux")]
         self.end_check(id, None);
         Ok(())
     }
@@ -3254,7 +3575,11 @@ impl App {
     fn toggle_agent_cpu(&mut self) -> Result<()> {
         let limited = !self.limiter.limited();
         self.limiter.set_limited(limited);
-        if self.limiter.uses_scope() {
+        #[cfg(target_os = "linux")]
+        let retune = self.limiter.uses_scope();
+        #[cfg(not(target_os = "linux"))]
+        let retune = true;
+        if retune {
             // systemd can take a while to answer, so the worker retunes the running agents, to
             // the setting as it is by then.
             if self
@@ -3266,18 +3591,21 @@ impl App {
                 anyhow::bail!("command queue is busy; press F3 again");
             }
         } else if limited {
-            // Without a scope, running agents can only be given a lower priority.
-            let sessions = std::iter::once(&self.project)
-                .chain(&self.saved_projects)
-                .flat_map(|project| &project.workspaces)
-                .flat_map(|workspace| &workspace.sessions);
-            for session in sessions {
-                if AgentKind::from_kind(&session.kind)
-                    .is_some_and(|agent| agent != AgentKind::Shell)
-                    && session.alive.load(Ordering::Acquire)
-                    && let Some(pid) = session.pid()
-                {
-                    limits::lower_priority(pid);
+            #[cfg(target_os = "linux")]
+            {
+                // Without a scope, running agents can only be given a lower priority.
+                let sessions = std::iter::once(&self.project)
+                    .chain(&self.saved_projects)
+                    .flat_map(|project| &project.workspaces)
+                    .flat_map(|workspace| &workspace.sessions);
+                for session in sessions {
+                    if AgentKind::from_kind(&session.kind)
+                        .is_some_and(|agent| agent != AgentKind::Shell)
+                        && session.alive.load(Ordering::Acquire)
+                        && let Some(pid) = session.pid()
+                    {
+                        limits::lower_priority(pid);
+                    }
                 }
             }
         }
@@ -3288,6 +3616,7 @@ impl App {
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Overview => {
+                self.refresh_link_jobs();
                 self.modal = Some(Modal::Overview(crate::overview::Overview::open(self)))
             }
             Action::Zoom => {
@@ -4435,9 +4764,15 @@ impl App {
                         .refresh_program_status(false);
                 }
             }
-            Event::Agent(update, received_at) => {
+            Event::Agent(update, _received_at) => {
                 let mut identity_changed = false;
+                #[cfg(target_os = "linux")]
                 let mut finished_turn = false;
+                let mut shell_report = None;
+                let publishing = self
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.publisher.is_some());
                 for workspace in self.all_workspaces_mut() {
                     if let Some(session) = workspace
                         .sessions
@@ -4456,11 +4791,14 @@ impl App {
                                 identity_changed = session.resume != resume;
                                 session.resume = resume;
                             }
-                            finished_turn = update.state == AgentState::Idle
-                                && matches!(
-                                    session.state,
-                                    AgentState::Working | AgentState::Blocked
-                                );
+                            #[cfg(target_os = "linux")]
+                            {
+                                finished_turn = update.state == AgentState::Idle
+                                    && matches!(
+                                        session.state,
+                                        AgentState::Working | AgentState::Blocked
+                                    );
+                            }
                             // Only an actual turn completing notifies. Repeated idle reports
                             // preserve acknowledgment, and launch-ready shells/agents stay quiet.
                             session.completed = update.state == AgentState::Idle
@@ -4471,12 +4809,22 @@ impl App {
                                     ));
                             session.state = update.state;
                             session.message = update.message;
+                            if publishing && session.kind == "shell" {
+                                shell_report = Some(session.foreground_group());
+                            }
                         }
                         break;
                     }
                 }
+                if let Some(group) = shell_report {
+                    self.link_ids
+                        .entry(update.session)
+                        .or_default()
+                        .reporting_group = group;
+                }
+                #[cfg(target_os = "linux")]
                 if finished_turn {
-                    self.end_check(update.session, Some(received_at));
+                    self.end_check(update.session, Some(_received_at));
                 }
                 self.state_dirty |= identity_changed;
             }
@@ -4911,6 +5259,7 @@ impl App {
                     return Ok(false);
                 }
             }
+            Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
             Event::Error(error) => self.show_error(error),
             Event::Shutdown => self.should_quit = true,
         }
@@ -5278,6 +5627,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                                 .name("sandbox".into())
                                 .spawn(move || {
                                     // It must never compete with a game or the agents.
+                                    #[cfg(target_os = "linux")]
                                     sandbox::idle_priority();
                                     let report = cleaner.pass(&open);
                                     let _ = cleaned_tx.send(Event::SandboxCleaned(report));
@@ -5657,6 +6007,7 @@ fn restore_projects(
     tx: &SyncSender<Event>,
     size: ratatui::layout::Size,
     next_session: &mut u64,
+    link_ids: &mut LinkIds,
 ) -> (Option<(Project, Vec<Project>)>, Vec<String>) {
     // One read-only V2 session query covers saved OpenCode chats and the newest unclaimed
     // root chat in each folder whose pane remembers none; OMP chats are read per file.
@@ -5732,6 +6083,7 @@ fn restore_projects(
             &mut opencode_chats,
             &mut spawn,
             &mut skipped,
+            link_ids,
         ) else {
             continue;
         };
@@ -5757,6 +6109,7 @@ fn restore_project(
     opencode_chats: &mut Result<integration::OpencodeChats, String>,
     spawn: &mut impl FnMut(&str, Option<integration::Resume<'_>>, &Path) -> Result<Session>,
     skipped: &mut Vec<String>,
+    link_ids: &mut LinkIds,
 ) -> Option<Project> {
     let mut project: Option<Project> = None;
     // Where each saved workspace, and each saved session of the active one, ended up.
@@ -5839,6 +6192,15 @@ fn restore_project(
             match spawned {
                 Ok(mut session) => {
                     session.label.clone_from(&saved_session.label);
+                    if let Some(job) = &saved_session.job {
+                        link_ids.insert(
+                            session.id,
+                            PaneJob {
+                                id: Some(job.parse().expect("validated snapshot job")),
+                                ..PaneJob::default()
+                            },
+                        );
+                    }
                     if saved_session.kind == "opencode"
                         && saved_session.resume.is_none()
                         && let Ok(chats) = opencode_chats.as_mut()
@@ -6156,6 +6518,7 @@ pub fn run(
     let server = integration::start(tx.clone())?;
     let limiter = limits::Limiter::new(server.directory(), cpu_percent, cpu_limited);
     let mut next_session = 1;
+    let mut link_ids = LinkIds::new();
     let (restored, skipped) = match &snapshot {
         Some(snapshot) => restore_projects(
             snapshot,
@@ -6166,6 +6529,7 @@ pub fn run(
             &tx,
             terminal.size()?,
             &mut next_session,
+            &mut link_ids,
         ),
         None => (None, Vec::new()),
     };
@@ -6235,6 +6599,7 @@ pub fn run(
             }
         }
     };
+    #[cfg(target_os = "linux")]
     let check_watcher = match checks::watch(tx.clone()) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
@@ -6242,7 +6607,18 @@ pub fn run(
             None
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    warnings.push(checks::UNAVAILABLE.into());
+    #[cfg(not(target_os = "linux"))]
+    warnings.push("macOS does not track agents started in a shell or live Claude/Gemini chat changes. Crit-managed Codex panes use Codex's native backend without Crit's shared-daemon integration.".into());
     let active = project.active;
+    let settings_path = Settings::path()?;
+    let link = WindowLink::open(
+        settings_path.parent().unwrap(),
+        store.is_some(),
+        &tx,
+        &mut warnings,
+    );
     let mut app = App {
         split_dividers: Vec::new(),
         split_drag: None,
@@ -6257,6 +6633,9 @@ pub fn run(
             .as_ref()
             .map(|s| s.overview_sizes)
             .unwrap_or_default(),
+        remote_jobs: Vec::new(),
+        link,
+        link_ids,
         resource_width: snapshot.as_ref().and_then(|s| s.resource_width),
         limiter: limiter.clone(),
         modal: None,
@@ -6282,7 +6661,7 @@ pub fn run(
         window_focused,
         should_quit: false,
         settings,
-        settings_path: Settings::path()?,
+        settings_path,
         tool_dialog: None,
         agent_override: agent,
         next_session,
@@ -6349,6 +6728,7 @@ pub fn run(
     while !app.should_quit {
         app.refresh_metadata();
         app.clean_sandbox();
+        redraw |= app.maintain_link();
         if tick.is_some_and(|tick| last_draw.elapsed() >= tick) {
             redraw = true;
         }
@@ -6398,6 +6778,11 @@ pub fn run(
             }
         }
         redraw |= app.checkpoint(&mut store);
+        if store.is_none()
+            && let Some(window) = &mut app.link
+        {
+            window.publisher = None;
+        }
         let deadline = if let Some(retry) = retry_at {
             // The reader wakes us early when a synchronized update ends or a resized pane
             // first repaints. A silent pane needs only its deadline.
@@ -6454,20 +6839,129 @@ pub fn run(
             }
         }
     }
+    let linked = app.finish_link().context("updating linked jobs at exit");
     let saved = app.checkpoint_on_exit(store.as_ref(), &rx);
     signal_handle.close();
     drop(app);
+    #[cfg(target_os = "linux")]
     drop(check_watcher);
+    #[cfg(target_os = "linux")]
     checks::close_window(std::process::id()).context("checking runtime cleanup is blocked")?;
     // Panes still starting leave FIFOs that would keep the server's folder from going.
+    #[cfg(target_os = "linux")]
     limiter.remove_gates();
     drop(server);
-    saved
+    saved.and(linked)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_publication_maps_every_pane_state() {
+        use link::JobState::*;
+        for (name, agent, reported_shell) in [
+            ("working", Some(Running), Some(Running)),
+            ("running", Some(Running), Some(Running)),
+            ("starting", Some(Running), Some(Running)),
+            ("input", Some(Waiting), Some(Waiting)),
+            ("blocked", Some(Waiting), Some(Waiting)),
+            ("error", Some(Waiting), Some(Waiting)),
+            ("idle", Some(Idle), Some(Idle)),
+            ("done", Some(Idle), Some(Idle)),
+            ("unknown", Some(Idle), None),
+            ("exited", None, None),
+        ] {
+            assert_eq!(published_state(true, false, name), agent, "{name}");
+            assert_eq!(published_state(false, true, name), reported_shell, "{name}");
+            assert_eq!(published_state(false, false, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn link_publication_keeps_shell_identity_across_reports_and_omits_exits() {
+        let (mut app, _, _events) = interaction_app();
+        let temp = tempfile::tempdir().unwrap();
+        app.project.workspaces[0].sessions.push(
+            Session::spawn(
+                1,
+                "shell",
+                None,
+                temp.path(),
+                &app.socket,
+                app.tx.clone(),
+                10,
+                40,
+                Some(("/bin/cat".into(), Vec::new())),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut jobs = Vec::new();
+        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        assert!(jobs.is_empty());
+
+        let report = |state| crate::program_status::Summary {
+            id: "compile".into(),
+            state,
+            detail: crate::program_status::Detail {
+                app: Some("cargo".into()),
+                ..Default::default()
+            },
+        };
+        app.project.workspaces[0].sessions[0].program_status =
+            Some(report(crate::program_status::State::Working));
+        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        let [job] = jobs.as_slice() else {
+            panic!("expected one reported shell")
+        };
+        assert_eq!((job.state, job.work), (link::JobState::Running, true));
+        let id = job.id.clone();
+        jobs.clear();
+
+        app.project.workspaces[0].sessions[0].program_status = None;
+        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        assert!(jobs.is_empty());
+
+        let pane = &mut app.project.workspaces[0].sessions[0];
+        pane.program_status = Some(report(crate::program_status::State::Idle));
+        pane.label = Some("CI checks".into());
+        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        assert_eq!(jobs[0].id, id);
+        assert_eq!(jobs[0].description.as_deref(), Some("CI checks"));
+        jobs.clear();
+
+        app.project.workspaces[0].sessions[0].state = AgentState::Exited;
+        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn link_descriptions_use_the_pane_label_or_program_and_folder_labels() {
+        assert_eq!(
+            job_description(Some("Build"), "claude", "Crit", "mac"),
+            "Build"
+        );
+        assert_eq!(
+            job_description(None, "claude", "Crit", "Crit"),
+            "claude · Crit"
+        );
+        assert_eq!(
+            job_description(None, "claude", "Crit", "mac"),
+            "claude · Crit / mac"
+        );
+        assert_eq!(
+            job_description(
+                Some(&format!("\u{1b}{}", "界".repeat(100))),
+                "claude",
+                "",
+                ""
+            ),
+            "界".repeat(96),
+        );
+    }
 
     #[test]
     fn new_tab_click_opens_the_displayed_folder_and_ignores_unpaired_releases() {
@@ -7289,6 +7783,7 @@ mod tests {
                     Ok(sleeping_session(&app, cwd, next))
                 },
                 &mut skipped,
+                &mut LinkIds::new(),
             )
             .unwrap();
             app.project = restored;
@@ -7342,6 +7837,7 @@ mod tests {
                 Ok(sleeping_session(&app, cwd, spawned))
             },
             &mut skipped,
+            &mut LinkIds::new(),
         )
         .unwrap();
         assert_eq!(skipped.len(), 1);
@@ -8702,6 +9198,7 @@ mod tests {
                 sessions: kinds
                     .iter()
                     .map(|kind| restore::SavedSession {
+                        job: None,
                         label: None,
                         cwd: None,
                         kind: (*kind).into(),
@@ -8761,6 +9258,7 @@ mod tests {
             &tx,
             size,
             &mut next_session,
+            &mut LinkIds::new(),
         );
         let (current, others) = restored.expect("the surviving project reopens");
         assert_eq!(current.name, "kept");
@@ -8815,6 +9313,7 @@ mod tests {
             &tx,
             size,
             &mut next_session,
+            &mut LinkIds::new(),
         );
         assert!(restored.is_none());
         assert_eq!(skipped.len(), 1);
@@ -8824,6 +9323,7 @@ mod tests {
     #[test]
     fn opencode_restore_validates_exact_saved_identities() {
         let session = |resume: Option<&str>| restore::SavedSession {
+            job: None,
             label: None,
             cwd: None,
             kind: "opencode".into(),
@@ -8865,18 +9365,21 @@ mod tests {
                 source: None,
                 sessions: vec![
                     restore::SavedSession {
+                        job: None,
                         label: None,
                         cwd: None,
                         kind: "opencode".into(),
                         resume: Some("ses_saved".into()),
                     },
                     restore::SavedSession {
+                        job: None,
                         label: None,
                         cwd: None,
                         kind: "opencode".into(),
                         resume: None,
                     },
                     restore::SavedSession {
+                        job: None,
                         label: None,
                         cwd: None,
                         kind: "opencode".into(),
@@ -8931,6 +9434,7 @@ mod tests {
                     anyhow::bail!("recorded spawn")
                 },
                 &mut skipped,
+                &mut LinkIds::new(),
             )
             .unwrap();
             assert_eq!(
@@ -8955,6 +9459,7 @@ mod tests {
                 path: directory.path().to_path_buf(),
                 source: None,
                 sessions: vec![restore::SavedSession {
+                    job: None,
                     label: None,
                     cwd: None,
                     kind: "opencode".into(),
@@ -9014,6 +9519,7 @@ mod tests {
                     )
                 },
                 &mut skipped,
+                &mut LinkIds::new(),
             )
             .unwrap();
             assert_eq!(project.workspaces[0].sessions.len(), usize::from(!fail));
@@ -10428,7 +10934,7 @@ mod tests {
         }
     }
 
-    fn interaction_app() -> (App, mpsc::Receiver<Job>, mpsc::Receiver<Event>) {
+    pub(super) fn interaction_app() -> (App, mpsc::Receiver<Job>, mpsc::Receiver<Event>) {
         let (tx, events) = mpsc::sync_channel(8);
         let (jobs, queued) = mpsc::sync_channel(1);
         let root = PathBuf::from("/interaction-fixture");
@@ -10474,6 +10980,9 @@ mod tests {
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
+            remote_jobs: Vec::new(),
+            link: None,
+            link_ids: LinkIds::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -11264,6 +11773,7 @@ mod tests {
             &mut Ok(integration::OpencodeChats::default()),
             &mut |_, _, _| unreachable!(),
             &mut Vec::new(),
+            &mut LinkIds::new(),
         )
         .unwrap();
         assert!(restored.repository.is_none());
@@ -11307,6 +11817,9 @@ mod tests {
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
+            remote_jobs: Vec::new(),
+            link: None,
+            link_ids: LinkIds::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -11376,6 +11889,9 @@ mod tests {
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
+            remote_jobs: Vec::new(),
+            link: None,
+            link_ids: LinkIds::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -12074,6 +12590,9 @@ mod tests {
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
+            remote_jobs: Vec::new(),
+            link: None,
+            link_ids: LinkIds::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -12282,6 +12801,9 @@ mod tests {
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
+            remote_jobs: Vec::new(),
+            link: None,
+            link_ids: LinkIds::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -13810,6 +14332,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn f3_retunes_the_agent_scope_through_the_worker_and_is_saved() {
         let directory = tempfile::tempdir().unwrap();
@@ -13858,6 +14381,7 @@ mod tests {
         assert!(queued.try_recv().is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn f3_without_a_scope_lowers_only_running_agents_priority() {
         let directory = tempfile::tempdir().unwrap();

@@ -1,9 +1,13 @@
 //! Claude Code publishes the session currently open in each process in
 //! `sessions/<pid>.json`. The process start time distinguishes a live entry from one
 //! left behind after a crash. Only the UUID and the existence of its transcript matter.
-use crate::{native_chat::is_uuid, terminal::process_start};
+use crate::native_chat::is_uuid;
+#[cfg(target_os = "linux")]
+use crate::terminal::process_start;
 use anyhow::{Result, ensure};
+#[cfg(any(target_os = "linux", test))]
 use serde::Deserialize;
+#[cfg(any(target_os = "linux", test))]
 use std::{
     ffi::OsStr,
     fs, io,
@@ -25,6 +29,7 @@ pub fn args(resume: Option<&str>) -> Result<Vec<String>> {
 
 /// Inline settings are local to this launch. The fixed reporter executable belongs to
 /// the Crit window and remains valid even across an on-disk Crit upgrade.
+#[cfg(target_os = "linux")]
 pub fn hook_args(window: u32) -> [String; 2] {
     let group = serde_json::json!({"hooks":[{
         "type":"command", "command":format!("/proc/{window}/exe __claude-checkpoint"), "async":true
@@ -38,6 +43,7 @@ pub fn hook_args(window: u32) -> [String; 2] {
     ]
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Registration {
@@ -49,6 +55,7 @@ struct Registration {
 
 /// Outer None means unavailable evidence. An identified session which Claude has not
 /// saved yet clears the previous chat after an in-pane /clear or /resume.
+#[cfg(target_os = "linux")]
 pub fn active(pid: u32) -> Option<Option<String>> {
     let process = PathBuf::from(format!("/proc/{pid}"));
     let environment = fs::read(process.join("environ")).ok()?;
@@ -71,6 +78,7 @@ pub fn active(pid: u32) -> Option<Option<String>> {
     active_in(&root, project_name, pid, process_start(pid).ok()?)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn active_in(
     root: &Path,
     project_name: Option<&OsStr>,
@@ -147,6 +155,7 @@ fn active_in(
     Some(None)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn has_transcript(path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(meta) => Ok(meta.is_file() && meta.len() > 0),

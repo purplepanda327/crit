@@ -1,42 +1,39 @@
-# Handoff for linked Crit instances
+# Linked environments
 
-Start with a read-only activity view across paired personal devices. A laptop user should be able to tell that a task is running on the desktop without opening its chat. Add automatic inheritance later for personal jobs that have a usable checkpoint on an eligible peer. This document describes proposed behavior.
+Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
-## What the user sees
-
-| Situation | Expected behavior |
+| Situation | What you see in F4 |
 | --- | --- |
-| A personal job runs on the desktop | Personal Crit on the laptop shows `Desktop · 1 running task`. The conversation, terminal preview and controls belong to the originating session. |
-| The laptop successfully takes over a portable personal job | Show the same logical job as `Laptop · running (inherited)`, with the previous owner available in the job details. Show the marker only after execution resumes. |
-| The desktop disappears before a safe handoff | Show the previous owner as unreachable. Use the last acknowledged checkpoint only when the laptop can establish sole ownership and safely resume. Otherwise the job waits. |
-| The user wants company material at the desktop | Open Workbox locally. The desktop's personal Crit profile has no need to enroll Workbox as a peer. |
-| The user wants company material on the Mac | The user explicitly opens `ssh workbox`. Commands and agents execute inside Workbox with the work user's permissions. The Mac displays the remote terminal. A user-initiated `scp` or SFTP download creates a local copy. |
-| Workbox is stopped, but its Linux desktop is awake and logged in | The existing Workbox SSH listener can start it headless on demand. |
-| The Linux desktop is powered off | Workbox SSH and company resources are offline. Company jobs wait for Workbox to return. Eligible personal jobs can still run on the laptop. |
+| A personal job is active on Linux | In **Personal**, `Linux · running` and the pane description. |
+| A Workbox job needs input | In **Work**, `Workbox · waiting` and the description. Workbox jobs never appear in **Personal**. |
+| An agent is between turns | The row reads `LABEL · idle`. |
+| The owner is reachable but its publishing window has quit | The row reads `LABEL · stopped`. If the pane reopens from the saved workspace, it keeps its Crit ID. |
+| The owner is unreachable | The last known jobs read `Waiting for LABEL`. |
+| You select a linked job | You see the owner, state, whether it is work-linked, and its Crit ID. You cannot preview, open, rename, or close the job from that row. |
 
-## Resource ownership
+Use `[` and `]` or click the F4 view names to switch views. Only the window that owns the profile’s saved workspace publishes; other windows can still display linked jobs. Silent shell panes are not listed. Closing a pane removes its job from the list.
 
-Use separate enrollment for personal execution profiles. A machine can host both a personal Crit instance and a company Workbox instance. Apply policy at the profile that runs a job, including when the user reaches it over SSH. Device names, filesystem proximity and membership in the same VPN do not grant access.
+## Setup
 
-* **Personal activity.** Publish an opaque job ID, the paired device ID, and a small set of states. Use a locally chosen device label for display. Build this message from an allowlist. Keep prompts, chat titles, paths, branch names, terminal output and provider session IDs out of peer messages and logs. Remote activity rows support neither pane preview nor local session actions.
-* **Personal execution.** Each worker supplies its own CPU, memory, disk, tools and account access. Declare a job portable only when an enrolled destination has the required environment and the project owner has allowed its checkpoint to travel there. Linux-only and macOS-only jobs stay on compatible workers.
-* **Company Workbox.** Exclude the work profile from personal discovery, activity counts, checkpoint creation for peers and takeover. This covers credentials, project files, agent state, company network access and even the existence of a company task. A personal collector reads its own enrolled profile only. Keep the Mac's intentional SSH access separate from the personal activity view.
+1. On each profile run `crit link init` once. In Workbox, use `crit link init --work` instead.
+2. For each pairing, run `crit link invite LABEL` on the receiving profile. Use the name you want that profile to show for the connecting profile. The code works once and expires after ten minutes.
+3. Replace `CODE` with the new invite code and run the appropriate command on the connecting profile:
 
-A work-in-progress branch pushed from Workbox to the company's approved GitLab preserves the committed files while the desktop is off. The developer can fetch that revision in Workbox when it returns. Keep company branch names and commit IDs inside the work boundary. Recovering a running task also requires its progress and next step, and an interrupted command may need to run again.
+   | From → to | Pair command |
+   | --- | --- |
+   | Desktop → Workbox | `crit link pair Workbox --code CODE -- workbox crit link serve` |
+   | MacBook → desktop | `crit link pair Linux --code CODE --ssh desktop` |
+   | MacBook → Workbox | `crit link pair Workbox --code CODE --ssh workbox` |
 
-## Personal job inheritance
+   Replace `desktop` with your SSH destination. SSH destinations need key-based, non-interactive access and `crit` on the destination’s `PATH`. Each side sees the other’s jobs; pairing does not share a peer’s jobs with other peers.
+4. Open F4 or run `crit link status`. To remove a pairing, run `crit link unpair LABEL`. Keep the desktop awake and reachable if you use it as the hub.
 
-Start with one resumable agent and one personal project. A portable checkpoint needs a recorded safe step, the working files required to continue (including relevant uncommitted edits), and the minimum task context the agent can actually resume with. A chat reference or a tmux pane ID alone cannot restore a job on another machine. If a provider needs additional history, make that part of the explicit checkpoint policy before enabling inheritance. A peer that can see status has no automatic right to receive a checkpoint.
+## What a peer learns
 
-For a portable personal Git project, use a pushed commit ID as the checkpoint's baseline. The destination can fetch that revision from the project's approved remote, then apply the permitted changes saved since that commit.
+A paired profile receives a job’s Crit ID, state, work classification, and short description. If you set a pane label, that is the description; otherwise it uses the program and project labels plus the workspace label if it differs. Do not put secrets in those labels. Chats, prompts, terminal output, and provider chat IDs are not shared. Linked jobs and their descriptions are not sent to the model used by Ask Crit.
 
-For a planned shutdown, pause the source at a safe step, transfer the checkpoint to the approved destination, and wait for acknowledgement before releasing ownership. The destination claims the next ownership generation, restores the job and reports that it is running. Retrying the transfer or the claim must not launch a second job.
+Jobs and their terminal sessions stay on the owning profile. If you need files from another environment, copy them yourself with `ssh`/`scp`.
 
-For a sudden shutdown, recovery can use only data that already reached the destination. Loss of contact can also mean a network partition. Require proof that the former worker has stopped or a mechanism that prevents it from continuing to act as owner. A timeout alone leaves ownership unresolved. A step with an uncertain external effect, such as a deployment or a sent message, waits for reconciliation before replay. When the old host reconnects, it adopts the recorded owner and generation.
+## Later
 
-## First implementation
-
-1. Add paired personal activity to the F4 dashboard. Model a remote status row separately from a local pane so preview, focus, rename and close actions cannot target it. Start in the [overview](../src/overview.rs), [preview renderer](../src/overview/preview.rs) and [selection actions](../src/app/overview_actions.rs).
-2. Test with two disposable personal profiles and a synthetic Workbox profile. The laptop should see one personal task and zero evidence of a company task, even when both originate on the same physical machine. Exercise reconnects, stale status, and peer messages with unexpected fields. Verify the Mac's explicit SSH session still works independently when the host is up.
-3. Implement planned inheritance for one supported personal agent. The existing [restore code](../src/restore.rs) records local directories and agent resume references. The [tmux attachment code](../src/attached.rs) keeps processes alive on their original host. Validate the destination's agent and project state before enabling takeover. Crit currently targets Linux, so demonstrate with two isolated workers first, then verify the actual Mac worker in its supported environment.
-4. Exercise an abrupt shutdown and a network partition separately. Verify the `(inherited)` marker, a single active owner, preservation of the last acknowledged edits, and a visible waiting state when safe recovery is impossible. Keep any third-party checkpoint storage a separate, explicit decision for personal projects.
+Not in this version: moving jobs, checkpoints, ownership transfer, takeover after shutdown, or opening another environment’s terminal from a linked row.

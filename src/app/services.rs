@@ -129,7 +129,7 @@ impl App {
             slot,
             workspace,
             "compose",
-            Some((format!("/proc/{}/exe", std::process::id()), args)),
+            Some((crate::platform::executable_argument()?, args)),
         )
     }
 

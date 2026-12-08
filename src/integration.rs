@@ -82,6 +82,11 @@ impl IntegrationServer {
     }
 }
 
+#[cfg(target_os = "linux")]
+const FINAL_SOCKET_BASE: Option<&str> = None;
+#[cfg(not(target_os = "linux"))]
+const FINAL_SOCKET_BASE: Option<&str> = Some("/tmp");
+
 pub fn start(tx: SyncSender<crate::event::Event>) -> Result<IntegrationServer> {
     // An unusable XDG_RUNTIME_DIR (`su` without `-`, /run/user removed after logout) falls back
     // to the temp dir instead of ending Crit.
@@ -90,13 +95,16 @@ pub fn start(tx: SyncSender<crate::event::Event>) -> Result<IntegrationServer> {
         .map(PathBuf::from)
         .into_iter()
         .chain([std::env::temp_dir()])
+        .chain(FINAL_SOCKET_BASE.map(PathBuf::from))
         .collect();
     start_in(tx, &bases)
 }
 
-/// The longest path a Unix socket can be bound at: `sun_path` holds 108 bytes, the last of
-/// them the closing NUL.
+// Leave room for the terminator on both Linux and Darwin.
+#[cfg(target_os = "linux")]
 const SOCKET_PATH_MAX: usize = 107;
+#[cfg(not(target_os = "linux"))]
+const SOCKET_PATH_MAX: usize = 103;
 
 /// Serve from the first base, in order, that can hold the private directory and its socket.
 fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<IntegrationServer> {
@@ -160,6 +168,7 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
     );
     fs::set_permissions(&server.socket_path, fs::Permissions::from_mode(0o600))?;
     let stop = Arc::clone(&server.stopping);
+    #[cfg(target_os = "linux")]
     let chat_socket = server.socket_path.clone();
     server.worker = Some(
         thread::Builder::new()
@@ -187,10 +196,15 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    if crate::platform::verify_peer_user(&stream).is_err() {
+                        continue;
+                    }
                     let Ok(update) = read_update(&mut stream) else {
                         continue;
                     };
                     let session = match &update {
+                        #[cfg(target_os = "linux")]
                         PaneUpdate::CodexDaemon {
                             codex_daemon,
                             binary,
@@ -203,6 +217,7 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
                             continue;
                         }
                         PaneUpdate::Lifecycle(update) => update.session,
+                        #[cfg(target_os = "linux")]
                         PaneUpdate::Chat { session, .. }
                         | PaneUpdate::ClaudeRefresh { session, .. } => *session,
                     };
@@ -211,13 +226,16 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
                     if !duplicate {
                         let last = update.clone();
                         let mut event = match update {
+                            #[cfg(target_os = "linux")]
                             PaneUpdate::CodexDaemon { .. } => unreachable!(),
                             PaneUpdate::Lifecycle(update) => {
                                 crate::event::Event::Agent(update, crate::checks::monotonic_nanos())
                             }
+                            #[cfg(target_os = "linux")]
                             PaneUpdate::ClaudeRefresh { session, .. } => {
                                 crate::event::Event::ClaudeChatChanged(session)
                             }
+                            #[cfg(target_os = "linux")]
                             PaneUpdate::Chat {
                                 session,
                                 pid,
@@ -273,14 +291,17 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
 #[serde(untagged, deny_unknown_fields)]
 enum PaneUpdate {
     Lifecycle(AgentUpdate),
+    #[cfg(target_os = "linux")]
     CodexDaemon {
         codex_daemon: PathBuf,
         binary: PathBuf,
     },
+    #[cfg(target_os = "linux")]
     ClaudeRefresh {
         session: u64,
         claude_refresh: bool,
     },
+    #[cfg(target_os = "linux")]
     Chat {
         session: u64,
         pid: u32,
@@ -312,11 +333,14 @@ fn read_update(stream: &mut UnixStream) -> Result<PaneUpdate> {
             }
             let packet: PaneUpdate = serde_json::from_slice(&frame[..end])?;
             let update = match &packet {
+                #[cfg(target_os = "linux")]
                 PaneUpdate::CodexDaemon { .. } => return Ok(packet),
+                #[cfg(target_os = "linux")]
                 PaneUpdate::ClaudeRefresh { claude_refresh, .. } => {
                     anyhow::ensure!(*claude_refresh, "invalid Claude checkpoint notification");
                     return Ok(packet);
                 }
+                #[cfg(target_os = "linux")]
                 PaneUpdate::Chat { identity, .. } => {
                     anyhow::ensure!(crate::native_chat::is_uuid(identity), "invalid chat UUID");
                     return Ok(packet);
@@ -483,8 +507,13 @@ pub fn command(
             return match agent {
                 Agent::Codex => crate::codex_chat::launch(id, socket),
                 Agent::Claude => {
-                    let mut args = crate::claude_chat::args(id)?;
-                    args.extend(crate::claude_chat::hook_args(std::process::id()));
+                    let args = crate::claude_chat::args(id)?;
+                    #[cfg(target_os = "linux")]
+                    let args = {
+                        let mut args = args;
+                        args.extend(crate::claude_chat::hook_args(std::process::id()));
+                        args
+                    };
                     Ok((
                         kind.into(),
                         args,
@@ -504,7 +533,10 @@ pub fn command(
                         }
                     };
                     let args = crate::gemini_chat::arguments(selected, id.is_some())?;
+                    #[cfg(target_os = "linux")]
                     let env = crate::native_chat::gemini_env(socket, session)?;
+                    #[cfg(not(target_os = "linux"))]
+                    let env = Vec::new();
                     Ok((kind.into(), args, env))
                 }
                 _ => unreachable!(),
@@ -1022,6 +1054,7 @@ fn sql_list(values: &[&str]) -> String {
 }
 
 /// Installed V2 subcommands other than `mini`, which is also an interactive TUI.
+#[cfg(any(target_os = "linux", test))]
 const OPENCODE_COMMANDS: &[&str] = &[
     "acp",
     "api",
@@ -1052,6 +1085,15 @@ pub struct ForegroundAgent {
     pub cwd: Option<PathBuf>,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn adopted_agents(
+    _groups: impl IntoIterator<Item = (libc::pid_t, u64)>,
+) -> HashMap<u64, ForegroundAgent> {
+    // POSIX exposes the foreground PGID, but not its members' argv, cwd or identity.
+    HashMap::new()
+}
+
+#[cfg(target_os = "linux")]
 pub fn adopted_agents(
     groups: impl IntoIterator<Item = (libc::pid_t, u64)>,
 ) -> HashMap<u64, ForegroundAgent> {
@@ -1111,6 +1153,7 @@ pub fn adopted_agents(
     agents
 }
 
+#[cfg(target_os = "linux")]
 fn foreground_agent(pid: libc::pid_t, kind: &'static str, path: &Path) -> ForegroundAgent {
     let active = match kind {
         "claude" => crate::claude_chat::active(pid as u32),
@@ -1132,6 +1175,7 @@ fn foreground_agent(pid: libc::pid_t, kind: &'static str, path: &Path) -> Foregr
 
 /// A command hook is often launched by a shell. Bind it to the first CLI in the
 /// ancestry, so a nested headless Gemini command cannot report for its parent.
+#[cfg(target_os = "linux")]
 pub fn gemini_hook_origin() -> Option<u32> {
     let mut pid = unsafe { libc::getppid() } as u32;
     let mut cmdline = Vec::new();
@@ -1149,6 +1193,7 @@ pub fn gemini_hook_origin() -> Option<u32> {
 
 /// An unrecognized executable returns None; a recognized CLI's headless invocation
 /// returns Some(None) to stop a hook from being attributed to an outer CLI.
+#[cfg(target_os = "linux")]
 fn read_cli_kind(path: &Path, cmdline: &mut Vec<u8>) -> Option<Option<&'static str>> {
     cmdline.clear();
     fs::File::open(path.join("cmdline"))
@@ -1176,11 +1221,13 @@ fn read_cli_kind(path: &Path, cmdline: &mut Vec<u8>) -> Option<Option<&'static s
     Some(interactive(kind, args))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn agent_tui(argv: &[&str]) -> Option<&'static str> {
     let (program, args) = cli_program(argv)?;
     interactive(program, args)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     let (program, args) = argv.split_first()?;
     match (program.rsplit('/').next()?, args) {
@@ -1215,6 +1262,7 @@ fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn interactive(program: &str, args: &[&str]) -> Option<&'static str> {
     match program {
         "opencode" | "opencode.exe" | "opencode2"
@@ -1234,6 +1282,7 @@ fn interactive(program: &str, args: &[&str]) -> Option<&'static str> {
 
 /// Recognize known interactive forms. Do not adopt a noninteractive CLI merely
 /// because an inner shell is waiting for one of its jobs.
+#[cfg(any(target_os = "linux", test))]
 fn native_interactive(kind: &str, args: &[&str]) -> bool {
     let (commands, headless, valued) = match kind {
         "codex" => (
@@ -1841,6 +1890,7 @@ mod tests {
         assert_eq!(agent_tui(&[]), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn any_member_of_the_foreground_group_can_be_the_agent() {
         use std::os::unix::process::CommandExt;
@@ -1879,6 +1929,7 @@ mod tests {
         let _ = plain.wait();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn adopted_claude_uses_the_live_registration_after_a_chat_switch() {
         use std::os::unix::process::CommandExt;
@@ -2016,14 +2067,14 @@ mod tests {
     #[test]
     fn start_in_skips_bases_that_cannot_hold_the_directory() {
         let temp = tempfile::tempdir().unwrap();
-        let missing = PathBuf::from("/proc/crit-nonexistent");
+        let missing = temp.path().join("missing");
         let (tx, _rx) = mpsc::sync_channel(1);
         let server = start_in(tx, &[missing.clone(), temp.path().to_path_buf()]).unwrap();
         assert!(server.socket_path.starts_with(temp.path()));
         assert!(UnixStream::connect(&server.socket_path).is_ok());
         let (tx, _rx) = mpsc::sync_channel(1);
-        let error = start_in(tx, &[missing]).err().unwrap();
-        assert!(format!("{error:#}").contains("/proc/crit-nonexistent"));
+        let error = start_in(tx, std::slice::from_ref(&missing)).err().unwrap();
+        assert!(format!("{error:#}").contains(missing.to_str().unwrap()));
     }
 
     #[test]

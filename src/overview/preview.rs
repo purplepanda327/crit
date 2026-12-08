@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use unicode_width::UnicodeWidthStr;
 
 /// Keep the identifying ends of a path or session label when the panel narrows.
-fn middle(frame: &mut Frame, area: Rect, text: &str, style: Style) {
+pub(super) fn middle(frame: &mut Frame, area: Rect, text: &str, style: Style) {
     if text.width() > usize::from(area.width) {
         write(
             frame,
@@ -212,20 +212,26 @@ pub(super) fn draw(
     }
 }
 
-pub(super) fn help(frame: &mut Frame, bounds: Rect, offset: usize, theme: Theme) {
+pub(super) fn help(
+    frame: &mut Frame,
+    bounds: Rect,
+    offset: usize,
+    theme: Theme,
+    entries: &[(&str, &str)],
+) {
     if bounds.is_empty() {
         return;
     }
     let width = bounds.width.saturating_sub(2).min(72);
-    let height = bounds.height.min(HELP.len() as u16 + 5);
+    let height = bounds.height.min(entries.len() as u16 + 5);
     let x = bounds.x + (bounds.width - width) / 2;
     let y = bounds.y + (bounds.height - height) / 2;
     let line = |row| Rect::new(x, row, width, 1);
     let page = usize::from(height.saturating_sub(5));
-    let offset = offset.min(HELP.len().saturating_sub(page));
-    let paging = page > 0 && page < HELP.len();
+    let offset = offset.min(entries.len().saturating_sub(page));
+    let paging = page > 0 && page < entries.len();
     let range = if paging {
-        format!("{}–{} / {}", offset + 1, offset + page, HELP.len())
+        format!("{}–{} / {}", offset + 1, offset + page, entries.len())
     } else {
         String::new()
     };
@@ -240,7 +246,7 @@ pub(super) fn help(frame: &mut Frame, bounds: Rect, offset: usize, theme: Theme)
     }
     rule(frame, line(y + 1), theme.rule);
     let key_width = (width / 3).clamp(13, 17).min(width);
-    for (i, (key, action)) in HELP.iter().skip(offset).take(page).enumerate() {
+    for (i, (key, action)) in entries.iter().skip(offset).take(page).enumerate() {
         let row = y + 3 + i as u16;
         write(
             frame,

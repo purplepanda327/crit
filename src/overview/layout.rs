@@ -12,6 +12,7 @@ pub(super) struct Layout {
     pub heads: [Rect; 3],
     pub rows: [Rect; 3],
     pub preview: Rect,
+    pub linked_rows: Rect,
     pub tools: Rect,
     pub rails: [Option<Rail>; 6],
     pub compact: bool,
@@ -28,31 +29,16 @@ impl Layout {
         tools_focused: bool,
         sizes: Sizes,
     ) -> Self {
-        let pad = if bounds.width >= 96 {
-            3
-        } else if bounds.width >= 44 {
-            2
-        } else {
-            1
-        };
-        let x = bounds.x + pad;
-        let width = bounds.width.saturating_sub(pad * 2);
-        let y = bounds.y + u16::from(bounds.height >= 20);
-        let header = Rect::new(x, y, width, 1);
-        let separator = Rect::new(x, y + 1, width, 1);
-        let footer = Rect::new(x, bounds.bottom().saturating_sub(1), width, 1);
-        let top = separator.bottom() + u16::from(bounds.height >= 20);
-        let mut body = Rect::new(
-            x,
-            top,
-            width,
-            footer
-                .y
-                .saturating_sub(top + u16::from(bounds.height >= 18)),
-        );
+        let (mut layout, mut body) = Self::shell(bounds);
+        let Rect {
+            x, y: top, width, ..
+        } = body;
+        if body.is_empty() {
+            return layout;
+        }
+        let rails = &mut layout.rails;
         // Share the dashboard vertically until the tool list needs a page of its own.
         // The panel reserves its first row for its title, so it needs no extra gutter.
-        let mut rails = [None; 6];
         let full_tools = tools_focused
             && (width < 50 || body.height < 17 || (bounds.width < 96 && body.height < 21));
         let tools_height = if full_tools {
@@ -79,25 +65,15 @@ impl Layout {
         } else {
             0
         };
-        let tools = Rect::new(x, body.bottom() - tools_height, width, tools_height);
-        rails[3] = runtime_rail(tools, sizes);
+        layout.tools = Rect::new(x, body.bottom() - tools_height, width, tools_height);
+        rails[3] = runtime_rail(layout.tools, sizes);
         body.height -= tools_height;
         let sections = if counts[2] > 1 { 3 } else { 2 };
         let compact = bounds.width < 96 || body.height < 9;
         // Only split the navigator when a full terminal preview still fits beside it.
         let can_split = preview && !compact && bounds.width >= 140;
-        let mut layout = Self {
-            header,
-            separator,
-            footer,
-            heads: [Rect::default(); 3],
-            rows: [Rect::default(); 3],
-            preview: Rect::default(),
-            tools,
-            rails,
-            compact,
-            can_split,
-        };
+        layout.compact = compact;
+        layout.can_split = can_split;
         if body.is_empty() {
             return layout;
         }
@@ -281,6 +257,73 @@ impl Layout {
             }
         }
         layout
+    }
+
+    pub(super) fn linked(bounds: Rect, preview: bool, sidebar: bool, count: usize) -> Self {
+        let (mut layout, body) = Self::shell(bounds);
+        layout.can_split = preview && !layout.compact && bounds.width >= 140;
+        layout.linked_rows = body;
+        if !preview || body.height < 2 {
+            return layout;
+        }
+        if layout.compact {
+            // Keep at least one job visible while making room for the details.
+            let max_rows = body.height.saturating_sub(9).max(body.height / 3).max(1);
+            layout.linked_rows.height = u16::try_from(count).unwrap_or(u16::MAX).min(max_rows);
+            let top = layout.linked_rows.bottom() + u16::from(body.height >= 4);
+            layout.preview = Rect::new(body.x, top, body.width, body.bottom() - top);
+        } else {
+            let width = if layout.can_split && !sidebar {
+                (u32::from(body.width) * 2 / 5).clamp(47, 72) as u16
+            } else {
+                (body.width / 3).clamp(28, 43)
+            };
+            layout.linked_rows.width = width;
+            let x = body.x + width + 3;
+            layout.preview = Rect::new(x, body.y, body.right() - x, body.height);
+        }
+        layout
+    }
+
+    fn shell(bounds: Rect) -> (Self, Rect) {
+        let pad = if bounds.width >= 96 {
+            3
+        } else if bounds.width >= 44 {
+            2
+        } else {
+            1
+        };
+        let x = bounds.x + pad;
+        let width = bounds.width.saturating_sub(pad * 2);
+        let y = bounds.y + u16::from(bounds.height >= 20);
+        let header = Rect::new(x, y, width, 1);
+        let separator = Rect::new(x, y + 1, width, 1);
+        let footer = Rect::new(x, bounds.bottom().saturating_sub(1), width, 1);
+        let top = separator.bottom() + u16::from(bounds.height >= 20);
+        let body = Rect::new(
+            x,
+            top,
+            width,
+            footer
+                .y
+                .saturating_sub(top + u16::from(bounds.height >= 18)),
+        );
+        (
+            Self {
+                header,
+                separator,
+                footer,
+                heads: [Rect::default(); 3],
+                rows: [Rect::default(); 3],
+                preview: Rect::default(),
+                linked_rows: Rect::default(),
+                tools: Rect::default(),
+                rails: [None; 6],
+                compact: bounds.width < 96 || body.height < 9,
+                can_split: false,
+            },
+            body,
+        )
     }
 }
 

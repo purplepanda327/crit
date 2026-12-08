@@ -24,6 +24,7 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 | --- | --- |
 | Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** to choose a destination and **←/→** to change the program. **Enter** opens Home, or takes you to the folder, branch, or checkout you need to specify. **Esc** goes back. |
 | See what’s running | Press **F4** for projects, workspaces, and live pane previews. Open **Tools** to manage Compose services and checks. |
+| See jobs on paired devices | In **F4**, switch to **Personal** or **Work** for read-only job status. See [Linked environments](docs/linked-instances-handoff.md) to pair profiles. |
 | Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |

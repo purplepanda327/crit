@@ -3,14 +3,16 @@
 //! terminal's native paste shortcut instead. No clipboard queries are forwarded.
 
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use std::env;
 use std::{
-    env,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
+#[cfg(any(target_os = "linux", test))]
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -18,6 +20,7 @@ const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The terminal may ignore an unsupported selection or deny OSC 52 writes; the
 /// protocol provides no acknowledgement, so success only confirms the write.
 /// Keep the stdout lock through encoding and flushing to avoid interleaved frames.
+#[cfg(target_os = "linux")]
 pub fn copy(text: &str) -> Result<()> {
     write_copy(&mut io::stdout().lock(), text.as_bytes())
         .context("Copying selection with OSC 52; the outer terminal must allow clipboard writes")
@@ -30,6 +33,7 @@ pub fn copy_encoded(ty: &[u8], data: &[u8]) -> io::Result<()> {
     write_encoded(&mut io::stdout().lock(), ty, data)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn write_copy(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     // An empty OSC 52 payload clears the clipboard, so a blank selection writes nothing.
     if bytes.is_empty() {
@@ -131,6 +135,7 @@ fn valid_base64(data: &[u8]) -> bool {
 /// Prefer Wayland, then available X11 tools, with one shared two-second deadline.
 /// Clipboard text, including trailing newlines, is returned unchanged. Failures
 /// explain the missing tool/display; native terminal paste also works over SSH.
+#[cfg(target_os = "linux")]
 pub fn paste() -> Result<String> {
     let present = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
     let wayland = present("WAYLAND_DISPLAY");
@@ -162,6 +167,29 @@ pub fn paste() -> Result<String> {
         "Cannot read clipboard: {}. Install wl-clipboard (Wayland) or xclip/xsel (X11), or use the outer terminal's native paste (Ctrl+Shift+V in Kitty)",
         failures.join("; ")
     )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn paste() -> Result<String> {
+    read_clipboard("/usr/bin/pbpaste", &[], Instant::now() + PASTE_TIMEOUT)
+        .context("Cannot read the macOS clipboard; use the outer terminal's native paste over SSH")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn copy(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut input = tempfile::tempfile().context("stage clipboard selection")?;
+    input.write_all(text.as_bytes())?;
+    input.rewind()?;
+    crate::terminal::output_within_input(
+        &mut Command::new("/usr/bin/pbcopy"),
+        "Copying selection to the macOS clipboard",
+        PASTE_TIMEOUT,
+        Stdio::from(input),
+    )?;
+    Ok(())
 }
 
 // Temporary files, as in the updater, avoid pipe backpressure and detached reader

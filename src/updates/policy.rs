@@ -1,4 +1,6 @@
-use super::{Check, UpdateProcess, locate, release_json, release_version};
+#[cfg(target_os = "linux")]
+use super::locate;
+use super::{Check, UpdateProcess, release_json, release_version};
 use crate::intent::Agent;
 use anyhow::{Context, Result};
 use semver::Version;
@@ -8,6 +10,16 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
 };
+
+#[cfg(target_os = "linux")]
+const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
+#[cfg(not(target_os = "linux"))]
+const CLAUDE_MANAGED_SETTINGS: &str =
+    "/Library/Application Support/ClaudeCode/managed-settings.json";
+#[cfg(target_os = "linux")]
+const GEMINI_SYSTEM_DIR: &str = "/etc/gemini-cli";
+#[cfg(not(target_os = "linux"))]
+const GEMINI_SYSTEM_DIR: &str = "/Library/Application Support/GeminiCli";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OpenCode {
@@ -86,8 +98,11 @@ pub(super) fn check_managed(agent: Agent, path: &Path) -> Result<Check> {
             _ => None,
         }
     });
+    #[cfg(target_os = "linux")]
     let system =
         path.parent() == Some(Path::new("/usr/bin")) || path.parent() == Some(Path::new("/bin"));
+    #[cfg(not(target_os = "linux"))]
+    let system = false;
     let standalone = agent == Agent::Gemini && executable_image(&binary);
     if brew_name.is_none() && !system && !standalone {
         return Ok(Check::Ready);
@@ -119,6 +134,7 @@ pub(super) fn check_managed(agent: Agent, path: &Path) -> Result<Check> {
         )?;
         return compare(agent, path, &latest, &format!("brew upgrade {name}"));
     }
+    #[cfg(target_os = "linux")]
     if system && let Some(check) = system_package(agent, path, locate)? {
         return Ok(check);
     }
@@ -140,7 +156,18 @@ fn executable_image(path: &Path) -> bool {
     fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut header))
         .is_ok()
-        && &header == b"\x7fELF"
+        && native_image_magic(header)
+}
+
+#[cfg(target_os = "linux")]
+fn native_image_magic(header: [u8; 4]) -> bool {
+    &header == b"\x7fELF"
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_image_magic(header: [u8; 4]) -> bool {
+    // Apple Silicon's 64-bit Mach-O or a universal Mach-O container.
+    matches!(u32::from_be_bytes(header), 0xcffa_edfe | 0xcafe_babe)
 }
 
 fn claude_policy() -> Result<(bool, bool)> {
@@ -152,7 +179,7 @@ fn claude_policy() -> Result<(bool, bool)> {
     let mut values = names.map(|name| env::var(name).is_ok_and(|s| enabled(&s)));
     let user =
         env_path("CLAUDE_CONFIG_DIR").or_else(|| env_path("HOME").map(|home| home.join(".claude")));
-    let mut files = vec![PathBuf::from("/etc/claude-code/managed-settings.json")];
+    let mut files = vec![PathBuf::from(CLAUDE_MANAGED_SETTINGS)];
     if let Some(dir) = user {
         files.push(dir.join("settings.json"));
     }
@@ -174,7 +201,7 @@ fn gemini_notifications() -> Result<bool> {
     let mut enabled = true;
     let mut files = vec![
         env_path("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
-            .unwrap_or_else(|| "/etc/gemini-cli/system-defaults.json".into()),
+            .unwrap_or_else(|| Path::new(GEMINI_SYSTEM_DIR).join("system-defaults.json")),
     ];
     if let Some(home) = env_path("GEMINI_CLI_HOME").or_else(|| env_path("HOME")) {
         files.push(home.join(".gemini/settings.json"));
@@ -184,7 +211,7 @@ fn gemini_notifications() -> Result<bool> {
     }
     files.push(
         env_path("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
-            .unwrap_or_else(|| "/etc/gemini-cli/settings.json".into()),
+            .unwrap_or_else(|| Path::new(GEMINI_SYSTEM_DIR).join("settings.json")),
     );
     for file in files {
         if let Some(flag) =
@@ -220,6 +247,7 @@ fn compare(agent: Agent, path: &Path, latest: &Version, instruction: &str) -> Re
 
 // Ask the local package database about the actual executable. Evaluate only that
 // owner's upgrade candidates and never attempt a system-wide or privileged install.
+#[cfg(target_os = "linux")]
 fn system_package(
     agent: Agent,
     path: &Path,
@@ -320,6 +348,7 @@ fn system_package(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn system_upgrade_notice_uses_only_the_installed_packages_owner() {
         use std::os::unix::fs::PermissionsExt;

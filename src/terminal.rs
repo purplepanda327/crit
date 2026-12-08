@@ -11,13 +11,15 @@ use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
+#[cfg(target_os = "linux")]
+use std::os::{fd::FromRawFd, unix::process::CommandExt};
+#[cfg(any(not(target_os = "linux"), test))]
+#[path = "terminal/posix.rs"]
+pub(crate) mod posix;
 use std::{
     ffi::OsString,
     io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
@@ -46,6 +48,15 @@ pub(crate) fn output_within(
     command: &mut Command,
     operation: &str,
     deadline: Duration,
+) -> Result<Output> {
+    output_within_input(command, operation, deadline, std::process::Stdio::null())
+}
+
+pub(crate) fn output_within_input(
+    command: &mut Command,
+    operation: &str,
+    deadline: Duration,
+    input: std::process::Stdio,
 ) -> Result<Output> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -79,7 +90,7 @@ pub(crate) fn output_within(
         // This supervisor must outlive a killed operation/worker/guardian so
         // detached Compose-plugin descendants cannot survive their owner.
         let parent = std::process::id();
-        let mut supervised = Command::new(format!("/proc/{parent}/exe"));
+        let mut supervised = Command::new(crate::platform::running_executable()?);
         supervised.args(["__pane", "--parent", &parent.to_string(), "--"]);
         supervised
             .arg(command.get_program())
@@ -97,7 +108,7 @@ pub(crate) fn output_within(
         *command = supervised;
     }
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -250,7 +261,10 @@ pub struct Session {
     master: Box<dyn MasterPty + Send>,
     input: SyncSender<Input>,
     /// Pins the supervisor even after its PID has been recycled.
+    #[cfg(target_os = "linux")]
     supervisor: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    supervisor: Arc<posix::PaneChild>,
     pid: Option<u32>,
     size: (u16, u16),
     /// The app's open synchronized update, shared with the parser's callbacks.
@@ -291,7 +305,7 @@ impl Session {
         // Place the supervisor before it forks, so both it and all pane descendants inherit
         // the scope/priority. The existing gate execs it without changing its PID.
         let window = std::process::id();
-        let executable = format!("/proc/{window}/exe");
+        let executable = crate::platform::executable_argument()?;
         let initial_resume = match resume {
             Some(Resume::Chat(identity)) => Some(identity.to_owned()),
             _ if kind == "gemini" => args
@@ -300,15 +314,10 @@ impl Session {
                 .map(|a| a[1].clone()),
             _ => None,
         };
-        let mut supervised = vec![
-            "__pane".into(),
-            "--parent".into(),
-            window.to_string(),
-            "--parent-start".into(),
-            process_start(window)?.to_string(),
-            "--".into(),
-            program,
-        ];
+        let mut supervised = vec!["__pane".into(), "--parent".into(), window.to_string()];
+        #[cfg(target_os = "linux")]
+        supervised.extend(["--parent-start".into(), process_start(window)?.to_string()]);
+        supervised.extend(["--".into(), program]);
         supervised.extend(args);
         #[cfg(test)]
         let pane_test_args = serde_json::to_string(&supervised[1..])?;
@@ -329,6 +338,9 @@ impl Session {
         );
         #[cfg(not(test))]
         let launcher = executable.clone();
+        #[cfg(not(target_os = "linux"))]
+        let (program, args) = (launcher, supervised);
+        #[cfg(target_os = "linux")]
         let (program, args, gate) = match limiter {
             Some(limiter) if Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell) => {
                 limiter.prepare(id, launcher.clone(), supervised, cwd)
@@ -368,6 +380,12 @@ impl Session {
                 builder.env_remove(name);
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        if limiter.is_some_and(Limiter::limited)
+            && Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell)
+        {
+            builder.env("CRIT_PANE_LOW_PRIORITY", "1");
+        }
         builder.env("TERM", "xterm-256color");
         builder.env("TERM_PROGRAM", "crit");
         builder.env("COLORTERM", "truecolor");
@@ -395,6 +413,7 @@ impl Session {
         let spawned = {
             // An agent started while the limit is on takes the batch class and the coarse timer
             // slack from this thread, which has them only while the child is created.
+            #[cfg(target_os = "linux")]
             let _batch = limiter
                 .zip(gate.as_ref())
                 .and_then(|(limiter, gate)| limiter.batch(gate));
@@ -404,6 +423,7 @@ impl Session {
             spawned.with_context(|| format!("launching {program} in {}", cwd.display()))?;
         drop(pair.slave);
         let pid = child.process_id();
+        #[cfg(target_os = "linux")]
         let supervisor = match pid.and_then(|pid| pidfd(pid).ok()) {
             Some(fd) => fd,
             None => {
@@ -411,6 +431,12 @@ impl Session {
                 bail!("opening pane supervisor pidfd");
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let supervisor = Arc::new(posix::PaneChild::new(
+            pid.context("pane supervisor PID unavailable")?,
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let wait_supervisor = supervisor.clone();
         let (input, queue) = std::sync::mpsc::sync_channel(INPUT_QUEUE);
         let mut responses = Responses::new(input.clone());
         responses.track_codex = kind == "codex";
@@ -436,6 +462,7 @@ impl Session {
         let reader_quiet = quiet_since.clone();
         let wait_alive = alive.clone();
         let wait_tx = tx.clone();
+        #[cfg(target_os = "linux")]
         let limit_tx = tx.clone();
         // The child is running; a thread that cannot start must not leave it unreaped.
         let abandon = |error: std::io::Error| {
@@ -536,7 +563,11 @@ impl Session {
             .spawn(move || {
                 // This thread starts right after the child, so this is when the child started.
                 let started = Instant::now();
-                let (code, success) = match child.wait() {
+                #[cfg(target_os = "linux")]
+                let waited = child.wait();
+                #[cfg(not(target_os = "linux"))]
+                let waited = wait_supervisor.wait(|| child.wait());
+                let (code, success) = match waited {
                     Ok(status) => (status.to_string(), status.success()),
                     Err(error) => (error.to_string(), false),
                 };
@@ -549,7 +580,7 @@ impl Session {
                 });
             })
             .map_err(abandon)?;
-        // Only now that nothing can fail: an abandoned pane drops its gate, which removes it.
+        #[cfg(target_os = "linux")]
         if let (Some(limiter), Some(gate)) = (limiter, gate) {
             limiter.start(gate, id, pid, alive.clone(), limit_tx);
         }
@@ -908,12 +939,14 @@ fn write_mouse(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct ProcessStat {
     pub(crate) parent: u32,
     pub(crate) zombie: bool,
     pub(crate) start: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn process_stat(pid: u32) -> Result<ProcessStat> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     // Linux comm is an arbitrary byte string and may itself contain ')'.
@@ -936,10 +969,12 @@ pub(crate) fn process_stat(pid: u32) -> Result<ProcessStat> {
 }
 
 /// Linux start ticks pin identities across process-ID reuse.
+#[cfg(target_os = "linux")]
 pub fn process_start(pid: u32) -> Result<u64> {
     Ok(process_stat(pid)?.start)
 }
 
+#[cfg(target_os = "linux")]
 fn pidfd(pid: u32) -> Result<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
     if fd < 0 {
@@ -949,6 +984,7 @@ fn pidfd(pid: u32) -> Result<OwnedFd> {
 }
 
 /// Signal only the same live program we just identified in this pane.
+#[cfg(target_os = "linux")]
 pub fn request_exit(pid: u32, start: u64, group: libc::pid_t) -> bool {
     let Ok(fd) = pidfd(pid) else { return false };
     if process_start(pid).ok() != Some(start) || unsafe { libc::getpgid(pid as i32) } != group {
@@ -958,6 +994,7 @@ pub fn request_exit(pid: u32, start: u64, group: libc::pid_t) -> bool {
     true
 }
 
+#[cfg(target_os = "linux")]
 fn signal_fd(fd: &OwnedFd, signal: i32) {
     unsafe {
         libc::syscall(
@@ -970,6 +1007,7 @@ fn signal_fd(fd: &OwnedFd, signal: i32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_readable(fd: &OwnedFd, timeout: i32) -> std::io::Result<()> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -992,6 +1030,7 @@ fn wait_readable(fd: &OwnedFd, timeout: i32) -> std::io::Result<()> {
 /// dies, even session-detached descendants become immediate children; SIGCHLD
 /// wakes the cleanup loop to signal and reap the next generation. Never walk a
 /// racy numeric-PID ancestry chain into an unrelated, reused process.
+#[cfg(target_os = "linux")]
 pub(crate) fn signal_descendants(parent: u32, signal: i32) {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
         return;
@@ -1019,46 +1058,18 @@ pub(crate) fn signal_descendants(parent: u32, signal: i32) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub use posix::supervise;
+
 /// Private, single-threaded pane/check-exec worker. The only extra process is this
 /// subreaper. Its parent pidfd and signalfd block in poll: no idle wakeups.
 ///
 /// `__pane --parent PID [--parent-start TICKS] -- PROGRAM ARGS...`
 /// Non-direct parents must supply start ticks; direct parent identity is checked
 /// before and after pidfd_open. Exact OsString command boundaries are preserved.
+#[cfg(target_os = "linux")]
 pub fn supervise(args: &[OsString]) -> Result<()> {
-    let mut index = 0;
-    let mut parent = None;
-    let mut start = None;
-    while index < args.len() && args[index] != "--" {
-        let option = &args[index];
-        index += 1;
-        let value = args.get(index).context("missing pane option value")?;
-        if option == "--parent" {
-            parent = Some(
-                value
-                    .to_str()
-                    .context("invalid parent PID")?
-                    .parse::<u32>()?,
-            );
-        } else if option == "--parent-start" {
-            start = Some(
-                value
-                    .to_str()
-                    .context("invalid parent start")?
-                    .parse::<u64>()?,
-            );
-        } else {
-            bail!("unknown pane supervisor option {option:?}");
-        }
-        index += 1;
-    }
-    let parent = parent
-        .filter(|pid| *pid > 1)
-        .context("missing pane parent")?;
-    let command = args
-        .get(index + 1..)
-        .filter(|args| !args.is_empty())
-        .context("missing pane command after --")?;
+    let (parent, start, command) = pane_arguments(args)?;
     let direct = unsafe { libc::getppid() } as u32;
     if start.is_none() && direct != parent {
         bail!("non-direct pane parent requires --parent-start");
@@ -1274,6 +1285,44 @@ pub fn supervise(args: &[OsString]) -> Result<()> {
     std::process::exit(libc::WEXITSTATUS(status));
 }
 
+fn pane_arguments(args: &[OsString]) -> Result<(u32, Option<u64>, &[OsString])> {
+    let mut index = 0;
+    let mut parent = None;
+    let mut start = None;
+    while index < args.len() && args[index] != "--" {
+        let option = &args[index];
+        index += 1;
+        let value = args.get(index).context("missing pane option value")?;
+        if option == "--parent" {
+            parent = Some(
+                value
+                    .to_str()
+                    .context("invalid parent PID")?
+                    .parse::<u32>()?,
+            );
+        } else if option == "--parent-start" {
+            start = Some(
+                value
+                    .to_str()
+                    .context("invalid parent start")?
+                    .parse::<u64>()?,
+            );
+        } else {
+            bail!("unknown pane supervisor option {option:?}");
+        }
+        index += 1;
+    }
+    let parent = parent
+        .filter(|pid| *pid > 1)
+        .context("missing pane parent")?;
+    let command = args
+        .get(index + 1..)
+        .filter(|args| !args.is_empty())
+        .context("missing pane command after --")?;
+    Ok((parent, start, command))
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for Session {
     fn drop(&mut self) {
         // A pidfd can never signal an unrelated process after PID reuse. The supervisor,
@@ -1293,11 +1342,29 @@ impl Drop for Session {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.supervisor.terminate() {
+            let mut reapers = REAPERS.lock();
+            reapers.retain(|child| !child.is_reaped());
+            reapers.push(self.supervisor.clone());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+static REAPERS: Mutex<Vec<Arc<posix::PaneChild>>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
 static REAPERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Wait for supervisors to finish descendant cleanup before an orderly window exit.
 pub fn join_reapers() {
     for reaper in std::mem::take(&mut *REAPERS.lock()) {
+        #[cfg(not(target_os = "linux"))]
+        reaper.until_reaped();
+        #[cfg(target_os = "linux")]
         let _ = reaper.join();
     }
 }
@@ -1595,10 +1662,13 @@ impl vt100::Callbacks for Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::limits;
     // The unit-test harness has its own main thread. Relay process-directed
     // termination to the fixture thread, whose signalfd blocks and consumes it.
+    #[cfg(target_os = "linux")]
     static FIXTURE_THREAD: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
     extern "C" fn fixture_signal(signal: i32) {
         unsafe {
             libc::pthread_kill(
@@ -1620,39 +1690,43 @@ mod tests {
                 libc::close(3);
             }
         }
-        FIXTURE_THREAD.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
-        unsafe {
-            let mut mask = std::mem::zeroed::<libc::sigset_t>();
-            libc::sigemptyset(&mut mask);
-            for signal in [
-                libc::SIGCHLD,
-                libc::SIGTERM,
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-            ] {
-                libc::sigaddset(&mut mask, signal);
-            }
-            // A termination can arrive immediately after the PTY is spawned.
-            // Block before installing the relay, or it can signal itself forever.
-            assert_eq!(
-                libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
-                0
-            );
-            for signal in [
-                libc::SIGCHLD,
-                libc::SIGTERM,
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-            ] {
-                libc::signal(signal, fixture_signal as *const () as libc::sighandler_t);
+        #[cfg(target_os = "linux")]
+        {
+            FIXTURE_THREAD.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
+            unsafe {
+                let mut mask = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut mask);
+                for signal in [
+                    libc::SIGCHLD,
+                    libc::SIGTERM,
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                ] {
+                    libc::sigaddset(&mut mask, signal);
+                }
+                // A termination can arrive immediately after the PTY is spawned.
+                // Block before installing the relay, or it can signal itself forever.
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()),
+                    0
+                );
+                for signal in [
+                    libc::SIGCHLD,
+                    libc::SIGTERM,
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                ] {
+                    libc::signal(signal, fixture_signal as *const () as libc::sighandler_t);
+                }
             }
         }
         let args: Vec<String> = serde_json::from_str(&args).unwrap();
         supervise(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     fn fixture_command(parent: u32, script: &str, file: &Path) -> std::process::Command {
         let args = vec![
             "--parent".to_owned(),
@@ -1679,6 +1753,7 @@ mod tests {
         command
     }
 
+    #[cfg(target_os = "linux")]
     fn await_fixture_pid(file: &Path) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1696,6 +1771,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn await_fixture_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -1711,9 +1787,11 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     const DETACHED_IGNORING_CHILD: &str = r#"setsid /bin/sh -c 'trap "" HUP TERM; printf "pane)\377" > /proc/self/comm; echo $$ > "$1"; while :; do sleep 60; done' pane-detached "$1" &
            while [ ! -s "$1" ]; do sleep 0.01; done;"#;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn leader_exit_reaps_detached_signal_ignoring_grandchildren() {
         let temp = tempfile::tempdir().unwrap();
@@ -1746,6 +1824,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_term_reaps_ignored_signals_and_detached_sessions() {
         use std::os::unix::process::ExitStatusExt;
@@ -1765,6 +1844,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn killed_parent_triggers_cleanup_without_terminal_hangup() {
         use std::os::unix::process::ExitStatusExt;
@@ -2358,6 +2438,7 @@ mod tests {
         assert!(refused.contains("not reading input"), "{refused}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn exit_is_reported_while_background_job_holds_pty() {
         let (tx, events) = std::sync::mpsc::sync_channel(32);
@@ -2374,6 +2455,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn drop_kills_children_that_ignore_sighup() {
         let (tx, _events) = std::sync::mpsc::sync_channel(32);
         let session = spawn_program(
@@ -2438,11 +2520,13 @@ mod tests {
 
     /// The scheduling class of thread `tid`, or of the calling thread for 0, without the flag
     /// that resets it in children; `None` for a thread that is gone.
+    #[cfg(target_os = "linux")]
     fn class(tid: libc::pid_t) -> Option<libc::c_int> {
         let policy = unsafe { libc::sched_getscheduler(tid) };
         (policy >= 0).then_some(policy & !libc::SCHED_RESET_ON_FORK)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn agents_started_while_limited_take_the_batch_class_and_slack_but_shells_never() {
         // On a thread of its own in the normal class with the default timer slack, which it
@@ -2517,12 +2601,14 @@ mod tests {
 
     /// The memory that `limited_pane`'s limit takes its share of: whole pages, which the kernel
     /// keeps as they are, and far more than the panes' busy loops use.
+    #[cfg(target_os = "linux")]
     const PANE_MEMORY: u64 = 4 << 30;
 
     /// An OMP pane that runs `script` under a limit of `percent` of one CPU and of
     /// `PANE_MEMORY`, on the cores that a limit of half the machine would leave the agents,
     /// with the cgroup of the scope it runs in; `None` where no systemd user scope can hold
     /// agents.
+    #[cfg(target_os = "linux")]
     fn limited_pane(
         directory: &Path,
         percent: u8,
@@ -2588,6 +2674,7 @@ mod tests {
     }
 
     /// How many CPUs the processes in `cgroup` kept busy over `window`.
+    #[cfg(target_os = "linux")]
     fn cpu_rate(cgroup: &Path, window: Duration) -> f64 {
         let usage = || {
             let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
@@ -2606,6 +2693,7 @@ mod tests {
     }
 
     /// Waits until the pane's shell has started its busy loops, which share its cgroup.
+    #[cfg(target_os = "linux")]
     fn wait_for_processes(cgroup: &Path, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2620,6 +2708,7 @@ mod tests {
 
     /// The scheduling class and the CPUs of every thread in `cgroup`, leaving out any that
     /// ends meanwhile.
+    #[cfg(target_os = "linux")]
     fn placement(cgroup: &Path) -> Vec<(libc::c_int, Vec<u32>)> {
         let tids = std::fs::read_to_string(cgroup.join("cgroup.threads")).unwrap();
         tids.lines()
@@ -2637,6 +2726,7 @@ mod tests {
     /// `limited`: in the batch class and on its CPUs, or else in the normal class on more
     /// CPUs. A class that the tests' own thread could not hand down, such as the idle one, is
     /// not checked, nor are the CPUs where the scope holds the agents to none.
+    #[cfg(target_os = "linux")]
     fn assert_placed(cgroup: &Path, limiter: &Limiter, limited: bool) {
         let classed = matches!(class(0), Some(libc::SCHED_OTHER | libc::SCHED_BATCH));
         let expected = if limited {
@@ -2663,6 +2753,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn agent_panes_run_in_their_scope_at_its_shares() {
         let directory = tempfile::Builder::new()
@@ -2695,6 +2786,7 @@ mod tests {
         assert!(rate <= 1.3, "{rate:.2} CPUs");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn retuning_lifts_and_restores_the_shares_of_running_agents() {
         let directory = tempfile::Builder::new()

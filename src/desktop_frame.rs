@@ -110,6 +110,43 @@ fn actions(app: &App) -> Actions {
     result
 }
 
+#[cfg(target_os = "linux")]
+fn unix_socket(fd: RawFd) -> bool {
+    let mut domain = 0_i32;
+    let mut len = std::mem::size_of_val(&domain) as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&raw mut domain).cast(),
+            &mut len,
+        )
+    };
+    status == 0 && domain == libc::AF_UNIX
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn socket_name_is_unix(fd: RawFd) -> bool {
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&address) as libc::socklen_t;
+    let status = unsafe { libc::getsockname(fd, (&raw mut address).cast(), &mut len) };
+    status == 0 && i32::from(address.ss_family) == libc::AF_UNIX
+}
+
+#[cfg(not(target_os = "linux"))]
+use socket_name_is_unix as unix_socket;
+
+#[cfg(test)]
+#[test]
+fn portable_socket_domain_distinguishes_unix_from_inet() {
+    use std::os::fd::AsRawFd;
+    let (unix, _) = UnixDatagram::pair().unwrap();
+    let inet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(socket_name_is_unix(unix.as_raw_fd()));
+    assert!(!socket_name_is_unix(inet.as_raw_fd()));
+}
+
 impl Publisher {
     /// Called once, before the terminal and worker threads start. Pane children never inherit
     /// the launcher's descriptor or its environment marker.
@@ -134,18 +171,7 @@ impl Publisher {
         if status != 0 || ty != libc::SOCK_DGRAM {
             return None;
         }
-        let mut domain = 0_i32;
-        if unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_DOMAIN,
-                (&raw mut domain).cast(),
-                &mut len,
-            )
-        } != 0
-            || domain != libc::AF_UNIX
-        {
+        if !unix_socket(fd) {
             return None;
         }
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {

@@ -818,7 +818,12 @@ impl Crit {
             })
             .unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crit"));
-        command.arg("--no-kitty");
+        if args.first() == Some(&"attach") {
+            command.env_remove("CRIT_WINDOW_PID");
+            command.env_remove("CRIT_SESSION");
+        } else {
+            command.arg("--no-kitty");
+        }
         command.args(args);
         command.cwd(cwd);
         command.env("SHELL", "/bin/sh");
@@ -885,6 +890,87 @@ fn seed_snapshot(home: &std::path::Path, bytes: &[u8]) {
     let file = directory.join("workspace.json");
     std::fs::write(&file, bytes).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn attach_detach_keeps_the_live_shell_and_its_environment() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+    let Some(tmux) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|folder| folder.join("tmux"))
+        .find(|path| path.is_file())
+    else {
+        eprintln!("skipped: tmux is not installed");
+        return;
+    };
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let home = directory.path();
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(tmux.canonicalize().unwrap(), bin.join("tmux")).unwrap();
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(home.join(".local/state/crit").as_os_str().as_bytes())
+    );
+    let label = format!("crit-{}", &hash[..20]);
+    struct Server(Command);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.status();
+        }
+    }
+    let mut cleanup = Command::new(tmux);
+    cleanup
+        .env("TMUX_TMPDIR", home)
+        .args(["-L", &label, "kill-server"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _server = Server(cleanup);
+    let env = [("TMUX_TMPDIR", home.to_str().unwrap())];
+    let title = home.file_name().unwrap().to_str().unwrap();
+    let mut first = Crit::start_with_env(
+        home,
+        home,
+        &[
+            "attach",
+            "--fresh",
+            "--repo",
+            home.to_str().unwrap(),
+            "--agent",
+            "shell",
+        ],
+        &[],
+        &env,
+    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        first.drive(b"", |screen| screen.contains("Startup"));
+        first.drive(b"\r", |screen| {
+            !screen.contains("Startup") && screen.contains(title)
+        });
+    }
+    #[cfg(target_os = "linux")]
+    first.drive(b"", |screen| screen.contains(title));
+    first.drive(
+        b"export CRIT_ATTACH_TEST=LIVE-SHELL; printf '\\nFIRST-ATTACH\\n'\r",
+        |screen| screen.lines().any(|line| line.trim() == "FIRST-ATTACH"),
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_crit"))
+        .arg("detach")
+        .env("HOME", home)
+        .env_remove("XDG_STATE_HOME")
+        .env("PATH", bin)
+        .envs(env)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    drop(first);
+    let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
+    second.drive(b"", |screen| screen.contains(title));
+    second.drive(b"printf '\\n%s\\n' \"$CRIT_ATTACH_TEST\"\r", |screen| {
+        screen.lines().any(|line| line.trim() == "LIVE-SHELL")
+    });
 }
 
 #[test]
@@ -1787,6 +1873,7 @@ exec /bin/sleep 30
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn gemini_exit_hooks_restore_chat_switches_in_two_panes_sharing_a_folder() {
     let home = tempfile::tempdir().unwrap();
@@ -1860,6 +1947,7 @@ while IFS= read -r line; do :; done
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn claude_managed_and_shell_chats_resume_in_their_own_folders() {
     let home = tempfile::tempdir().unwrap();
@@ -1994,6 +2082,7 @@ done
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn profile_launches_agents_with_unattended_permissions_and_skips_disabled_tools() {
     let plain = r#"#!/bin/sh
@@ -2072,6 +2161,7 @@ exec /bin/sleep 30
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn shell_launchers_apply_unattended_permissions_once_and_only_for_chat() {
     let home = tempfile::tempdir().unwrap();
@@ -2171,6 +2261,7 @@ fi
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn first_codex_in_a_pane_or_shell_starts_the_supported_window_daemon() {
     let fixture = r#"#!/bin/sh

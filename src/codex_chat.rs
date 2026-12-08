@@ -5,16 +5,22 @@ use std::{
     env,
     ffi::OsString,
     fs, io,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+#[cfg(target_os = "linux")]
+use std::{
     io::{Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
-        process::CommandExt,
     },
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Stdio,
+    time::Instant,
 };
 
 const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
@@ -27,7 +33,7 @@ pub fn launch(resume: Option<&str>, socket: &Path) -> Result<Launch> {
         args.extend(["resume".into(), id.into()]);
     }
     Ok((
-        format!("/proc/{}/exe", std::process::id()),
+        crate::platform::executable_argument()?,
         args,
         vec![("CRIT_SOCKET".into(), socket.to_string_lossy().into_owned())],
     ))
@@ -47,6 +53,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 // Native backend overrides and options which Codex disallows for an explicit remote.
+#[cfg(target_os = "linux")]
 fn native_backend(args: &[&str]) -> bool {
     args.iter()
         .copied()
@@ -73,7 +80,20 @@ fn native_backend(args: &[&str]) -> bool {
         })
 }
 
-pub fn shell_args(binary: &Path, args: &[&str]) -> Vec<String> {
+pub fn shell_args(_binary: &Path, args: &[&str]) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    let shared = daemon_available(_binary, args);
+    #[cfg(not(target_os = "linux"))]
+    let shared = false;
+    let mut options = tui_args(shared);
+    if !explicit_permissions(args) {
+        options.push(BYPASS.into());
+    }
+    options
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_available(binary: &Path, args: &[&str]) -> bool {
     let compatible = !native_backend(args)
         && [
             "CODEX_EXEC_SERVER_URL",
@@ -82,15 +102,10 @@ pub fn shell_args(binary: &Path, args: &[&str]) -> Vec<String> {
         ]
         .iter()
         .all(|key| env::var_os(key).is_none_or(|v| v.is_empty()));
-    let shared = compatible
+    compatible
         && codex_home().is_some_and(|home| {
             local_daemon_listening(&home) || request_daemon(binary, &home).unwrap_or(false)
-        });
-    let mut options = tui_args(shared);
-    if !explicit_permissions(args) {
-        options.push(BYPASS.into());
-    }
-    options
+        })
 }
 
 fn explicit_permissions(args: &[&str]) -> bool {
@@ -156,6 +171,7 @@ fn tui_args(shared: bool) -> Vec<String> {
     options
 }
 
+#[cfg(target_os = "linux")]
 fn packaged_cli(binary: &Path) -> bool {
     let Some(bin) = binary.parent() else {
         return false;
@@ -170,8 +186,10 @@ fn packaged_cli(binary: &Path) -> bool {
             && package.join("package.json").is_file())
 }
 
+#[cfg(target_os = "linux")]
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[cfg(target_os = "linux")]
 fn request_daemon(binary: &Path, home: &Path) -> Result<bool> {
     let binary = binary.canonicalize()?;
     if !packaged_cli(&binary) {
@@ -204,6 +222,7 @@ fn request_daemon(binary: &Path, home: &Path) -> Result<bool> {
     Ok(ready == *b"1")
 }
 
+#[cfg(target_os = "linux")]
 pub fn start_daemon_for_pane(mut stream: UnixStream, home: PathBuf, binary: PathBuf) -> Result<()> {
     let peer = crate::checks::peer_pid(&stream)?;
     let pane = unsafe { libc::getsid(peer) };
@@ -261,6 +280,7 @@ pub fn start_daemon_for_pane(mut stream: UnixStream, home: PathBuf, binary: Path
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn local_daemon_listening(home: &Path) -> bool {
     let socket = home.join("app-server-control/app-server-control.sock");
     if !fs::metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
@@ -314,7 +334,7 @@ impl Title {
         Some(Self::Prefix(prefix.to_owned()))
     }
 
-    pub fn resolve(&self, cwd: &Path, group: Option<libc::pid_t>) -> Option<String> {
+    pub fn resolve(&self, cwd: &Path, _group: Option<libc::pid_t>) -> Option<String> {
         match self {
             Self::Exact(id) => Some(id.clone()),
             Self::Prefix(prefix) => {
@@ -335,13 +355,15 @@ impl Title {
                 }
                 match ids.len() {
                     0 => {
-                        let job = group.map(|pid| PathBuf::from(format!("/proc/{pid}/cwd")));
-                        resolve_prefix(
-                            &open_index(&home, job.as_deref().unwrap_or(cwd)).ok()??,
-                            prefix,
-                        )
-                        .ok()
-                        .flatten()
+                        #[cfg(target_os = "linux")]
+                        let job = _group.map(|pid| PathBuf::from(format!("/proc/{pid}/cwd")));
+                        #[cfg(target_os = "linux")]
+                        let directory = job.as_deref().unwrap_or(cwd);
+                        #[cfg(not(target_os = "linux"))]
+                        let directory = _group.is_none().then_some(cwd)?;
+                        resolve_prefix(&open_index(&home, directory).ok()??, prefix)
+                            .ok()
+                            .flatten()
                     }
                     1 => ids.pop(),
                     _ => None,
@@ -473,6 +495,7 @@ fn exists_in(home: &Path, cwd: &Path, id: &str) -> Result<bool> {
 }
 
 /// Only the process actually holding a single native writer lock identifies this TUI.
+#[cfg(target_os = "linux")]
 /// A shared daemon or a process retaining multiple threads cannot be tied to one pane.
 pub fn active(pid: u32) -> Option<Option<String>> {
     let locks = codex_home()?
@@ -514,6 +537,7 @@ mod tests {
     const A: &str = "01a2344b-ab39-7823-be7c-63d86de42a86";
     const B: &str = "01a2344b-ab39-7823-be7c-63d86de42a87";
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn codex_uses_a_listening_local_daemon_and_respects_the_callers_options() {
         let dir = tempfile::tempdir().unwrap();

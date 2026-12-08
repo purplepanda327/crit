@@ -3,6 +3,8 @@ mod service_stop;
 pub(crate) use service_stop::draw as draw_service_stop;
 mod layout;
 mod preview;
+pub(crate) mod remote;
+pub(crate) use remote::RemoteJob;
 mod resize;
 pub(crate) use resize::Sizes;
 use resize::{Boundary, Rail};
@@ -78,6 +80,7 @@ pub struct Overview {
     workspace: u64,
     session: Option<u64>,
     column: Column,
+    remote: Option<remote::Selection>,
     preview: bool,
     tools: tools::Tools,
     tools_focused: bool,
@@ -105,6 +108,7 @@ impl Overview {
             workspace: app.focused().instance,
             session: app.focused_session().map(|session| session.id),
             column: Column::Project,
+            remote: None,
             preview: true,
             tools: tools::Tools::default(),
             tools_focused: false,
@@ -227,7 +231,7 @@ impl Overview {
         self.last_click = None;
         if let Some(offset) = &mut self.help {
             let page = usize::from(self.bounds.get().height.saturating_sub(5).max(1));
-            let max = HELP.len().saturating_sub(page);
+            let max = help_entries(app).len().saturating_sub(page);
             *offset = (*offset).min(max);
             match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | '?') => self.help = None,
@@ -241,8 +245,6 @@ impl Overview {
             }
             return Action::None;
         }
-        let selected = self.selection(app);
-        let column = self.column(&selected);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return if key.code == KeyCode::Char('c') {
                 Action::Dismiss
@@ -250,6 +252,11 @@ impl Overview {
                 Action::None
             };
         }
+        if let Some(rows) = self.linked_rows(app) {
+            return self.linked_key(app, &rows, key);
+        }
+        let selected = self.selection(app);
+        let column = self.column(&selected);
         if self.dragging.take().is_some() {
             self.sizes = app.overview_sizes;
         }
@@ -258,6 +265,9 @@ impl Overview {
             return self.resize_key(key, &layout);
         }
         match key.code {
+            KeyCode::Char('[' | ']') if !app.remote_jobs.is_empty() => {
+                self.cycle_view(app, None, key.code == KeyCode::Char('['));
+            }
             KeyCode::Esc | KeyCode::Char('q') if self.tools_focused => {
                 if !self.tools.back(&selected) {
                     self.tools_focused = false;
@@ -371,7 +381,7 @@ impl Overview {
     pub fn mouse(&mut self, app: &App, event: MouseEvent) -> Action {
         let bounds = self.bounds.get();
         if let Some(offset) = &mut self.help {
-            let max = HELP
+            let max = help_entries(app)
                 .len()
                 .saturating_sub(usize::from(bounds.height.saturating_sub(5).max(1)));
             *offset = (*offset).min(max);
@@ -382,9 +392,22 @@ impl Overview {
             }
             return Action::None;
         }
+        if !app.remote_jobs.is_empty() && !dashboard_fits(bounds) {
+            return Action::None;
+        }
+        let point = Position::new(event.column, event.row);
+        if let Some(rows) = self.linked_rows(app) {
+            let layout = rows.layout(app, bounds, self.preview);
+            if !self.click_view(app, &layout, point, event) {
+                self.linked_mouse(&rows, layout.linked_rows, point, event);
+            }
+            return Action::None;
+        }
         let selected = self.selection(app);
         let layout = self.layout(app, &selected, bounds);
-        let point = Position::new(event.column, event.row);
+        if self.click_view(app, &layout, point, event) {
+            return Action::None;
+        }
         if let Some((boundary, original_bounds, prior)) = self.dragging {
             if original_bounds == bounds
                 && let Some(rail) = layout
@@ -434,6 +457,7 @@ impl Overview {
                 &layout,
                 selected.project.repository.is_some(),
                 self.tools_focused,
+                !app.remote_jobs.is_empty(),
                 |hit, label, _| {
                     if hit.contains(point) {
                         key = shortcut_key(label);
@@ -537,7 +561,7 @@ impl Overview {
     }
 
     pub fn preview_pane<'a>(&self, app: &'a App) -> Option<&'a Session> {
-        if !self.preview || self.help.is_some() {
+        if !self.preview || self.help.is_some() || self.remote.is_some() {
             return None;
         }
         let selected = self.selection(app);
@@ -734,6 +758,7 @@ fn shortcuts(
     layout: &Layout,
     git: bool,
     tools_focused: bool,
+    linked_views: bool,
     mut visit: impl FnMut(Rect, &str, &str),
 ) {
     let area = layout.footer;
@@ -746,6 +771,9 @@ fn shortcuts(
             x = x.saturating_add(width + 2);
         }
     };
+    if linked_views {
+        add("]", "view");
+    }
     if tools_focused {
         if area.width >= 59 {
             add("←→", "category");
@@ -786,6 +814,39 @@ fn shortcuts(
     }
     visit(Rect::new(end, area.y, 6, 1), "?", "keys");
     visit(Rect::new(end + 8, area.y, 8, 1), "Esc", "back");
+}
+
+fn linked_shortcuts(layout: &Layout, mut visit: impl FnMut(Rect, &str, &str)) {
+    let area = layout.footer;
+    let mut x = area.x;
+    for (key, label) in [
+        ("]", "view"),
+        ("↑↓", "browse"),
+        ("p", "preview"),
+        ("v", "layout"),
+        ("?", "keys"),
+        ("Esc", "back"),
+    ] {
+        if key == "v" && !layout.can_split {
+            continue;
+        }
+        let width = (key.width() + 1 + label.width()) as u16;
+        if width <= area.right().saturating_sub(x) {
+            visit(Rect::new(x, area.y, width, 1), key, label);
+            x = x.saturating_add(width + 2);
+        }
+    }
+}
+
+fn draw_shortcut(frame: &mut Frame, area: Rect, key: &str, action: &str, theme: Theme) {
+    let width = key.width() as u16;
+    write(frame, Rect { width, ..area }, key, theme.primary.bold());
+    write(
+        frame,
+        Rect::new(area.x + width + 1, area.y, area.width - width - 1, 1),
+        action,
+        theme.muted,
+    );
 }
 
 fn shortcut_key(key: &str) -> Option<KeyCode> {
@@ -937,6 +998,10 @@ fn navigation(
     tick
 }
 
+fn dashboard_fits(bounds: Rect) -> bool {
+    bounds.height >= 3 && bounds.width >= 18
+}
+
 pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duration> {
     let bounds = frame.area();
     overview.bounds.set(bounds);
@@ -945,14 +1010,24 @@ pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duratio
         return None;
     }
     let theme = Theme::for_window(app);
-    if bounds.height < 3 || bounds.width < 18 {
+    if !dashboard_fits(bounds) {
         overview.motion.stop();
         write(frame, bounds, "Workspace overview", theme.primary.bold());
         return None;
     }
     if let Some(offset) = overview.help {
         overview.motion.stop();
-        preview::help(frame, bounds, offset, theme);
+        preview::help(frame, bounds, offset, theme, help_entries(app));
+        return None;
+    }
+    if let Some(rows) = overview.linked_rows(app) {
+        overview.motion.stop();
+        let layout = rows.layout(app, bounds, overview.preview);
+        header(frame, app, &layout, theme);
+        rows.draw(frame, &layout, theme);
+        linked_shortcuts(&layout, |area, key, action| {
+            draw_shortcut(frame, area, key, action, theme)
+        });
         return None;
     }
     let selected = overview.selection(app);
@@ -965,6 +1040,7 @@ pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duratio
         app.window_focused && app.alert.is_none(),
     );
     header(frame, app, &layout, theme);
+    remote::draw_tabs(frame, &app.remote_jobs, layout.separator, None, theme);
     let selection_tick = navigation(
         frame,
         app,
@@ -1006,16 +1082,8 @@ pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duratio
             &layout,
             selected.project.repository.is_some(),
             overview.tools_focused,
-            |area, key, action| {
-                let width = key.width() as u16;
-                write(frame, Rect { width, ..area }, key, theme.primary.bold());
-                write(
-                    frame,
-                    Rect::new(area.x + width + 1, area.y, area.width - width - 1, 1),
-                    action,
-                    theme.muted,
-                );
-            },
+            !app.remote_jobs.is_empty(),
+            |area, key, action| draw_shortcut(frame, area, key, action, theme),
         );
     }
     overview.motion.running.set(selection_tick.is_some());
@@ -1090,7 +1158,12 @@ const HELP: &[(&str, &str)] = &[
     ("Click", "Select entry"),
     ("Double-click", "Enter or open"),
     ("Scroll", "Move selection"),
+    ("[ / ]", "Switch linked-job views (status only)"),
 ];
+
+fn help_entries(app: &App) -> &'static [(&'static str, &'static str)] {
+    &HELP[..HELP.len() - usize::from(app.remote_jobs.is_empty())]
+}
 
 #[cfg(test)]
 mod tests {

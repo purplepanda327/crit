@@ -6,6 +6,8 @@ pub(crate) use watchdog::run as watchdog;
 use crate::{intent::Agent, settings::Settings};
 use anyhow::{Context, Result};
 use semver::Version;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::{
     env,
     ffi::{CString, OsStr},
@@ -16,7 +18,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -100,6 +102,7 @@ impl UpdateProcess {
                     .join(" ")
             )
         };
+        #[cfg(target_os = "linux")]
         let mut command = if let Some(timeout) = locate("timeout").ok().flatten() {
             let mut command = Command::new(timeout);
             if grace.is_zero() {
@@ -118,11 +121,13 @@ impl UpdateProcess {
             ]);
             command
         };
-        command.arg(path);
+        #[cfg(not(target_os = "linux"))]
+        let mut command = watchdog::command(deadline, grace, path, arguments)?;
+        #[cfg(target_os = "linux")]
+        command.arg(path).args(arguments);
         let output = tempfile::tempfile().context("capture updater output")?;
         let started = Instant::now();
         let child = command
-            .args(arguments)
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output.try_clone()?)
@@ -349,7 +354,7 @@ fn check_opencode(
     if published.major == installed.major && published.cmp_precedence(&installed).is_gt() {
         // The launcher can be published before its native binary. Do not start an installer
         // until the exact dependency for this machine is available.
-        let platform_package = platform_package(env::consts::ARCH);
+        let platform_package = platform_package(env::consts::OS, env::consts::ARCH);
         check_platform_dependency(&metadata, &platform_package)?;
         let platform = release(&format!(
             "https://registry.npmjs.org/{}/{published}",
@@ -384,14 +389,15 @@ fn release_version(metadata: &serde_json::Value, package: &str) -> Result<Versio
     )
 }
 
-fn platform_package(arch: &str) -> String {
+fn platform_package(os: &str, arch: &str) -> String {
     let arch = match arch {
         "x86_64" => "x64",
         "x86" => "ia32",
         "aarch64" => "arm64",
         arch => arch,
     };
-    format!("@opencode/cli-linux-{arch}")
+    let os = if os == "macos" { "darwin" } else { os };
+    format!("@opencode/cli-{os}-{arch}")
 }
 
 fn check_platform_dependency(metadata: &serde_json::Value, package: &str) -> Result<()> {
@@ -651,6 +657,7 @@ exit 9"#,
     }
 
     /// Whether process `pid` still runs: it is neither gone nor dead and waiting to be reaped.
+    #[cfg(target_os = "linux")]
     fn running(pid: u32) -> bool {
         // The state follows the command name, which ends at the last parenthesis.
         fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
@@ -659,6 +666,7 @@ exit 9"#,
         })
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn updaters_past_the_deadline_are_stopped_with_everything_they_started() {
         let directory = tempfile::tempdir().unwrap();
@@ -730,7 +738,7 @@ exit 9"#,
         )
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        let platform = platform_package(env::consts::ARCH);
+        let platform = platform_package(env::consts::OS, env::consts::ARCH);
         let requests = std::cell::RefCell::new(Vec::new());
         let result = check_opencode(&binary, mode, |url| {
             requests.borrow_mut().push(url.to_owned());
@@ -797,14 +805,18 @@ exit 9"#,
 
     #[test]
     fn npm_release_metadata_requires_matching_v2_launcher_and_platform_versions() {
+        assert_eq!(
+            platform_package("macos", "aarch64"),
+            "@opencode/cli-darwin-arm64"
+        );
         let mut metadata = serde_json::json!({
             "name": "@opencode/cli",
             "version": "2.2.0",
             "optionalDependencies": { "@opencode/cli-linux-x64": "2.2.0" }
         });
-        let package = platform_package("x86_64");
+        let package = platform_package("linux", "x86_64");
         assert!(check_platform_dependency(&metadata, &package).is_ok());
-        let arm_package = platform_package("aarch64");
+        let arm_package = platform_package("linux", "aarch64");
         assert!(check_platform_dependency(&metadata, &arm_package).is_err());
         metadata["optionalDependencies"]["@opencode/cli-linux-arm64"] = "2.2.0".into();
         assert!(check_platform_dependency(&metadata, &arm_package).is_ok());

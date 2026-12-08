@@ -1,16 +1,17 @@
 use crate::native_chat::is_uuid;
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(target_os = "linux", test))]
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{BufReader, ErrorKind, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
+    io::{BufReader, ErrorKind},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
+#[cfg(target_os = "linux")]
+use std::{io::Write, os::unix::fs::MetadataExt};
 
 pub const YOLO: &str = "--approval-mode=yolo";
 
@@ -25,9 +26,11 @@ pub fn arguments(id: &str, restore: bool) -> Result<Vec<String>> {
 
 // Gemini discovers locally installed extensions by their manifest. The hook is
 // active only when a Crit launcher supplies its private socket and reporter.
+#[cfg(target_os = "linux")]
 const MANIFEST: &str = r#"{"name":"crit-session","version":"1.0.0","description":"Report the current Gemini conversation to its Crit pane."}"#;
 // Pin the reporter to the ancestor window, including after its installed binary is replaced.
 // A workspace .env can supply environment variables to Gemini.
+#[cfg(target_os = "linux")]
 fn hook_definition(executable: &Path, legacy: bool) -> Result<Vec<u8>> {
     let trusted = executable
         .to_str()
@@ -69,10 +72,12 @@ fn gemini_home() -> Result<PathBuf> {
     Ok(PathBuf::from(home))
 }
 
+#[cfg(target_os = "linux")]
 pub fn install_hooks() -> Result<()> {
     install_in(&gemini_home()?.join(".gemini/extensions"))
 }
 
+#[cfg(target_os = "linux")]
 fn install_in(extensions: &Path) -> Result<()> {
     use std::ffi::CString;
 
@@ -171,11 +176,13 @@ fn install_in(extensions: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn same_as_running(path: &Path) -> Result<bool> {
     let me = fs::metadata("/proc/self/exe")?;
     Ok(fs::metadata(path).is_ok_and(|file| file.ino() == me.ino() && file.dev() == me.dev()))
 }
 
+#[cfg(target_os = "linux")]
 fn file_matches(path: &Path, expected: &[u8]) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|file| file.is_file() && file.len() == expected.len() as u64)
@@ -376,6 +383,7 @@ mod tests {
         assert!(arguments("latest", true).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn extension_install_is_idempotent_and_preserves_foreign_files() {
         let dir = tempfile::tempdir().unwrap();

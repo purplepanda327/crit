@@ -22,9 +22,13 @@ Use separate enrollment for personal execution profiles. A machine can host both
 * **Personal execution.** Each worker supplies its own CPU, memory, disk, tools and account access. Declare a job portable only when an enrolled destination has the required environment and the project owner has allowed its checkpoint to travel there. Linux-only and macOS-only jobs stay on compatible workers.
 * **Company Workbox.** Exclude the work profile from personal discovery, activity counts, checkpoint creation for peers and takeover. This covers credentials, project files, agent state, company network access and even the existence of a company task. A personal collector reads its own enrolled profile only. Keep the Mac's intentional SSH access separate from the personal activity view.
 
+A work-in-progress branch pushed from Workbox to the company's approved GitLab preserves the committed files while the desktop is off. The developer can fetch that revision in Workbox when it returns. Keep company branch names and commit IDs inside the work boundary. Recovering a running task also requires its progress and next step, and an interrupted command may need to run again.
+
 ## Personal job inheritance
 
 Start with one resumable agent and one personal project. A portable checkpoint needs a recorded safe step, the working files required to continue (including relevant uncommitted edits), and the minimum task context the agent can actually resume with. A chat reference or a tmux pane ID alone cannot restore a job on another machine. If a provider needs additional history, make that part of the explicit checkpoint policy before enabling inheritance. A peer that can see status has no automatic right to receive a checkpoint.
+
+For a portable personal Git project, use a pushed commit ID as the checkpoint's baseline. The destination can fetch that revision from the project's approved remote, then apply the permitted changes saved since that commit.
 
 For a planned shutdown, pause the source at a safe step, transfer the checkpoint to the approved destination, and wait for acknowledgement before releasing ownership. The destination claims the next ownership generation, restores the job and reports that it is running. Retrying the transfer or the claim must not launch a second job.
 

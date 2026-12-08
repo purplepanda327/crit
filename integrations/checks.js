@@ -1,6 +1,7 @@
 // Opt-in launch-scoped client. Unused lifecycle hooks never contact the checker;
 // the coordinator owns FIFO, liveness and automatic/manual ownership checks.
 import { spawn } from "node:child_process";
+import os from "node:os";
 import { isAbsolute } from "node:path";
 
 export const CHECK_INSTRUCTIONS = `Shared checking is optional. Run normal project commands, including Docker/Compose commands, directly unless the user or project explicitly requires shared coordination; they do not depend on Crit's checker being available. When shared checking is requested, acquire crit_check (action acquire); it waits FIFO and returns the owner's service endpoints. Use those endpoints, and run coordinated host check processes with "$CRIT_BIN" check exec -- PROGRAM ARGS. Release an acquired turn in finally, including failures/aborts. Manual/UI-pinned turns are not released by agent lifecycle cleanup.`;
@@ -8,7 +9,7 @@ export const CHECK_DESCRIPTION = "Opt into the project's exclusive shared checki
 const LIMIT = 32 * 1024;
 
 export function createCheckClient(env = process.env) {
-  if (env.CRIT_ENV !== "1" || !isAbsolute(env.CRIT_BIN || "") || !env.CRIT_WINDOW_PID || !env.CRIT_SESSION ||
+  if (os.platform() !== "linux" || env.CRIT_ENV !== "1" || !isAbsolute(env.CRIT_BIN || "") || !env.CRIT_WINDOW_PID || !env.CRIT_SESSION ||
       env.CRIT_AGENT_PID !== String(process.pid)) return;
   // Snapshot launch identity; unrelated nested harnesses cannot retarget this client.
   const ownerEnv = { ...env };

@@ -39,23 +39,22 @@ const concepts = [
         <div class="intro-note">
           <span class="note-index">[ SELECT A DIRECTION ]</span>
           <p>Same terminal.<br />Three personalities.</p>
-          <div class="intro-detail">Independent coding worktrees. One demand-started checking runtime per project, with exclusive FIFO turns. Explore the pages and try the workspace illustrations.</div>
+          <div class="intro-detail">Independent coding worktrees. One demand-started Linux checking runtime per project, with exclusive FIFO turns. Explore the pages and try the workspace illustrations.</div>
         </div>
       </section>
 
       <section id="concepts" class="concepts" aria-label="Landing-page concepts">
         {concepts.map((concept) => (
-          <a class={`concept-card ${concept.id}`} href={`/${concept.id}/`} aria-labelledby={`${concept.id}-name ${concept.id}-action`}>
+          <article class={`concept-card ${concept.id}`}>
             <div class="card-meta"><span>{concept.number} / {concept.category}</span><div class="swatches" aria-hidden="true">{concept.colors.map(color => <i style={`--swatch: ${color}`}></i>)}</div></div>
             <div class="preview-frame">
               <img src={`/previews/${concept.id}.webp`} alt={`${concept.name} landing-page desktop preview`} width="1440" height="1080" loading="eager" />
               <div class="preview-open" aria-hidden="true">Explore concept <span>↗</span></div>
             </div>
-            <div class="card-heading"><h2 id={`${concept.id}-name`}>{concept.name}</h2><span class="card-arrow" aria-hidden="true">↗</span></div>
+            <div class="card-heading"><h2><a class="card-link" href={`/${concept.id}/`}>{concept.name}<span class="sr-only"> — open full design</span></a></h2><span class="card-arrow" aria-hidden="true">↗</span></div>
             <p class="card-description">{concept.description}</p>
             <div class="card-tags">{concept.tags.map(tag => <span>{tag}</span>)}</div>
-            <span id={`${concept.id}-action`} class="sr-only">Open full design</span>
-          </a>
+          </article>
         ))}
       </section>
 
@@ -78,7 +77,7 @@ const concepts = [
   .wordmark-dot { margin-left: -9px; color: #6d8146; }
   .mark { display: grid; place-items: center; width: 30px; height: 30px; margin-right: 3px; background: #c3f66c; font-size: 32px; font-weight: 500; line-height: 1; letter-spacing: 0; }
   .nav-note, .nav-link, .eyebrow, .note-index, .card-meta, .card-tags, .gallery-footer, .preview-open { font-family: var(--font-mono); }
-  .nav-note { font-size: 10px; letter-spacing: .07em; color: #71766b; }
+  .nav-note { font-size: 10px; letter-spacing: .07em; color: #626a5b; }
   .nav-link { font-size: 11px; display: flex; gap: 22px; text-decoration: none; align-items: center; }
   .nav-link span { font-family: var(--font-sans); font-size: 22px; }
   .intro { display: flex; justify-content: space-between; align-items: end; gap: 60px; padding: 87px 0 66px; }
@@ -87,33 +86,35 @@ const concepts = [
   h1 { font-family: var(--font-display); margin: 0; font-size: clamp(48px, 4.9vw, 76px); font-weight: 500; line-height: 1.045; letter-spacing: -.063em; }
   h1 > span { color: #819d54; }
   .intro-note { width: 265px; flex-shrink: 0; padding-bottom: 5px; }
-  .note-index { font-size: 9px; color: #858b7e; letter-spacing: .02em; }
+  .note-index { font-size: 9px; color: #646e5c; letter-spacing: .02em; }
   .intro-note > p { margin: 19px 0 14px; font-size: 21px; letter-spacing: -.035em; line-height: 1.35; }
-  .intro-detail { font-size: 12px; color: #71766b; line-height: 1.75; max-width: 240px; }
+  .intro-detail { font-size: 12px; color: #626a5b; line-height: 1.75; max-width: 240px; }
   .concepts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; scroll-margin-top: 32px; }
-  .concept-card { min-width: 0; text-decoration: none; }
-  .card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; font-size: 9px; letter-spacing: .055em; color: #7d8376; }
+  .concept-card { position: relative; min-width: 0; }
+  .card-link { text-decoration: none; }
+  .card-link::after { content: ''; position: absolute; inset: 0; }
+  .card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; font-size: 9px; letter-spacing: .055em; color: #646e5c; }
   .swatches { display: flex; gap: 3px; }
   .swatches i { width: 10px; height: 10px; border-radius: 50%; background: var(--swatch); border: 1px solid #0000000b; }
   .preview-frame { position: relative; aspect-ratio: 4 / 3; overflow: hidden; border: 1px solid #242a1414; background: #e7e8df; }
   .preview-frame img { width: 100%; height: 100%; object-fit: cover; object-position: top; transition: transform .45s cubic-bezier(.2,.65,.3,1); }
   .preview-open { position: absolute; bottom: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: center; padding: 13px 15px; background: #f7f8f0f0; color: #272c20; border: 1px solid #fff8; font-size: 10px; transform: translateY(75px); transition: transform .3s ease; backdrop-filter: blur(12px); }
   .preview-open span { font-family: var(--font-sans); font-size: 17px; }
-  .concept-card:hover .preview-frame img, .concept-card:focus-visible .preview-frame img { transform: scale(1.035); }
-  .concept-card:hover .preview-open, .concept-card:focus-visible .preview-open { transform: translateY(0); }
+  .concept-card:hover .preview-frame img, .concept-card:focus-within .preview-frame img { transform: scale(1.035); }
+  .concept-card:hover .preview-open, .concept-card:focus-within .preview-open { transform: translateY(0); }
   .card-heading { display: flex; align-items: center; justify-content: space-between; margin-top: 23px; }
   h2 { margin: 0; font-family: var(--font-display); font-size: 27px; font-weight: 500; letter-spacing: -.045em; }
   .card-arrow { font-size: 23px; line-height: 1; color: #6d7564; transition: transform .2s ease; }
   .concept-card:hover .card-arrow { transform: translate(3px,-3px); }
-  .card-description { font-size: 12px; color: #71766b; line-height: 1.7; max-width: 310px; margin: 13px 0 20px; }
-  .card-tags { display: flex; gap: 8px; flex-wrap: wrap; font-size: 8px; color: #6b7361; }
+  .card-description { font-size: 12px; color: #626a5b; line-height: 1.7; max-width: 310px; margin: 13px 0 20px; }
+  .card-tags { display: flex; gap: 8px; flex-wrap: wrap; font-size: 8px; color: #616b57; }
   .card-tags span { padding: 6px 8px; border: 1px solid #d7dbd0; }
   .closing { display: flex; align-items: center; gap: 25px; border-top: 1px solid #d5d7ce; margin-top: 73px; padding: 40px 0 43px; }
   .closing-mark { width: 34px; height: 34px; flex-shrink: 0; color: #8b9b72; }
   .closing p { margin: 0; font-size: 17px; letter-spacing: -.035em; line-height: 1.5; }
-  .closing p span { color: #79816f; }
-  .closing-note { margin-left: auto; font-size: 10px; color: #828879; line-height: 1.9; }
-  .gallery-footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 24px 0 32px; border-top: 1px solid #d5d7ce; color: #898f81; font-size: 8px; letter-spacing: .025em; }
+  .closing p span { color: #647059; }
+  .closing-note { margin-left: auto; font-size: 10px; color: #646e5c; line-height: 1.9; }
+  .gallery-footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 24px 0 32px; border-top: 1px solid #d5d7ce; color: #646e5c; font-size: 8px; letter-spacing: .025em; }
   .gallery-footer a { text-decoration: none; color: #4e5845; }
   @media (min-width: 1700px) { .intro { padding-top: 104px; } }
   @media (max-width: 1000px) {

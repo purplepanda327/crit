@@ -1,7 +1,13 @@
 //! The desktop wrapper draws native controls over the same hit targets the TUI rendered.
-use crate::{app::App, keys::Action};
+use crate::{
+    app::{App, TabHit, Workspace, WorkspaceView},
+    keys::Action,
+    link::{DeviceId, JobId},
+};
+use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     env,
     hash::{DefaultHasher, Hash, Hasher},
     os::{
@@ -23,6 +29,9 @@ pub struct PaletteInput {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PaletteAction {
     Open,
+    Toolbar {
+        target: ToolbarTarget<'static>,
+    },
     Edit {
         revision: u64,
         query: String,
@@ -39,6 +48,90 @@ pub enum PaletteAction {
     Ask,
     NativeKeys,
     ExitNativeKeys,
+}
+
+/// Identities outlive a redraw. A GTK click can arrive after the same cells
+/// have been assigned to a different tab or a different device's job.
+#[derive(Deserialize, Hash, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolbarTarget<'a> {
+    Tab {
+        workspace: u64,
+        session: Option<u64>,
+    },
+    Chat {
+        device: Option<Cow<'a, DeviceId>>,
+        job: Cow<'a, JobId>,
+    },
+    Filter,
+    MoreChats {
+        filtered: bool,
+        device: Option<Cow<'a, DeviceId>>,
+    },
+    NewTab {
+        workspace: u64,
+    },
+}
+
+fn tab_view<'a>(app: &'a App, hit: &TabHit) -> Option<(&'a Workspace, &'a WorkspaceView)> {
+    let project = hit
+        .project
+        .map_or(Some(&app.project), |slot| app.saved_projects.get(slot))?;
+    Some((
+        project.workspaces.get(hit.workspace)?,
+        app.tab_views.get(hit.view)?,
+    ))
+}
+
+fn tab_target(work: &Workspace, view: &WorkspaceView) -> Option<ToolbarTarget<'static>> {
+    let session = match view.session {
+        Some(slot) => Some(work.sessions.get(slot)?.id),
+        None => None,
+    };
+    Some(ToolbarTarget::Tab {
+        workspace: work.instance,
+        session,
+    })
+}
+
+fn chat_target(app: &App, index: Option<usize>) -> Option<ToolbarTarget<'_>> {
+    if let Some(index) = index {
+        let (device, job) = app.chat_strip.chips.get(index)?.identity();
+        Some(ToolbarTarget::Chat {
+            device: device.map(Cow::Borrowed),
+            job: Cow::Borrowed(job),
+        })
+    } else {
+        Some(ToolbarTarget::MoreChats {
+            filtered: app.chat_strip.is_filtered(),
+            device: app.chat_strip.filtered_peer().map(Cow::Borrowed),
+        })
+    }
+}
+
+/// Resolve a native click against the current, visible hit map before sending
+/// it through the same mouse handler as a TUI click.
+pub(crate) fn toolbar_hit(app: &App, target: &ToolbarTarget<'_>) -> Option<Rect> {
+    if app.panes.iter().map(|pane| pane.area.y).min().unwrap_or(0) == 0 {
+        return None;
+    }
+    match target {
+        ToolbarTarget::Tab { .. } => app.tab_hits.iter().find_map(|hit| {
+            let (work, view) = tab_view(app, hit)?;
+            (tab_target(work, view)?.eq(target)).then_some(hit.area)
+        }),
+        ToolbarTarget::Chat { .. } | ToolbarTarget::MoreChats { .. } => app
+            .chat_strip
+            .hits
+            .iter()
+            .find_map(|(area, index)| (chat_target(app, *index)?.eq(target)).then_some(*area)),
+        ToolbarTarget::Filter => app.chat_strip.filter_hit,
+        ToolbarTarget::NewTab { workspace } if *workspace == app.focused().instance => app
+            .chrome_hits
+            .iter()
+            .find_map(|(area, action)| (*action == Action::NewTab).then_some(*area)),
+        ToolbarTarget::NewTab { .. } => None,
+    }
 }
 
 #[derive(Serialize, Hash)]
@@ -58,6 +151,7 @@ pub struct Publisher {
 
 #[derive(Serialize, Hash)]
 struct Tab<'a> {
+    target: ToolbarTarget<'a>,
     title: &'a str,
     full_title: &'a str,
     suffix: Option<&'a str>,
@@ -75,12 +169,15 @@ struct Actions {
     palette: Option<[u16; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_tab: Option<[u16; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_tab_target: Option<ToolbarTarget<'static>>,
 }
 
-#[derive(Clone, Copy, Hash, Serialize)]
-struct Overflow {
+#[derive(Hash, Serialize)]
+struct Overflow<'a> {
     count: usize,
     x: u16,
+    target: ToolbarTarget<'a>,
 }
 
 #[derive(Hash, Serialize)]
@@ -94,14 +191,15 @@ struct ChatFilter<'a> {
 #[derive(Serialize)]
 struct Presentation<'a> {
     modal: bool,
+    toolbar_enabled: bool,
     finding: bool,
     native_keys: bool,
     strip_rows: u16,
     compact: bool,
-    before: Option<Overflow>,
-    after: Option<Overflow>,
+    before: Option<Overflow<'a>>,
+    after: Option<Overflow<'a>>,
     chat_filter: Option<ChatFilter<'a>>,
-    chat_overflow: Option<Overflow>,
+    chat_overflow: Option<Overflow<'a>>,
     palette: Option<Palette<'a>>,
     tabs: Vec<Tab<'a>>,
     chats: Vec<Tab<'a>>,
@@ -114,7 +212,12 @@ fn actions(app: &App) -> Actions {
         let center = Some([hit.x + hit.width / 2, hit.y]);
         match action {
             Action::Palette => result.palette = center,
-            Action::NewTab => result.new_tab = center,
+            Action::NewTab => {
+                result.new_tab = center;
+                result.new_tab_target = Some(ToolbarTarget::NewTab {
+                    workspace: app.focused().instance,
+                });
+            }
             _ => {}
         }
     }
@@ -201,6 +304,9 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
         .collect();
     app.chat_strip.set_peers(&peers);
     let (socket, receiver) = UnixDatagram::pair().unwrap();
+    // Match the launcher's frame buffers; Darwin defaults to 2 KiB per datagram.
+    rustix::net::sockopt::set_socket_send_buffer_size(&socket, 262144).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&receiver, 262144).unwrap();
     receiver.set_nonblocking(true).unwrap();
     let mut publisher = Publisher {
         socket,
@@ -231,12 +337,29 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
             assert_eq!(chats[1]["full_title"], "Workbox [Work]: Ship");
             assert_eq!(chats[0]["indicator"]["state"], "blocked");
             assert!(frame["chat_overflow"].is_null());
+            let input: PaletteInput = serde_json::from_value(json!({
+                "op": "toolbar", "request": 0, "target": chats[0]["target"]
+            }))
+            .unwrap();
+            let PaletteAction::Toolbar { target } = input.action else {
+                unreachable!()
+            };
+            assert_eq!(toolbar_hit(&app, &target), Some(app.chat_strip.hits[0].0));
+            // A queued click follows the same peer and job after a reorder. A
+            // replacement with the same caption cannot receive the old click.
+            app.chat_strip.chips.swap(0, 1);
+            assert_eq!(toolbar_hit(&app, &target), Some(app.chat_strip.hits[1].0));
+            let removed = app.chat_strip.chips.remove(1);
+            assert!(toolbar_hit(&app, &target).is_none());
+            app.chat_strip.chips.insert(1, removed);
+            app.chat_strip.chips.swap(0, 1);
         } else {
             let (area, target) = app.chat_strip.hits.last().unwrap();
             assert!(target.is_none());
             assert_eq!(
                 frame["chat_overflow"],
-                json!({"count": 5 - chats.len(), "x": area.x + area.width / 2})
+                json!({"count": 5 - chats.len(), "x": area.x + area.width / 2,
+                    "target": {"kind": "more_chats", "filtered": false, "device": null}})
             );
         }
         for (tab, (area, _)) in chats.iter().zip(&app.chat_strip.hits) {
@@ -244,6 +367,17 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
             assert_eq!(tab["width"], area.width);
         }
     }
+    app.native_keys = true;
+    assert!(publisher.draw(&app));
+    let n = receiver.recv(&mut bytes).unwrap();
+    let frame: Value = serde_json::from_slice(&bytes[..n]).unwrap();
+    assert_eq!(frame["modal"], true);
+    assert_eq!(frame["toolbar_enabled"], true);
+    app.open_chat_filter();
+    assert!(publisher.draw(&app));
+    let n = receiver.recv(&mut bytes).unwrap();
+    let frame: Value = serde_json::from_slice(&bytes[..n]).unwrap();
+    assert_eq!(frame["toolbar_enabled"], false);
 }
 
 impl Publisher {
@@ -330,10 +464,8 @@ impl Publisher {
 
     /// Return false only when the socket was full and needs another draw to retry.
     pub fn draw(&mut self, app: &App) -> bool {
-        let modal = app.modal.is_some()
-            || app.alert.is_some()
-            || !app.interaction_visible
-            || app.native_keys;
+        let toolbar_enabled = app.modal.is_none() && app.alert.is_none() && app.interaction_visible;
+        let modal = !toolbar_enabled || app.native_keys;
         let finding = matches!(app.modal, Some(crate::app::Modal::Find(_)))
             && app.alert.is_none()
             && app.interaction_visible
@@ -353,9 +485,11 @@ impl Publisher {
         let overflow = |before| {
             app.tab_hits.iter().find_map(|hit| {
                 let (left, count) = hit.overflow?;
+                let (work, view) = tab_view(app, hit)?;
                 (strip && left == before).then_some(Overflow {
                     count,
                     x: hit.area.x + hit.area.width / 2,
+                    target: tab_target(work, view)?,
                 })
             })
         };
@@ -381,11 +515,7 @@ impl Publisher {
             if !strip || hit.area.width == 0 || hit.overflow.is_some() {
                 return None;
             }
-            let project = hit
-                .project
-                .map_or(Some(&app.project), |slot| app.saved_projects.get(slot))?;
-            let work = project.workspaces.get(hit.workspace)?;
-            let view = app.tab_views.get(hit.view)?;
+            let (work, view) = tab_view(app, hit)?;
             let title = if hit.abbreviated {
                 view.suffix().unwrap_or(view.label())
             } else if hit.compact
@@ -396,6 +526,7 @@ impl Publisher {
                 &view.title
             };
             Some(Tab {
+                target: tab_target(work, view)?,
                 title,
                 full_title: &view.title,
                 suffix: view
@@ -424,6 +555,7 @@ impl Publisher {
                 JobState::Stopped => ("Stopped", None),
             };
             Some(Tab {
+                target: chat_target(app, *index)?,
                 title: chip.label(),
                 full_title: &chip.title,
                 suffix: None,
@@ -436,9 +568,12 @@ impl Publisher {
         });
         let chat_overflow = chat_hits
             .find_map(|(area, index)| index.is_none().then_some(area))
-            .map(|area| Overflow {
-                count: app.chat_strip.chips.len() - chats.clone().count(),
-                x: area.x + area.width / 2,
+            .and_then(|area| {
+                Some(Overflow {
+                    count: app.chat_strip.chips.len() - chats.clone().count(),
+                    x: area.x + area.width / 2,
+                    target: chat_target(app, None)?,
+                })
             });
         let actions = if !strip {
             Actions::default()
@@ -450,14 +585,15 @@ impl Publisher {
         let mut hash = DefaultHasher::new();
         (
             modal,
+            toolbar_enabled,
             finding,
             app.native_keys,
             strip_rows,
             compact,
-            before,
-            after,
+            &before,
+            &after,
             &chat_filter,
-            chat_overflow,
+            &chat_overflow,
             &actions,
         )
             .hash(&mut hash);
@@ -479,6 +615,7 @@ impl Publisher {
         }
         let frame = Presentation {
             modal,
+            toolbar_enabled,
             finding,
             native_keys: app.native_keys,
             strip_rows,
@@ -507,7 +644,10 @@ impl Publisher {
                 self.last_sent = Some(key);
                 true
             }
-            Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+            Err(error) => {
+                error.kind() != std::io::ErrorKind::WouldBlock
+                    && error.raw_os_error() != Some(libc::ENOBUFS)
+            }
         }
     }
 }

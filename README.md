@@ -1,6 +1,6 @@
 # Crit
 
-Crit is a Linux terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
+Crit is a terminal workspace for Linux and macOS for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
 
 ## Get started
 
@@ -16,9 +16,11 @@ In settings, enable the agent CLIs installed in this environment. Crit supports 
 
 Crit starts and resumes interactive Codex, Claude Code, and Gemini CLI sessions in YOLO mode. Codex skips approvals and disables its own sandbox, Claude skips permission prompts, and Gemini automatically approves tool calls. In a Crit shell, these defaults apply unless you pass a permission mode yourself. If you resume Codex on a custom remote server, that server controls permissions. OMP and OpenCode use their own permission settings.
 
-To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
+To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Ghostty on macOS, run `crit setup ghostty` once. In a Ghostty tab, plain `crit` takes over that tab’s shortcuts. **⌘T** or **Ctrl+Shift+T** opens a Crit tab, **Ctrl+Tab** switches tabs, and **⌘W** opens Crit’s close confirmation. **F12** returns shortcuts to Ghostty and toggles them back. Quitting Crit restores the previous bindings. **⌘C**, **⌘V**, and font-size shortcuts keep their Ghostty behavior. If macOS prompts to control Ghostty, allow it to activate the tab’s key table. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
 
 ## Open and manage sessions
+
+Closing the terminal tab or window ends a plain `crit` session and releases its saved workspace. The next `crit` can restore it. If you open a second terminal while the first one still owns the workspace, the second shows **Unsaved** and keeps its changes separate.
 
 | Action | How |
 | --- | --- |
@@ -30,4 +32,4 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |
 
-For a graphical window, run `crit desktop`. It uses Python 3, PyGObject, GTK 3, and VTE 2.91. For details on session restoration, agent updates, check environments, and scratch cleanup, run `crit --help`.
+For a graphical window on Linux, run `crit desktop`. It uses Python 3, PyGObject, GTK 3, and VTE 2.91. For details on session restoration, agent updates, check environments, and scratch cleanup, run `crit --help`.

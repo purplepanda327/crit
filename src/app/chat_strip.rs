@@ -50,6 +50,10 @@ pub(crate) struct ChatChip {
 }
 
 impl ChatChip {
+    pub(crate) fn identity(&self) -> (Option<&DeviceId>, &JobId) {
+        (self.key.device.as_ref(), &self.key.job)
+    }
+
     pub fn label(&self) -> &str {
         &self.caption()[self.label_start..]
     }
@@ -113,6 +117,13 @@ fn name_host_chats(chips: &mut [ChatChip], names: &[(Cow<'_, str>, Option<&str>)
 }
 
 impl ChatStrip {
+    pub(crate) fn filtered_peer(&self) -> Option<&DeviceId> {
+        match &self.scope {
+            Scope::Peer(device) => Some(device),
+            _ => None,
+        }
+    }
+
     pub fn is_filtered(&self) -> bool {
         self.scope != Scope::All
     }
@@ -228,7 +239,7 @@ impl App {
         project_slots(&self.project, &self.saved_projects)
             .flat_map(|(_, p)| &p.workspaces)
             .flat_map(|w| &w.sessions)
-            .filter_map(|s| Some((s.remote_host.as_ref().filter(|_| live_link_pane(s))?, s.id)))
+            .filter_map(|s| Some((s.remote_host.as_ref()?, s.id)))
     }
 
     pub(super) fn viewer_session(&self, device: &DeviceId, job: &JobId) -> Option<u64> {
@@ -469,6 +480,9 @@ impl App {
         let Some(Modal::ChatMenu(menu)) = &mut self.modal else {
             return Ok(false);
         };
+        if menu.bounds.get().is_empty() {
+            return Ok(false);
+        }
         let list = menu.list.get();
         let at = (mouse.column, mouse.row).into();
         let inside = list.contains(at);
@@ -521,6 +535,25 @@ mod tests {
         assert!(app.chat_strip.is_filtered());
         assert!(app.modal.is_none());
         assert!(app.native_keys);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw_window(frame, &mut app, true);
+            })
+            .unwrap();
+        let filter = || {
+            Event::DesktopPalette(crate::desktop_frame::PaletteInput {
+                request: 0,
+                action: crate::desktop_frame::PaletteAction::Toolbar {
+                    target: crate::desktop_frame::ToolbarTarget::Filter,
+                },
+            })
+        };
+        assert!(app.handle(filter()).unwrap());
+        assert!(app.native_keys && app.modal.is_some());
+        assert!(!app.handle(filter()).unwrap());
     }
 
     #[test]

@@ -583,6 +583,10 @@ impl Window {
     }
 
     fn open_at(profile: &Profile, rows: u16, cols: u16) -> Self {
+        Self::open_binary(profile, rows, cols, Path::new(CRIT))
+    }
+
+    fn open_binary(profile: &Profile, rows: u16, cols: u16, binary: &Path) -> Self {
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -591,7 +595,7 @@ impl Window {
                 pixel_height: 0,
             })
             .unwrap();
-        let mut command = CommandBuilder::new(CRIT);
+        let mut command = CommandBuilder::new(binary);
         command.arg("--no-kitty");
         command.cwd(&profile.home);
         for (key, value) in [
@@ -1062,6 +1066,88 @@ fn linked_checkouts(linux: &Profile, mac: &Profile) -> (PathBuf, PathBuf) {
 fn launches(profile: &Profile) -> Vec<String> {
     let text = fs::read_to_string(profile.home.join("claude-launches")).unwrap_or_default();
     text.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn clicking_a_disconnected_viewer_retries_in_the_same_tab() {
+    let temp = tempfile::tempdir().unwrap();
+    let mac = Profile::new(temp.path(), "mac");
+    let linux = Profile::new(temp.path(), "linux");
+    mac.ok(&["init"]);
+    linux.ok(&["init"]);
+    pair(&mac, &linux, "Linux", "Mac");
+    Window::seed(&mac, "local", "shell");
+    seed_idle_claude(
+        &linux,
+        &linux.home.join("crit"),
+        Some("0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11"),
+    );
+
+    // Keep the status connection live while individual viewer connections fail.
+    let transport = temp.path().join("transport");
+    let refusal = transport.with_extension("refusal");
+    fs::write(
+        &transport,
+        r#"#!/bin/sh
+if [ -f "$0.refusal" ]; then
+    IFS= read -r request
+    IFS= read -r reason < "$0.refusal"
+    printf '{"type":"failed","reason":"%s"}\n' "$reason"
+    exit
+fi
+exec /usr/bin/env "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&transport, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = mac.config();
+    config["peers"][0]["command"][0] = json!(transport);
+    fs::write(mac.config_path(), config.to_string()).unwrap();
+
+    let binary = temp.path().join("crit");
+    fs::copy(CRIT, &binary).unwrap();
+    let mut host = Window::open_binary(&linux, 25, 160, &binary);
+    host.drive(b"", "claude ready on linux");
+    // An update can replace the installed executable while the Linux host runs.
+    #[cfg(target_os = "linux")]
+    fs::remove_file(&binary).unwrap();
+    let mut viewer = Window::open(&mac);
+    let patience = Duration::from_secs(10);
+    viewer.drive_within(b"", "Linux: crit", patience);
+    for (tab, reason) in [
+        ("Linux: crit", "first refusal"),
+        ("crit @ Linux", "second refusal"),
+    ] {
+        fs::write(&refusal, format!("{reason}\n")).unwrap();
+        viewer.click_top(tab);
+        let top = viewer.wait_for_frame(b"", reason, patience, |screen| {
+            let text = screen.contents();
+            (text.contains(reason) && text.contains("Exited (")).then(|| Window::top_row(screen))
+        });
+        assert_eq!(top.matches("crit @ Linux").count(), 1, "{top}");
+        assert!(!top.contains("Linux: crit"), "{top}");
+    }
+    fs::remove_file(refusal).unwrap();
+    viewer.click_top("All ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.click_chat_menu("Linux");
+    viewer.drive(b"", "Linux ▾");
+    viewer.click_top("crit");
+    viewer.drive_within(b"", "claude ready on linux", patience);
+    viewer.drive(b"connected\r", "linux reply #1: connected");
+    viewer.click_top("Linux ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.click_chat_menu("All devices");
+    viewer.drive(b"", "All ▾");
+    viewer.click_top("crit @ Linux");
+    viewer.drive(b"still here\r", "linux reply #2: still here");
+    assert_eq!(
+        Window::top_row(viewer.screen.screen())
+            .matches("crit @ Linux")
+            .count(),
+        1
+    );
+    assert_eq!(launches(&linux).len(), 1);
 }
 
 #[test]

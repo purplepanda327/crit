@@ -22,6 +22,99 @@ pub fn supervise(args: &[OsString]) -> Result<()> {
 
 const INTERRUPTS: [i32; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "macos")]
+pub(crate) enum ProcessEvent {
+    Exited(libc::pid_t),
+    Signal(i32),
+}
+
+/// Darwin can watch a direct child or parent without consuming its exit status.
+#[cfg(target_os = "macos")]
+pub(crate) struct ProcessEvents(mio::Poll);
+
+#[cfg(target_os = "macos")]
+impl ProcessEvents {
+    pub(crate) fn watch(pid: libc::pid_t) -> io::Result<Self> {
+        let queue = Self(mio::Poll::new()?);
+        queue.watch_exit(pid)?;
+        Ok(queue)
+    }
+
+    fn watch_exit(&self, pid: libc::pid_t) -> io::Result<()> {
+        self.register(pid, libc::EVFILT_PROC, libc::EV_ONESHOT, libc::NOTE_EXIT)
+    }
+
+    fn register(&self, id: i32, filter: i16, flags: u16, fflags: u32) -> io::Result<()> {
+        use std::{os::fd::AsRawFd, ptr};
+        let change = libc::kevent {
+            ident: id as _,
+            filter,
+            flags: flags | libc::EV_ADD,
+            fflags,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        // mio supplies the close-on-exec kqueue. A changelist with no event slots
+        // installs the filter immediately and reports registration failures via errno.
+        if unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                &change,
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A timeout or EINTR returns control to the owner to recheck its absolute deadline.
+    pub(crate) fn wait(&self, deadline: Option<Instant>) -> io::Result<Option<ProcessEvent>> {
+        use std::{mem::MaybeUninit, os::fd::AsRawFd, ptr};
+        let timeout = deadline.map(|end| {
+            let left = end.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: left.as_secs().min(libc::time_t::MAX as u64) as _,
+                tv_nsec: left.subsec_nanos().into(),
+            }
+        });
+        let mut event = MaybeUninit::uninit();
+        let count = unsafe {
+            libc::kevent(
+                self.0.as_raw_fd(),
+                ptr::null(),
+                0,
+                event.as_mut_ptr(),
+                1,
+                timeout.as_ref().map_or(ptr::null(), ptr::from_ref),
+            )
+        };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if count <= 0 {
+            return Ok(None);
+        }
+        let event = unsafe { event.assume_init() };
+        if event.flags & libc::EV_ERROR != 0 {
+            return Err(io::Error::from_raw_os_error(event.data as _));
+        }
+        Ok(Some(if event.filter == libc::EVFILT_PROC {
+            ProcessEvent::Exited(event.ident as _)
+        } else {
+            ProcessEvent::Signal(event.ident as _)
+        }))
+    }
+}
 
 fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     // A direct child's parent changes when it is orphaned; no PID lookup or
@@ -51,9 +144,11 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     let mut inherited = tty_mask;
     unsafe {
         libc::sigemptyset(&mut tty_mask);
-        libc::sigaddset(&mut tty_mask, libc::SIGTTOU);
+        for signal in INTERRUPTS.into_iter().chain([libc::SIGTTOU]) {
+            libc::sigaddset(&mut tty_mask, signal);
+        }
         if libc::pthread_sigmask(libc::SIG_BLOCK, &tty_mask, &mut inherited) != 0 {
-            anyhow::bail!("could not block SIGTTOU for pane foreground handoff");
+            anyhow::bail!("could not block signals for pane foreground handoff");
         }
     }
     let leader = unsafe { libc::fork() };
@@ -94,8 +189,18 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
         libc::setpgid(leader, leader);
         libc::pthread_sigmask(libc::SIG_SETMASK, &inherited, std::ptr::null_mut());
     }
+    #[cfg(target_os = "macos")]
+    let mut events = (|| -> io::Result<_> {
+        let events = ProcessEvents::watch(parent as _)?;
+        events.watch_exit(leader)?;
+        for signal in INTERRUPTS {
+            events.register(signal, libc::EVFILT_SIGNAL, 0, 0)?;
+        }
+        Ok(events)
+    })()
+    .ok();
     let mut closing = None;
-    loop {
+    let done = loop {
         let done = child_exited(leader, true);
         let signal = interrupted.load(Ordering::Relaxed) as i32;
         let orphan = unsafe { libc::getppid() } as u32 != parent;
@@ -105,19 +210,41 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
             signal_group(leader, libc::SIGCONT);
             closing = Some((Instant::now(), signal));
         }
-        if !matches!(done, Ok(false))
-            || closing.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(2))
-        {
-            // POSIX lets us kill the original process group while its unreaped
-            // leader pins the PGID. There is no subreaper: jobs that create a
-            // different process group or session are outside this guarantee.
-            signal_group(leader, libc::SIGKILL);
-            let status = reap(leader)?;
-            done?;
-            exit_with_status(status, closing.map(|(_, signal)| signal));
+        if !matches!(done, Ok(false)) || closing.is_some_and(|(at, _)| at.elapsed() >= STOP_GRACE) {
+            break done;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = &events {
+            match watch.wait(closing.map(|(at, _)| at + STOP_GRACE)) {
+                Ok(Some(ProcessEvent::Exited(pid))) if pid == leader => break Ok(true),
+                Ok(Some(ProcessEvent::Exited(_))) => {
+                    // NOTE_EXIT can precede userspace observing the reparent.
+                    let _ = interrupted.compare_exchange(
+                        0,
+                        libc::SIGTERM as _,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(Some(ProcessEvent::Signal(signal))) => {
+                    // Darwin queues the event before the signal handler runs.
+                    interrupted.store(signal as _, Ordering::Relaxed);
+                }
+                Ok(None) => {}
+                Err(_) => events = None,
+            }
+            continue;
+        }
+        // Registration may race an immediate exit or fail under a host restriction.
+        // Keep direct-parent and signal checks working when a filter is unavailable.
         std::thread::sleep(POLL_INTERVAL);
-    }
+    };
+    // POSIX lets us kill the original process group while its unreaped leader
+    // pins the PGID. Jobs that create a different group are outside this guarantee.
+    signal_group(leader, libc::SIGKILL);
+    let status = reap(leader)?;
+    done?;
+    exit_with_status(status, closing.map(|(_, signal)| signal));
 }
 
 fn lower_own_priority() -> io::Result<()> {
@@ -303,6 +430,35 @@ mod tests {
         {
             std::process::exit(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) });
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_exit_notice_preserves_the_childs_wait_status() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line; exit 37"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let events = ProcessEvents::watch(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(25);
+        while Instant::now() < deadline {
+            assert!(events.wait(Some(deadline)).unwrap().is_none());
+        }
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(ProcessEvent::Exited(exited)) = events.wait(Some(deadline)).unwrap() {
+                assert_eq!(exited, pid);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing process exit notification"
+            );
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(37));
     }
 
     #[test]

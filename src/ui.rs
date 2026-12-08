@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const FG: Color = Color::Rgb(224, 228, 232);
+const FG: Color = Color::Reset;
 const BG: Color = Color::Reset;
 const MUTED: Color = Color::Rgb(154, 165, 180);
 const BORDER: Color = Color::Rgb(51, 62, 77);
@@ -47,6 +47,37 @@ const ACCENT: Color = Color::Rgb(144, 191, 255);
 const GREEN: Color = Color::Rgb(165, 214, 179);
 const AMBER: Color = Color::Rgb(232, 188, 128);
 const FAILURE: Color = Color::Rgb(237, 145, 145);
+
+/// UI accents sit directly on the terminal background. Use darker inks on
+/// light surfaces and leave every application-authored terminal cell alone.
+#[derive(Clone, Copy, Default)]
+struct Chrome(Option<crate::kitty::WindowColors>);
+
+impl Chrome {
+    fn new(palette: Option<crate::kitty::WindowColors>) -> Self {
+        Self(palette.filter(|colors| {
+            let [r, g, b] = colors.background.map(u32::from);
+            299 * r + 587 * g + 114 * b >= 128_000
+        }))
+    }
+
+    fn color(self, color: Color) -> Color {
+        let Some(colors) = self.0 else { return color };
+        match color {
+            MUTED | CHROME_MUTED => tab_color(colors, 192),
+            BORDER | PANE_EDGE_DIM => tab_color(colors, 110),
+            ACCENT => Color::Rgb(27, 70, 132),
+            GREEN => Color::Rgb(26, 91, 57),
+            AMBER => Color::Rgb(110, 67, 15),
+            FAILURE => Color::Rgb(144, 42, 49),
+            other => other,
+        }
+    }
+
+    fn fg(self, color: Color) -> Style {
+        Style::default().fg(self.color(color))
+    }
+}
 
 /// Maximum columns for a worktree label. Short names take only the room they need; longer
 /// names scroll through a bounded slot.
@@ -262,7 +293,7 @@ fn split_dividers(out: &mut Vec<SplitDivider>, body: Rect, panes: &[crate::tiles
     }
 }
 
-fn draw_split_divider(buffer: &mut Buffer, d: SplitDivider, dragging: bool) {
+fn draw_split_divider(buffer: &mut Buffer, d: SplitDivider, dragging: bool, chrome: Chrome) {
     let grip = if dragging { ACCENT } else { MUTED };
     match d.cut.axis {
         Axis::Columns => {
@@ -272,12 +303,26 @@ fn draw_split_divider(buffer: &mut Buffer, d: SplitDivider, dragging: bool) {
                 } else {
                     PANE_EDGE_DIM
                 };
-                buffer[(d.track.x, y)].set_symbol("│").set_fg(color);
+                buffer[(d.track.x, y)]
+                    .set_symbol("│")
+                    .set_fg(chrome.color(color));
             }
         }
         Axis::Rows => {
-            line_horizontal(buffer, d.track.x, d.track.y, d.track.width, PANE_EDGE_DIM);
-            line_horizontal(buffer, d.handle.x, d.track.y, d.handle.width, grip);
+            line_horizontal(
+                buffer,
+                d.track.x,
+                d.track.y,
+                d.track.width,
+                chrome.color(PANE_EDGE_DIM),
+            );
+            line_horizontal(
+                buffer,
+                d.handle.x,
+                d.track.y,
+                d.handle.width,
+                chrome.color(grip),
+            );
         }
     }
 }
@@ -398,6 +443,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
 }
 
 pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Option<Duration> {
+    let chrome = Chrome::new(app.window_colors);
     app.dialogs.begin(DialogLayer::current(
         app.alert.is_some(),
         app.modal.as_ref(),
@@ -421,7 +467,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     if bounds.width < 30 || bounds.height < 10 {
         app.finish_split_drag();
         frame.render_widget(
-            Paragraph::new("crit — enlarge terminal to at least 30×10. F12 toggles Kitty keys.")
+            Paragraph::new("crit — enlarge terminal to at least 30×10. F12 toggles pane keys.")
                 .wrap(Wrap { trim: false }),
             bounds,
         );
@@ -498,6 +544,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             focused,
             app.modal.is_none() && app.alert.is_none(),
             app.selection.as_ref(),
+            chrome,
         );
         app.panes.push(Pane {
             workspace: index,
@@ -513,6 +560,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             frame.buffer_mut(),
             d,
             app.split_drag.is_some_and(|drag| drag.cut == d.cut),
+            chrome,
         );
     }
     if pane_width > 0 {
@@ -538,7 +586,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
                 .is_some_and(|session| session.id == find.session)
         }) {
             let first_visible = if native_palette { content.y } else { bounds.y };
-            draw_find(frame, find, pane.body, first_visible);
+            draw_find(frame, find, pane.body, first_visible, chrome);
         }
     } else if let Some(modal) = &app.modal
         && !(native_palette && !app.native_keys && matches!(modal, Modal::Commands(_)))
@@ -668,7 +716,14 @@ pub(crate) fn paint_tab_reveal(
 /// Walk out from the focused workspace so offscreen tabs have no hit areas.
 fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration> {
     let cols = frame.area().width;
-    let controls = draw_toolbar(frame, app.native_keys, Some(&mut app.chrome_hits));
+    let chrome = Chrome::new(app.window_colors);
+    let controls = draw_toolbar(
+        frame,
+        app.native_keys,
+        app.unsaved_window,
+        Some(&mut app.chrome_hits),
+        chrome,
+    );
     let width = cols - controls;
     let layout = place_tabs(app, width);
     if desktop {
@@ -682,7 +737,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         if monochrome {
             Style::default()
         } else {
-            Style::default().fg(color)
+            chrome.fg(color)
         }
     };
     let active = app.focused_session().map(|s| s.id);
@@ -1781,6 +1836,7 @@ fn visit_resource_rows<'a>(
 
 /// F2's workspace-wide inventory. Every group, check and session shares the same scroll window.
 fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
+    let chrome = Chrome::new(app.window_colors);
     let focused = app.focused_index();
     let App {
         project,
@@ -1807,12 +1863,14 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             BORDER
         };
-        buffer[(area.x, y)].set_symbol("│").set_fg(color);
+        buffer[(area.x, y)]
+            .set_symbol("│")
+            .set_fg(chrome.color(color));
     }
     if inner.is_empty() {
         return;
     }
-    let muted = Style::default().fg(MUTED);
+    let muted = chrome.fg(MUTED);
     let close = Rect::new(inner.right() - WORKTREE_CELL, inner.y, WORKTREE_CELL, 1);
     worktree_hits.push(WorktreeHit {
         area: close,
@@ -1861,7 +1919,7 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         inner.y,
         &summary,
         close.x - inner.x,
-        Style::default().fg(FG).bold(),
+        chrome.fg(FG).bold(),
     );
     buffer.set_string(close.x, inner.y, " × ", muted);
     let (first, count, above, below) = worktree_window(total, capacity, pane.scroll);
@@ -1875,7 +1933,7 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             y,
             format!("↑ Previous · {first} more"),
             usize::from(list.width - 1),
-            Style::default().fg(ACCENT),
+            chrome.fg(ACCENT),
         );
         // The first page holds an extra resource because it has no previous-page control.
         let previous = if first < capacity {
@@ -1896,6 +1954,7 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             row,
             focused_path,
             worktree_hits,
+            chrome,
         );
         y += 1;
     }
@@ -1905,7 +1964,7 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
             y,
             format!("↓ Next · {} more", total - first - count),
             usize::from(list.width - 1),
-            Style::default().fg(ACCENT),
+            chrome.fg(ACCENT),
         );
         worktree_hits.push(WorktreeHit {
             area: Rect::new(list.x, y, list.width, 1),
@@ -1920,6 +1979,7 @@ fn draw_resource_row(
     row: ResourceRow<'_>,
     focused_path: Option<&Path>,
     hits: &mut Vec<WorktreeHit>,
+    chrome: Chrome,
 ) {
     let (text, color, action) = match row {
         ResourceRow::Project(project) => (
@@ -2025,7 +2085,7 @@ fn draw_resource_row(
                 },
                 room.saturating_sub(check_width)
                     .saturating_sub(marker_width.min(room.saturating_sub(check_width + 4))),
-                Style::default().fg(if focused_path == Some(tree.path.as_path()) {
+                chrome.fg(if focused_path == Some(tree.path.as_path()) {
                     ACCENT
                 } else {
                     FG
@@ -2038,7 +2098,7 @@ fn draw_resource_row(
                         area.y,
                         format!(" {name}"),
                         usize::from(text.right().saturating_sub(x)),
-                        Style::default().fg(color),
+                        chrome.fg(color),
                     )
                     .0;
             }
@@ -2049,7 +2109,7 @@ fn draw_resource_row(
                         area.y,
                         marker,
                         usize::from(text.right().saturating_sub(x)),
-                        Style::default().fg(AMBER),
+                        chrome.fg(AMBER),
                     )
                     .0;
             }
@@ -2060,7 +2120,7 @@ fn draw_resource_row(
                         area.y,
                         marker,
                         usize::from(text.right().saturating_sub(x)),
-                        Style::default().fg(*color),
+                        chrome.fg(*color),
                     )
                     .0;
             }
@@ -2069,7 +2129,7 @@ fn draw_resource_row(
                 trash.x,
                 area.y,
                 " 🗑 ",
-                Style::default().fg(if removable { MUTED } else { BORDER }),
+                chrome.fg(if removable { MUTED } else { BORDER }),
             );
             hits.push(WorktreeHit {
                 area: text,
@@ -2088,14 +2148,7 @@ fn draw_resource_row(
             return;
         }
     };
-    put_clipped(
-        buffer,
-        area.x,
-        area.y,
-        &text,
-        area.width,
-        Style::default().fg(color),
-    );
+    put_clipped(buffer, area.x, area.y, &text, area.width, chrome.fg(color));
     if let Some(action) = action {
         hits.push(WorktreeHit { area, action });
     }
@@ -2112,6 +2165,7 @@ fn draw_workspace(
     focused: bool,
     show_cursor: bool,
     selection: Option<&crate::selection::Selection>,
+    chrome: Chrome,
 ) -> (Rect, Option<Scrollbar>) {
     let session = workspace.sessions.get(selected);
     let body = pane_body(area, pane_count, session);
@@ -2120,14 +2174,14 @@ fn draw_workspace(
     }
     if area.y < body.y {
         if pane_count > 1 || session.is_some_and(|pane| pane.remote_host.is_some()) {
-            draw_pane_header(frame, session, area, focused);
+            draw_pane_header(frame, session, area, focused, chrome);
         } else if let Some(session) = session {
             frame.render_widget(
                 Paragraph::new(format!(
-                    " F1 new session  ·  Exited ({})",
+                    " Exited ({}) · Ctrl+Shift+P → New agent / shell session",
                     session.message.as_deref().unwrap_or("finished")
                 ))
-                .style(Style::default().fg(AMBER)),
+                .style(chrome.fg(AMBER)),
                 Rect::new(area.x, area.y, area.width, 1),
             );
         }
@@ -2168,7 +2222,7 @@ fn draw_workspace(
                     if bar.has_space(screen, body, y) {
                         frame.buffer_mut()[(track_x, y)]
                             .set_symbol("┃")
-                            .set_fg(MUTED);
+                            .set_fg(chrome.color(MUTED));
                     }
                 }
             }
@@ -2188,14 +2242,14 @@ fn draw_workspace(
                 body.y,
                 &starting_line(&session.kind, session.resume.is_some()),
                 body.width,
-                Style::default().fg(MUTED),
+                chrome.fg(MUTED),
             );
         }
         return (body, scrollbar);
     } else {
         frame.render_widget(
             Paragraph::new("No session open. Choose “New agent / shell session” from the ⋯ menu.")
-                .style(Style::default().fg(MUTED))
+                .style(chrome.fg(MUTED))
                 .wrap(Wrap { trim: false }),
             body,
         );
@@ -2208,45 +2262,48 @@ fn draw_pane_header(
     session: Option<&crate::terminal::Session>,
     area: Rect,
     focused: bool,
+    chrome: Chrome,
 ) {
     let mut title = Vec::new();
     let color = if focused { Color::Reset } else { CHROME_MUTED };
     title.push(Span::styled(
         if focused { " › " } else { "   " },
-        Style::default().fg(color),
+        chrome.fg(color),
     ));
     if let Some(session) = session {
         if let Some(host) = &session.remote_host {
             title.extend([
-                Span::styled("Host: ", Style::default().fg(MUTED)),
+                Span::styled("Host: ", chrome.fg(MUTED)),
                 Span::styled(host.label.as_str(), Style::default().bold()),
-                Span::styled("  ·  UI: ", Style::default().fg(MUTED)),
+                Span::styled("  ·  UI: ", chrome.fg(MUTED)),
                 Span::raw(crate::link::local_host_name()),
                 Span::raw("  ·  "),
             ]);
         }
         let label = session.label.as_deref().unwrap_or(&session.kind);
-        title.push(Span::styled(label, Style::default().fg(color)));
+        title.push(Span::styled(label, chrome.fg(color)));
         if session.label.is_none() {
-            title.push(Span::styled(
-                format!(" #{}", session.id),
-                Style::default().fg(MUTED),
-            ));
+            title.push(Span::styled(format!(" #{}", session.id), chrome.fg(MUTED)));
         }
         if session.state == AgentState::Exited {
+            let hint = if session.remote_host.is_some() {
+                "click the tab to reconnect"
+            } else {
+                "Ctrl+Shift+P → New agent / shell session"
+            };
             title.push(Span::styled(
                 format!(
-                    "  Exited ({}) · F1 for a new session",
+                    "  Exited ({}) · {hint}",
                     session.message.as_deref().unwrap_or("finished")
                 ),
-                Style::default().fg(AMBER),
+                chrome.fg(AMBER),
             ));
         } else {
             let status = state_name(session);
             if !matches!(status, "idle" | "running" | "unknown" | "starting") {
                 title.push(Span::styled(
                     format!("  {status}"),
-                    Style::default().fg(display_color(session)),
+                    chrome.fg(display_color(session)),
                 ));
             }
             let mut detail = String::new();
@@ -2256,7 +2313,7 @@ fn draw_pane_header(
             }
         }
     } else {
-        title.push(Span::styled("Terminal", Style::default().fg(color)));
+        title.push(Span::styled("Terminal", chrome.fg(color)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(title)),
@@ -2466,22 +2523,46 @@ fn line_horizontal(buffer: &mut Buffer, x: u16, y: u16, width: u16, color: Color
     }
 }
 
-/// Only the window-level menu and new-tab button share the workspace strip.
 fn draw_toolbar(
     frame: &mut Frame,
     native_keys: bool,
+    unsaved_window: bool,
     hits: Option<&mut Vec<(Rect, Action)>>,
+    chrome: Chrome,
+) -> u16 {
+    let controls = draw_toolbar_controls(frame, native_keys, hits, chrome);
+    if !unsaved_window {
+        return controls;
+    }
+    let bounds = frame.area();
+    let label = " Unsaved ";
+    let width = (label.len() as u16).min(bounds.width - controls);
+    frame.buffer_mut().set_stringn(
+        bounds.right() - controls - width,
+        bounds.y,
+        label,
+        usize::from(width),
+        chrome.fg(AMBER),
+    );
+    controls + width
+}
+
+fn draw_toolbar_controls(
+    frame: &mut Frame,
+    native_keys: bool,
+    hits: Option<&mut Vec<(Rect, Action)>>,
+    chrome: Chrome,
 ) -> u16 {
     let bounds = frame.area();
     if native_keys {
-        let hint = " Kitty keys ";
+        let hint = " Pane keys ";
         let width = (hint.len() as u16).min(bounds.width);
         frame.buffer_mut().set_stringn(
             bounds.right() - width,
             bounds.y,
             hint,
             usize::from(width),
-            Style::default().fg(AMBER),
+            chrome.fg(AMBER),
         );
         if let Some(hits) = hits {
             hits.push((
@@ -2505,7 +2586,7 @@ fn draw_toolbar(
             bounds.y,
             label,
             usize::from(width),
-            Style::default().fg(CHROME_MUTED),
+            chrome.fg(CHROME_MUTED),
         );
         hits.push((rect, action));
     }
@@ -2514,7 +2595,7 @@ fn draw_toolbar(
 
 /// Draws a centered message without changing the terminal layout.
 pub fn draw_alert(frame: &mut Frame, dialogs: &DialogSizes, title: &'static str, text: &str) {
-    alert_dialog(frame, dialogs, title, text, &Ink::new(None));
+    alert_dialog(frame, dialogs, title, text, &standalone_ink());
 }
 
 fn alert_dialog(
@@ -2574,19 +2655,23 @@ pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
     };
 
     let buffer = frame.buffer_mut();
+    let chrome = Chrome::new(standalone_palette());
+    let shade = |dark, weight| chrome.0.map_or(dark, |colors| tab_color(colors, weight));
     if wave_width == 1 {
         const FRAMES: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
-        buffer[(x, y)].set_symbol(FRAMES[tick % 4]).set_fg(ACCENT);
+        buffer[(x, y)]
+            .set_symbol(FRAMES[tick % 4])
+            .set_fg(chrome.color(ACCENT));
     } else {
         let step = tick % 24;
         let head = if step < 12 { step } else { 23 - step };
         for column in 0..WAVE {
             let (glyph, fg) = match usize::from(column).abs_diff(head) {
-                0 => ("⣿", ACCENT),
-                1 => ("⣶", Color::Rgb(120, 162, 220)),
-                2 => ("⣤", Color::Rgb(85, 118, 164)),
-                3 => ("⣀", Color::Rgb(60, 80, 110)),
-                _ => ("·", BORDER),
+                0 => ("⣿", chrome.color(ACCENT)),
+                1 => ("⣶", shade(Color::Rgb(120, 162, 220), 160)),
+                2 => ("⣤", shade(Color::Rgb(85, 118, 164), 128)),
+                3 => ("⣀", shade(Color::Rgb(60, 80, 110), 96)),
+                _ => ("·", shade(BORDER, 64)),
             };
             buffer[(x + column, y)].set_symbol(glyph).set_fg(fg);
         }
@@ -2599,11 +2684,9 @@ pub fn draw_project_chooser(
     picker: &ProjectPicker,
     error: Option<&str>,
     native_keys: bool,
+    unsaved_window: bool,
 ) {
     let bounds = frame.area();
-    frame
-        .buffer_mut()
-        .set_style(bounds, Style::default().fg(FG).bg(BG));
     if bounds.width < 30 || bounds.height < 10 {
         frame.render_widget(
             Paragraph::new("crit — enlarge terminal to at least 30×10. Esc quits.")
@@ -2612,21 +2695,28 @@ pub fn draw_project_chooser(
         );
         return;
     }
-    let mode_width = draw_toolbar(frame, native_keys, None);
+    let mode_width = draw_toolbar(
+        frame,
+        native_keys,
+        unsaved_window,
+        None,
+        Chrome::new(standalone_palette()),
+    );
     frame.render_widget(
-        Paragraph::new(" crit · start").style(Style::default().fg(FG).bold()),
+        Paragraph::new(" crit · start").style(Style::default().bold()),
         Rect::new(0, 0, bounds.width.saturating_sub(mode_width), 1),
     );
     if let Some(error) = error {
         draw_alert(frame, dialogs, "Error", error);
     } else {
-        let ink = Ink::new(None);
+        let ink = standalone_ink();
         let panel = ink.dialog(frame, dialogs, bounds, "Open project", Size::new(76, 22), 4);
         project_folder(frame, panel, picker, &ink);
     }
 }
 
 fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: &Ink) {
+    picker.pointer.begin();
     let mut body = panel.content;
     if body.height >= 7 {
         write(
@@ -2688,6 +2778,9 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
     {
         let label = project_row_label("New terminal", Some(path), label_width);
         option(frame, line(body, y), &label, "", picker.selected == 0, ink);
+        picker
+            .pointer
+            .add(line(body, y), crate::app::NewTabHit::Row(0));
         y += 1;
     }
     for (index, path) in (rows.start.max(terminal)..rows.end)
@@ -2698,6 +2791,9 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
         let label = project_row_label(&name, path.parent(), label_width);
+        picker
+            .pointer
+            .add(line(body, y), crate::app::NewTabHit::Row(index));
         option(
             frame,
             line(body, y),
@@ -2717,7 +2813,7 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
     } else {
         Cow::Borrowed("↑↓ choose  PgUp/PgDn  Ctrl+U clear")
     };
-    picker_footer(
+    let actions = picker_footer(
         frame,
         panel.footer,
         &hint,
@@ -2725,6 +2821,12 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
         "Esc cancel",
         ink,
     );
+    picker
+        .pointer
+        .add(actions.accept, crate::app::NewTabHit::Accept);
+    picker
+        .pointer
+        .add(actions.back, crate::app::NewTabHit::Back);
 }
 
 /// Keep the nearest parent directories visible when several projects share a basename.
@@ -2863,9 +2965,10 @@ fn draw_split_picker(
     bounds: Rect,
     selected: usize,
     ink: &Ink,
+    pointer: &crate::app::NewTabPointer,
 ) {
     let panel = ink.dialog(frame, dialogs, bounds, "Split", Size::new(48, 10), 2);
-    menu_list(
+    let (visible, actions) = menu_list(
         frame,
         panel,
         &["New worktree", "Split terminal"],
@@ -2873,13 +2976,27 @@ fn draw_split_picker(
         |&choice| (choice, ""),
         ink,
     );
+    register_choices(pointer, panel.content, visible, actions);
 }
 
 pub fn draw_settings(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog) {
-    settings_dialog(frame, dialogs, dialog, &Ink::new(None));
+    settings_dialog(frame, dialogs, dialog, &standalone_ink());
+}
+
+fn standalone_ink() -> Ink {
+    Ink::new(standalone_palette())
+}
+
+fn standalone_palette() -> Option<crate::kitty::WindowColors> {
+    #[cfg(target_os = "macos")]
+    if !crossterm::style::Colored::ansi_color_disabled_memoized() {
+        return crate::ghostty::cached_colors();
+    }
+    None
 }
 
 fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog, ink: &Ink) {
+    dialog.pointer.begin();
     let bounds = frame.area();
     if bounds.width < 30 || bounds.height < 10 {
         frame.render_widget(Paragraph::new("Enlarge to 30×10 or press Esc"), bounds);
@@ -2905,9 +3022,10 @@ fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDi
         u16::from(body.height >= Agent::ALL_AGENTS.len() as u16 + 2)
     };
     let rows = body.height.saturating_sub(status_rows + u16::from(narrow));
-    choice_list(
+    let list = take_top(&mut body, rows);
+    let visible = choice_list(
         frame,
-        take_top(&mut body, rows),
+        list,
         &Agent::ALL_AGENTS,
         dialog.selected,
         |&agent| {
@@ -2949,7 +3067,7 @@ fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDi
     } else {
         "↑↓ choose  Space toggle  D default"
     };
-    footer(
+    let actions = footer(
         frame,
         panel.footer,
         hint,
@@ -2957,6 +3075,7 @@ fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDi
         if narrow { "Esc" } else { "Esc cancel" },
         ink,
     );
+    register_choices(&dialog.pointer, list, visible, actions);
 }
 
 /// The native toolbar replaces the same top rows as the TUI strip. Start the
@@ -3033,9 +3152,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::ChatMenu(menu) => draw_chat_menu(frame, app, menu),
         Modal::NewTab(picker) => new_tab::draw(frame, app, picker),
         Modal::Settings(settings) => settings_dialog(frame, &app.dialogs, settings, &ink),
-        Modal::Split { selected, .. } => {
-            draw_split_picker(frame, &app.dialogs, available, *selected, &ink)
-        }
+        Modal::Split {
+            selected, pointer, ..
+        } => draw_split_picker(frame, &app.dialogs, available, *selected, &ink, pointer),
         Modal::Rename { input, .. } => {
             let panel = dialog(frame, "Rename", 56, 9, 1);
             input_line(frame, panel.content, input, true);
@@ -3174,9 +3293,12 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     ink.secondary,
                 );
             }
-            if palette.matches.is_empty() {
+            let (visible, actions) = if palette.matches.is_empty() {
                 write(frame, body, "No matching commands", ink.secondary);
-                footer(frame, panel.footer, "Ctrl+U clear", "", "Esc close", &ink);
+                (
+                    0..0,
+                    footer(frame, panel.footer, "Ctrl+U clear", "", "Esc close", &ink),
+                )
             } else {
                 menu_list(
                     frame,
@@ -3188,8 +3310,9 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     palette.selected,
                     |(label, _)| (*label, ""),
                     &ink,
-                );
-            }
+                )
+            };
+            register_choices(&palette.pointer, body, visible, actions);
         }
         Modal::OpenProject(picker) => {
             let panel = dialog(frame, "Open project", 76, 22, 4);
@@ -3442,7 +3565,13 @@ fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
     }.into()
 }
 
-fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visible: u16) {
+fn draw_find(
+    frame: &mut Frame,
+    find: &crate::find::Find,
+    body: Rect,
+    first_visible: u16,
+    chrome: Chrome,
+) {
     if body.is_empty() {
         return;
     }
@@ -3462,9 +3591,7 @@ fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visi
     );
     let (top, left) = find.viewport(usize::from(body.height), usize::from(body.width));
     frame.render_widget(Clear, body);
-    frame
-        .buffer_mut()
-        .set_style(body, Style::default().fg(FG).bg(BG));
+    frame.buffer_mut().set_style(body, chrome.fg(FG).bg(BG));
     for (index, y) in (top..).zip(body.y..body.bottom()) {
         let Some(cells) = find.cells(index) else {
             break;
@@ -3494,9 +3621,7 @@ fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visi
         });
     }
     frame.render_widget(Clear, bar);
-    frame
-        .buffer_mut()
-        .set_style(bar, Style::default().fg(FG).bg(TOOLBAR));
+    frame.buffer_mut().set_style(bar, chrome.fg(FG).bg(TOOLBAR));
     let (selected, total) = find.count();
     let count = if find.query.is_empty() {
         String::new()
@@ -3516,7 +3641,7 @@ fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visi
         bar.y,
         label,
         usize::from(bar.width),
-        Style::default().fg(ACCENT),
+        chrome.fg(ACCENT),
     );
     let start = bar.x + (label.len() as u16).min(bar.width);
     let status_x = bar.right() - width;
@@ -3531,7 +3656,7 @@ fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visi
         bar.y,
         status,
         usize::from(width),
-        Style::default().fg(MUTED),
+        chrome.fg(MUTED),
     );
 }
 
@@ -3588,7 +3713,14 @@ fn take_top(area: &mut Rect, rows: u16) -> Rect {
     top
 }
 
-fn picker_footer(frame: &mut Frame, row: Rect, hint: &str, accept: &str, back: &str, ink: &Ink) {
+fn picker_footer(
+    frame: &mut Frame,
+    row: Rect,
+    hint: &str,
+    accept: &str,
+    back: &str,
+    ink: &Ink,
+) -> picker::Actions {
     let compact = row.width < 38;
     let accept = if compact && !accept.is_empty() {
         "Enter"
@@ -3602,7 +3734,7 @@ fn picker_footer(frame: &mut Frame, row: Rect, hint: &str, accept: &str, back: &
         accept,
         if compact { "Esc" } else { back },
         ink,
-    );
+    )
 }
 
 // Character-wrap messages without dropping text or depending on paragraph's
@@ -3698,14 +3830,14 @@ fn menu_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
     selected: usize,
     label: impl FnMut(&'a T) -> (S, H),
     ink: &Ink,
-) {
-    choice_list(frame, panel.content, items, selected, label, ink);
+) -> (Range<usize>, picker::Actions) {
+    let visible = choice_list(frame, panel.content, items, selected, label, ink);
     let hint = if usize::from(panel.content.height) < items.len() {
         Cow::Owned(format!("{}/{}  ↑↓", selected + 1, items.len()))
     } else {
         Cow::Borrowed("↑↓ choose")
     };
-    picker_footer(
+    let actions = picker_footer(
         frame,
         panel.footer,
         &hint,
@@ -3713,6 +3845,22 @@ fn menu_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
         "Esc close",
         ink,
     );
+    (visible, actions)
+}
+
+fn register_choices(
+    pointer: &crate::app::NewTabPointer,
+    list: Rect,
+    visible: Range<usize>,
+    actions: picker::Actions,
+) {
+    use crate::app::NewTabHit;
+    pointer.begin();
+    for (offset, index) in visible.enumerate() {
+        pointer.add(line(list, list.y + offset as u16), NewTabHit::Row(index));
+    }
+    pointer.add(actions.accept, NewTabHit::Accept);
+    pointer.add(actions.back, NewTabHit::Back);
 }
 
 fn choice_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
@@ -3722,9 +3870,9 @@ fn choice_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
     selected: usize,
     mut label: impl FnMut(&'a T) -> (S, H),
     ink: &Ink,
-) {
+) -> Range<usize> {
     if area.is_empty() {
-        return;
+        return 0..0;
     }
     let height = usize::from(area.height);
     let selected = selected.min(items.len().saturating_sub(1));
@@ -3740,6 +3888,7 @@ fn choice_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
             ink,
         );
     }
+    first..(first + height).min(items.len())
 }
 
 #[cfg(test)]
@@ -3889,6 +4038,7 @@ mod tests {
                 ResourceRow::Tree(&first, 0, true, (None, None)),
                 None,
                 &mut hits,
+                Chrome::default(),
             );
             assert_eq!(hits.len(), 2);
             assert!(matches!(
@@ -3986,7 +4136,7 @@ mod tests {
             visit_check_rows(Some(&view), &mut |row| {
                 let mut buffer = Buffer::empty(bounds);
                 let mut hits = Vec::new();
-                draw_resource_row(&mut buffer, area, row, None, &mut hits);
+                draw_resource_row(&mut buffer, area, row, None, &mut hits, Chrome::default());
                 assert!(hits.is_empty());
                 for x in 0..bounds.width {
                     assert_eq!(buffer[(x, 0)].symbol(), " ");
@@ -4132,6 +4282,7 @@ mod tests {
                             selected == focused,
                             true,
                             None,
+                            Chrome::default(),
                         );
                         assert_eq!(body, bodies[selected]);
                         assert!(scrollbar.is_none());
@@ -4186,6 +4337,7 @@ mod tests {
                         selected == 0,
                         true,
                         Some(&selection),
+                        Chrome::default(),
                     );
                 }
             })
@@ -4218,6 +4370,7 @@ mod tests {
                         selected == 1,
                         true,
                         None,
+                        Chrome::default(),
                     );
                     assert_eq!(bar.is_some(), selected == 1);
                     if let Some(bar) = bar {
@@ -4272,7 +4425,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 7)).unwrap();
         terminal
             .draw(|frame| {
-                draw_workspace(frame, &workspace, 0, area, 2, true, true, None);
+                draw_workspace(
+                    frame,
+                    &workspace,
+                    0,
+                    area,
+                    2,
+                    true,
+                    true,
+                    None,
+                    Chrome::default(),
+                );
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -4302,7 +4465,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(12, 7)).unwrap();
         terminal
             .draw(|frame| {
-                draw_workspace(frame, &workspace, 0, area, 2, true, true, None);
+                draw_workspace(
+                    frame,
+                    &workspace,
+                    0,
+                    area,
+                    2,
+                    true,
+                    true,
+                    None,
+                    Chrome::default(),
+                );
             })
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
@@ -4377,7 +4550,17 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(100, 7)).unwrap();
             terminal
                 .draw(|frame| {
-                    draw_workspace(frame, workspace, 0, area, 2, true, true, None);
+                    draw_workspace(
+                        frame,
+                        workspace,
+                        0,
+                        area,
+                        2,
+                        true,
+                        true,
+                        None,
+                        Chrome::default(),
+                    );
                 })
                 .unwrap();
             terminal.backend().buffer().clone()
@@ -4403,7 +4586,7 @@ mod tests {
         let buffer = draw(&workspace, area);
         assert_eq!(row_text(&buffer, content, content.y).trim_end(), "painted");
         // A program that exited without painting is not starting any more.
-        let workspace = spawn("omp", None, "/bin/true", &[]);
+        let workspace = spawn("omp", None, "/bin/sh", &["-c", "exit 0"]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while workspace.sessions[0].alive.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "the program never exited");
@@ -4426,7 +4609,14 @@ mod tests {
             for selected in 0..2 {
                 terminal
                     .draw(|frame| {
-                        draw_split_picker(frame, &Default::default(), bounds, selected, &ink)
+                        draw_split_picker(
+                            frame,
+                            &Default::default(),
+                            bounds,
+                            selected,
+                            &ink,
+                            &Default::default(),
+                        )
                     })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
@@ -4740,7 +4930,7 @@ mod tests {
                         (format!("item {index}\ncontinued"), "")
                     },
                     &Ink::new(None),
-                )
+                );
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -4830,17 +5020,53 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_window_label_leaves_the_toolbar_controls_clickable() {
+        let mut terminal = Terminal::new(TestBackend::new(30, 1)).unwrap();
+        for (native, interactive, expected) in [
+            (false, false, "Unsaved"),
+            (false, true, "Unsaved  ⋯  +"),
+            (true, true, "Unsaved  Pane keys"),
+        ] {
+            let mut hits = Vec::new();
+            terminal
+                .draw(|frame| {
+                    draw_toolbar(
+                        frame,
+                        native,
+                        true,
+                        interactive.then_some(&mut hits),
+                        Chrome::default(),
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row = row_text(buf, buf.area, 0);
+            assert_eq!(row.trim(), expected);
+            let label_end = row.find("Unsaved").unwrap() + "Unsaved".len();
+            for (rect, _) in hits {
+                assert!(usize::from(rect.x) >= label_end);
+            }
+        }
+    }
+
+    #[test]
     fn workspace_toolbar_leaves_room_for_tabs_and_has_only_two_controls() {
         for width in [30, 60, 100, 160] {
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
             for (native, interactive, expected) in
-                [(false, false, 0), (false, true, 6), (true, true, 12)]
+                [(false, false, 0), (false, true, 6), (true, true, 11)]
             {
                 let mut hits = Vec::new();
                 terminal
                     .draw(|frame| {
                         assert_eq!(
-                            draw_toolbar(frame, native, interactive.then_some(&mut hits)),
+                            draw_toolbar(
+                                frame,
+                                native,
+                                false,
+                                interactive.then_some(&mut hits),
+                                Chrome::default()
+                            ),
                             expected
                         );
                     })
@@ -4874,7 +5100,7 @@ mod tests {
                     } else {
                         assert!(hits.is_empty());
                     }
-                    assert_eq!(row.trim(), if native { "Kitty keys" } else { "" });
+                    assert_eq!(row.trim(), if native { "Pane keys" } else { "" });
                 }
             }
         }

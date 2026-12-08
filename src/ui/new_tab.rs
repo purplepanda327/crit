@@ -31,7 +31,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         ),
         4,
     );
-    if panel.content.width < 5 || panel.content.height < 2 {
+    if panel.content.width < 5 || panel.content.is_empty() {
         return;
     }
 
@@ -39,13 +39,16 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         .error
         .as_ref()
         .map(|s| s.replace(char::is_control, " "));
-    let error_rows = error.as_deref().map_or(0, |error| {
-        if panel.content.height >= 5 && error.width() > usize::from(panel.content.width) {
-            2
-        } else {
-            1
-        }
-    });
+    let error_rows = error
+        .as_deref()
+        .map_or(0, |error| {
+            if panel.content.height >= 5 && error.width() > usize::from(panel.content.width) {
+                2
+            } else {
+                1
+            }
+        })
+        .min(panel.content.height.saturating_sub(1));
     let content = Rect {
         height: panel.content.height - error_rows,
         ..panel.content
@@ -159,17 +162,23 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
             "Enter open"
         }
         NewTabStep::Branch { input, .. } => {
-            write(
-                frame,
-                line(content, content.y),
-                "New branch",
-                Style::default().bold(),
-            );
-            let y = content.y + 1 + u16::from(content.height >= 5);
-            write(frame, line(content, y), "Branch name", ink.secondary);
+            let mut y = content.y;
+            if content.height >= 2 {
+                write(
+                    frame,
+                    line(content, y),
+                    "New branch",
+                    Style::default().bold(),
+                );
+                y += 1 + u16::from(content.height >= 5);
+            }
+            if content.height >= 3 {
+                write(frame, line(content, y), "Branch name", ink.secondary);
+                y += 1;
+            }
             edit(
                 frame,
-                line(content, y + 1),
+                line(content, y),
                 input,
                 "Existing or new branch",
                 &ink,
@@ -179,13 +188,16 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         NewTabStep::Worktrees {
             trees, selected, ..
         } => {
-            write(
-                frame,
-                line(content, content.y),
-                "Open worktree",
-                Style::default().bold(),
-            );
-            let y = content.y + 1 + u16::from(content.height >= 5);
+            let mut y = content.y;
+            if content.height >= 2 {
+                write(
+                    frame,
+                    line(content, y),
+                    "Open worktree",
+                    Style::default().bold(),
+                );
+                y += 1 + u16::from(content.height >= 5);
+            }
             let list = Rect::new(
                 content.x,
                 y,
@@ -232,8 +244,8 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         let message = middle_ellipsis(&error, usize::from(content.width) * usize::from(error_rows));
         let mut y = content.bottom();
         message_chunks(&message, content.width, |part| {
-            if y < panel.footer.y {
-                write(frame, line(content, y), part, Style::default().bold());
+            if y < panel.content.bottom() {
+                write(frame, line(panel.content, y), part, Style::default().bold());
                 y += 1;
             }
         });
@@ -244,7 +256,18 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
 fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
     let name = picker.programs[picker.program].label();
     let editable = picker.programs.len() > 1 && picker.opening.is_none();
-    let width = name.width() as u16 + if editable { 4 } else { 0 };
+    // Keep the title and both program arrows inside the panel when a split gets narrow.
+    let name_width = name.width() as u16;
+    let inset = if editable {
+        1 + u16::from(area.width >= 12 + name_width)
+    } else {
+        0
+    };
+    let label_width = name_width.min(area.width.saturating_sub(8 + 2 * inset));
+    if label_width == 0 {
+        return;
+    }
+    let width = label_width + 2 * inset;
     let x = area.right() - width;
     if x >= area.x + 16 {
         write(
@@ -264,20 +287,15 @@ fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
         );
         picker
             .pointer
-            .add(Rect::new(x, area.y, 2, 1), NewTabHit::PreviousProgram);
+            .add(Rect::new(x, area.y, inset, 1), NewTabHit::PreviousProgram);
         picker.pointer.add(
-            Rect::new(x + 2, area.y, width - 2, 1),
+            Rect::new(x + inset, area.y, width - inset, 1),
             NewTabHit::NextProgram,
         );
     }
     write(
         frame,
-        Rect::new(
-            x + if editable { 2 } else { 0 },
-            area.y,
-            name.width() as u16,
-            1,
-        ),
+        Rect::new(x + inset, area.y, label_width, 1),
         name,
         Style::default().bold(),
     );
@@ -297,21 +315,24 @@ fn folder_page(
     folder: &ProjectPicker,
     ink: &Ink,
 ) {
-    write(
-        frame,
-        line(area, area.y),
-        "Open folder",
-        Style::default().bold(),
-    );
+    let heading = u16::from(area.height >= 2);
+    if heading != 0 {
+        write(
+            frame,
+            line(area, area.y),
+            "Open folder",
+            Style::default().bold(),
+        );
+    }
     edit(
         frame,
-        line(area, area.y + 1),
+        line(area, area.y + heading),
         &folder.input,
         "Filter or enter a path",
         ink,
     );
-    let y = area.y + 2 + u16::from(area.height >= 6);
-    if area.width >= 38 {
+    let y = area.y + heading + 1 + u16::from(area.height >= 6);
+    if heading != 0 && area.width >= 38 {
         let base = folder.base.to_string_lossy().replace(char::is_control, "�");
         let base = middle_ellipsis(&base, usize::from(area.width - 18));
         let label = format!("From {base}");

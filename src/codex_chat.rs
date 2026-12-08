@@ -26,14 +26,20 @@ use std::{
 const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
 
 pub fn launch(resume: Option<&str>, socket: &Path) -> Result<Launch> {
-    // Resolve the local backend in the pane, so a cold daemon cannot stall the UI.
-    let mut args = vec!["__codex".into()];
+    // Linux resolves its shared backend inside the pane, where a cold daemon cannot stall the UI.
+    #[cfg(target_os = "linux")]
+    let (program, mut args) = (
+        crate::platform::executable_argument()?,
+        vec!["__codex".into()],
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (program, mut args) = ("codex".into(), shell_args(Path::new("codex"), &[]));
     if let Some(id) = resume {
         ensure!(is_uuid(id), "invalid Codex thread ID");
         args.extend(["resume".into(), id.into()]);
     }
     Ok((
-        crate::platform::executable_argument()?,
+        program,
         args,
         vec![("CRIT_SOCKET".into(), socket.to_string_lossy().into_owned())],
     ))
@@ -536,6 +542,27 @@ mod tests {
     use super::*;
     const A: &str = "01a2344b-ab39-7823-be7c-63d86de42a86";
     const B: &str = "01a2344b-ab39-7823-be7c-63d86de42a87";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_launch_starts_codex_directly_with_the_requested_thread() {
+        let socket = Path::new("/unused.socket");
+        let (program, fresh, _) = launch(None, socket).unwrap();
+        assert_eq!(program, "codex");
+        assert_eq!(
+            fresh,
+            [
+                "-c",
+                r#"tui.terminal_title=["app-name","thread-id"]"#,
+                BYPASS
+            ]
+        );
+        let (program, resume, _) = launch(Some(A), socket).unwrap();
+        assert_eq!(program, "codex");
+        assert_eq!(&resume[..fresh.len()], fresh);
+        assert_eq!(&resume[fresh.len()..], ["resume", A]);
+        assert!(launch(Some("latest"), socket).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -322,6 +322,11 @@ const steps = [
     command: 'crit',
   },
   {
+    title: 'Ghostty shortcuts on macOS',
+    body: 'Run this once, then start Crit in Ghostty. Use ⌘T to open a Crit tab and F12 to return shortcuts to Ghostty.',
+    command: 'crit setup ghostty',
+  },
+  {
     title: 'Optional: the Kitty integration',
     body: 'Installs Crit’s window-scoped key mappings. Reload Kitty’s configuration afterwards with Ctrl+Shift+F5.',
     command: 'crit setup kitty',
@@ -335,8 +340,8 @@ const steps = [
 const prerequisites = [
   ['Rust toolchain with Cargo, and Git', 'to build from source'],
   ['Your preferred agent CLI', 'enable it in crit settings. Ask Crit uses authenticated OMP'],
-  ['Docker Compose', 'optional, for ordinary project services or coordinated shared checks'],
-  ['Kitty', 'optional, only for the shortcut integration'],
+  ['Docker Compose', 'optional, for ordinary project services or coordinated shared checks on Linux'],
+  ['Ghostty on macOS or Kitty', 'optional terminal shortcut integration'],
   ['GTK 3, VTE 2.91 and Python PyGObject', 'for the optional Linux window opened by crit desktop'],
   ['tmux', 'for persistent sessions with crit attach'],
 ];
@@ -421,7 +426,7 @@ const prerequisites = [
           <h2 id="ask-title" class="fn-h2">Say it in <em>plain words.</em></h2>
           <p class="fn-lead">Press F1 and describe what you want. Crit turns the sentence into one of its own actions: open a project, start a branch in a new worktree, show a workspace’s logs.</p>
           <div class="fn-prose">
-            <p>The launcher runs through your authenticated OMP installation and is deliberately small: no tools, no extensions, no persistent session. It can only choose from Crit’s own plans, never a shell command the model made up, and anything destructive still asks you first. Prefer no model at all? F2 shows the same actions as a list.</p>
+            <p>The launcher runs through your authenticated OMP installation and is deliberately small: no tools, no extensions, no persistent session. It can only choose from Crit’s own plans, never a shell command the model made up, and anything destructive still asks you first. Ctrl+Shift+P opens the manual command list. From Ask Crit, F2 opens it too.</p>
           </div>
 
           <div class="fn-demo" data-ask-demo>
@@ -440,7 +445,7 @@ const prerequisites = [
               </div>
               <div class="fn-demo-stage">
                 {requests.map((request, index) => (
-                  <div class="fn-state" data-state={request.id} hidden={index !== 0}>
+                  <div class="fn-state" data-request-panel={request.id} hidden={index !== 0}>
                     <FieldnotesLauncher
                       mode={request.mode ?? 'ask'}
                       input={request.input}
@@ -589,8 +594,8 @@ API_URL = "api:8000"</code></pre>
                   <h3>{step.title}</h3>
                   <p>{step.body}</p>
                   <div class="fn-cmd">
-                    <code>{step.command}</code>
-                    <button type="button" class="fn-copy" data-copy={step.command} aria-label={`Copy ${step.command}`}>Copy</button>
+                    <code id={`install-command-${index}`}>{step.command}</code>
+                    <button type="button" class="fn-copy" data-copy={step.command} aria-describedby={`install-command-${index}`}>Copy</button>
                   </div>
                 </div>
               </li>
@@ -986,7 +991,7 @@ API_URL = "api:8000"</code></pre>
   const demo = document.querySelector<HTMLElement>('[data-ask-demo]');
   if (demo) {
     const buttons = Array.from(demo.querySelectorAll<HTMLButtonElement>('button[data-request]'));
-    const states = Array.from(demo.querySelectorAll<HTMLElement>('[data-state]'));
+    const states = Array.from(demo.querySelectorAll<HTMLElement>('[data-request-panel]'));
     const status = demo.querySelector<HTMLElement>('[data-demo-status]');
     const select = (id: string | undefined) => {
       let label = '';
@@ -995,7 +1000,7 @@ API_URL = "api:8000"</code></pre>
         button.setAttribute('aria-pressed', String(pressed));
         if (pressed) label = button.dataset.label ?? '';
       }
-      for (const state of states) state.hidden = state.dataset.state !== id;
+      for (const state of states) state.hidden = state.dataset.requestPanel !== id;
       if (status) status.textContent = `Showing ${label}`;
     };
     buttons.forEach((button, index) => {

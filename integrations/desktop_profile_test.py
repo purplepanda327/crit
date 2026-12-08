@@ -150,5 +150,70 @@ class TabAnimationTest(unittest.TestCase):
         self.assertEqual(schedule.call_count, 1)
 
 
+class NativeToolbarTest(unittest.TestCase):
+    @patch("desktop.button")
+    def test_overflow_destination_cannot_change_under_a_pressed_button(self, make_button):
+        ui = object.__new__(desktop.Desktop)
+        ui.click = Mock()
+        first = {"kind": "tab", "workspace": 1, "session": None}
+        second = {"kind": "tab", "workspace": 2, "session": None}
+        ui.model = {"after": first}
+        item = ui.target_button("", "More tabs", lambda: ui.model["after"])
+        activate = make_button.call_args.args[2]
+        press = item.connect.call_args.args[1]
+        release = item.connect_after.call_args.args[1]
+        press(item)
+        ui.model["after"] = second
+        activate()
+        ui.click.assert_not_called()
+        release(item)
+        activate()
+        ui.click.assert_called_once_with(second)
+
+    def test_click_only_sends_the_displayed_identity_on_the_control_socket(self):
+        ui = object.__new__(desktop.Desktop)
+        ui.palette_input, ui.term = Mock(), Mock()
+        target = {"kind": "chat", "device": "studio", "job": "review"}
+        for model in (None, {"modal": True, "strip_rows": 2}, {"modal": False, "strip_rows": 0}):
+            ui.model = model
+            ui.click(target)
+        ui.palette_input.assert_not_called()
+        # Pane keys owns keyboard shortcuts while the tab strip still accepts clicks.
+        ui.model = {"modal": True, "toolbar_enabled": True, "strip_rows": 2}
+        ui.click(target)
+        ui.palette_input.assert_called_once_with({"op": "toolbar", "request": 0, "target": target})
+        ui.term.feed_child.assert_not_called()
+
+    @patch("desktop.WorkspaceTab")
+    def test_a_reordered_tab_keeps_its_widget_and_a_missing_strip_hides_it(self, make_tab):
+        def make(_):
+            tab = Mock()
+            tab.update.side_effect = lambda state, *_: setattr(tab, "state", state)
+            return tab
+        make_tab.side_effect = make
+        ui = object.__new__(desktop.Desktop)
+        for name in ("bar", "window", "tabs", "tab_lane", "toolbar_mode", "commands", "new_tab",
+                     "chat_filter", "chat_empty", "sync_tab_indicators"):
+            setattr(ui, name, Mock())
+        ui.bar.get_allocated_width.return_value = 1000
+        ui.edges = {side: Mock() for side in ("before", "after", "chat_overflow")}
+        ui.tab_buttons, ui.tab_layout, ui.active_tab, ui.indicator_timer = [], None, None, 0
+        def state(workspace):
+            return {"target": {"kind": "tab", "workspace": workspace, "session": None},
+                    "title": "same caption", "active": workspace == 2}
+        ui.model = {"chat_filter": None, "native_keys": False, "modal": False,
+                    "strip_rows": 2, "actions": {}, "tabs": [state(1), state(2)]}
+        ui.rebuild_bar()
+        first, second = ui.tab_buttons
+        ui.model["tabs"] = [state(2), state(3)]
+        ui.rebuild_bar()
+        self.assertIs(ui.tab_buttons[0], second)
+        self.assertIsNot(ui.tab_buttons[1], first)
+        first.destroy.assert_called_once()
+        ui.model["strip_rows"] = 0
+        ui.rebuild_bar()
+        ui.tab_lane.set_visible.assert_called_with(False)
+
+
 if __name__ == "__main__":
     unittest.main()

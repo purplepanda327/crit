@@ -128,21 +128,29 @@ impl Find {
             index.saturating_sub(height / 2).min(last)
         };
         let mut position = row.bytes.start;
-        let column = row
-            .cells
-            .iter()
-            .position(|cell| {
-                position += cell_text(cell).len();
-                position > byte
-            })
-            .unwrap_or(0);
-        let mut left = if column < width {
+        let mut first = None;
+        let mut right = 0;
+        for (col, cell) in row.cells.iter().enumerate() {
+            position += cell_text(cell).len();
+            if position > byte {
+                first.get_or_insert(col);
+                right = col + 1 + usize::from(cell.is_wide());
+            }
+            if position >= row.bytes.end || position >= byte + self.query.len() {
+                break;
+            }
+        }
+        let column = first.unwrap_or(0);
+        let mut left = if right <= width {
             0
         } else {
-            column.saturating_sub(width / 3)
+            column
+                .saturating_sub(width / 3)
+                .max((right - width).min(column))
         };
         if left > 0 && row.cells[left].is_wide_continuation() {
-            left -= 1;
+            // The chosen hit starts on a lead cell, so this half-cell precedes it.
+            left += 1;
         }
         (top, left)
     }
@@ -170,6 +178,7 @@ impl Find {
             .matches
             .partition_point(|&start| start + self.query.len() <= row.bytes.start);
         let mut byte = row.bytes.start;
+        let selected = self.matches[self.selected];
         for (col, cell) in row
             .cells
             .iter()
@@ -183,13 +192,15 @@ impl Find {
             while hit < self.matches.len() && self.matches[hit] + self.query.len() <= byte {
                 hit += 1;
             }
+            let end = col + 1 + usize::from(cell.is_wide());
             if col >= left
+                && end <= left.saturating_add(width)
                 && next > byte
                 && self.matches.get(hit).is_some_and(|&start| start < next)
             {
                 mark(
-                    col - left..(col + 1 + usize::from(cell.is_wide()) - left).min(width),
-                    hit == self.selected,
+                    col - left..end - left,
+                    selected < next && selected + self.query.len() > byte,
                 );
             }
             byte = next;
@@ -234,5 +245,22 @@ mod tests {
         find.edit(|query| query.clear());
         find.edit(|query| query.push_str("ALTERNATE"));
         assert_eq!(find.count(), (1, 1));
+    }
+
+    #[test]
+    fn narrowed_history_shows_the_whole_selected_wide_match() {
+        let mut parser = vt100::Parser::new(2, 10, 4);
+        parser.process("abc界xy\r\nnext\r\nlast".as_bytes());
+        parser.screen_mut().set_size(2, 4);
+        let mut find = Find::new(1, 2, parser.screen());
+        find.edit(|q| q.push_str("界x"));
+        let (top, left) = find.viewport(2, 4);
+        assert_eq!(top, 0);
+        assert!(left <= 3 && left + 4 >= 6);
+        let mut marked = Vec::new();
+        find.highlights(top, left, 4, |range, _| marked.extend(range));
+        assert_eq!(marked.len(), 3);
+        // The same glyph would be blank on another row whose viewport cuts it in half.
+        find.highlights(top, 0, 4, |_, _| panic!("highlighted half a glyph"));
     }
 }

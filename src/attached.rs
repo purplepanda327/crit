@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
@@ -30,6 +31,11 @@ fn has_session(label: &str) -> Result<bool> {
         .status()
         .context("could not start tmux for persistent Crit sessions")?
         .success())
+}
+
+fn server_label(state: &Path) -> String {
+    let hash = format!("{:x}", Sha256::digest(state.as_os_str().as_bytes()));
+    format!("crit-{}", &hash[..20])
 }
 
 // A single shell-word stream passed to /bin/sh keeps every argument literal, including a
@@ -96,9 +102,17 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
         }
     }
     let state = restore::state_directory()?;
-    let hash = format!("{:x}", Sha256::digest(state.as_os_str().as_bytes()));
-    let label = format!("crit-{}", &hash[..20]);
-    let exists = has_session(&label)?;
+    let canonical = crate::worktree::canonical_path(&state)?;
+    let mut label = server_label(&canonical);
+    let mut exists = has_session(&label)?;
+    // Older versions named live servers from the original spelling, e.g. /tmp on macOS.
+    if !exists && state != canonical {
+        let legacy = server_label(&state);
+        if has_session(&legacy)? {
+            label = legacy;
+            exists = true;
+        }
+    }
     let mut client = tmux(&label);
     if detach {
         if !exists {

@@ -1,9 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
 
-pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
-  F12                    Toggle Crit / native Kitty shortcuts (persistent)
-  Ctrl+Shift+T            New tab (↑/↓ destination, ←/→ program, Enter open)
+pub const HELP: &str = "Crit shortcuts
+  F12                    Toggle Crit shortcuts / pane keys (persistent)
+  Ctrl+Shift+T (⌘T in Ghostty)  New tab (↑/↓ destination, ←/→ program, Enter open)
   Ctrl+Shift+Q            Close tab: Yes / Yes, delete worktree / No
   Ctrl+Tab / Ctrl+Shift+Right  Next session (wraps into the next open project)
   Ctrl+Shift+Tab / Ctrl+Shift+Left  Previous session
@@ -19,7 +19,7 @@ pub const HELP: &str = "Crit shortcuts (same as Kitty's terminal/window actions)
   Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
   Ctrl+Shift+P or F1, F2  Search manual controls, then Up/Down and Enter
   F2                     Toggle global resources (live sessions and checking runtimes)
-  F3                     Toggle the agent CPU and memory limit (default 50%, persistent)
+  F3                     Toggle Linux agent quotas or lower priority for new macOS agents
   F4                     Workspace dashboard, live previews and tools
   F6                     Zoom the focused split or tiled pane, or restore the layout
   Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
@@ -63,11 +63,11 @@ cleanup needs attention: Check status shows the error. Not requested describes C
 not any external Docker stack. Closing a session cancels its turn; exiting cleans owned
 checks. Checkouts and data volumes remain, and unrelated Docker stacks are not stopped.
 Drag terminal text to select and copy it; Ctrl+Shift+C copies the selection again.
-Ctrl+Shift+V pastes through Kitty; Shift+Insert pastes its primary selection.
+In Ghostty on macOS, Cmd+V pastes. Kitty also supports Ctrl+Shift+V and Shift+Insert.
 Middle-click pastes the local desktop clipboard. Over SSH, use native terminal paste.
 Ctrl+drag selects even in mouse-aware apps; ordinary clicks still reach those apps.
 Click a URL or an underlined labelled link to open it with the desktop URL handler.
-Font shortcuts remain native Kitty actions. Ctrl+C, Ctrl+Z, Tab, Escape, and
+Font shortcuts stay with the outer terminal. Ctrl+C, Ctrl+Z, Tab, Escape, and
 ordinary typing go to the focused terminal.
 Typing or pasting returns a scrolled terminal to its live output.
 Wheel scrolls history unless the app captures it; Shift+wheel scrolls Crit history.
@@ -80,7 +80,7 @@ In F4, z selects dividers. Tab cycles, arrows resize, 0 resets the selected divi
 Drag a dialog's lower-right corner or use Alt+Shift+arrows to resize it.
 Esc cancels a pending project open or worktree listing without switching tabs.
 Below 30x10, UI input pauses except Esc and F12; enlarge the terminal to resume.
-F12 switches routing, not a one-shot prefix. Setup: crit setup kitty
+F12 switches routing, not a one-shot prefix. Use crit setup ghostty or crit setup kitty for window-specific shortcuts.
 F10 stops live processes; the next launch restores saved workspaces and agent chats.
 Closed tabs/sessions stay closed. Use crit --fresh to start a new saved workspace.
 In Ask Crit: Enter sends, Esc cancels inference, Ctrl+U clears the input.

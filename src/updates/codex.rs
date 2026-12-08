@@ -190,7 +190,10 @@ esac
         fs::write(&entry, "").unwrap();
         let link = temp.path().join("codex");
         std::os::unix::fs::symlink(&entry, &link).unwrap();
-        assert_eq!(npm_global_prefix(&link).as_deref(), Some(global.as_path()));
+        assert_eq!(
+            npm_global_prefix(&link),
+            Some(global.canonicalize().unwrap())
+        );
         let local = temp
             .path()
             .join("project/node_modules/@openai/codex/bin/codex.js");

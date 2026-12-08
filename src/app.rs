@@ -1,3 +1,4 @@
+use crate::outer_keys::OuterKeys;
 mod chat_strip;
 mod cleanup;
 #[cfg(test)]
@@ -8,6 +9,8 @@ mod offload;
 mod overview_actions;
 mod resize;
 mod services;
+#[cfg(target_os = "macos")]
+mod shutdown;
 use crate::{
     checks, clipboard, compose,
     event::{ClipboardTarget, Event},
@@ -29,8 +32,8 @@ use crossterm::{
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
         EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     terminal::{
@@ -104,6 +107,7 @@ pub struct ProjectPicker {
     matches: Vec<usize>,
     /// First row and page height from the last draw, shared by scrolling and page keys.
     viewport: Cell<(usize, usize)>,
+    pub(crate) pointer: NewTabPointer,
 }
 
 enum ProjectSelection {
@@ -130,6 +134,7 @@ impl ProjectPicker {
             search_text: Vec::new(),
             matches: Vec::new(),
             viewport: Cell::new((0, 1)),
+            pointer: NewTabPointer::default(),
         })
     }
 
@@ -146,6 +151,7 @@ impl ProjectPicker {
     }
 
     fn filter(&mut self) {
+        self.pointer.invalidate();
         let query = self.input.trim().to_lowercase();
         self.matches.clear();
         self.matches.extend(
@@ -201,6 +207,9 @@ impl ProjectPicker {
             KeyCode::Enter => {
                 if self.shows_terminal() && self.selected == 0 {
                     return Ok(Some(ProjectSelection::Terminal));
+                }
+                if let Some(path) = self.pointer.take_folder() {
+                    return Ok(Some(ProjectSelection::Folder(path)));
                 }
                 let input = self.input.trim();
                 let selected = self
@@ -271,6 +280,7 @@ pub struct SettingsDialog {
     pub selected: usize,
     pub path: PathBuf,
     pub error: Option<String>,
+    pub(crate) pointer: NewTabPointer,
 }
 
 impl SettingsDialog {
@@ -285,7 +295,17 @@ impl SettingsDialog {
             selected,
             path,
             error: None,
+            pointer: NewTabPointer::default(),
         }
+    }
+
+    fn mouse_key(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
+        self.pointer.list_key(
+            mouse,
+            &mut self.selected,
+            AgentKind::ALL_AGENTS.len(),
+            KeyCode::Char(' '),
+        )
     }
 
     /// Returns true once the changes have been saved.
@@ -397,11 +417,16 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ),
     ("Project service logs (Compose)", IntentCommand::ComposeLogs),
     ("Show Crit artifact locations", IntentCommand::Artifacts),
+    #[cfg(target_os = "linux")]
     ("Request check environment", IntentCommand::RequestCheck),
+    #[cfg(target_os = "linux")]
     ("Release check environment", IntentCommand::ReleaseCheck),
+    #[cfg(target_os = "linux")]
     ("Rebuild check environment", IntentCommand::RebuildCheck),
     ("Check environment status", IntentCommand::CheckStatus),
+    #[cfg(target_os = "linux")]
     ("Check environment logs", IntentCommand::CheckLogs),
+    #[cfg(target_os = "linux")]
     ("Open preview endpoint", IntentCommand::Preview),
     ("Close worktree tab", IntentCommand::CloseWorktree),
     ("Close agent / shell session", IntentCommand::CloseSession),
@@ -409,7 +434,7 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
         "Remove worktree (clean only)",
         IntentCommand::RemoveWorktree,
     ),
-    ("Toggle native Kitty shortcuts", IntentCommand::ToggleNative),
+    ("Toggle pane key routing", IntentCommand::ToggleNative),
     ("Find in pane scrollback", IntentCommand::Find),
     ("Agent settings (/setting)", IntentCommand::Settings),
     ("New tab", IntentCommand::NewTab),
@@ -429,6 +454,7 @@ pub struct CommandPalette {
     pub query: String,
     pub matches: Vec<(&'static str, IntentCommand)>,
     pub selected: usize,
+    pub(crate) pointer: NewTabPointer,
 }
 
 impl CommandPalette {
@@ -441,6 +467,7 @@ impl CommandPalette {
             query: String::new(),
             matches: COMMANDS.to_vec(),
             selected: 0,
+            pointer: NewTabPointer::default(),
         }
     }
 
@@ -455,6 +482,7 @@ impl CommandPalette {
 
     fn filter(&mut self) {
         let query = self.query.to_ascii_lowercase();
+        self.pointer.invalidate();
         self.matches.clear();
         self.matches
             .extend(COMMANDS.iter().copied().filter(|(label, _)| {
@@ -544,6 +572,7 @@ pub enum Modal {
     Split {
         layout: LayoutMode,
         selected: usize,
+        pointer: NewTabPointer,
     },
     Preview {
         urls: Vec<(String, String)>,
@@ -556,6 +585,37 @@ pub enum Modal {
         confirm: Confirm,
         error: Option<String>,
     },
+}
+
+impl Modal {
+    fn picker_pointer(&self) -> Option<&NewTabPointer> {
+        match self {
+            Self::NewTab(picker) => Some(&picker.pointer),
+            Self::OpenProject(picker) => Some(&picker.pointer),
+            Self::Split { pointer, .. } => Some(pointer),
+            Self::Settings(dialog) => Some(&dialog.pointer),
+            Self::Commands(palette) => Some(&palette.pointer),
+            _ => None,
+        }
+    }
+
+    fn picker_mouse_key(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
+        match self {
+            Self::NewTab(picker) => picker.mouse_key(mouse),
+            Self::OpenProject(picker) => picker.mouse_key(mouse),
+            Self::Split {
+                pointer, selected, ..
+            } => pointer.list_key(mouse, selected, 2, KeyCode::Enter),
+            Self::Settings(dialog) => dialog.mouse_key(mouse),
+            Self::Commands(palette) => palette.pointer.list_key(
+                mouse,
+                &mut palette.selected,
+                palette.matches.len(),
+                KeyCode::Enter,
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// A terminal split belongs to these sessions, not whichever tab is currently focused.
@@ -614,6 +674,14 @@ pub struct Pane {
     pub area: Rect,
     pub body: Rect,
     pub scrollbar: Option<Scrollbar>,
+}
+
+#[derive(Clone, Copy)]
+struct MouseCapture {
+    session: u64,
+    body: Rect,
+    /// The last event forwarded to the application, for a release if the window loses focus.
+    last: MouseEvent,
 }
 
 #[derive(Clone, Copy)]
@@ -1105,6 +1173,8 @@ pub struct App {
     pub saved_projects: Vec<Project>,
     pub checks: Vec<checks::View>,
     pub native_keys: bool,
+    clipboard: clipboard::Clipboard,
+    pub unsaved_window: bool,
     pub overview_sidebar: bool,
     pub overview_sizes: crate::overview::Sizes,
     pub(crate) remote_jobs: Vec<crate::overview::RemoteJob>,
@@ -1127,7 +1197,7 @@ pub struct App {
     pub next_panes: Vec<(usize, usize)>,
     scroll_drag: Option<(u64, u16)>,
     /// The session and pane body that received a forwarded press, until its release.
-    mouse_capture: Option<(u64, Rect)>,
+    mouse_capture: Option<MouseCapture>,
     pub split_dividers: Vec<SplitDivider>,
     pub split_drag: Option<SplitDrag>,
     pub selection: Option<Selection>,
@@ -1172,7 +1242,7 @@ pub struct App {
     socket: PathBuf,
     tx: SyncSender<Event>,
     jobs: SyncSender<Job>,
-    use_kitty: bool,
+    outer_keys: OuterKeys,
     /// Where every pane keeps its scratch; `None` when no sandbox could be made.
     sandbox: Option<Sandbox>,
     /// A pass over the sandbox runs; its `Event::SandboxCleaned` clears this.
@@ -1408,6 +1478,7 @@ enum Job {
         tree: Worktree,
     },
     /// Apply the agent CPU limit's setting, as it is when this runs, to the running agents.
+    #[cfg(target_os = "linux")]
     RetuneAgentCpu(limits::Limiter),
     /// One pass over the sandbox, keeping the workspaces open in this window.
     CleanSandbox {
@@ -1642,7 +1713,16 @@ impl App {
     }
 
     fn request_window_colors(&mut self) {
-        if !self.colors_pending && !crossterm::style::Colored::ansi_color_disabled_memoized() {
+        if crossterm::style::Colored::ansi_color_disabled_memoized() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::ghostty::is_outer_terminal() {
+            self.window_colors = crate::ghostty::cached_colors();
+            let _ = crate::ghostty::request_colors();
+            return;
+        }
+        if !self.colors_pending {
             self.colors_pending = self.jobs.try_send(Job::ReadWindowColors).is_ok();
         }
     }
@@ -1724,6 +1804,7 @@ impl App {
 
     fn workspace_changed(&mut self) {
         self.finish_resource_drag();
+        let _ = self.release_mouse();
         self.zoomed = false;
         // Hit targets belong to the last frame, not the newly selected topology.
         self.panes.clear();
@@ -1936,14 +2017,30 @@ impl App {
         id: u64,
         body: Rect,
     ) -> Result<()> {
-        if let Some(session) = self.panes.iter().find_map(|pane| {
-            let workspace = self.project.workspaces.get(pane.workspace)?;
-            let session = workspace.sessions.get(pane.session)?;
-            (session.id == id).then_some(session)
-        }) {
+        // Focusing a tile invalidates its last-frame geometry immediately. The
+        // application that received the press still owns its drag and release.
+        if let Some((slot, workspace, index)) = self.find_session(id) {
+            let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+            let session = &project.workspaces[workspace].sessions[index];
             let column = mouse.column.clamp(body.x, body.right() - 1) - body.x;
             let row = mouse.row.clamp(body.y, body.bottom() - 1) - body.y;
             session.mouse(mouse, column, row)?;
+        }
+        Ok(())
+    }
+
+    fn release_mouse(&mut self) -> Result<()> {
+        if let Some(capture) = self.mouse_capture.take()
+            && let MouseEventKind::Down(button) | MouseEventKind::Drag(button) = capture.last.kind
+        {
+            self.forward_capture(
+                MouseEvent {
+                    kind: MouseEventKind::Up(button),
+                    ..capture.last
+                },
+                capture.session,
+                capture.body,
+            )?;
         }
         Ok(())
     }
@@ -1974,18 +2071,6 @@ impl App {
             Modal::Find(find) => Some(ClipboardTarget::Dialog(find.request)),
             _ => None,
         }
-    }
-
-    /// Reads the system clipboard on a worker thread, so a hung clipboard owner cannot stall the UI.
-    fn paste_from_clipboard(&self, target: ClipboardTarget) -> Result<()> {
-        let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("clipboard-read".into())
-            .spawn(move || {
-                let result = clipboard::paste().map_err(|error| format!("{error:#}"));
-                let _ = tx.send(Event::ClipboardText { target, result });
-            })?;
-        Ok(())
     }
 
     fn saved_session(
@@ -2252,6 +2337,7 @@ impl App {
                 }
             }
             *store = None;
+            self.unsaved_window = true;
             return true;
         }
         self.last_saved = Some(snapshot);
@@ -2402,7 +2488,7 @@ impl App {
     fn show_alert(&mut self, title: &'static str, text: impl Into<String>) {
         self.finish_split_drag();
         self.scroll_drag = None;
-        self.mouse_capture = None;
+        let _ = self.release_mouse();
         let text = text.into();
         if let Some(alert) = &mut self.alert {
             alert.text.push_str("\n\n");
@@ -2724,6 +2810,30 @@ impl App {
         resume: Option<integration::Resume<'_>>,
         select: bool,
     ) -> Result<()> {
+        let session = self.start_session(slot, index, kind, command, resume)?;
+        let workspace = &mut self.project_mut(slot).workspaces[index];
+        workspace.sessions.push(session);
+        let selected = workspace.sessions.len() - 1;
+        self.tab_views.clear();
+        if !select {
+            self.state_dirty = true;
+        } else if slot.is_none() && index == self.focused_index() {
+            self.select_session(selected);
+        } else {
+            self.project_mut(slot).workspaces[index].selected = selected;
+            self.state_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn start_session(
+        &mut self,
+        slot: Option<usize>,
+        index: usize,
+        kind: &str,
+        command: Option<(String, Vec<String>)>,
+        resume: Option<integration::Resume<'_>>,
+    ) -> Result<Session> {
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
         self.ensure_checkout_available(&project.workspaces[index].tree.path)?;
         if let Some(agent) = AgentKind::from_kind(kind) {
@@ -2753,19 +2863,7 @@ impl App {
             self.sandbox.as_ref(),
         )?;
         self.next_session += 1;
-        let workspace = &mut self.project_mut(slot).workspaces[index];
-        workspace.sessions.push(session);
-        let selected = workspace.sessions.len() - 1;
-        self.tab_views.clear();
-        if !select {
-            self.state_dirty = true;
-        } else if slot.is_none() && index == self.focused_index() {
-            self.select_session(selected);
-        } else {
-            self.project_mut(slot).workspaces[index].selected = selected;
-            self.state_dirty = true;
-        }
-        Ok(())
+        Ok(session)
     }
     fn ensure_session(&mut self, index: usize) -> Result<()> {
         if self.project.workspaces[index].sessions.is_empty() {
@@ -2933,6 +3031,7 @@ impl App {
         self.modal = Some(Modal::Split {
             layout,
             selected: 0,
+            pointer: NewTabPointer::default(),
         });
         Ok(())
     }
@@ -3252,10 +3351,6 @@ impl App {
         session.state = AgentState::Exited;
         session.completed = false;
         session.message = Some(code);
-        if session.remote_host.is_some() {
-            // A disconnected viewer is no longer the live tab for its host job.
-            self.tab_views.clear();
-        }
         #[cfg(target_os = "linux")]
         self.end_check(id, None);
         Ok(())
@@ -3663,10 +3758,7 @@ impl App {
         let limited = !self.limiter.limited();
         self.limiter.set_limited(limited);
         #[cfg(target_os = "linux")]
-        let retune = self.limiter.uses_scope();
-        #[cfg(not(target_os = "linux"))]
-        let retune = true;
-        if retune {
+        if self.limiter.uses_scope() {
             // systemd can take a while to answer, so the worker retunes the running agents, to
             // the setting as it is by then.
             if self
@@ -3678,21 +3770,18 @@ impl App {
                 anyhow::bail!("command queue is busy; press F3 again");
             }
         } else if limited {
-            #[cfg(target_os = "linux")]
-            {
-                // Without a scope, running agents can only be given a lower priority.
-                let sessions = std::iter::once(&self.project)
-                    .chain(&self.saved_projects)
-                    .flat_map(|project| &project.workspaces)
-                    .flat_map(|workspace| &workspace.sessions);
-                for session in sessions {
-                    if AgentKind::from_kind(&session.kind)
-                        .is_some_and(|agent| agent != AgentKind::Shell)
-                        && session.alive.load(Ordering::Acquire)
-                        && let Some(pid) = session.pid()
-                    {
-                        limits::lower_priority(pid);
-                    }
+            // Without a scope, running agents can only be given a lower priority.
+            let sessions = std::iter::once(&self.project)
+                .chain(&self.saved_projects)
+                .flat_map(|project| &project.workspaces)
+                .flat_map(|workspace| &workspace.sessions);
+            for session in sessions {
+                if AgentKind::from_kind(&session.kind)
+                    .is_some_and(|agent| agent != AgentKind::Shell)
+                    && session.alive.load(Ordering::Acquire)
+                    && let Some(pid) = session.pid()
+                {
+                    limits::lower_priority(pid);
                 }
             }
         }
@@ -3716,13 +3805,14 @@ impl App {
                 }
             }
             Action::ToggleNative => {
+                if let Err(error) = self.outer_keys.set_native(!self.native_keys, &self.tx) {
+                    self.show_alert("Terminal shortcuts", format!("{error:#}"));
+                    return Ok(());
+                }
                 self.native_keys = !self.native_keys;
                 self.state_dirty = true;
                 if !matches!(&self.modal, Some(Modal::Removal { .. })) {
                     self.modal = None;
-                }
-                if self.use_kitty {
-                    kitty::set_native(&mut io::stdout(), self.native_keys)?;
                 }
             }
             Action::Launcher => self.open_intent()?,
@@ -3813,7 +3903,26 @@ impl App {
             }
             return Ok(false);
         }
-        if self.alert.is_some() || self.native_keys || !self.interaction_visible {
+        if self.alert.is_some() || !self.interaction_visible {
+            return Ok(false);
+        }
+        if let PaletteAction::Toolbar { target } = &input.action {
+            if input.request != 0 || self.modal.is_some() {
+                return Ok(false);
+            }
+            let Some(area) = crate::desktop_frame::toolbar_hit(self, target) else {
+                return Ok(false);
+            };
+            return self.handle(Event::Input(crossterm::event::Event::Mouse(
+                crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: area.x + area.width / 2,
+                    row: area.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )));
+        }
+        if self.native_keys {
             return Ok(false);
         }
         if matches!(input.action, PaletteAction::Open) && self.modal.is_none() {
@@ -3827,7 +3936,9 @@ impl App {
             return Ok(false);
         }
         let key = match input.action {
-            PaletteAction::Open | PaletteAction::ExitNativeKeys => return Ok(false),
+            PaletteAction::Open | PaletteAction::Toolbar { .. } | PaletteAction::ExitNativeKeys => {
+                return Ok(false);
+            }
             PaletteAction::Edit { query, revision } => {
                 if revision <= palette.revision
                     || query.len() > 256
@@ -4118,7 +4229,9 @@ impl App {
                         retain = false;
                     }
                 }
-                Modal::Split { layout, selected } => {
+                Modal::Split {
+                    layout, selected, ..
+                } => {
                     navigate(key, selected, 2);
                     if key.code == KeyCode::Enter {
                         if *selected == 0 {
@@ -4326,8 +4439,14 @@ impl App {
             Event::Input(crossterm::event::Event::FocusLost) => {
                 self.window_focused = false;
                 self.finish_split_drag();
-                if let Some(Modal::NewTab(picker)) = &self.modal {
-                    picker.pointer.invalidate();
+                self.scroll_drag = None;
+                self.selection.take_if(|selection| {
+                    selection.dragging = false;
+                    !selection.moved
+                });
+                self.release_mouse()?;
+                if let Some(pointer) = self.modal.as_ref().and_then(Modal::picker_pointer) {
+                    pointer.invalidate();
                 }
                 return Ok(true);
             }
@@ -4382,7 +4501,7 @@ impl App {
                             if let Some(selection) = &self.selection
                                 && selection.moved
                             {
-                                clipboard::copy(&selection.text())?;
+                                self.clipboard.copy(selection.text(), &self.tx)?;
                             }
                             return Ok(false);
                         }
@@ -4390,7 +4509,7 @@ impl App {
                             // The text belongs to what has focus now, not to whatever has
                             // focus when the read finishes.
                             if let Some(target) = self.clipboard_target() {
-                                self.paste_from_clipboard(target)?;
+                                self.clipboard.paste(target, &self.tx)?;
                             }
                             return Ok(false);
                         }
@@ -4463,12 +4582,18 @@ impl App {
                 return self.chat_menu_mouse(mouse);
             }
             Event::Input(crossterm::event::Event::Mouse(mouse))
-                if matches!(self.modal, Some(Modal::NewTab(_))) && self.mouse_capture.is_none() =>
+                if self.mouse_capture.is_none()
+                    && self
+                        .modal
+                        .as_ref()
+                        .and_then(Modal::picker_pointer)
+                        .is_some() =>
             {
-                let Some(Modal::NewTab(picker)) = &mut self.modal else {
-                    unreachable!()
-                };
-                let Some(key) = picker.mouse_key(mouse) else {
+                let Some(key) = self
+                    .modal
+                    .as_mut()
+                    .and_then(|modal| modal.picker_mouse_key(mouse))
+                else {
                     return Ok(false);
                 };
                 self.modal_key(KeyEvent::new(key, KeyModifiers::NONE))?;
@@ -4519,6 +4644,9 @@ impl App {
                 }
             }
             Event::Input(crossterm::event::Event::Mouse(mouse)) if self.modal.is_none() => {
+                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                    self.release_mouse()?;
+                }
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && let Some((_, action)) = self
                         .chrome_hits
@@ -4561,7 +4689,6 @@ impl App {
                 {
                     self.selection = None;
                     self.scroll_drag = None;
-                    self.mouse_capture = None;
                     let axis = divider.cut.axis;
                     self.split_drag = Some(SplitDrag {
                         cut: divider.cut,
@@ -4585,7 +4712,7 @@ impl App {
                     if matches!(mouse.kind, MouseEventKind::Up(_)) {
                         selection.dragging = false;
                         if selection.moved {
-                            clipboard::copy(&selection.text())?;
+                            self.clipboard.copy(selection.text(), &self.tx)?;
                         } else {
                             let link = selection.link();
                             self.selection = None;
@@ -4622,9 +4749,11 @@ impl App {
                 if matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)) {
                     // A press that reached a program owns its drag and release wherever
                     // the pointer goes. A press Crit consumed leaves nothing to forward.
-                    let Some((id, body)) = self.mouse_capture else {
+                    let Some(capture) = &mut self.mouse_capture else {
                         return Ok(false);
                     };
+                    let (id, body) = (capture.session, capture.body);
+                    capture.last = mouse;
                     if matches!(mouse.kind, MouseEventKind::Up(_)) {
                         self.mouse_capture = None;
                     }
@@ -4662,6 +4791,9 @@ impl App {
                 {
                     if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
                         self.focus_tab(hit.project, hit.workspace, hit.session)?;
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                            self.reconnect_focused_viewer()?;
+                        }
                     }
                 } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                     && let Some(pane) = self.panes.iter().find(|pane| {
@@ -4730,7 +4862,8 @@ impl App {
                                 _ => {}
                             }
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Middle) {
-                            self.paste_from_clipboard(ClipboardTarget::Session(session.id))?;
+                            self.clipboard
+                                .paste(ClipboardTarget::Session(session.id), &self.tx)?;
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                             let parser = session.parser.lock();
                             let selection = Selection::new(
@@ -4749,12 +4882,20 @@ impl App {
                                 self.selection = Some(selection);
                             } else {
                                 session.mouse(mouse, mouse.column - body.x, mouse.row - body.y)?;
-                                self.mouse_capture = Some((session.id, body));
+                                self.mouse_capture = Some(MouseCapture {
+                                    session: session.id,
+                                    body,
+                                    last: mouse,
+                                });
                             }
                         } else {
                             session.mouse(mouse, mouse.column - body.x, mouse.row - body.y)?;
                             if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                                self.mouse_capture = Some((session.id, body));
+                                self.mouse_capture = Some(MouseCapture {
+                                    session: session.id,
+                                    body,
+                                    last: mouse,
+                                });
                             }
                         }
                     }
@@ -4765,8 +4906,9 @@ impl App {
             }
             Event::Input(crossterm::event::Event::Resize(cols, rows)) => {
                 self.interaction_visible = cols >= 30 && rows >= 10;
-                if let Some(Modal::NewTab(picker)) = &self.modal {
-                    picker.pointer.invalidate();
+                self.release_mouse()?;
+                if let Some(pointer) = self.modal.as_ref().and_then(Modal::picker_pointer) {
+                    pointer.invalidate();
                 }
                 self.panes.clear();
                 self.worktree_area = None;
@@ -4774,12 +4916,19 @@ impl App {
                 self.finish_split_drag();
                 self.split_dividers.clear();
                 self.selection = None;
-                self.mouse_capture = None;
                 self.tab_hits.clear();
                 self.chat_strip.hits.clear();
                 self.chat_strip.filter_hit = None;
-                if let Some(Modal::ChatMenu(menu)) = &self.modal {
-                    menu.list.set(Rect::default());
+                match &mut self.modal {
+                    Some(Modal::ChatMenu(menu)) => {
+                        menu.bounds.set(Rect::default());
+                        menu.list.set(Rect::default());
+                        menu.actions.set(Default::default());
+                    }
+                    Some(Modal::Cleanup(cleanup)) => cleanup.clear_hits(),
+                    Some(Modal::StopService(stop)) => stop.controls.set(Default::default()),
+                    Some(Modal::Overview(overview)) => overview.invalidate_pointer(),
+                    _ => {}
                 }
                 self.chrome_hits.clear();
                 self.worktree_hits.clear();
@@ -4794,8 +4943,8 @@ impl App {
             Event::Input(crossterm::event::Event::Mouse(mouse))
                 if matches!(mouse.kind, MouseEventKind::Up(_)) =>
             {
-                if let Some((id, body)) = self.mouse_capture.take() {
-                    self.forward_capture(mouse, id, body)?;
+                if let Some(capture) = self.mouse_capture.take() {
+                    self.forward_capture(mouse, capture.session, capture.body)?;
                 }
             }
             Event::Input(_) => {}
@@ -5036,7 +5185,7 @@ impl App {
                     Some(Modal::NewTab(launcher)) => match &mut launcher.step {
                         NewTabStep::Folder(picker) if picker.request == request => {
                             launcher.pointer.invalidate();
-                            Some(picker)
+                            Some(picker.as_mut())
                         }
                         _ => None,
                     },
@@ -5375,6 +5524,7 @@ impl App {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
             Event::CpuLimit(message) => self.show_error(message),
             Event::SandboxCleaned(result) => {
                 self.sandbox_cleaning = false;
@@ -5755,6 +5905,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                         }
                     }
                     // Successful retuning is already reflected by the top-bar hint.
+                    #[cfg(target_os = "linux")]
                     Job::RetuneAgentCpu(limiter) => match limiter.retune() {
                         Ok(()) => continue,
                         Err(error) => Event::CpuLimit(error),
@@ -5769,7 +5920,7 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                                 .name("sandbox".into())
                                 .spawn(move || {
                                     // It must never compete with a game or the agents.
-                                    #[cfg(target_os = "linux")]
+                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                                     sandbox::idle_priority();
                                     let report = cleaner.pass(&open);
                                     let _ = cleaned_tx.send(Event::SandboxCleaned(report));
@@ -5799,14 +5950,14 @@ static TERMINAL_OWNED: AtomicBool = AtomicBool::new(false);
 static TMUX_KEYBOARD: AtomicBool = AtomicBool::new(false);
 
 struct TerminalGuard {
-    use_kitty: bool,
+    outer_keys: OuterKeys,
 }
 impl TerminalGuard {
-    fn enter(use_kitty: bool) -> Result<Self> {
+    fn enter(outer_keys: OuterKeys) -> Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
         TMUX_KEYBOARD.store(std::env::var_os("TMUX").is_some(), Ordering::Release);
         TERMINAL_OWNED.store(true, Ordering::Release);
-        let guard = Self { use_kitty };
+        let guard = Self { outer_keys };
         execute!(
             io::stdout(),
             EnterAlternateScreen,
@@ -5822,20 +5973,16 @@ impl TerminalGuard {
             io::stdout().write_all(b"\x1b[>4;2m")?;
             io::stdout().flush()?;
         }
-        if use_kitty {
-            kitty::enter(&mut io::stdout())?;
-        }
+        guard.outer_keys.enter()?;
         Ok(guard)
     }
 
     /// Hands the terminal back. Only the first call does anything.
-    fn restore(use_kitty: bool) {
+    fn restore(outer_keys: &OuterKeys) {
         if !TERMINAL_OWNED.swap(false, Ordering::AcqRel) {
             return;
         }
-        if use_kitty {
-            let _ = kitty::leave(&mut io::stdout());
-        }
+        let keys_result = outer_keys.leave();
         if TMUX_KEYBOARD.swap(false, Ordering::AcqRel) {
             let _ = io::stdout().write_all(b"\x1b[>4m");
         }
@@ -5850,24 +5997,27 @@ impl TerminalGuard {
             crossterm::cursor::Show
         );
         let _ = crossterm::terminal::disable_raw_mode();
+        if let Err(error) = keys_result {
+            let _ = writeln!(io::stderr().lock(), "{error:#}");
+        }
         let _ = io::stdout().flush();
     }
 }
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        Self::restore(self.use_kitty);
+        Self::restore(&self.outer_keys);
     }
 }
 
 /// Restores the terminal before the default hook prints a UI-thread panic. Otherwise the
 /// message lands on the alternate screen, which leaving it discards. Panics on other threads
 /// keep the previous behavior, so the UI stays usable after them.
-fn install_panic_hook(use_kitty: bool) {
+fn install_panic_hook(outer_keys: OuterKeys) {
     let ui = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == ui {
-            TerminalGuard::restore(use_kitty);
+            TerminalGuard::restore(&outer_keys);
         }
         previous(info);
     }));
@@ -5923,6 +6073,34 @@ fn window_size() -> io::Result<ratatui::layout::Size> {
     Ok(ratatui::layout::Size::new(size.ws_col, size.ws_row))
 }
 
+// Only consulted after terminal I/O fails, when EOF can race the shutdown notification.
+fn terminal_closed() -> bool {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe {
+        libc::poll(&mut fd, 1, 0) > 0
+            && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+}
+
+fn draw_current_frame(
+    terminal: &mut Terminal<CrosstermBackend<FrameWriter>>,
+    output: &FrameWriter,
+    render: impl FnOnce(&mut ratatui::Frame),
+) -> Result<bool> {
+    match window_size()
+        .map_err(anyhow::Error::from)
+        .and_then(|size| draw_frame(terminal, output, size, render))
+    {
+        Ok(()) => Ok(true),
+        Err(_) if terminal_closed() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Draws one frame on the real terminal as a single synchronized update (DEC mode 2026), so
 /// that Kitty never paints it half written. Terminals without the mode ignore it. `output` is
 /// the writer of `terminal`'s backend; the whole frame leaves in one write. `size` is the
@@ -5970,9 +6148,11 @@ fn finish_startup_updates(
         }
         let step = (started.elapsed().as_millis() / u128::from(FRAME_MS)) as u64;
         if drawn_step != Some(step) {
-            draw_frame(terminal, output, window_size()?, |frame| {
+            if !draw_current_frame(terminal, output, |frame| {
                 ui::draw_startup_updates(frame, (step % 24) as usize);
-            })?;
+            })? {
+                return Ok(false);
+            }
             drawn_step = Some(step);
         }
         let next_frame = Duration::from_millis((step + 1) * FRAME_MS);
@@ -6005,10 +6185,12 @@ fn choose_project(
     terminal: &mut Terminal<CrosstermBackend<FrameWriter>>,
     output: &FrameWriter,
     rx: &mpsc::Receiver<Event>,
+    tx: &SyncSender<Event>,
     jobs: &SyncSender<Job>,
     path: &Path,
     startup_error: Option<&str>,
-    use_kitty: bool,
+    unsaved_window: bool,
+    outer_keys: &OuterKeys,
     native_keys: &mut bool,
     window_focused: &mut bool,
 ) -> Result<Option<(Project, bool)>> {
@@ -6027,8 +6209,8 @@ fn choose_project(
     // and the chooser shows nothing of the pointer.
     let mut redraw = true;
     loop {
-        if redraw {
-            draw_frame(terminal, output, window_size()?, |frame| {
+        if redraw
+            && !draw_current_frame(terminal, output, |frame| {
                 let bounds = frame.area();
                 interaction_visible = bounds.width >= 30 && bounds.height >= 10;
                 dialogs.begin(if error.is_some() {
@@ -6036,8 +6218,17 @@ fn choose_project(
                 } else {
                     crate::dialog_size::Layer::Standalone
                 });
-                ui::draw_project_chooser(frame, &dialogs, &picker, error.as_deref(), *native_keys);
-            })?;
+                ui::draw_project_chooser(
+                    frame,
+                    &dialogs,
+                    &picker,
+                    error.as_deref(),
+                    *native_keys,
+                    unsaved_window,
+                );
+            })?
+        {
+            return Ok(None);
         }
         redraw = true;
         let event = rx.recv()?;
@@ -6052,6 +6243,21 @@ fn choose_project(
             redraw = changed;
             continue;
         }
+        let event = match event {
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if interaction_visible && error.is_none() =>
+            {
+                let Some(key) = picker.mouse_key(mouse) else {
+                    redraw = false;
+                    continue;
+                };
+                Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+                    key,
+                    KeyModifiers::NONE,
+                )))
+            }
+            event => event,
+        };
         match event {
             Event::Input(crossterm::event::Event::Key(key))
                 if key.kind != KeyEventKind::Release =>
@@ -6071,9 +6277,9 @@ fn choose_project(
                     }
                     KeyCode::F(12) if key.modifiers.is_empty() => {
                         if key.kind == KeyEventKind::Press {
-                            *native_keys = !*native_keys;
-                            if use_kitty {
-                                kitty::set_native(&mut io::stdout(), *native_keys)?;
+                            match outer_keys.set_native(!*native_keys, tx) {
+                                Ok(()) => *native_keys = !*native_keys,
+                                Err(failure) => error = Some(format!("{failure:#}")),
                             }
                         }
                     }
@@ -6106,14 +6312,18 @@ fn choose_project(
             {
                 picker.paste(&text);
             }
-            Event::Input(crossterm::event::Event::Resize(..)) => {}
-            // Nothing in the chooser moves, so a focus change draws nothing.
+            Event::Input(crossterm::event::Event::Resize(..)) => picker.pointer.invalidate(),
+            Event::WindowColors(_) => {}
             Event::Input(crossterm::event::Event::FocusGained) => {
                 *window_focused = true;
-                redraw = false;
+                #[cfg(target_os = "macos")]
+                if crate::ghostty::is_outer_terminal() {
+                    let _ = crate::ghostty::request_colors();
+                }
             }
             Event::Input(crossterm::event::Event::FocusLost) => {
                 *window_focused = false;
+                picker.pointer.invalidate();
                 redraw = false;
             }
             Event::Projects { request, projects } if picker.request == request => {
@@ -6154,7 +6364,7 @@ fn restore_projects(
     // One read-only V2 session query covers saved OpenCode chats and the newest unclaimed
     // root chat in each folder whose pane remembers none; OMP chats are read per file.
     let mut opencode_ids = Vec::new();
-    let mut opencode_folders = Vec::new();
+    let mut opencode_folders = HashSet::new();
     let mut omp_panes = 0;
     for workspace in snapshot
         .projects
@@ -6168,11 +6378,23 @@ fn restore_projects(
             match (session.kind.as_str(), session.resume.as_deref()) {
                 ("omp", _) => omp_panes += 1,
                 ("opencode", Some(identity)) => opencode_ids.push(identity),
-                ("opencode", None) => opencode_folders.extend(workspace.path.to_str()),
+                ("opencode", None) => {
+                    // Older snapshots can name a symlink such as /tmp on macOS, while
+                    // the CLI records the physical working directory it was launched in.
+                    if opencode_folders.insert(workspace.path.clone())
+                        && let Ok(physical) = workspace.path.canonicalize()
+                    {
+                        opencode_folders.insert(physical);
+                    }
+                }
                 _ => {}
             }
         }
     }
+    let opencode_folders = opencode_folders
+        .iter()
+        .filter_map(|path| path.to_str())
+        .collect::<Vec<_>>();
     let mut opencode_chats = integration::opencode_chats(&opencode_ids, &opencode_folders)
         .map_err(|error| format!("{error:#}"));
     // Every pane reopens as the next session, sized for the window, under the agent CPU limit,
@@ -6302,13 +6524,16 @@ fn restore_project(
                 continue;
             }
             // An agent that remembers no chat picks up its folder's newest one.
+            let folders = [path.to_str(), workspace.tree.path.to_str()]
+                .into_iter()
+                .flatten();
             let resume = match (saved_session.kind.as_str(), saved_session.resume.as_deref()) {
                 (_, Some(identity)) => Some(integration::Resume::Chat(identity)),
                 ("omp", None) => Some(integration::Resume::Continue),
                 ("opencode", None) => opencode_chats
                     .as_ref()
                     .ok()
-                    .and_then(|chats| chats.latest.get(path.to_str()?))
+                    .and_then(|chats| folders.clone().find_map(|folder| chats.latest.get(folder)))
                     .map(|chat| integration::Resume::Chat(chat.as_str())),
                 _ => None,
             };
@@ -6346,9 +6571,10 @@ fn restore_project(
                     if saved_session.kind == "opencode"
                         && saved_session.resume.is_none()
                         && let Ok(chats) = opencode_chats.as_mut()
-                        && let Some(folder) = path.to_str()
                     {
-                        chats.latest.remove(folder);
+                        for folder in folders {
+                            chats.latest.remove(folder);
+                        }
                     }
                     sessions.push(Some(workspace.sessions.len()));
                     workspace.sessions.push(session);
@@ -6481,33 +6707,55 @@ fn frame_interval(
 
 fn start_terminal_input(
     tx: SyncSender<Event>,
-    use_kitty: bool,
+    outer_keys: OuterKeys,
 ) -> Result<(TerminalGuard, signal_hook::iterator::Handle)> {
-    let signal_tx = tx.clone();
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGHUP, libc::SIGINT])?;
-    let signal_handle = signals.handle();
-    std::thread::Builder::new()
-        .name("signals".into())
-        .spawn(move || {
-            if signals.forever().next().is_some() {
-                let _ = signal_tx.send(Event::Shutdown);
-            }
-        })?;
-    let guard = TerminalGuard::enter(use_kitty)?;
-    install_panic_hook(use_kitty);
+    #[cfg(target_os = "macos")]
+    let signal_handle = shutdown::watch(libc::STDIN_FILENO, tx.clone())?;
+    #[cfg(not(target_os = "macos"))]
+    let signal_handle = {
+        let signal_tx = tx.clone();
+        let mut signals =
+            signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGHUP, libc::SIGINT])?;
+        let signal_handle = signals.handle();
+        std::thread::Builder::new()
+            .name("signals".into())
+            .spawn(move || {
+                if signals.forever().next().is_some() {
+                    let _ = signal_tx.send(Event::Shutdown);
+                }
+            })?;
+        signal_handle
+    };
+    let guard = TerminalGuard::enter(outer_keys.clone())?;
+    install_panic_hook(outer_keys);
+    #[cfg(target_os = "macos")]
+    let mut colors = crate::ghostty::is_outer_terminal().then(crate::ghostty::ColorInput::default);
+    #[cfg(target_os = "macos")]
+    if colors.is_some() {
+        crate::ghostty::request_colors()?;
+    }
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
             loop {
-                match crossterm::event::read() {
+                #[cfg(target_os = "macos")]
+                let input = if let Some(colors) = &mut colors {
+                    colors.read()
+                } else {
+                    crossterm::event::read().map(Event::Input)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let input = crossterm::event::read().map(Event::Input);
+                match input {
                     Ok(event) => {
-                        if tx.send(Event::Input(event)).is_err() {
+                        if tx.send(event).is_err() {
                             break;
                         }
                     }
                     Err(error) => {
-                        let _ = tx.send(Event::Error(format!("terminal input: {error}")));
+                        if !terminal_closed() {
+                            let _ = tx.send(Event::Error(format!("terminal input: {error}")));
+                        }
                         let _ = tx.send(Event::Shutdown);
                         break;
                     }
@@ -6525,14 +6773,19 @@ pub fn run_settings() -> Result<()> {
     let path = Settings::path()?;
     let mut dialog = SettingsDialog::new(Settings::read_from(&path)?, path);
     let (tx, rx) = mpsc::sync_channel(32);
-    let (guard, signals) = start_terminal_input(tx, false)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let (guard, signals) = start_terminal_input(tx, OuterKeys::None)?;
+    let output = FrameWriter::default();
+    let mut terminal = Terminal::new(CrosstermBackend::new(output.clone()))?;
     let mut redraw = true;
     let mut dialogs = crate::dialog_size::DialogSizes::default();
     let saved = loop {
         if redraw {
             dialogs.begin(crate::dialog_size::Layer::Standalone);
-            terminal.draw(|frame| ui::draw_settings(frame, &dialogs, &dialog))?;
+            if !draw_current_frame(&mut terminal, &output, |frame| {
+                ui::draw_settings(frame, &dialogs, &dialog)
+            })? {
+                break false;
+            }
         }
         redraw = true;
         let event = rx.recv()?;
@@ -6542,6 +6795,19 @@ pub fn run_settings() -> Result<()> {
             redraw = changed;
             continue;
         }
+        let event = match event {
+            Event::Input(crossterm::event::Event::Mouse(mouse)) => {
+                let Some(key) = dialog.mouse_key(mouse) else {
+                    redraw = false;
+                    continue;
+                };
+                Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+                    key,
+                    KeyModifiers::NONE,
+                )))
+            }
+            event => event,
+        };
         match event {
             Event::Input(crossterm::event::Event::Key(key))
                 if key.kind != KeyEventKind::Release =>
@@ -6557,7 +6823,19 @@ pub fn run_settings() -> Result<()> {
                     break true;
                 }
             }
-            Event::Input(crossterm::event::Event::Resize(..)) => {}
+            Event::Input(crossterm::event::Event::Resize(..)) => dialog.pointer.invalidate(),
+            Event::Input(crossterm::event::Event::FocusLost) => {
+                dialog.pointer.invalidate();
+                redraw = false;
+            }
+            Event::Input(crossterm::event::Event::FocusGained) =>
+            {
+                #[cfg(target_os = "macos")]
+                if crate::ghostty::is_outer_terminal() {
+                    let _ = crate::ghostty::request_colors();
+                }
+            }
+            Event::WindowColors(_) => {}
             Event::Error(message) => anyhow::bail!("{message}"),
             Event::Shutdown => break false,
             _ => redraw = false,
@@ -6574,7 +6852,7 @@ pub fn run_settings() -> Result<()> {
 pub fn run(
     path: &Path,
     agent: Option<AgentKind>,
-    use_kitty: bool,
+    outer_keys: OuterKeys,
     direct_start: bool,
     fresh: bool,
     agent_cpu: Option<u8>,
@@ -6601,7 +6879,7 @@ pub fn run(
         publisher.start_input(tx.clone())?;
     }
     let jobs = start_worker(tx.clone(), sandbox.clone())?;
-    let (_guard, signal_handle) = start_terminal_input(tx.clone(), use_kitty)?;
+    let (_guard, signal_handle) = start_terminal_input(tx.clone(), outer_keys.clone())?;
     let output = FrameWriter::default();
     // Fixed, as `draw_frame` fits it to the size read for each frame.
     let mut terminal = Terminal::with_options(
@@ -6610,8 +6888,8 @@ pub fn run(
             viewport: ratatui::Viewport::Fixed(window_size()?.into()),
         },
     )?;
-    let mut store = match restore::Store::open() {
-        Ok(store) => Some(store),
+    let mut store = match restore::Store::open_for_window() {
+        Ok(store) => store,
         Err(error) => {
             warnings.push(format!(
                 "Workspace restoration/saving unavailable: {error:#}. This window will not replace the saved workspace."
@@ -6654,8 +6932,8 @@ pub fn run(
         (None, None) => (true, limits::DEFAULT_PERCENT),
     };
     let mut native_keys = snapshot.as_ref().is_some_and(|saved| saved.native_keys);
-    if use_kitty && native_keys {
-        kitty::set_native(&mut io::stdout(), true)?;
+    if let Err(error) = outer_keys.set_native(native_keys, &tx) {
+        warnings.push(format!("{error:#}"));
     }
     let server = integration::start(tx.clone())?;
     let limiter = limits::Limiter::new(server.directory(), cpu_percent, cpu_limited);
@@ -6722,10 +7000,12 @@ pub fn run(
                     &mut terminal,
                     &output,
                     &rx,
+                    &tx,
                     &jobs,
                     path,
                     (!shown.is_empty()).then_some(shown.as_str()),
-                    use_kitty,
+                    store.is_none(),
+                    &outer_keys,
                     &mut native_keys,
                     &mut window_focused,
                 );
@@ -6749,10 +7029,6 @@ pub fn run(
             None
         }
     };
-    #[cfg(not(target_os = "linux"))]
-    warnings.push(checks::UNAVAILABLE.into());
-    #[cfg(not(target_os = "linux"))]
-    warnings.push("macOS does not track agents started in a shell or live Claude/Gemini chat changes. Crit-managed Codex panes use Codex's native backend without Crit's shared-daemon integration.".into());
     let active = project.active;
     let settings_path = Settings::path()?;
     let link = Some(WindowLink::open(
@@ -6768,6 +7044,7 @@ pub fn run(
         project,
         saved_projects,
         checks: Vec::new(),
+        unsaved_window: store.is_none(),
         native_keys,
         overview_sidebar: snapshot
             .as_ref()
@@ -6823,7 +7100,8 @@ pub fn run(
         socket: server.socket_path.clone(),
         tx: tx.clone(),
         jobs,
-        use_kitty,
+        clipboard: Default::default(),
+        outer_keys,
         sandbox,
         sandbox_cleaning: false,
         sandbox_due: Instant::now(),
@@ -6848,11 +7126,13 @@ pub fn run(
     {
         warnings.push(format!("Could not open {}: {error:#}", path.display()));
     }
-    if app.all_workspaces_mut().any(|workspace| {
-        workspace.sessions.iter().any(|session| {
-            AgentKind::from_kind(&session.kind).is_some_and(|agent| agent != AgentKind::Shell)
+    if (cfg!(target_os = "linux") || agent_cpu.is_some())
+        && app.all_workspaces_mut().any(|workspace| {
+            workspace.sessions.iter().any(|session| {
+                AgentKind::from_kind(&session.kind).is_some_and(|agent| agent != AgentKind::Shell)
+            })
         })
-    }) {
+    {
         warnings.extend(limiter.startup_warning());
     }
     if !warnings.is_empty() {
@@ -6872,7 +7152,12 @@ pub fn run(
     let mut redraw = true;
     // Time from the last draw to the next animation frame. A settled interface has no tick.
     let mut tick: Option<Duration> = None;
-    while !app.should_quit {
+    // A closing terminal may fail the next ioctl or frame write before its shutdown event
+    // reaches the UI. Take the same final checkpoint on either path.
+    let ui_result = loop {
+        if app.should_quit {
+            break Ok(());
+        }
         app.refresh_metadata();
         app.clean_sandbox();
         redraw |= app.maintain_link();
@@ -6891,8 +7176,15 @@ pub fn run(
         {
             // Sized before the hold is checked: the resize is what makes an app repaint, and
             // a frame drawn before that would show the pane's old content cut to its new size.
-            let size = window_size()?;
-            let panes_already_drawn = ui::resize_sessions(&mut app, size)?;
+            let size = match window_size() {
+                Ok(size) => size,
+                Err(_) if terminal_closed() => break Ok(()),
+                Err(error) => break Err(error.into()),
+            };
+            let panes_already_drawn = match ui::resize_sessions(&mut app, size) {
+                Ok(drawn) => drawn,
+                Err(error) => break Err(error),
+            };
             let now = Instant::now();
             let deadline = held_since.unwrap_or(now) + max_hold;
             let hold = if deadline <= now {
@@ -6901,7 +7193,7 @@ pub fn run(
                 app.frame_hold(panes_already_drawn && app.tab_motion.revealing())
             };
             if hold.is_zero() {
-                draw_frame(&mut terminal, &output, size, |frame| {
+                if let Err(error) = draw_frame(&mut terminal, &output, size, |frame| {
                     tick = if desktop.is_some() {
                         ui::draw_window(frame, &mut app, true)
                     } else {
@@ -6913,7 +7205,12 @@ pub fn run(
                         let retry = Duration::from_millis(32);
                         tick = Some(tick.map_or(retry, |delay| delay.min(retry)));
                     }
-                })?;
+                }) {
+                    if terminal_closed() {
+                        break Ok(());
+                    }
+                    break Err(error);
+                }
                 redraw = false;
                 let now = Instant::now();
                 streaming = now.duration_since(last_draw) < STREAMING_GAP;
@@ -6952,7 +7249,7 @@ pub fn run(
         let event = match received {
             Ok(event) => Some(event),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(_) => break,
+            Err(_) => break Ok(()),
         };
         if let Some(event) = event {
             let mut handle = |event: Event| {
@@ -6980,11 +7277,12 @@ pub fn run(
                 handle(event);
             }
         }
-    }
+    };
     let linked = app.finish_link().context("updating linked jobs at exit");
     let saved = app.checkpoint_on_exit(store.as_ref(), &rx);
     signal_handle.close();
     drop(app);
+    drop(store);
     #[cfg(target_os = "linux")]
     drop(check_watcher);
     #[cfg(target_os = "linux")]
@@ -6993,7 +7291,7 @@ pub fn run(
     #[cfg(target_os = "linux")]
     limiter.remove_gates();
     drop(server);
-    saved.and(linked)
+    saved.and(linked).and(ui_result)
 }
 
 #[cfg(test)]
@@ -7144,6 +7442,50 @@ mod tests {
                 ""
             ),
             "界".repeat(96),
+        );
+    }
+
+    #[test]
+    fn compact_new_tab_keeps_the_branch_input_and_validation_message_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _jobs, _events) = interaction_app();
+        app.action(Action::NewTab).unwrap();
+        let Some(Modal::NewTab(picker)) = &mut app.modal else {
+            unreachable!()
+        };
+        picker.programs = vec![AgentKind::Claude, AgentKind::Shell];
+        picker.program = 0;
+        picker.step = NewTabStep::Branch {
+            input: "topic/界".into(),
+            request: 1,
+        };
+        picker.error = Some("Git rejected the branch because a reference already exists".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..10)
+            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("New tab") && row.contains("Claude Code")),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(rows.iter().any(|row| row.contains("topic/界")));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Git rej") && row.contains("exists"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Enter") && row.contains("Esc"))
         );
     }
 
@@ -7315,7 +7657,9 @@ mod tests {
             workspace: 1,
             session: None,
         };
-        let path = app.project.workspaces[1].tree.path.clone();
+        let empty = tempfile::tempdir().unwrap();
+        let path = empty.path().to_owned();
+        app.project.workspaces[1].tree.path = path.clone();
         app.finish_service_job(
             &path,
             Ok(vec![compose::Service {
@@ -7325,6 +7669,18 @@ mod tests {
             }]),
         );
         assert!(app.project.workspaces[0].services.rows.is_empty());
+        app.service_jobs.insert(path.clone());
+        assert!(
+            app.service_action(selected, ServiceAction::Stop("web".into()))
+                .unwrap()
+        );
+        assert!(
+            app.service_action(selected, ServiceAction::Logs("web".into()))
+                .unwrap_err()
+                .to_string()
+                .contains("No Compose file")
+        );
+        app.service_jobs.remove(&path);
         assert!(
             !app.service_action(selected, ServiceAction::Stop("web".into()))
                 .unwrap()
@@ -9325,7 +9681,9 @@ mod tests {
                     if alert {
                         app.show_error("still here");
                     }
-                    app.selection = Some(Selection::new(1, body, parser.lock().screen(), 0, 1));
+                    let mut selection = Selection::new(1, body, parser.lock().screen(), 0, 1);
+                    selection.update(1, 1);
+                    app.selection = Some(selection);
                     app.scroll_drag = Some((1, 0));
                     app.split_drag = Some(SplitDrag {
                         cut: crate::tiles::Cut {
@@ -9335,7 +9693,16 @@ mod tests {
                         },
                         offset: 0,
                     });
-                    app.mouse_capture = Some((1, body));
+                    app.mouse_capture = Some(MouseCapture {
+                        session: 1,
+                        body,
+                        last: MouseEvent {
+                            kind: MouseEventKind::Down(MouseButton::Left),
+                            column: 0,
+                            row: 1,
+                            modifiers: KeyModifiers::NONE,
+                        },
+                    });
                     app.project.workspaces[0].sessions[0].scroll_to(5);
                     // Losing focus repaints the window; regaining it
                     // draws at once.
@@ -9344,9 +9711,9 @@ mod tests {
                     assert!(app.handle(focus_event(true)).unwrap());
                     assert!(app.window_focused);
                     assert_eq!(app.alert.is_some(), alert);
-                    assert!(app.selection.is_some());
-                    assert!(app.scroll_drag.is_some() && app.split_drag.is_none());
-                    assert!(app.mouse_capture.is_some());
+                    assert!(app.selection.as_ref().is_some_and(|s| !s.dragging));
+                    assert!(app.scroll_drag.is_none() && app.split_drag.is_none());
+                    assert!(app.mouse_capture.is_none());
                     assert_eq!(parser.lock().screen().scrollback(), 5);
                     app.alert = None;
                 }
@@ -9541,12 +9908,16 @@ mod tests {
     #[test]
     fn opencode_restore_passes_the_exact_folder_chat_and_never_continue() {
         let directory = tempfile::tempdir().unwrap();
+        let physical = directory.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir(&physical).unwrap();
+        let alias = directory.path().join("saved-workspace");
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
         let saved = restore::SavedProject {
             label: None,
             terminal_only: false,
             workspaces: vec![restore::SavedWorkspace {
                 label: None,
-                path: directory.path().to_path_buf(),
+                path: alias,
                 source: None,
                 sessions: vec![
                     restore::SavedSession {
@@ -9588,12 +9959,9 @@ mod tests {
             (
                 Ok(integration::OpencodeChats {
                     existing: ["ses_saved".into()].into_iter().collect(),
-                    latest: [(
-                        directory.path().to_str().unwrap().into(),
-                        "ses_newest".into(),
-                    )]
-                    .into_iter()
-                    .collect(),
+                    latest: [(physical.to_str().unwrap().into(), "ses_newest".into())]
+                        .into_iter()
+                        .collect(),
                 }),
                 vec![Some("ses_saved"), Some("ses_newest")],
             ),
@@ -9608,7 +9976,7 @@ mod tests {
                 &mut discovery,
                 &mut |kind, resume, cwd| {
                     assert_eq!(kind, "opencode");
-                    assert_eq!(cwd, directory.path());
+                    assert_eq!(cwd, physical);
                     resumed.push(match resume {
                         Some(integration::Resume::Chat(identity)) => Some(identity.to_owned()),
                         None => None,
@@ -9698,7 +10066,7 @@ mod tests {
                         tx.clone(),
                         10,
                         40,
-                        Some(("/bin/true".into(), vec![])),
+                        Some(("/bin/sh".into(), vec!["-c".into(), "exit 0".into()])),
                         None,
                         None,
                     )
@@ -9723,8 +10091,8 @@ mod tests {
         if std::env::var_os("CRIT_TEST_PANIC_CHILD").is_none() {
             return;
         }
-        let _guard = TerminalGuard::enter(false).unwrap();
-        install_panic_hook(false);
+        let _guard = TerminalGuard::enter(OuterKeys::None).unwrap();
+        install_panic_hook(OuterKeys::None);
         print!("ui-frame\r\n");
         io::stdout().flush().unwrap();
         panic!("PANIC-MARKER on the UI thread");
@@ -9983,7 +10351,7 @@ mod tests {
             let status: String = (0..40)
                 .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
                 .collect();
-            assert!(status.contains("F1") && status.contains("Exited (status 1)"));
+            assert!(status.contains("Ctrl+Shift+P") && status.contains("Exited (status 1)"));
             assert_eq!(terminal.backend().buffer()[(right, 11)].symbol(), "Z");
         }
     }
@@ -10112,7 +10480,7 @@ mod tests {
             .unwrap();
         app.modal = None;
         assert!(app.mouse_capture.is_none());
-        let received = format!("{received}Y\x1b[<0;2;2M\x1b[<0;2;2M\x1b[<0;{edge};5m");
+        let received = format!("{received}Y\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<0;{edge};5m");
         wait_for_file(&outputs[0], received.as_bytes());
         let tab = app
             .tab_hits
@@ -10128,6 +10496,30 @@ mod tests {
         }
         app.project.workspaces[0].sessions[0].paste("W").unwrap();
         wait_for_file(&outputs[0], format!("{received}W").as_bytes());
+
+        app.project.tiled = true;
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let other = app.panes.iter().find(|p| p.session == 1).unwrap().body;
+        app.handle(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            other.x + 2,
+            other.y + 1,
+        ))
+        .unwrap();
+        assert_eq!(app.focused_session().unwrap().id, 2);
+        app.handle(focus_event(false)).unwrap();
+        app.handle(mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            other.x + 3,
+            other.y + 1,
+        ))
+        .unwrap();
+        app.project.workspaces[0].sessions[1].paste("Q").unwrap();
+        wait_for_file(&outputs[1], b"Z\x1b[<0;3;2M\x1b[<0;3;2mQ");
     }
 
     #[test]
@@ -11162,6 +11554,7 @@ mod tests {
             },
             saved_projects: Vec::new(),
             checks: Vec::new(),
+            unsaved_window: false,
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
@@ -11212,7 +11605,8 @@ mod tests {
             socket: root.join("agent.sock"),
             tx,
             jobs,
-            use_kitty: false,
+            clipboard: Default::default(),
+            outer_keys: OuterKeys::None,
             sandbox: None,
             sandbox_cleaning: false,
             sandbox_due: Instant::now(),
@@ -11266,6 +11660,7 @@ mod tests {
         app.modal = Some(Modal::Split {
             layout: LayoutMode::Vertical,
             selected: 1,
+            pointer: NewTabPointer::default(),
         });
         app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
@@ -12003,6 +12398,7 @@ mod tests {
             project: Project::terminal(parent.path()).unwrap(),
             saved_projects: Vec::new(),
             checks: Vec::new(),
+            unsaved_window: false,
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
@@ -12053,7 +12449,8 @@ mod tests {
             socket: parent.path().join("agent.sock"),
             tx,
             jobs,
-            use_kitty: false,
+            clipboard: Default::default(),
+            outer_keys: OuterKeys::None,
             sandbox: None,
             sandbox_cleaning: false,
             sandbox_due: Instant::now(),
@@ -12079,6 +12476,7 @@ mod tests {
             project: Project::terminal(directory.path()).unwrap(),
             saved_projects: Vec::new(),
             checks: Vec::new(),
+            unsaved_window: false,
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
@@ -12129,7 +12527,8 @@ mod tests {
             socket: directory.path().join("agent.sock"),
             tx,
             jobs,
-            use_kitty: false,
+            clipboard: Default::default(),
+            outer_keys: OuterKeys::None,
             sandbox: None,
             sandbox_cleaning: false,
             sandbox_due: Instant::now(),
@@ -12784,6 +13183,7 @@ mod tests {
             project: project("alpha", 0, &["main", "dev"]),
             saved_projects: vec![project("beta", 1, &["main"])],
             checks: Vec::new(),
+            unsaved_window: false,
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
@@ -12834,7 +13234,8 @@ mod tests {
             socket: PathBuf::from("/tabs-fixture/agent.sock"),
             tx,
             jobs,
-            use_kitty: false,
+            clipboard: Default::default(),
+            outer_keys: OuterKeys::None,
             sandbox: None,
             sandbox_cleaning: false,
             sandbox_due: Instant::now(),
@@ -12999,6 +13400,7 @@ mod tests {
             },
             saved_projects: Vec::new(),
             checks: Vec::new(),
+            unsaved_window: false,
             native_keys: false,
             overview_sidebar: false,
             overview_sizes: Default::default(),
@@ -13049,7 +13451,8 @@ mod tests {
             socket: root.join("agent.sock"),
             tx,
             jobs,
-            use_kitty: false,
+            clipboard: Default::default(),
+            outer_keys: OuterKeys::None,
             sandbox: None,
             sandbox_cleaning: false,
             sandbox_due: Instant::now(),
@@ -13216,7 +13619,14 @@ mod tests {
             let mut screen = |picker: &ProjectPicker| {
                 terminal
                     .draw(|frame| {
-                        ui::draw_project_chooser(frame, &Default::default(), picker, None, false)
+                        ui::draw_project_chooser(
+                            frame,
+                            &Default::default(),
+                            picker,
+                            None,
+                            false,
+                            false,
+                        )
                     })
                     .unwrap();
                 screen_rows(&terminal)

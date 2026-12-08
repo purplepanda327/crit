@@ -59,7 +59,9 @@ impl App {
             self.show_error("This checkout is being removed.");
             return Ok(true);
         }
-        if self.service_jobs.contains(&path) {
+        // The logs helper verifies a fresh container snapshot itself and pins each stream
+        // to the verified container ID, including while the inventory worker runs.
+        if self.service_jobs.contains(&path) && !matches!(action, ServiceAction::Logs(_)) {
             return Ok(true);
         }
         if let ServiceAction::Start(name) | ServiceAction::Stop(name) | ServiceAction::Logs(name) =

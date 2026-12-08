@@ -89,6 +89,13 @@ fn compact_cleanup_reviews_the_clicked_row_and_rejects_footer_click_through() {
     assert!(
         matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.step == CleanupStep::Confirm)
     );
+    app.handle(Event::Input(crossterm::event::Event::Resize(80, 24)))
+        .unwrap();
+    // Hit the old confirmation outside the double-click guard.
+    press(&mut app, (yes.0 + u16::from(yes.0 == enter.0), yes.1));
+    assert!(
+        matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.step == CleanupStep::Confirm)
+    );
     assert!(jobs.try_recv().is_err());
 }
 
@@ -124,6 +131,11 @@ fn compact_service_stop_keeps_warning_cancel_and_inert_footer_spacing() {
     dialog.click = Some((yes.0, yes.1, Instant::now()));
     press(&mut app, yes);
     assert!(matches!(&app.modal, Some(Modal::StopService(_))));
+    app.handle(Event::Input(crossterm::event::Event::Resize(80, 24)))
+        .unwrap();
+    press(&mut app, (yes.0 + 1, yes.1));
+    assert!(matches!(&app.modal, Some(Modal::StopService(_))));
+    draw(&mut app, &mut terminal);
     press(&mut app, cancel);
     assert!(matches!(&app.modal, Some(Modal::Overview(_))));
     assert!(jobs.try_recv().is_err());

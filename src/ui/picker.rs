@@ -110,7 +110,12 @@ pub(crate) struct Panel {
 }
 
 pub(crate) fn line(area: Rect, y: u16) -> Rect {
-    Rect::new(area.x, y, area.width, 1)
+    Rect::new(
+        area.x,
+        y,
+        area.width,
+        u16::from(y >= area.y && y < area.bottom()),
+    )
 }
 
 pub(crate) fn indented(row: Rect, columns: u16) -> Rect {

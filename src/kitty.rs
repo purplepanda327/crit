@@ -20,6 +20,24 @@ use anyhow::{Context, Result, bail};
 const INTEGRATION: &[u8] = include_bytes!("../integrations/kitty.conf");
 const MANAGED_HEADER: &[u8] = b"# Managed by Crit. Do not edit.\n";
 
+/// Kitty window control is separate from CSI-u keyboard input, which Ghostty also supports.
+pub fn is_outer_terminal() -> bool {
+    let term = env::var("TERM").unwrap_or_default();
+    let program = env::var("TERM_PROGRAM").unwrap_or_default();
+    routes_window_commands(&term, &program, env::var_os("KITTY_WINDOW_ID").is_some())
+}
+
+fn routes_window_commands(term: &str, program: &str, kitty_window: bool) -> bool {
+    if program.eq_ignore_ascii_case("ghostty") {
+        return false;
+    }
+    match term {
+        "xterm-kitty" => true,
+        "xterm-256color" => program == "kitty" || (program.is_empty() && kitty_window),
+        _ => false,
+    }
+}
+
 /// Activate Crit shortcuts in this terminal, without changing desktop styling.
 pub fn enter(writer: &mut impl Write) -> io::Result<()> {
     // Base64: "1" = MQ==, "crit" = Y3JpdA==.
@@ -80,6 +98,10 @@ pub fn window_colors() -> Option<WindowColors> {
             foreground: rgb(&fg)?,
             background: rgb(&bg)?,
         });
+    }
+    #[cfg(target_os = "macos")]
+    if crate::ghostty::is_outer_terminal() {
+        return crate::ghostty::cached_colors();
     }
     if let (Ok(id), Ok(socket)) = (env::var("KITTY_WINDOW_ID"), env::var("KITTY_LISTEN_ON"))
         && let Ok(id) = id.parse()
@@ -348,13 +370,29 @@ fn has_include(config: &[u8]) -> bool {
 }
 
 fn install_in(directory: &Path) -> Result<PathBuf> {
+    install_include(
+        directory,
+        "kitty.conf",
+        INTEGRATION,
+        b"include crit.conf",
+        has_include,
+    )
+}
+
+pub(crate) fn install_include(
+    directory: &Path,
+    config_name: &str,
+    integration: &[u8],
+    include_line: &[u8],
+    has_include: impl Fn(&[u8]) -> bool,
+) -> Result<PathBuf> {
     let managed_path = directory.join("crit.conf");
-    let config_path = directory.join("kitty.conf");
+    let config_path = directory.join(config_name);
     fs::create_dir_all(directory).with_context(|| format!("Creating {}", directory.display()))?;
     let config_directory = fs::File::open(directory)?;
     config_directory
         .lock()
-        .context("Locking Kitty configuration directory")?;
+        .context("Locking terminal configuration directory")?;
 
     // Refuse symlinks as well as non-managed files: installing Crit must never
     // replace or follow a user's unrelated crit.conf to some other location.
@@ -381,9 +419,9 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
     let config = read_optional(&config_path)?.unwrap_or_default();
     let needs_include = !has_include(&config);
 
-    if previous.as_deref() != Some(INTEGRATION) {
+    if previous.as_deref() != Some(integration) {
         let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-        pending.write_all(INTEGRATION)?;
+        pending.write_all(integration)?;
         if previous.is_none() {
             pending.persist_noclobber(&managed_path)
         } else {
@@ -404,7 +442,7 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
         let managed_meta = fs::metadata(&managed_path)?;
         anyhow::ensure!(
             (config_meta.dev(), config_meta.ino()) != (managed_meta.dev(), managed_meta.ino()),
-            "Kitty configuration {} would include itself",
+            "Terminal configuration {} would include itself",
             config_path.display()
         );
         let newline: &[u8] = if config.windows(2).any(|pair| pair == b"\r\n") {
@@ -415,7 +453,7 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
         if !config.is_empty() && !config.ends_with(b"\n") {
             file.write_all(newline)?;
         }
-        file.write_all(b"include crit.conf")?;
+        file.write_all(include_line)?;
         file.write_all(newline)?;
         file.flush()?;
     }
@@ -425,6 +463,21 @@ fn install_in(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_kitty_receives_window_control_sequences() {
+        assert!(routes_window_commands("xterm-kitty", "", false));
+        assert!(routes_window_commands("xterm-256color", "", true));
+        for (term, program) in [
+            ("xterm-ghostty", ""),
+            ("xterm-kitty", "ghostty"),
+            ("xterm-256color", "ghostty"),
+            ("tmux-256color", "tmux"),
+            ("xterm-256color", "crit"),
+        ] {
+            assert!(!routes_window_commands(term, program, true));
+        }
+    }
 
     #[test]
     fn configured_palette_follows_theme_changes_and_local_overrides() {

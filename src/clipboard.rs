@@ -1,10 +1,10 @@
-//! Clipboard writes go to the outer terminal through OSC 52, including over SSH.
-//! Reads use local Linux clipboard tools; remote sessions should use their
-//! terminal's native paste shortcut instead. No clipboard queries are forwarded.
+//! Local clipboard operations and validated, one-way OSC 52 forwarding.
 
+use crate::event::{ClipboardTarget, Event};
 use anyhow::{Context, Result, bail};
 #[cfg(target_os = "linux")]
 use std::env;
+use std::sync::mpsc::SyncSender;
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
@@ -15,6 +15,92 @@ use std::{
 #[cfg(any(target_os = "linux", test))]
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(crate) struct Clipboard {
+    #[cfg(not(target_os = "linux"))]
+    requests: std::cell::OnceCell<SyncSender<Request>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+enum Request {
+    Copy(String),
+    Paste(ClipboardTarget),
+}
+
+impl Clipboard {
+    pub(crate) fn copy(&self, text: String, _events: &SyncSender<Event>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            copy(&text)
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.submit(Request::Copy(text), _events)
+    }
+
+    pub(crate) fn paste(&self, target: ClipboardTarget, events: &SyncSender<Event>) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = events.clone();
+            std::thread::Builder::new()
+                .name("clipboard-read".into())
+                .spawn(move || {
+                    let result = paste().map_err(|error| format!("{error:#}"));
+                    let _ = tx.send(Event::ClipboardText { target, result });
+                })?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.submit(Request::Paste(target), events)
+    }
+
+    /// One worker preserves copy/paste order when the macOS pasteboard is slow.
+    #[cfg(not(target_os = "linux"))]
+    fn submit(&self, request: Request, events: &SyncSender<Event>) -> Result<()> {
+        if self.requests.get().is_none() {
+            let _ = self
+                .requests
+                .set(start_worker(events.clone(), copy, paste)?);
+        }
+        self.requests
+            .get()
+            .unwrap()
+            .try_send(request)
+            .map_err(|_| anyhow::anyhow!("The clipboard is busy"))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_worker(
+    events: SyncSender<Event>,
+    copy: impl Fn(&str) -> Result<()> + Send + 'static,
+    paste: impl Fn() -> Result<String> + Send + 'static,
+) -> io::Result<SyncSender<Request>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(move || {
+            for request in rx {
+                let event = match request {
+                    Request::Copy(text) => match copy(&text) {
+                        Ok(()) => continue,
+                        Err(error) => Event::Error(format!("{error:#}")),
+                    },
+                    Request::Paste(target) => Event::ClipboardText {
+                        target,
+                        result: paste().map_err(|error| format!("{error:#}")),
+                    },
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(tx)
+}
 
 /// Copy a Crit selection to both the clipboard (`c`) and primary selection (`p`).
 /// The terminal may ignore an unsupported selection or deny OSC 52 writes; the
@@ -155,7 +241,7 @@ pub fn paste() -> Result<String> {
         if !available {
             continue;
         }
-        match read_clipboard(program, args, deadline) {
+        match read_clipboard(Command::new(program).args(args), deadline) {
             Ok(text) => return Ok(text),
             Err(error) => failures.push(format!("{program}: {error:#}")),
         }
@@ -171,8 +257,11 @@ pub fn paste() -> Result<String> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn paste() -> Result<String> {
-    read_clipboard("/usr/bin/pbpaste", &[], Instant::now() + PASTE_TIMEOUT)
-        .context("Cannot read the macOS clipboard; use the outer terminal's native paste over SSH")
+    read_clipboard(
+        &mut mac_clipboard("/usr/bin/pbpaste"),
+        Instant::now() + PASTE_TIMEOUT,
+    )
+    .context("Cannot read the macOS clipboard; use the outer terminal's native paste over SSH")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -184,7 +273,7 @@ pub fn copy(text: &str) -> Result<()> {
     input.write_all(text.as_bytes())?;
     input.rewind()?;
     crate::terminal::output_within_input(
-        &mut Command::new("/usr/bin/pbcopy"),
+        &mut mac_clipboard("/usr/bin/pbcopy"),
         "Copying selection to the macOS clipboard",
         PASTE_TIMEOUT,
         Stdio::from(input),
@@ -192,19 +281,27 @@ pub fn copy(text: &str) -> Result<()> {
     Ok(())
 }
 
+// Both Apple helpers derive their wire encoding from the locale. Pane text is
+// always UTF-8, including in a shell started with LC_ALL=C.
+#[cfg(not(target_os = "linux"))]
+fn mac_clipboard(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env("LC_ALL", "en_US.UTF-8");
+    command
+}
+
 // Temporary files, as in the updater, avoid pipe backpressure and detached reader
 // threads. They are private and removed automatically; no clipboard file remains.
-fn read_clipboard(program: &str, args: &[&str], deadline: Instant) -> Result<String> {
+fn read_clipboard(command: &mut Command, deadline: Instant) -> Result<String> {
     let mut stdout = tempfile::tempfile().context("capture clipboard text")?;
     let mut stderr = tempfile::tempfile().context("capture clipboard diagnostic")?;
-    let child = Command::new(program)
-        .args(args)
+    let child = command
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .process_group(0)
         .spawn()
-        .with_context(|| format!("start {program}"))?;
+        .with_context(|| format!("start {}", command.get_program().to_string_lossy()))?;
     let mut process = PasteProcess {
         child,
         reaped: false,
@@ -267,6 +364,43 @@ impl Drop for PasteProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn slow_copy_and_subsequent_paste_run_in_order_off_the_ui_thread() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let (release, wait) = mpsc::sync_channel(1);
+        let (tx, events) = mpsc::sync_channel(1);
+        let contents = Arc::new(Mutex::new(String::new()));
+        let saved = contents.clone();
+        let worker = start_worker(
+            tx.clone(),
+            move |text| {
+                wait.recv_timeout(Duration::from_secs(2))?;
+                *saved.lock().unwrap() = text.to_owned();
+                Ok(())
+            },
+            move || Ok(contents.lock().unwrap().clone()),
+        )
+        .unwrap();
+        let clipboard = Clipboard {
+            requests: std::cell::OnceCell::from(worker),
+        };
+        let text = "É界\n\n";
+        clipboard.copy(text.to_owned(), &tx).unwrap();
+        clipboard.paste(ClipboardTarget::Session(7), &tx).unwrap();
+        assert!(events.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(
+            matches!(events.recv_timeout(Duration::from_secs(2)), Ok(Event::ClipboardText { target: ClipboardTarget::Session(7), result: Ok(data) }) if data == text)
+        );
+        let mut command = mac_clipboard("/bin/sh");
+        command.args(["-c", "test \"$LC_ALL\" = en_US.UTF-8 && printf 'É界\\n\\n'"]);
+        assert_eq!(
+            read_clipboard(&mut command, Instant::now() + PASTE_TIMEOUT).unwrap(),
+            text
+        );
+    }
 
     #[test]
     fn selection_encoding_matches_base64_vectors_and_copies_both_selections() {

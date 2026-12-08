@@ -126,6 +126,19 @@ pub fn discover(path: &Path) -> Result<Repository> {
 /// `Ok(None)` when `path` is outside every Git repository; any other Git
 /// failure (unreadable, dubious ownership, bare repository) is an error.
 pub fn discover_optional(path: &Path) -> Result<Option<Repository>> {
+    let Some(root) = checkout_root(path)? else {
+        return Ok(None);
+    };
+    let common = checked(
+        git(&root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        "discover Git common directory",
+    )?;
+    let common_dir =
+        fs::canonicalize(output_path(&common.stdout)).context("resolve Git common directory")?;
+    Ok(Some(Repository { root, common_dir }))
+}
+
+fn checkout_root(path: &Path) -> Result<Option<PathBuf>> {
     let cwd = if path.is_file() {
         path.parent().unwrap_or(path)
     } else {
@@ -147,33 +160,31 @@ pub fn discover_optional(path: &Path) -> Result<Option<Repository>> {
         return Ok(None);
     }
     let root = fs::canonicalize(output_path(&output.stdout)).context("resolve repository root")?;
-    let common = checked(
-        git(&root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-        "discover Git common directory",
-    )?;
-    let common_dir =
-        fs::canonicalize(output_path(&common.stdout)).context("resolve Git common directory")?;
-    Ok(Some(Repository { root, common_dir }))
+    Ok(Some(root))
 }
 
 // A one-shot, bounded search keeps the launcher responsive without indexing
 // dependency trees or following directory symlinks outside the chosen roots.
 pub fn projects(start: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let start = fs::canonicalize(start).ok();
-    let home = home
-        .and_then(|path| fs::canonicalize(path).ok())
-        .filter(|path| Some(path) != start.as_ref());
-    let mut found = start
+    let home = home.and_then(|path| fs::canonicalize(path).ok());
+    let current = start
         .as_deref()
-        .and_then(|path| discover(path).ok())
-        .map(|repository| vec![repository.root])
-        .unwrap_or_default();
-    let roots = [start, home];
-    for root in roots.iter().flatten() {
-        let mut pending = VecDeque::from([(root.clone(), 0)]);
+        .and_then(|path| checkout_root(path).ok().flatten());
+    let mut found: Vec<_> = current.iter().cloned().collect();
+    let roots = [
+        start.as_deref(),
+        home.as_deref()
+            .filter(|home| Some(*home) != start.as_deref()),
+    ];
+    for root in roots.into_iter().flatten() {
+        let mut pending = VecDeque::from([(root.to_owned(), 0)]);
         let mut queued = 1;
         let mut entries_seen = 0;
         'scan: while let Some((directory, depth)) = pending.pop_front() {
+            if Some(&directory) == current.as_ref() {
+                continue;
+            }
             // A stale .git marker must not hide every project beneath this folder.
             if directory.join(".git").exists()
                 && git(&directory)
@@ -208,10 +219,21 @@ pub fn projects(start: &Path, home: Option<&Path>) -> Vec<PathBuf> {
                     continue;
                 }
                 let path = entry.path();
+                // Don't spend the Mac home search budget on application data and bundles.
+                // Explicitly opening a folder inside either still starts a scan there.
+                #[cfg(target_os = "macos")]
+                if (home.as_ref() == Some(&directory) && name == "Library")
+                    || (path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                        && path.join("Contents/Info.plist").is_file())
+                {
+                    continue;
+                }
                 if roots
-                    .iter()
+                    .into_iter()
                     .flatten()
-                    .any(|other| other != root && *other == path)
+                    .any(|other| other != root && other == path)
                 {
                     continue;
                 }
@@ -1048,11 +1070,33 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), directory.path().join("shortcut")).unwrap();
         let nested = linked.join("nested");
         fs::create_dir(&nested).unwrap();
+        let linked = fs::canonicalize(linked).unwrap();
         assert_eq!(projects(&nested, None), vec![linked.clone()]);
         assert_eq!(
             projects(&repository.root, Some(directory.path())),
             vec![linked, repository.root],
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn automatic_home_search_skips_library_and_app_bundles_but_allows_explicit_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let library = home.join("Library");
+        let contents = home.join("Example.APP/Contents");
+        fs::create_dir_all(&contents).unwrap();
+        fs::write(contents.join("Info.plist"), "").unwrap();
+        let normal = home.join("ordinary.app/project");
+        let embedded = contents.join("Resources/repo");
+        let app_data = library.join("nested/repo");
+        for path in [&normal, &embedded, &app_data] {
+            fs::create_dir_all(path).unwrap();
+            checked(git(path).arg("init"), "init repo").unwrap();
+        }
+        assert_eq!(projects(&home, Some(&home)), [normal]);
+        assert_eq!(projects(&library, None), [app_data]);
+        assert_eq!(projects(&contents, None), [embedded]);
     }
 
     #[test]
@@ -1264,15 +1308,13 @@ mod tests {
     #[test]
     fn non_utf8_branch_names_do_not_break_listing() {
         let (_directory, repository) = repository();
-        let name = OsStr::from_bytes(b"caf\xe9");
+        // A symbolic HEAD exercises Git's real porcelain without requiring the
+        // filesystem to store a non-UTF-8 loose-ref filename (APFS rejects those).
         checked(
-            git(&repository.root).arg("branch").arg(name),
-            "create non-UTF-8 branch",
-        )
-        .unwrap();
-        checked(
-            git(&repository.root).arg("switch").arg(name),
-            "check out non-UTF-8 branch",
+            git(&repository.root)
+                .args(["symbolic-ref", "HEAD"])
+                .arg(OsStr::from_bytes(b"refs/heads/caf\xe9")),
+            "select non-UTF-8 branch",
         )
         .unwrap();
         let trees = list(&repository).unwrap();

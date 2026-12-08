@@ -21,7 +21,7 @@ const DESTINATIONS: &[NewTabDestination] = &[
 
 pub enum NewTabStep {
     Destinations,
-    Folder(ProjectPicker),
+    Folder(Box<ProjectPicker>),
     Branch {
         input: String,
         request: u64,
@@ -174,11 +174,11 @@ impl NewTabPicker {
                         }
                         NewTabDestination::Folder => {
                             let request = app.new_request();
-                            self.step = NewTabStep::Folder(ProjectPicker::new(
+                            self.step = NewTabStep::Folder(Box::new(ProjectPicker::new(
                                 self.base.clone(),
                                 &app.jobs,
                                 request,
-                            )?);
+                            )?));
                         }
                         NewTabDestination::NewWorktree => {
                             self.step = NewTabStep::Branch {

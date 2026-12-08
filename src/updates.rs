@@ -18,7 +18,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, ExitStatus, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -168,8 +168,20 @@ impl UpdateProcess {
             Ok(Some(status)) => status,
             Err(error) => return Some(Err(Failure::Error(error.to_string()))),
         };
+        Some(self.outcome(status))
+    }
+
+    fn wait(&mut self) -> Result<(), Failure> {
+        let status = self
+            .child
+            .wait()
+            .map_err(|error| Failure::Error(error.to_string()))?;
+        self.outcome(status)
+    }
+
+    fn outcome(&mut self, status: ExitStatus) -> Result<(), Failure> {
         if status.success() {
-            return Some(Ok(()));
+            return Ok(());
         }
         // How `timeout` ends at the deadline: exit status 124 once the updater has stopped or,
         // when it had to be killed, 137, or SIGKILL itself where `timeout` kills its whole
@@ -178,25 +190,16 @@ impl UpdateProcess {
         if self.started.elapsed() >= self.deadline
             && (matches!(status.code(), Some(124 | 137)) || status.signal() == Some(libc::SIGKILL))
         {
-            return Some(Err(Failure::TimedOut(self.deadline)));
+            return Err(Failure::TimedOut(self.deadline));
         }
         let detail = self
             .diagnostic()
             .unwrap_or_else(|error| format!("could not read updater output: {error}"));
-        Some(Err(Failure::Error(if detail.is_empty() {
+        Err(Failure::Error(if detail.is_empty() {
             status.to_string()
         } else {
             format!("{status}: {detail}")
-        })))
-    }
-
-    fn wait(&mut self) -> Result<(), Failure> {
-        loop {
-            if let Some(outcome) = self.poll() {
-                return outcome;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        }))
     }
 }
 
@@ -581,10 +584,11 @@ mod tests {
         fs::write(&locked, "").unwrap();
         let tools = [
             ("Failing", "/bin/sh", failing.to_str().unwrap()),
-            ("Succeeding", "/bin/true", "update"),
+            ("Succeeding", "true", "update"),
             ("Locked", locked.to_str().unwrap(), "update"),
         ];
         let mut checks = Checks::spawn(&tools, UPDATE_DEADLINE);
+        assert_eq!(checks.updaters.len(), tools.len());
         let errors = finish(&mut checks);
         assert_eq!(errors.len(), 2);
         assert!(

@@ -189,6 +189,8 @@ fn run_posix(
 ) -> Result<()> {
     use crate::terminal::posix::{child_exited, exit_with_status, reap, signal_group};
     use std::os::unix::process::CommandExt;
+    // An inherited SIG_IGN would autoreap the leader before we can finish its process group.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let leader = Command::new(program)
         .args(arguments)
         .process_group(0)
@@ -198,6 +200,28 @@ fn run_posix(
     let end = Instant::now() + deadline;
     let kill_at = end + grace;
     let mut expired = false;
+    #[cfg(target_os = "macos")]
+    let mut events = crate::terminal::posix::ProcessEvents::watch(leader).ok();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut wait_until = |deadline: Instant| {
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = &events {
+            let event = watch.wait(Some(deadline));
+            // NOTE_EXIT is one-shot. Continue checking waitid even if the kernel has
+            // signalled exit before the status is available to this parent.
+            if !matches!(event, Ok(None)) {
+                events = None;
+            }
+            if event.is_ok() {
+                return;
+            }
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25)),
+        );
+    };
     loop {
         if child_exited(leader, true)? {
             // Keep the group pinned until its remaining members have been signalled.
@@ -214,7 +238,7 @@ fn run_posix(
             signal_group(leader, libc::SIGKILL);
             let reap_by = now + Duration::from_secs(1);
             while !child_exited(leader, true)? && Instant::now() < reap_by {
-                std::thread::sleep(Duration::from_millis(25));
+                wait_until(reap_by);
             }
             if child_exited(leader, true)? {
                 reap(leader)?;
@@ -226,10 +250,7 @@ fn run_posix(
             expired = true;
         }
         let next = if expired { kill_at } else { end };
-        std::thread::sleep(
-            next.saturating_duration_since(now)
-                .min(Duration::from_millis(25)),
-        );
+        wait_until(next);
     }
 }
 
@@ -257,6 +278,7 @@ mod tests {
         let Ok(script) = std::env::var("CRIT_POSIX_WATCHDOG_FIXTURE") else {
             return;
         };
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         run_posix(
             Duration::from_millis(200),
             Duration::from_millis(50),

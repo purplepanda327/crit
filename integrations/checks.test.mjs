@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createCheckClient, CHECK_INSTRUCTIONS } from "./checks.js";
 
 // Stateful subprocess boundary: requests persist until cancellation/release, and
 // manual ownership deliberately survives automatic release. No Docker/model calls.
-async function fixture(t, initial = {}) {
+async function fixture(t, initial = {}, platform = "linux") {
+  t.mock.method(os, "platform", () => platform);
   const directory = await mkdtemp(path.join(tmpdir(), "crit-check-hooks-"));
   const cleanup = [];
   let client;
@@ -360,4 +361,22 @@ test("OpenCode private server accepts an unclaimed TUI owner snapshot but exclud
   assert.ok(!prompt.system.some((part) => part.text === CHECK_INSTRUCTIONS));
   assert.equal(nested.hooks.has("prompt"), false, "a nested process needs no session lookup");
   await nested.dispose();
+});
+
+test("Darwin agents report lifecycle without advertising the Linux check coordinator", async (t) => {
+  const f = await fixture(t, {}, "darwin");
+  assert.equal(f.client, undefined);
+  await launchEnv(t, { ...f.env, CRIT_SANDBOX_NOTE: "Use the pane scratch directory" });
+  const host = await openCodeHost(f);
+  assert.equal(host.tool, undefined);
+  const prompt = { system: [] };
+  await host.hooks.get("context")(prompt);
+  assert.deepEqual(prompt.system, [{ type: "text", text: process.env.CRIT_SANDBOX_NOTE }]);
+  const handlers = new Map();
+  (await loadHook("omp.ts")).default({
+    on: (name, fn) => handlers.set(name, fn),
+    registerTool: () => assert.fail("unexpected check tool"),
+  });
+  assert.ok(handlers.has("session_start"));
+  assert.equal(handlers.has("before_agent_start"), false);
 });

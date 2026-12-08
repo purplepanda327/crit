@@ -828,8 +828,14 @@ impl Crit {
         command.cwd(cwd);
         command.env("SHELL", "/bin/sh");
         command.env("TERM", "xterm-256color");
+        command.env("TERM_PROGRAM", "crit-test-terminal");
         command.env("HOME", home);
         // Profile configuration and workspace state belong to the throwaway home.
+        command.env_remove("CRIT_SESSION");
+        command.env_remove("TMUX");
+        command.env_remove("STY");
+        command.env_remove("CRIT_DESKTOP_FG");
+        command.env_remove("CRIT_DESKTOP_BG");
         command.env_remove("XDG_CONFIG_HOME");
         command.env_remove("XDG_STATE_HOME");
         command.env_remove("XDG_DATA_HOME");
@@ -867,6 +873,7 @@ impl Crit {
         }
     }
 
+    #[track_caller]
     fn drive(&mut self, input: &[u8], ready: impl Fn(&str) -> bool) {
         drive_until(&mut self.writer, &self.rx, &mut self.screen, input, ready);
     }
@@ -880,6 +887,21 @@ impl Crit {
             self.screen.process(&bytes);
         }
     }
+
+    fn click_text(&mut self, label: &str) {
+        use unicode_width::UnicodeWidthStr;
+        let screen = self.screen.screen();
+        let (row, col) = screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .find_map(|(row, text)| {
+                let (left, _) = text.split_once(label)?;
+                Some((row + 1, left.width() + 1))
+            })
+            .unwrap_or_else(|| panic!("missing click label {label:?}\n{}", screen.contents()));
+        write!(self.writer, "\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").unwrap();
+        self.writer.flush().unwrap();
+    }
 }
 
 fn seed_snapshot(home: &std::path::Path, bytes: &[u8]) {
@@ -890,6 +912,32 @@ fn seed_snapshot(home: &std::path::Path, bytes: &[u8]) {
     let file = directory.join("workspace.json");
     std::fs::write(&file, bytes).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shell_recovers_the_foreground_after_suspend_resume_and_interrupt() {
+    let home = tempfile::tempdir().unwrap();
+    let mut crit = Crit::start(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(
+        b"/bin/stty -echo; set -m; /bin/sh -c 'printf \"job-%s\\n\" ready; read value; printf \"resumed:%s\\n\" \"$value\"; exec /bin/sleep 30'\r",
+        |screen| screen.contains("job-ready"),
+    );
+    crit.drive(b"\x1a", |screen| {
+        screen.contains("Stopped") || screen.contains("Suspended")
+    });
+    crit.drive(b"fg\rfrom-foreground\r", |screen| {
+        screen.contains("resumed:from-foreground")
+    });
+    crit.drive(b"\x03printf 'shell-still:%s\\n' live\r", |screen| {
+        screen.contains("shell-still:live")
+    });
 }
 
 #[test]
@@ -911,7 +959,13 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     std::os::unix::fs::symlink(tmux.canonicalize().unwrap(), bin.join("tmux")).unwrap();
     let hash = format!(
         "{:x}",
-        Sha256::digest(home.join(".local/state/crit").as_os_str().as_bytes())
+        Sha256::digest(
+            home.canonicalize()
+                .unwrap()
+                .join(".local/state/crit")
+                .as_os_str()
+                .as_bytes()
+        )
     );
     let label = format!("crit-{}", &hash[..20]);
     struct Server(Command);
@@ -943,23 +997,17 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         &[],
         &env,
     );
-    #[cfg(not(target_os = "linux"))]
-    {
-        first.drive(b"", |screen| screen.contains("Startup"));
-        first.drive(b"\r", |screen| {
-            !screen.contains("Startup") && screen.contains(title)
-        });
-    }
-    #[cfg(target_os = "linux")]
     first.drive(b"", |screen| screen.contains(title));
     first.drive(
         b"export CRIT_ATTACH_TEST=LIVE-SHELL; printf '\\nFIRST-ATTACH\\n'\r",
         |screen| screen.lines().any(|line| line.trim() == "FIRST-ATTACH"),
     );
+    let state_alias = home.join("state-alias");
+    std::os::unix::fs::symlink(home.join(".local/state"), &state_alias).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_crit"))
         .arg("detach")
         .env("HOME", home)
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_STATE_HOME", state_alias)
         .env("PATH", bin)
         .envs(env)
         .status()
@@ -971,6 +1019,247 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     second.drive(b"printf '\\n%s\\n' \"$CRIT_ATTACH_TEST\"\r", |screen| {
         screen.lines().any(|line| line.trim() == "LIVE-SHELL")
     });
+}
+
+#[cfg(target_os = "macos")]
+fn rgb_at_text(screen: &vt100::Screen, needle: &str) -> Option<vt100::Color> {
+    use unicode_width::UnicodeWidthStr;
+    screen
+        .rows(0, screen.size().1)
+        .enumerate()
+        .find_map(|(row, text)| {
+            let (left, _) = text.split_once(needle)?;
+            screen
+                .cell(row as u16, left.width() as u16)
+                .map(vt100::Cell::fgcolor)
+        })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ghostty_surface_colors_follow_focus_and_never_become_pane_input() {
+    let home = tempfile::tempdir().unwrap();
+    // --no-kitty in the fixture keeps Automation off. Supply actual terminal
+    // replies through the outer PTY to exercise crossterm and the frame writer.
+    let mut crit = Crit::start_with_env(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[],
+        &[
+            ("TERM", "xterm-ghostty"),
+            ("TERM_PROGRAM", "ghostty"),
+            ("NO_COLOR", ""),
+        ],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.writer.write_all(b"/bin/stty raw -echo; printf '\\033[38;2;144;191;255mchild-%s\\033[0m\\n' color; (while [ ! -e query ]; do /bin/sleep 0.02; done; printf '\\033]10;?\\007\\033]11;?\\007' > /dev/tty) & exec /bin/cat > typed\r").unwrap();
+    let typed = home.path().join("typed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !typed.is_file() {
+        assert!(Instant::now() < deadline, "shell did not start recording");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // First type while no color answer exists, then split a reply across a
+    // delay markedly longer than the normal Option+] disambiguation.
+    crit.writer.write_all(b"a\x1b]10;rgb:1010/").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    for (index, (keys, tint)) in [
+        (
+            b"2020/3030\x07b\x1b]11;rgb:f0f0/e0e0/d0d0\x1b\\c".as_slice(),
+            vt100::Color::Rgb(212, 200, 188),
+        ),
+        (
+            b"\x1b[O\x1b[I\x1b]11;rgb:10/20/30\x1b\\d\x1b]10;rgb:f0/e0/d0\x07e",
+            vt100::Color::Rgb(44, 56, 68),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        drive_screen_until(
+            &mut crit.writer,
+            &crit.rx,
+            &mut crit.screen,
+            keys,
+            |screen| {
+                (0..screen.size().1).any(|x| {
+                    screen
+                        .cell(0, x)
+                        .is_some_and(|c| c.contents() == "▎" && c.bgcolor() == tint)
+                })
+            },
+        );
+        if index == 0 {
+            assert_eq!(
+                rgb_at_text(crit.screen.screen(), "child-color"),
+                Some(vt100::Color::Rgb(144, 191, 255))
+            );
+            crit.drive(b"\x1b[102;6u", |screen| screen.contains("Esc close"));
+            assert_eq!(
+                rgb_at_text(crit.screen.screen(), "Find "),
+                Some(vt100::Color::Rgb(27, 70, 132))
+            );
+            crit.drive(b"\x1b", |screen| !screen.contains("Esc close"));
+            crit.drive(b"\x1bOQ", |screen| screen.contains("Resources ·"));
+            assert_eq!(
+                rgb_at_text(crit.screen.screen(), "Resources ·"),
+                Some(vt100::Color::Default)
+            );
+            assert_eq!(
+                rgb_at_text(crit.screen.screen(), " × "),
+                Some(vt100::Color::Rgb(72, 80, 88))
+            );
+            crit.drive(b"\x1bOQ", |screen| !screen.contains("Resources ·"));
+        }
+    }
+    // Genuine Option+] followed by ordinary typing and a completed bracketed
+    // paste must survive tentative report parsing byte-for-byte.
+    crit.drive(b"\x1b[24~", |screen| screen.contains("Pane keys"));
+    crit.writer
+        .write_all(b"\x1b]1z\x1b[A\x1b[200~ done\x1b[201~")
+        .unwrap();
+    let await_record = |expected: &[u8]| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let bytes = std::fs::read(&typed).unwrap();
+            if bytes == expected || Instant::now() >= deadline {
+                assert_eq!(bytes, expected);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut expected = b"abcde\x1b]1z\x1b[A done".to_vec();
+    await_record(&expected);
+    // No subsequent key or terminal response is available to wake a partial match.
+    let partial = b"\x1b]10;rgb:123/";
+    crit.writer.write_all(partial).unwrap();
+    expected.extend_from_slice(partial);
+    await_record(&expected);
+    // A pane asking for its default colors must get the latest outer pair.
+    std::fs::write(home.path().join("query"), []).unwrap();
+    expected.extend_from_slice(b"\x1b]10;rgb:f0f0/e0e0/d0d0\x1b\\\x1b]11;rgb:1010/2020/3030\x1b\\");
+    await_record(&expected);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ghostty_queries_only_the_direct_terminal() {
+    for (environment, direct) in [
+        (
+            vec![("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "ghostty")],
+            true,
+        ),
+        (
+            vec![
+                ("TERM", "tmux-256color"),
+                ("TERM_PROGRAM", "ghostty"),
+                ("TMUX", "/tmp/crit-test-tmux,42,0"),
+            ],
+            false,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut crit = Crit::start_with_env(
+            home.path(),
+            home.path(),
+            &["--fresh", "--agent", "shell"],
+            &[],
+            &environment,
+        );
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crit.screen.screen().contents().contains("CRIT_TEST>") {
+            let bytes = crit
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            output.extend_from_slice(&bytes);
+            crit.screen.process(&bytes);
+        }
+        for query in [b"\x1b]10;?", b"\x1b]11;?"] {
+            assert_eq!(
+                output.windows(query.len()).any(|window| window == query),
+                direct
+            );
+        }
+        crit.drive(
+            b"\x1b[200~printf 'paste-%s\\n' works\x1b[201~\r",
+            |screen| screen.lines().any(|line| line.trim() == "paste-works"),
+        );
+    }
+}
+
+#[test]
+fn startup_project_chooser_opens_the_clicked_terminal() {
+    use unicode_width::UnicodeWidthStr;
+    let home = tempfile::tempdir().unwrap();
+    let mut crit = Crit::start(home.path(), home.path(), &["--fresh"], &[]);
+    crit.drive(b"", |screen| screen.contains("New terminal"));
+    let (row, col) = crit
+        .screen
+        .screen()
+        .rows(0, 160)
+        .enumerate()
+        .find_map(|(row, text)| {
+            let (left, _) = text.split_once("New terminal")?;
+            left.contains('▎').then_some((row + 1, left.width() + 1))
+        })
+        .expect("selected terminal row");
+    let pointer = format!("\x1b[<0;{col};{row}m\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m");
+    crit.drive(pointer.as_bytes(), |screen| screen.contains("CRIT_TEST>"));
+}
+
+#[test]
+fn trackpad_operates_the_command_split_and_settings_pickers() {
+    let home = tempfile::tempdir().unwrap();
+    let mut crit = Crit::start(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(b"\x1b[112;6usplit", |screen| {
+        screen.contains("Split side by side")
+    });
+    crit.click_text("Split side by side");
+    crit.drive(b"", |screen| screen.contains("Split terminal"));
+    crit.click_text("Split terminal");
+    crit.drive(b"", |screen| screen.matches("CRIT_TEST>").count() == 2);
+    crit.drive(b"\x1b[112;6usetting", |screen| {
+        screen.contains("Agent settings (/setting)")
+    });
+    crit.click_text("Agent settings (/setting)");
+    crit.drive(b"", |screen| screen.contains("Crit settings · agents"));
+    crit.click_text("[ ] Codex");
+    crit.drive(b"", |screen| screen.contains("[x] Codex"));
+    crit.click_text("Esc cancel");
+    crit.drive(b"", |screen| !screen.contains("Crit settings · agents"));
+    let settings = home.path().join(".config/crit/settings.json");
+    assert!(!settings.exists());
+    drop(crit);
+
+    let mut editor = Crit::start(home.path(), home.path(), &["settings"], &[]);
+    editor.drive(b"", |screen| screen.contains("[ ] Codex"));
+    editor.click_text("[ ] Codex");
+    editor.drive(b"", |screen| screen.contains("[x] Codex"));
+    editor.click_text("Enter save");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while editor._child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "Save did not close settings");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+    assert!(
+        saved["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent == "codex")
+    );
 }
 
 #[test]
@@ -1184,7 +1473,13 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
             // lives in Home. Other cases cross from a plain/Git folder into Home.
             crit.drive(b"\x1b[116;6u", new_tab_launcher);
             crit.drive(b"\r", |screen| {
-                !new_tab_launcher(screen) && screen.contains("CRIT_TEST>")
+                // The picker may report a pending open over the old shell, which
+                // also has this prompt. Wait for the newly selected Home tab.
+                tab_strip(screen) != pair_tab
+                    && !new_tab_launcher(screen)
+                    && !screen.contains("pane-primary:primary-token")
+                    && !screen.contains("pane-secondary:secondary-token")
+                    && screen.contains("CRIT_TEST>")
             });
             let third = initialize(&mut crit, "third", &home);
             assert_ne!(primary.lines().next(), third.lines().next());
@@ -1326,10 +1621,10 @@ fn empty_workspace_keeps_native_shortcuts_in_the_picker_and_new_shell() {
     );
     let mut crit = Crit::start(home.path(), home.path(), &[], &[]);
     crit.drive(b"", |screen| {
-        screen.contains("New terminal") && screen.contains("Kitty keys")
+        screen.contains("New terminal") && screen.contains("Pane keys")
     });
     crit.drive(b"\r", |screen| {
-        screen.contains("CRIT_TEST>") && screen.contains("Kitty keys")
+        screen.contains("CRIT_TEST>") && screen.contains("Pane keys")
     });
 }
 
@@ -1960,7 +2255,7 @@ fn claude_managed_and_shell_chats_resume_in_their_own_folders() {
 
     let fixture = r#"#!/bin/sh
 set -eu
-/usr/bin/stty sane
+/bin/stty sane
 hook=''
 resumed=''
 bypass=0
@@ -2309,7 +2604,8 @@ while IFS= read -r _; do :; done
 
 #[test]
 fn concurrent_codex_panes_restore_their_own_chats_and_reopen_an_empty_pane() {
-    let home = tempfile::tempdir().unwrap();
+    // The real control socket must fit sun_path, including on macOS with a deep TMPDIR.
+    let home = tempfile::tempdir_in("/tmp").unwrap();
     let path = home.path().canonicalize().unwrap();
     let config = path.join(".config/crit");
     std::fs::create_dir_all(&config).unwrap();
@@ -2330,15 +2626,15 @@ fn concurrent_codex_panes_restore_their_own_chats_and_reopen_an_empty_pane() {
     let codex = r#"#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo "codex-cli 0.0.0-dev"; exit 0; fi
-if [ -S "$HOME/.codex/app-server-control/app-server-control.sock" ]; then
-    [ "$1" = --remote ] && [ "$2" = unix:// ] || exit 1
+if [ "${EXPECT_CODEX_FIXTURE_DAEMON:-0}" = 1 ]; then
+    [ -S "$HOME/.codex/app-server-control/app-server-control.sock" ] && [ "$1" = --remote ] && [ "$2" = unix:// ] || exit 1
     shift 2
 fi
 [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] || exit 1
 shift 2
 [ "$1" = --dangerously-bypass-approvals-and-sandbox ] || exit 1
 shift
-/usr/bin/stty sane
+/bin/stty sane
 locks="$HOME/.codex/thread-writer-locks"
 chats="$HOME/.codex/sessions/2026/12/01"
 /bin/mkdir -p "$locks" "$chats"
@@ -2386,13 +2682,20 @@ done
     }
     drop(crit);
 
-    // The user's outside Codex client may have brought up a shared daemon before
-    // this restart. Joining it keeps the original conversations writable.
+    // An outside client brought up a daemon. Linux joins its verified listener;
+    // on macOS Crit leaves backend selection to Codex and only supplies the chat.
     let control = path.join(".codex/app-server-control");
     std::fs::create_dir_all(&control).unwrap();
     let _daemon =
         std::os::unix::net::UnixListener::bind(control.join("app-server-control.sock")).unwrap();
-    let mut restored = Crit::start(&path, &path, &[], &[("codex", codex)]);
+    let expected_daemon = if cfg!(target_os = "linux") { "1" } else { "0" };
+    let mut restored = Crit::start_with_env(
+        &path,
+        &path,
+        &[],
+        &[("codex", codex)],
+        &[("EXPECT_CODEX_FIXTURE_DAEMON", expected_daemon)],
+    );
     restored.drive(b"", |screen| screen.contains("PANE-3-fresh"));
     restored.drive(b"\x1b[9;5u", |screen| {
         screen.contains(&format!("PANE-1-resumed-{a}"))
@@ -2477,7 +2780,7 @@ fn find_shortcut_reads_scrollback_and_escape_returns_to_the_same_live_shell() {
     let mut crit = Crit::start(path, path, &["--fresh", "--agent", "shell"], &[]);
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
     // Suppress echo before outputting the query so the command line itself cannot match.
-    crit.drive(b"/usr/bin/stty -echo; printf '\\033[2J\\033[Hfirst %s\\n' hit; n=0; while [ \"$n\" -lt 36 ]; do echo spacer; n=$((n+1)); done; printf 'last %s\\n' hit\r", |screen| {
+    crit.drive(b"/bin/stty -echo; printf '\\033[2J\\033[Hfirst %s\\n' hit; n=0; while [ \"$n\" -lt 36 ]; do echo spacer; n=$((n+1)); done; printf 'last %s\\n' hit\r", |screen| {
         screen.contains("last hit") && !screen.contains("first hit")
     });
     crit.drive(b"\x1b[102;6uhit", |screen| {
@@ -2656,7 +2959,7 @@ fn terminal_program_status_tracks_visible_and_unread_background_panes() {
             .is_some_and(|row| row.matches("shell #").count() == 2)
     });
     crit.drive(
-        b"/usr/bin/stty -echo; printf '\\033]7501;state=working:progress=37:app=cargo\\007'\r",
+        b"/bin/stty -echo; printf '\\033]7501;state=working:progress=37:app=cargo\\007'\r",
         |screen| {
             screen.lines().nth(2).is_some_and(|row| {
                 row.contains("working") && row.contains("37%") && row.contains("cargo")

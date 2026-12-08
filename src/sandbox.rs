@@ -136,8 +136,6 @@ impl Sandbox {
     /// a `CRIT_SANDBOX` that cannot be used, and why there is no sandbox when scratch then stays
     /// in RAM.
     pub fn open(warnings: &mut Vec<String>) -> Option<Self> {
-        #[cfg(not(target_os = "linux"))]
-        warnings.push("macOS does not check scratch for RAM-backed filesystems or give the background cleaner Linux's idle priority.".into());
         let tmp = Path::new(TMP);
         let tmp_is_ram = is_ram(tmp);
         if tmp_is_ram
@@ -1096,6 +1094,13 @@ pub fn idle_priority() {
     }
 }
 
+/// Darwin's thread background policy lowers scheduling priority and throttles disk I/O.
+/// The cleaner owns this thread; UI and agent threads keep their own policies.
+#[cfg(target_os = "macos")]
+pub fn idle_priority() {
+    unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG) };
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1189,7 +1194,12 @@ pub fn status() -> String {
     #[cfg(not(target_os = "linux"))]
     let _ = writeln!(
         out,
-        "RAM-backed filesystem detection for /tmp is unavailable on macOS."
+        "RAM-backed filesystem detection for /tmp is unavailable on this platform."
+    );
+    #[cfg(target_os = "macos")]
+    let _ = writeln!(
+        out,
+        "Automatic scratch cleanup runs at background priority."
     );
     out
 }
@@ -1919,7 +1929,7 @@ mod tests {
         second.workspace(folder.path()).unwrap();
         let old = scratch.join("read-only-cache");
         fs::write(&old, "still in use").unwrap();
-        let path = folder.path().to_owned();
+        let path = folder.path().canonicalize().unwrap();
         let saved = std::slice::from_ref(&path);
         // A concurrent fork duplicates the open file description until the
         // child execs, even with close-on-exec set on the descriptor.
@@ -1985,5 +1995,18 @@ mod tests {
         .unwrap();
         assert_eq!((nice, class), (19, 3));
         assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }, own);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_priority_backgrounds_only_the_cleaner_thread() {
+        let backgrounded = || unsafe { libc::getpriority(libc::PRIO_DARWIN_THREAD, 0) };
+        let original = backgrounded();
+        let cleaner = std::thread::spawn(move || {
+            idle_priority();
+            backgrounded()
+        });
+        assert_eq!(cleaner.join().unwrap(), 1);
+        assert_eq!(backgrounded(), original);
     }
 }

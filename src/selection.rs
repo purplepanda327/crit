@@ -13,7 +13,18 @@ pub struct Selection {
     cols: u16,
     rows: u16,
     cells: Vec<vt100::Cell>,
-    wrapped: Vec<bool>,
+    ends: Vec<RowEnd>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowEnd {
+    Line,
+    Wrapped,
+    ClippedToken,
+}
+
+fn link_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`')
 }
 
 impl Selection {
@@ -22,11 +33,27 @@ impl Selection {
         let rows = rows.min(body.height);
         let cols = cols.min(body.width);
         let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
-        let mut wrapped = Vec::with_capacity(usize::from(rows));
+        let mut ends = Vec::with_capacity(usize::from(rows));
         // vt100 gives every visible row at least the screen's width in cells.
         for row in screen.visible_rows().take(usize::from(rows)) {
-            wrapped.push(row.wrapped());
-            cells.extend(row.cells().take(usize::from(cols)).cloned());
+            let mut source = row.cells();
+            cells.extend(source.by_ref().take(usize::from(cols)).cloned());
+            // Narrowed history retains its original width. The next visible
+            // row cannot continue this one across a section that was hidden.
+            ends.push(match source.next() {
+                Some(next)
+                    if next.is_wide_continuation()
+                        || next
+                            .contents()
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !link_separator(c)) =>
+                {
+                    RowEnd::ClippedToken
+                }
+                None if row.wrapped() => RowEnd::Wrapped,
+                _ => RowEnd::Line,
+            });
         }
         let point = (
             y.saturating_sub(body.y).min(rows.saturating_sub(1)),
@@ -42,7 +69,7 @@ impl Selection {
             cols,
             rows,
             cells,
-            wrapped,
+            ends,
         }
     }
 
@@ -124,7 +151,7 @@ impl Selection {
             for col in first..=last {
                 text.push_str(self.displayed_text(row, col));
             }
-            if !self.wrapped[usize::from(row)] || row == end.0 {
+            if self.ends[usize::from(row)] != RowEnd::Wrapped || row == end.0 {
                 text.truncate(text.trim_end_matches(' ').len());
                 if row != end.0 {
                     text.push('\n');
@@ -144,11 +171,11 @@ impl Selection {
             return Some(uri.to_owned());
         }
         let mut first = row;
-        while first > 0 && self.wrapped[usize::from(first - 1)] {
+        while first > 0 && self.ends[usize::from(first - 1)] == RowEnd::Wrapped {
             first -= 1;
         }
         let mut last = row;
-        while last + 1 < self.rows && self.wrapped[usize::from(last)] {
+        while last + 1 < self.rows && self.ends[usize::from(last)] == RowEnd::Wrapped {
             last += 1;
         }
         let mut line = String::new();
@@ -161,13 +188,15 @@ impl Selection {
                 line.push_str(self.displayed_text(r, c));
             }
         }
-        let separator = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`');
         let start = line[..position]
-            .rfind(separator)
+            .rfind(link_separator)
             .map_or(0, |i| i + line[i..].chars().next().unwrap().len_utf8());
         let end = line[position..]
-            .find(separator)
+            .find(link_separator)
             .map_or(line.len(), |i| position + i);
+        if end == line.len() && self.ends[usize::from(last)] == RowEnd::ClippedToken {
+            return None;
+        }
         let token = &line[start..end];
         let offset = ["https://", "http://", "mailto:", "file://"]
             .into_iter()
@@ -252,6 +281,18 @@ mod tests {
         assert_eq!(selection.link(), None);
         selection.update(0, 0);
         assert_eq!(selection.text(), "ab");
+    }
+    #[test]
+    fn narrowed_history_never_joins_visible_fragments_into_a_different_url() {
+        let mut parser = vt100::Parser::new(2, 14, 4);
+        parser.process(b"https://bad.x/example.org\r\nnext\r\nlast");
+        parser.screen_mut().set_size(2, 8);
+        parser.screen_mut().set_scrollback(2);
+        let body = Rect::new(0, 0, 8, 2);
+        let mut selection = Selection::new(1, body, parser.screen(), 0, 0);
+        assert_eq!(selection.link(), None);
+        selection.update(7, 1);
+        assert_eq!(selection.text(), "https://\nexample.");
     }
     #[test]
     fn highlights_cover_whole_wide_characters_and_full_middle_rows() {

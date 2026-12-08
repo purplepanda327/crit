@@ -8,8 +8,15 @@ use crate::{
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::{Frame, layout::Rect, style::Style};
-use std::borrow::Cow;
+use ratatui::{
+    Frame,
+    layout::{Position, Rect},
+    style::Style,
+};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,6 +63,13 @@ enum Entry<'a> {
 }
 
 impl Entry<'_> {
+    fn needs_current_inventory(self) -> bool {
+        matches!(
+            self,
+            Self::Refresh | Self::Start(_) | Self::Stop(_) | Self::Endpoint(..)
+        )
+    }
+
     fn label(&self) -> Cow<'_, str> {
         Cow::Borrowed(match self {
             Self::Command(label, _) => label,
@@ -93,10 +107,15 @@ const GIT: &[Entry<'static>] = &[
 ];
 const CHECKS: &[Entry<'static>] = &[
     Entry::Command("Check status", Command::CheckStatus),
+    #[cfg(target_os = "linux")]
     Entry::Command("Request environment", Command::RequestCheck),
+    #[cfg(target_os = "linux")]
     Entry::Command("Environment logs", Command::CheckLogs),
+    #[cfg(target_os = "linux")]
     Entry::Command("Open endpoint", Command::Preview),
+    #[cfg(target_os = "linux")]
     Entry::Command("Rebuild environment", Command::RebuildCheck),
+    #[cfg(target_os = "linux")]
     Entry::Command("Release environment", Command::ReleaseCheck),
 ];
 const CRIT: &[Entry<'static>] = &[
@@ -159,6 +178,8 @@ pub(super) struct Tools {
     // The worker can reorder the inventory between a key or a click and the next draw.
     selected_service: Option<(u64, String)>,
     detail: Option<(u64, String)>,
+    /// The same cell can become Start or Stop when a pointer opens service details.
+    detail_click: Option<(Position, Instant)>,
 }
 
 fn check_view<'a>(app: &'a App, selected: &Selection<'_>) -> Option<&'a View> {
@@ -170,6 +191,7 @@ fn check_view<'a>(app: &'a App, selected: &Selection<'_>) -> Option<&'a View> {
 
 fn check_phase(view: Option<&View>) -> &'static str {
     match view.map(|v| &v.phase) {
+        None if cfg!(target_os = "macos") => "Unavailable",
         None => "Unchecked",
         Some(Phase::Stopped) => "Stopped",
         Some(Phase::Starting) => "Starting",
@@ -328,6 +350,7 @@ impl Tools {
     }
 
     fn select(&mut self, index: usize, workspace: u64, entries: &Entries<'_>) {
+        self.detail_click = None;
         self.cursor = index.min(entries.len().saturating_sub(1));
         if let Entries::Services(services) = entries {
             self.selected_service = self
@@ -367,26 +390,24 @@ impl Tools {
 
     fn activate(&mut self, entry: Entry<'_>, selected: &Selection<'_>) -> Action {
         let target = selected.target;
-        let pending = selected.workspace.services.pending.is_some();
+        if selected.workspace.services.pending.is_some() && entry.needs_current_inventory() {
+            return Action::None;
+        }
         match entry {
             Entry::Command(_, command) => Action::Command(command, target),
             Entry::Clean => Action::Clean(target),
             Entry::Rename => Action::Rename(Column::Workspace, target),
             Entry::Close => Action::Close(Column::Workspace, target),
             Entry::All => Action::Commands(target),
-            Entry::Refresh if !pending => Action::Service(target, ServiceAction::Refresh),
+            Entry::Refresh => Action::Service(target, ServiceAction::Refresh),
             Entry::Service(s) => {
                 self.detail = Some((selected.workspace.instance, s.name.clone()));
                 self.selected_service = self.detail.clone();
                 self.cursor = 0;
                 Action::None
             }
-            Entry::Start(s) if !pending => {
-                Action::Service(target, ServiceAction::Start(s.name.clone()))
-            }
-            Entry::Stop(s) if !pending => {
-                Action::Service(target, ServiceAction::Stop(s.name.clone()))
-            }
+            Entry::Start(s) => Action::Service(target, ServiceAction::Start(s.name.clone())),
+            Entry::Stop(s) => Action::Service(target, ServiceAction::Stop(s.name.clone())),
             Entry::Logs(s) => Action::Service(target, ServiceAction::Logs(s.name.clone())),
             Entry::Endpoint(name, addr) => {
                 Action::Service(target, ServiceAction::OpenPort(name.to_owned(), addr))
@@ -395,7 +416,6 @@ impl Tools {
                 self.detail = None;
                 Action::None
             }
-            _ => Action::None,
         }
     }
 
@@ -406,6 +426,7 @@ impl Tools {
         sizes: Sizes,
         area: Rect,
     ) -> Action {
+        self.detail_click = None;
         if key.kind == KeyEventKind::Release
             || key
                 .modifiers
@@ -472,6 +493,11 @@ impl Tools {
                 &entries,
             ),
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.detail_click.take().is_some_and(|(prior, at)| {
+                    prior == point && at.elapsed() <= Duration::from_millis(450)
+                }) {
+                    return Action::None;
+                }
                 let mut group_hit = None;
                 panel.tabs(|group, r| {
                     if r.contains(point) {
@@ -500,6 +526,9 @@ impl Tools {
                 if let Some(i) = hit {
                     self.select(i, selected.workspace.instance, &entries);
                     if let Some(e) = entries.get(i) {
+                        if matches!(e, Entry::Service(_) | Entry::Back) {
+                            self.detail_click = Some((point, Instant::now()));
+                        }
                         return self.activate(e, selected);
                     }
                 }
@@ -619,9 +648,13 @@ impl Tools {
                         Cow::Owned(format!("Docker Compose · {}", service_count(selected)))
                     }
                 }
+                #[cfg(target_os = "macos")]
+                Group::Checks => Cow::Borrowed(crate::checks::UNAVAILABLE),
+                #[cfg(not(target_os = "macos"))]
                 Group::Checks if selected.project.repository.is_none() => {
                     Cow::Borrowed("Checks require a Git worktree.")
                 }
+                #[cfg(not(target_os = "macos"))]
                 Group::Checks => {
                     let mut info = check_phase(view).to_owned();
                     if let Some(view) = view {
@@ -644,8 +677,7 @@ impl Tools {
         panel.entries(count, cursor, |i, r| {
             let Some(entry) = entries.get(i) else { return };
             let highlight = focused && i == cursor;
-            let disabled = inventory.pending.is_some()
-                && matches!(entry, Entry::Start(_) | Entry::Stop(_) | Entry::Refresh);
+            let disabled = inventory.pending.is_some() && entry.needs_current_inventory();
             let style = if disabled {
                 theme.muted
             } else if highlight {
@@ -718,16 +750,11 @@ impl Tools {
                     theme,
                 );
             }
-            let limit = if app.limiter.limited() {
-                format!("{}%", app.limiter.percent())
-            } else {
-                "Off".into()
-            };
             runtime_row(
                 frame,
                 line(runtime, runtime.y + 3),
                 "Agent limit",
-                &limit,
+                app.limiter.hint(),
                 theme,
             );
         }

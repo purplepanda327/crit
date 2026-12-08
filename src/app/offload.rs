@@ -653,7 +653,7 @@ impl App {
         use std::process::{Command, Stdio};
 
         let (socket, bridge) = UnixStream::pair()?;
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(crate::platform::running_executable()?);
         cmd.args(["link", "stream"])
             .arg(device.to_string())
             .arg(request.to_string())
@@ -674,16 +674,48 @@ impl App {
         self.project_mut(slot).workspaces[workspace].sessions[index].mirror(size, socket, tx)
     }
 
-    /// Opens a pane in workspace `index` of the project in `slot` that shows the terminal of
-    /// the job `job` on `device` and types into it. The job runs there; this is its window.
-    pub(super) fn open_view(
+    /// A job has one viewer in this window, even after a disconnect. A start or move
+    /// supplies the host and description because its reply can precede the job listing.
+    fn open_view(
         &mut self,
-        (slot, index): (Option<usize>, usize),
+        target: (Option<usize>, usize),
         device: &DeviceId,
-        owner: &str,
         job: &JobId,
-        description: &str,
+        started: Option<(&str, &str)>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !self.link_is_work(),
+            "Work profiles cannot open remote terminals."
+        );
+        let existing = self
+            .viewer_session(device, job)
+            .and_then(|id| self.find_session(id));
+        if let Some((slot, workspace, at)) = existing
+            && live_link_pane(&self.project_mut(slot).workspaces[workspace].sessions[at])
+        {
+            return self.focus_tab(slot, workspace, Some(at));
+        }
+        let (owner, description) = match started {
+            Some(details) => details,
+            None => {
+                let listed = self
+                    .remote_jobs
+                    .iter()
+                    .find(|listed| &listed.device == device && listed.id == job.as_str())
+                    .context("That job is no longer listed.")?;
+                anyhow::ensure!(!listed.work, "Work jobs stay in their environment.");
+                anyhow::ensure!(listed.reachable, "{} is not connected.", listed.owner);
+                anyhow::ensure!(
+                    listed.state != link::JobState::Stopped,
+                    "This job is stopped. Reopen it on {} first.",
+                    listed.owner
+                );
+                (
+                    listed.owner.as_str(),
+                    listed.description.as_deref().unwrap_or_default(),
+                )
+            }
+        };
         let command = (
             crate::platform::executable_argument()?,
             vec![
@@ -693,50 +725,57 @@ impl App {
                 job.to_string(),
             ],
         );
-        self.spawn_session(slot, index, "remote", Some(command), None, true)?;
+        if let Some((slot, workspace, at)) = existing {
+            // Create the replacement before dropping the old screen. A fresh session ID
+            // keeps late PTY events from the failed attempt out of the new connection.
+            let mut next = self.start_session(slot, workspace, "remote", Some(command), None)?;
+            let open = &mut self.project_mut(slot).workspaces[workspace];
+            let previous = &mut open.sessions[at];
+            for split in &mut open.terminal_splits {
+                if split.primary == previous.id {
+                    split.primary = next.id;
+                } else if split.secondary == previous.id {
+                    split.secondary = next.id;
+                }
+            }
+            next.remote_host = previous.remote_host.take();
+            next.label = previous.label.take();
+            *previous = next;
+            return self.focus_tab(slot, workspace, Some(at));
+        }
+        let host = crate::terminal::RemoteHost {
+            label: owner.to_owned(),
+            device: device.clone(),
+            job: job.clone(),
+        };
         let label = self
             .chat_strip
             .viewer_label(device, job, owner, description);
-        if let Some(pane) = self.project_mut(slot).workspaces[index].sessions.last_mut() {
-            pane.remote_host = Some(crate::terminal::RemoteHost {
-                label: owner.to_owned(),
-                device: device.clone(),
-                job: job.clone(),
-            });
-            pane.label = Some(label.chars().filter(|c| !c.is_control()).take(96).collect());
-        }
-        self.tab_views.clear();
+        let (slot, index) = target;
+        self.spawn_session(slot, index, "remote", Some(command), None, true)?;
+        let pane = self.project_mut(slot).workspaces[index]
+            .sessions
+            .last_mut()
+            .unwrap();
+        pane.remote_host = Some(host);
+        pane.label = Some(label.chars().filter(|c| !c.is_control()).take(96).collect());
         Ok(())
     }
 
     /// Opens the terminal of a linked job, which F4 lists by its Crit ID, in the focused tab.
     pub(super) fn view_job(&mut self, device: &DeviceId, id: &str) -> Result<()> {
-        anyhow::ensure!(
-            !self.link_is_work(),
-            "Work profiles cannot open remote terminals."
-        );
-        let identity = id.parse()?;
-        if let Some(session) = self.viewer_session(device, &identity)
-            && let Some((slot, workspace, index)) = self.find_session(session)
+        self.open_view((None, self.focused_index()), device, &id.parse()?, None)
+    }
+
+    pub(super) fn reconnect_focused_viewer(&mut self) -> Result<()> {
+        if let Some(pane) = self.focused_session()
+            && let Some(host) = &pane.remote_host
+            && !live_link_pane(pane)
         {
-            return self.focus_tab(slot, workspace, Some(index));
+            let (device, job) = (host.device.clone(), host.job.clone());
+            self.open_view((None, self.focused_index()), &device, &job, None)?;
         }
-        let job = self
-            .remote_jobs
-            .iter()
-            .find(|job| &job.device == device && job.id == id)
-            .context("That job is no longer listed.")?;
-        anyhow::ensure!(!job.work, "Work jobs stay in their environment.");
-        anyhow::ensure!(job.reachable, "{} is not connected.", job.owner);
-        anyhow::ensure!(
-            job.state != link::JobState::Stopped,
-            "This job is stopped. Reopen it on {} first.",
-            job.owner
-        );
-        let (device, owner) = (job.device.clone(), job.owner.clone());
-        let description = job.description.clone().unwrap_or_default();
-        let target = (None, self.focused_index());
-        self.open_view(target, &device, &owner, &identity, &description)
+        Ok(())
     }
 
     /// A paired device asks for the job `job` of this window.
@@ -797,8 +836,13 @@ impl App {
                 // The job runs there and is used from here. An older Crit names no job.
                 let description = format!("{} · {}", program.as_str(), self.project.name);
                 let target = (None, self.focused_index());
-                let shown = text.parse().map_err(anyhow::Error::from).and_then(|job| {
-                    self.open_view(target, &host.device, &host.label, &job, &description)
+                let shown = text.parse().and_then(|job| {
+                    self.open_view(
+                        target,
+                        &host.device,
+                        &job,
+                        Some((&host.label, &description)),
+                    )
                 });
                 if let Err(error) = shown {
                     self.show_alert(
@@ -854,18 +898,19 @@ impl App {
                 &project.name,
                 open.label(),
             );
-            let shown = job.parse().map_err(anyhow::Error::from).and_then(|job| {
+            let shown = job.parse().and_then(|job| {
                 self.open_view(
                     (slot, workspace),
                     &host.device,
-                    &host.label,
                     &job,
-                    &description,
+                    Some((&host.label, &description)),
                 )
             });
             shown.is_ok()
         };
-        if let Err(error) = self.close_session(slot, workspace, index) {
+        if let Some((slot, workspace, index)) = self.find_session(session)
+            && let Err(error) = self.close_session(slot, workspace, index)
+        {
             self.show_error(format!("{error:#}"));
         }
         // Nobody reads a dialog on the device that gave the job away on request.

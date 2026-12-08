@@ -71,9 +71,13 @@ impl Cleanup {
         });
     }
 
+    pub(super) fn clear_hits(&self) {
+        self.hits.set(CleanupHits::default());
+    }
+
     fn set_step(&mut self, step: CleanupStep) {
         self.step = step;
-        self.hits.set(CleanupHits::default());
+        self.clear_hits();
     }
 
     /// The rendered dialog owns all pointer events, including its confirmation footer.
@@ -128,7 +132,7 @@ impl Cleanup {
             .iter()
             .position(|tree| Some(&tree.id) == selected.as_ref())
             .unwrap_or_else(|| self.selected.min(self.trees.len().saturating_sub(1)));
-        self.hits.set(CleanupHits::default());
+        self.clear_hits();
         true
     }
 
@@ -139,7 +143,7 @@ impl Cleanup {
                 .selected
                 .saturating_sub(usize::from(index < self.selected))
                 .min(self.trees.len().saturating_sub(1));
-            self.hits.set(CleanupHits::default());
+            self.clear_hits();
         }
     }
 }

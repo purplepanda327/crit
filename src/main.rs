@@ -12,6 +12,8 @@ mod dialog_size;
 mod event;
 mod find;
 mod gemini_chat;
+#[cfg(target_os = "macos")]
+mod ghostty;
 mod integration;
 mod intent;
 mod keys;
@@ -20,6 +22,7 @@ mod kitty;
 mod limits;
 mod link;
 mod native_chat;
+mod outer_keys;
 mod overview;
 mod platform;
 mod program_status;
@@ -62,7 +65,7 @@ USAGE
   crit link project [--remove] [PATH]
   crit link send LABEL [PATH]
   crit link serve
-  crit setup kitty|agents|all
+  crit setup kitty|ghostty|agents|all
   crit keys
   crit sandbox [status|clean [--all]]
 
@@ -104,8 +107,17 @@ it without restarting it. Only checkouts with live panes or checking ownership a
 Ctrl+Shift+, or . opens a split picker:
 New worktree creates a separate checkout; Split terminal opens a shell in the
 same folder. Open inactive checkouts through the existing-worktree picker.
-F12 persistently toggles Crit/native Kitty shortcuts. Run `crit setup kitty` once
-to enable the window-scoped mappings.
+F12 switches between Crit shortcuts and sending keys through to the pane.
+In Ghostty on macOS, run `crit setup ghostty` once. Cmd+T and Ctrl+Shift+T
+open Crit tabs, Ctrl+Tab switches tabs, and Cmd+W opens the close prompt.
+F12 and quitting Crit restore the terminal's shortcuts. In Kitty, run
+`crit setup kitty` once to enable window-scoped mappings.
+
+MACOS
+  Project-exclusive checks, automatic tracking of agents launched from a shell,
+  live Claude/Gemini checkpoints and the Crit-managed Codex daemon require Linux.
+  LOW starts new agents at reduced process priority. F3 changes this setting
+  for subsequent agents. CPU percentage and memory quotas require Linux.
 
 AGENT SETTINGS
   Run crit settings to choose the agents shown in this profile and the default
@@ -207,8 +219,8 @@ APPEARANCE
   Narrow windows tighten the spacing. Click an arrow at either end of the
   row to bring the next hidden view into focus. F4 opens the overview.
   The ⋯ menu opens commands and + opens a new tab. Resources shows the
-  agent CPU limit. When native Kitty routing is enabled, the strip shows
-  “Kitty keys”. Click it or press F12 to return to Crit shortcuts.
+  agent CPU limit. When pane key routing is enabled, the strip shows
+  “Pane keys”. Click it or press F12 to return to Crit shortcuts.
   Scroll back with the mouse wheel to review terminal history.
   Mouse-aware apps receive the wheel normally; Shift+wheel scrolls Crit's
   history instead. Typing or pasting returns to live output.
@@ -234,7 +246,7 @@ COPY, PASTE, AND LINKS
   Run crit setup kitty after upgrading to install the updated clipboard mappings;
   reload Kitty configuration with Ctrl+Shift+F5. Other Kitty windows are unaffected.
 
-AGENT CPU
+AGENT CPU ON LINUX
   Crit limits how much CPU and memory agent panes use, together
   with everything they run (builds, tests, tools), so that a game or other
   apps stay responsive while agents work. Shell panes are never limited. By
@@ -243,7 +255,7 @@ AGENT CPU
   shares and turns the limit on. F3 turns the limit off and on again, for
   running agents too. Resources shows the share or OFF. The share and
   F3's choice are saved with the workspace, like F12; --fresh starts over
-  with the default. In native Kitty mode F3 goes to the terminal like every
+  with the default. In pane key mode F3 goes to the terminal like every
   key except F12.
   The agents run in a transient systemd user scope named after the window
   (crit-<pid>-<random>.scope) that holds the CPU quota and the memory share
@@ -293,7 +305,8 @@ SCRATCH SPACE
   there: its folder's name, then an ID of its path.
   Crit cleans the sandbox by itself. A checkout deleted from Crit, or with
   crit worktree remove, takes its scratch with it at once. Startup and daily
-  passes run at idle CPU and I/O priority. Open or recently used workspaces
+  passes run at idle priority on Linux and background thread priority on macOS.
+  Open or recently used workspaces
   are protected, including other windows; unused scratch and helper files
   are eligible after 30 days. Fresh trees are skipped without a full walk.
   Successful cleanup is silent. A sandbox under /var/tmp is also aged by
@@ -457,7 +470,7 @@ RESOURCES AND WORKTREES (F2)
   or an active checkout to focus it. Dormant registered checkouts are omitted;
   open them through the existing-worktree picker. Click × or press F2 to close
   the pane. Keyboard focus stays in the terminal while it is open.
-  In native Kitty mode F2 goes to the terminal like every key except F12;
+  In pane key mode F2 goes to the terminal like every key except F12;
   Ask Crit keeps F2 for manual controls.
   Windows narrower than 60 columns hide the pane and give the terminal its full
   width. Drag the pane’s left edge to adjust its width. Crit remembers this
@@ -609,7 +622,8 @@ fn main() {
     // Dropped sessions are killed by threads that must finish before Crit exits.
     terminal::join_reapers();
     if let Err(error) = result {
-        eprintln!("crit: {error:#}");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "crit: {error:#}");
         std::process::exit(1);
     }
 }
@@ -656,7 +670,7 @@ fn run() -> Result<()> {
     let mut repo = None;
     let mut agent = None;
     let mut base = None;
-    let mut use_kitty = true;
+    let mut outer_shortcuts = true;
     let mut direct_start = false;
     let mut fresh = false;
     let mut agent_cpu = None;
@@ -702,7 +716,7 @@ fn run() -> Result<()> {
             }
             Some("--fresh") => fresh = true,
             Some("--all") => all = true,
-            Some("--no-kitty") => use_kitty = false,
+            Some("--no-kitty") => outer_shortcuts = false,
             Some(option) if option.starts_with('-') => {
                 bail!("unknown option {option}; use --help")
             }
@@ -750,7 +764,11 @@ fn run() -> Result<()> {
             app::run(
                 &repo()?,
                 agent,
-                use_kitty,
+                if outer_shortcuts {
+                    outer_keys::OuterKeys::detect()
+                } else {
+                    outer_keys::OuterKeys::None
+                },
                 direct_start,
                 fresh,
                 agent_cpu,
@@ -764,6 +782,11 @@ fn run() -> Result<()> {
         }
         Some("setup") if positionals.len() == 2 => {
             match positionals[1].to_str() {
+                #[cfg(target_os = "macos")]
+                Some("ghostty") => println!(
+                    "Installed {}. Reload Ghostty configuration with Cmd+Shift+,.",
+                    ghostty::install()?.display()
+                ),
                 Some("kitty") => println!(
                     "Installed {}. Reload Kitty config with Ctrl+Shift+F5.",
                     kitty::install()?.display()
@@ -779,7 +802,7 @@ fn run() -> Result<()> {
                         kitty::install()?.display()
                     );
                 }
-                _ => bail!("use crit setup kitty|agents|all"),
+                _ => bail!("use crit setup kitty|ghostty|agents|all"),
             }
             Ok(())
         }

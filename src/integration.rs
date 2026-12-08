@@ -18,6 +18,9 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod macho;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentState {
@@ -53,8 +56,8 @@ pub struct IntegrationServer {
     directory: PathBuf,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    /// Dup of the listener; `Drop` shuts it down to wake `accept` without the socket path.
-    waker: Option<UnixListener>,
+    /// The connected peer wakes the idle worker even after its socket path is unlinked.
+    waker: Option<UnixStream>,
 }
 
 const MAX_FRAME: usize = 8192;
@@ -161,11 +164,9 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
     };
     fs::set_permissions(&server.directory, fs::Permissions::from_mode(0o700))?;
     let listener = UnixListener::bind(&server.socket_path).context("binding lifecycle socket")?;
-    server.waker = Some(
-        listener
-            .try_clone()
-            .context("duplicating lifecycle socket")?,
-    );
+    listener.set_nonblocking(true)?;
+    let (waker, shutdown) = UnixStream::pair().context("creating lifecycle shutdown socket")?;
+    server.waker = Some(waker);
     fs::set_permissions(&server.socket_path, fs::Permissions::from_mode(0o600))?;
     let stop = Arc::clone(&server.stopping);
     #[cfg(target_os = "linux")]
@@ -175,10 +176,19 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
             .name("crit-integrations".into())
             .spawn(move || {
                 let mut previous = HashMap::<u64, PaneUpdate>::new();
-                while !stop.load(Ordering::Acquire) {
+                while !stop.load(Ordering::Acquire)
+                    && wait_for_client(listener.as_raw_fd(), &shutdown).unwrap_or(false)
+                {
                     let mut stream = match listener.accept() {
                         Ok((stream, _)) => stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
                         // Descriptor or memory exhaustion is transient and accept reports it
                         // immediately, so back off rather than end the integration. Drop's unpark
                         // cuts the wait short and the loop condition then exits.
@@ -195,6 +205,10 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
                     };
                     if stop.load(Ordering::Acquire) {
                         break;
+                    }
+                    // BSD can inherit the listener's nonblocking flag. Client reads use deadlines.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
                     }
                     #[cfg(not(target_os = "linux"))]
                     if crate::platform::verify_peer_user(&stream).is_err() {
@@ -287,6 +301,23 @@ fn start_in(tx: SyncSender<crate::event::Event>, bases: &[PathBuf]) -> Result<In
     Ok(server)
 }
 
+fn wait_for_client(listener: std::os::fd::RawFd, shutdown: &UnixStream) -> std::io::Result<bool> {
+    let mut fds = [listener, shutdown.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(fds[1].revents == 0 && fds[0].revents & libc::POLLIN != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum PaneUpdate {
@@ -332,15 +363,15 @@ fn read_update(stream: &mut UnixStream) -> Result<PaneUpdate> {
                 bail!("one lifecycle frame is allowed per connection");
             }
             let packet: PaneUpdate = serde_json::from_slice(&frame[..end])?;
+            #[cfg(not(target_os = "linux"))]
+            let PaneUpdate::Lifecycle(update) = &packet;
+            #[cfg(target_os = "linux")]
             let update = match &packet {
-                #[cfg(target_os = "linux")]
                 PaneUpdate::CodexDaemon { .. } => return Ok(packet),
-                #[cfg(target_os = "linux")]
                 PaneUpdate::ClaudeRefresh { claude_refresh, .. } => {
                     anyhow::ensure!(*claude_refresh, "invalid Claude checkpoint notification");
                     return Ok(packet);
                 }
-                #[cfg(target_os = "linux")]
                 PaneUpdate::Chat { identity, .. } => {
                     anyhow::ensure!(crate::native_chat::is_uuid(identity), "invalid chat UUID");
                     return Ok(packet);
@@ -369,12 +400,9 @@ impl Drop for IntegrationServer {
         self.stopping.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            // Wake our own blocking accept through the socket itself, since its path may be
-            // gone; in-progress reads have a total deadline.
-            if let Some(waker) = &self.waker {
-                unsafe {
-                    libc::shutdown(waker.as_raw_fd(), libc::SHUT_RDWR);
-                }
+            if let Some(waker) = self.waker.take() {
+                // A forked child may still hold a duplicate until exec. Send EOF explicitly.
+                let _ = waker.shutdown(std::net::Shutdown::Write);
             }
             let _ = worker.join();
         }
@@ -762,7 +790,11 @@ fn knows_gc_markers(path: &Path) -> bool {
         return answer;
     }
     // A read that fails is not remembered: the next launch tries again.
-    let Ok(answer) = contains(&mut file, GC_MARKERS_NAME) else {
+    #[cfg(target_os = "macos")]
+    let answer = macho::contains_marker(&mut file, metadata.len());
+    #[cfg(not(target_os = "macos"))]
+    let answer = contains(&mut file, GC_MARKERS_NAME);
+    let Ok(answer) = answer else {
         return false;
     };
     known.push((identity, answer));
@@ -771,8 +803,7 @@ fn knows_gc_markers(path: &Path) -> bool {
 
 /// Whether `needle` occurs in what `reader` yields, read up to `SCAN_CHUNK` bytes at a time.
 /// Each read is searched together with the last `needle.len() - 1` bytes before it, so that a
-/// match across two reads is found too. JavaScriptCore's option names sit about a quarter
-/// megabyte into Bun's executables, so a scan for one ends within the first two reads.
+/// match across two reads is found too.
 fn contains(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
     let finder = memchr::memmem::Finder::new(needle);
     let overlap = needle.len().saturating_sub(1);
@@ -2043,10 +2074,41 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_socket_wakes_idle_worker_and_takes_priority_over_clients() {
+        let (listener, mut client) = UnixStream::pair().unwrap();
+        let (waker, shutdown) = UnixStream::pair().unwrap();
+        client.write_all(b"x").unwrap();
+        assert!(wait_for_client(listener.as_raw_fd(), &shutdown).unwrap());
+        let _inherited = waker.try_clone().unwrap();
+        waker.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!wait_for_client(listener.as_raw_fd(), &shutdown).unwrap());
+
+        let (listener, _client) = UnixStream::pair().unwrap();
+        let (waker, shutdown) = UnixStream::pair().unwrap();
+        let (done, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            done.send(wait_for_client(listener.as_raw_fd(), &shutdown))
+                .unwrap();
+        });
+        assert!(matches!(
+            finished.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        waker.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(
+            !finished
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn drop_returns_after_socket_path_is_removed() {
         let (tx, _rx) = mpsc::sync_channel(1);
         let server = start(tx).unwrap();
-        // An acked round trip proves the worker is back in its blocking accept.
+        // An acked round trip proves the worker is serving clients.
         assert!(send(
             &server.socket_path,
             b"{\"session\":1,\"state\":\"idle\"}\n"
@@ -2066,7 +2128,7 @@ mod tests {
 
     #[test]
     fn start_in_skips_bases_that_cannot_hold_the_directory() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let missing = temp.path().join("missing");
         let (tx, _rx) = mpsc::sync_channel(1);
         let server = start_in(tx, &[missing.clone(), temp.path().to_path_buf()]).unwrap();
@@ -2079,8 +2141,8 @@ mod tests {
 
     #[test]
     fn start_in_skips_bases_too_deep_for_the_socket_path() {
-        let temp = tempfile::tempdir().unwrap();
-        // Deep enough that `<base>/crit-<pid>-<16 hex>/agent.sock` passes 107 bytes.
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        // Leave the fallback short even when the test runner itself uses a nested TMPDIR.
         let deep = temp.path().join("d".repeat(SOCKET_PATH_MAX));
         fs::create_dir(&deep).unwrap();
         let (tx, _rx) = mpsc::sync_channel(1);

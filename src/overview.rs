@@ -146,6 +146,14 @@ impl Overview {
         overview
     }
 
+    pub(crate) fn invalidate_pointer(&mut self) {
+        self.bounds.set(Rect::default());
+        self.last_click = None;
+        if let Some((_, _, prior)) = self.dragging.take() {
+            self.sizes = prior;
+        }
+    }
+
     fn selection<'a>(&self, app: &'a App) -> Selection<'a> {
         let projects = || project_slots(&app.project, &app.saved_projects).enumerate();
         let (project_index, (slot, project)) = projects()
@@ -413,6 +421,9 @@ impl Overview {
 
     pub fn mouse(&mut self, app: &App, event: MouseEvent) -> Action {
         let bounds = self.bounds.get();
+        if !dashboard_fits(bounds) {
+            return Action::None;
+        }
         if let Some(offset) = &mut self.help {
             let max = help_entries(app)
                 .len()
@@ -423,9 +434,6 @@ impl Overview {
                 MouseEventKind::ScrollUp => *offset = offset.saturating_sub(3),
                 _ => {}
             }
-            return Action::None;
-        }
-        if !dashboard_fits(bounds) {
             return Action::None;
         }
         let point = Position::new(event.column, event.row);

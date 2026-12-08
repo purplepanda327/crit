@@ -1,4 +1,4 @@
-use super::{NewTabPicker, NewTabStep};
+use super::{NewTabPicker, NewTabStep, ProjectPicker};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use std::cell::{Cell, RefCell};
@@ -47,42 +47,41 @@ impl NewTabPointer {
                 .then_some(*target)
         })
     }
-}
 
-impl NewTabPicker {
-    pub(super) fn mouse_key(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
-        let hit = self.pointer.hit(mouse);
+    pub(super) fn list_key(
+        &self,
+        mouse: MouseEvent,
+        selected: &mut usize,
+        count: usize,
+        key: KeyCode,
+    ) -> Option<KeyCode> {
+        self.mouse_key(mouse, |index| {
+            if index >= count {
+                return None;
+            }
+            *selected = index;
+            Some(key)
+        })
+    }
+
+    fn mouse_key(
+        &self,
+        mouse: MouseEvent,
+        mut select: impl FnMut(usize) -> Option<KeyCode>,
+    ) -> Option<KeyCode> {
+        let hit = self.hit(mouse);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.pointer.pressed.set(hit);
+                self.pressed.set(hit);
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 // A dialog opened by a click must never accept the opening release.
-                if self.pointer.pressed.take() != hit {
+                if self.pressed.take() != hit {
                     return None;
                 }
                 match hit? {
-                    NewTabHit::Row(index) => {
-                        match &mut self.step {
-                            NewTabStep::Destinations if index < self.destinations.len() => {
-                                self.selected = index;
-                            }
-                            NewTabStep::Folder(folder) if index < folder.row_count() => {
-                                folder.selected = index;
-                                self.pointer
-                                    .folder
-                                    .set(folder.visible_projects(index).next().cloned());
-                            }
-                            NewTabStep::Worktrees {
-                                trees: Some(trees),
-                                selected,
-                                ..
-                            } if index < trees.len() => *selected = index,
-                            _ => return None,
-                        }
-                        Some(KeyCode::Enter)
-                    }
+                    NewTabHit::Row(index) => select(index),
                     NewTabHit::PreviousProgram => Some(KeyCode::Left),
                     NewTabHit::NextProgram => Some(KeyCode::Right),
                     NewTabHit::Back => Some(KeyCode::Esc),
@@ -92,7 +91,7 @@ impl NewTabPicker {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if matches!(hit, Some(NewTabHit::Row(_))) =>
             {
-                self.pointer.pressed.set(None);
+                self.pressed.set(None);
                 Some(if mouse.kind == MouseEventKind::ScrollUp {
                     KeyCode::Up
                 } else {
@@ -101,5 +100,49 @@ impl NewTabPicker {
             }
             _ => None,
         }
+    }
+}
+
+impl NewTabPicker {
+    pub(super) fn mouse_key(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
+        self.pointer.mouse_key(mouse, |index| {
+            match &mut self.step {
+                NewTabStep::Destinations if index < self.destinations.len() => {
+                    self.selected = index
+                }
+                NewTabStep::Folder(folder) if index < folder.row_count() => {
+                    folder.selected = index;
+                    self.pointer
+                        .folder
+                        .set(folder.visible_projects(index).next().cloned());
+                }
+                NewTabStep::Worktrees {
+                    trees: Some(trees),
+                    selected,
+                    ..
+                } if index < trees.len() => *selected = index,
+                _ => return None,
+            }
+            Some(KeyCode::Enter)
+        })
+    }
+}
+
+impl ProjectPicker {
+    pub(super) fn mouse_key(&mut self, mouse: MouseEvent) -> Option<KeyCode> {
+        let terminal = usize::from(self.shows_terminal());
+        let count = self.row_count();
+        self.pointer.mouse_key(mouse, |index| {
+            if index >= count || self.pending {
+                return None;
+            }
+            self.selected = index;
+            if let Some(row) = index.checked_sub(terminal) {
+                self.pointer
+                    .folder
+                    .set(Some(self.projects[self.matches[row]].clone()));
+            }
+            Some(KeyCode::Enter)
+        })
     }
 }

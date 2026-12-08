@@ -1,7 +1,6 @@
 // Transport/attribution regressions only; these are not agent lifecycle smoke tests.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 import test from "node:test";
@@ -34,7 +33,7 @@ test("only a launch-scoped root process can claim a pane", () => isolated(async 
 }));
 
 test("stale selection work is discarded and full u64 identity survives transport", () => isolated(async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), "crit-attribution-"));
+  const directory = await mkdtemp(path.join("/tmp", "crit-attribution-"));
   const socket = path.join(directory, "agent.sock");
   const frames = [];
   const listener = net.createServer((stream) => {
@@ -117,7 +116,7 @@ async function crit(directory, drop = 0) {
 }
 
 test("a frame lost to a stalled handshake is retried", () => isolated(async () => {
-  const server = await crit(await mkdtemp(path.join(tmpdir(), "crit-retry-")), 1);
+  const server = await crit(await mkdtemp(path.join("/tmp", "crit-retry-")), 1);
   try {
     await createReporter().report("idle");
     assert.equal(server.connections(), 2, "the unanswered frame is sent again");
@@ -129,7 +128,7 @@ test("a frame lost to a stalled handshake is retried", () => isolated(async () =
 }));
 
 test("coalescing status updates keeps the latest current resume selection", () => isolated(async () => {
-  const server = await crit(await mkdtemp(path.join(tmpdir(), "crit-selection-")));
+  const server = await crit(await mkdtemp(path.join("/tmp", "crit-selection-")));
   try {
     const reporter = createReporter();
     for (const identity of ["second", null]) {
@@ -153,7 +152,7 @@ test("coalescing status updates keeps the latest current resume selection", () =
 }));
 
 test("message truncation never splits a surrogate pair", () => isolated(async () => {
-  const server = await crit(await mkdtemp(path.join(tmpdir(), "crit-surrogate-")));
+  const server = await crit(await mkdtemp(path.join("/tmp", "crit-surrogate-")));
   try {
     const reporter = createReporter();
     // Crit's strict JSON parser drops a whole frame that carries a lone surrogate.

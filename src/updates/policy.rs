@@ -167,7 +167,10 @@ fn native_image_magic(header: [u8; 4]) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn native_image_magic(header: [u8; 4]) -> bool {
     // Apple Silicon's 64-bit Mach-O or a universal Mach-O container.
-    matches!(u32::from_be_bytes(header), 0xcffa_edfe | 0xcafe_babe)
+    matches!(
+        u32::from_be_bytes(header),
+        0xcffa_edfe | 0xcafe_babe | 0xcafe_babf
+    )
 }
 
 fn claude_policy() -> Result<(bool, bool)> {
@@ -347,6 +350,15 @@ fn system_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn standalone_gemini_accepts_thin_and_both_universal_mach_o_formats() {
+        for magic in [0xcffa_edfe_u32, 0xcafe_babe, 0xcafe_babf] {
+            assert!(native_image_magic(magic.to_be_bytes()));
+        }
+        assert!(!native_image_magic(*b"#!/b"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

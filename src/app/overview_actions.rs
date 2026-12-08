@@ -575,6 +575,64 @@ mod tests {
     }
 
     #[test]
+    fn double_clicking_a_service_keeps_its_details_open_without_starting_it() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let path = app.focused().tree.path.clone();
+        app.finish_service_job(
+            &path,
+            Ok(vec![compose::Service {
+                name: "fixture-web".into(),
+                ..Default::default()
+            }]),
+        );
+        let mut browser = Overview::open(&app);
+        let frame = render(&app, &browser, 160, 42);
+        let (x, y) = locate(&frame, "Services");
+        assert_eq!(click(&mut browser, &app, x, y), Action::None);
+        let (x, y) = locate(&render(&app, &browser, 160, 42), "fixture-web");
+        assert_eq!(click(&mut browser, &app, x, y), Action::None);
+        let details = render(&app, &browser, 160, 42);
+        assert_eq!(locate(&details, "Start service"), (x, y));
+        assert_eq!(click(&mut browser, &app, x, y), Action::None);
+        assert_eq!(
+            locate(&render(&app, &browser, 160, 42), "Start service"),
+            (x, y)
+        );
+        assert!(
+            matches!(click(&mut browser, &app, x, y), Action::Service(_, ServiceAction::Start(name)) if name == "fixture-web")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_dashboard_shows_priority_and_offers_only_supported_check_actions() {
+        let (app, _jobs, _events) = interaction_app();
+        app.limiter.set_limited(true);
+        let mut browser = Overview::open(&app);
+        let frame = render(&app, &browser, 160, 42);
+        let (x, y) = locate(&frame, "Unavailable");
+        locate(&frame, "LOW");
+        assert_eq!(click(&mut browser, &app, x, y), Action::None);
+        let frame = render(&app, &browser, 160, 42);
+        locate(&frame, "unavailable on macOS");
+        locate(&frame, "Check status");
+        assert!(lines(&frame).all(|line| !line.contains("Request environment")));
+        assert!(
+            COMMANDS
+                .iter()
+                .any(|(_, cmd)| *cmd == IntentCommand::CheckStatus)
+        );
+        assert!(COMMANDS.iter().all(|(_, cmd)| !matches!(
+            cmd,
+            IntentCommand::RequestCheck
+                | IntentCommand::ReleaseCheck
+                | IntentCommand::RebuildCheck
+                | IntentCommand::CheckLogs
+                | IntentCommand::Preview
+        )));
+    }
+
+    #[test]
     fn overview_linked_views_are_disjoint_and_clickable_in_every_layout() {
         for (width, height, sidebar) in [(160, 30, false), (160, 30, true), (42, 22, false)] {
             let (mut app, _jobs, _events) = interaction_app();
@@ -630,7 +688,7 @@ mod tests {
                 app.tx.clone(),
                 10,
                 40,
-                Some(("/bin/true".into(), Vec::new())),
+                Some(("/bin/sh".into(), vec!["-c".into(), "exit 0".into()])),
                 None,
                 None,
             )

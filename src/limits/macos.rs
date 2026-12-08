@@ -49,8 +49,4 @@ impl Limiter {
             self.percent
         ))
     }
-
-    pub fn retune(&self) -> Result<(), String> {
-        Err("macOS cannot retune running agent panes; the new priority applies only to newly opened agent panes.".into())
-    }
 }

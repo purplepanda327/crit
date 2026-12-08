@@ -30,20 +30,36 @@ fn relative_xdg_state_does_not_write_runtime_files_into_the_checkout() {
     fs::create_dir(&repo).unwrap();
     let output = Command::new("git").arg("init").arg(&repo).output().unwrap();
     assert!(output.status.success());
-    let output = Command::new(env!("CARGO_BIN_EXE_crit"))
-        .current_dir(&repo)
-        .args(["check", "status"])
-        .env("HOME", temp.path())
-        .env("XDG_STATE_HOME", "relative-state")
-        .output()
-        .unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_crit"))
+            .current_dir(&repo)
+            .args(args)
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_STATE_HOME", "relative-state")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["link", "init", "--work"]);
+    run(&["link", "invite", "peer"]);
+    let state = temp.path().join(".local/state/crit");
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        fs::read_dir(state.join("link"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().join("invites.json").is_file())
     );
+    #[cfg(target_os = "linux")]
+    {
+        run(&["check", "status"]);
+        assert!(state.join("checks").is_dir());
+    }
     assert!(!repo.join("relative-state").exists());
-    assert!(temp.path().join(".local/state/crit/checks").is_dir());
 }
 
 #[test]

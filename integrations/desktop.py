@@ -1,5 +1,6 @@
 """The native window displays the same Crit PTY and routes controls to its rendered hit targets."""
 import json
+from collections import deque
 import os
 from pathlib import Path
 import shlex
@@ -75,6 +76,7 @@ KITTY_ANSI = ("000000 cc0403 19cb00 cecb00 0d73cc cb1ed1 0dcdcd dddddd "
 ALACRITTY_ANSI = ("181818 ac4242 90a959 f4bf75 6a9fb5 aa759f 75b5aa d8d8d8 "
                   "6b6b6b c55555 aac474 feca88 82b8c8 c28cb8 93d3c3 f8f8f8")
 ANSI_NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+FRAME_BYTES = 262144
 
 
 def rgb(value):
@@ -279,7 +281,7 @@ class WorkspaceTab(Gtk.Button):
     def activate_tab(self, *_):
         tab = self.state
         if tab:
-            self.desktop.click((tab["x"] + tab["width"] // 2, 0))
+            self.desktop.click(tab["target"])
 
     def reveal_active(self, *_):
         if self.state and self.state["active"]:
@@ -420,9 +422,9 @@ class Desktop:
         self.success = True
         self.tab_buttons = []
         self.tab_layout = None
-        self.active_tab_index = None
+        self.active_tab = None
         self.palette = None
-        self.pending_controls = []
+        self.pending_controls = deque()
         self.child_pid = None
         self.child_fd = None
         self.close_dialog = None
@@ -472,7 +474,7 @@ class Desktop:
         filter_content.pack_end(Gtk.Label(label="▾"), False, False, 0)
         filter_content.show_all()
         self.chat_filter = button(filter_content, "Filter chats by device",
-                                  lambda: self.click(self.model["chat_filter"]["hit"]),
+                                  lambda: self.click({"kind": "filter"}),
                                   "commands", "chat-filter")
         self.chat_filter.set_no_show_all(True)
         self.chat_empty = label("No live chats", "chat-empty")
@@ -483,8 +485,9 @@ class Desktop:
         self.tab_lane.pack_start(scope, False, False, 0)
         self.edges = {}
         for side in ("before", "after", "chat_overflow"):
-            edge = button("", "More tabs", lambda key=side: self.click((self.model[key]["x"], 0)),
-                          "commands", "overflow")
+            edge = self.target_button("", "More tabs",
+                                      lambda key=side: (self.model.get(key) or {}).get("target"),
+                                      "commands", "overflow")
             edge.get_child().show()
             edge.set_no_show_all(True)
             self.edges[side] = edge
@@ -496,14 +499,15 @@ class Desktop:
         menu = Gtk.Image.new_from_icon_name("view-more-horizontal-symbolic", Gtk.IconSize.MENU)
         self.commands = button(menu, "Command palette (Ctrl+Shift+P)",
                                lambda: self.palette_input(dict(op="open", request=0)), "commands")
-        self.new_tab = button(Gtk.Image.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU),
-                              "New tab (Ctrl+Shift+T)", lambda: self.click(self.model["actions"]["new_tab"]), "commands")
+        self.new_tab = self.target_button(Gtk.Image.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU),
+                                          "New tab (Ctrl+Shift+T)",
+                                          lambda: self.model["actions"].get("new_tab_target"), "commands")
         tools = Gtk.Box(spacing=2)
         tools.pack_start(self.commands, False, False, 0)
         tools.pack_start(self.new_tab, False, False, 0)
         self.toolbar_mode = Gtk.Stack(hhomogeneous=False)
         self.toolbar_mode.add_named(tools, "commands")
-        routing = button("Kitty keys", "Return keyboard shortcuts to Crit (F12)",
+        routing = button("Pane keys", "Return keyboard shortcuts to Crit (F12)",
                          lambda: self.palette_input(dict(op="exit_native_keys", request=0)), "commands", "routing")
         self.toolbar_mode.add_named(routing, "native")
         self.bar.pack_end(self.toolbar_mode, False, False, 0)
@@ -535,9 +539,12 @@ class Desktop:
         self.term.connect("char-size-changed", lambda *_: self.update_size())
         self.term.connect("child-exited", self.exited)
         self.recv, send = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        send.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, FRAME_BYTES)
+        self.recv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, FRAME_BYTES)
         self.recv.setblocking(False)
         GLib.io_add_watch(self.recv.fileno(), GLib.IO_IN, self.receive)
         self.window.show_all()
+        self.tab_lane.hide()
         self.term.grab_focus()
         self.update_size()
         # VTE owns and closes the sending descriptor once it has mapped it in Crit.
@@ -673,11 +680,23 @@ class Desktop:
         self.layout.queue_resize()
         self.overlay.queue_resize()
 
-    def click(self, xy):
-        if not self.model or self.model["modal"]:
+    def target_button(self, content, tooltip, target, *styles):
+        # Overflow arrows and the new-tab button stay in place while their destination changes.
+        def activate():
+            current = target() if self.model else None
+            if current is not None and (item.press_target is None or item.press_target == current):
+                self.click(current)
+        item = button(content, tooltip, activate, *styles)
+        item.press_target = None
+        item.connect("pressed", lambda b: setattr(b, "press_target", target() if self.model else None))
+        item.connect_after("released", lambda b: setattr(b, "press_target", None))
+        return item
+
+    def click(self, target):
+        if (not self.model or not self.model["strip_rows"]
+                or not self.model.get("toolbar_enabled", not self.model["modal"])):
             return
-        x, y = (int(i) + 1 for i in xy)
-        self.term.feed_child(f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m".encode())
+        self.palette_input(dict(op="toolbar", request=0, target=target))
         self.term.grab_focus()
 
     def palette_input(self, message):
@@ -698,7 +717,7 @@ class Desktop:
         try:
             while self.pending_controls:
                 self.recv.send(self.pending_controls[0])
-                self.pending_controls.pop(0)
+                self.pending_controls.popleft()
         except BlockingIOError:
             return True
         except OSError:
@@ -706,14 +725,21 @@ class Desktop:
         return False
 
     def receive(self, *_):
-        latest = None
+        packet = None
         try:
             while True:
-                latest = json.loads(self.recv.recv(262144))
+                data, _, flags, _ = self.recv.recvmsg(FRAME_BYTES)
+                if not data:
+                    return False
+                if not flags & socket.MSG_TRUNC:
+                    packet = data
         except BlockingIOError:
             pass
-        if latest is None:
+        except OSError:
+            return False
+        if packet is None:
             return True
+        latest = json.loads(packet)
         old_rows = self.layout.hidden_rows
         self.model = latest
         state = latest["palette"]
@@ -742,13 +768,15 @@ class Desktop:
         f = self.model
         scope = f["chat_filter"]
         self.toolbar_mode.set_visible_child_name("native" if f["native_keys"] else "commands")
-        self.tab_lane.set_sensitive(not f["modal"])
+        self.tab_lane.set_visible(bool(f["strip_rows"]))
+        self.tab_lane.set_sensitive(f.get("toolbar_enabled", not f["modal"]))
         self.commands.set_sensitive(not f["modal"] and "palette" in f["actions"])
         self.new_tab.set_sensitive(not f["modal"] and "new_tab" in f["actions"])
         if not f["strip_rows"]:
             self.chat_filter.hide()
             self.chat_empty.hide()
             self.tab_layout = None
+            self.active_tab = None
             if self.indicator_timer:
                 self.sync_tab_indicators()
             return
@@ -768,13 +796,11 @@ class Desktop:
             self.chat_filter.set_tooltip_text(text)
             self.chat_filter.get_accessible().set_name(text)
         style = self.bar.get_style_context()
-        # Include the hidden tabs so scrolling the strip preserves the identity of the selection.
-        first = (f.get("before") or {}).get("count", 0)
         states = [*tabs, *chats]
-        active = next((first + i for i, tab in enumerate(states) if tab["active"]), None)
-        animate = (self.active_tab_index is not None and active != self.active_tab_index
+        active = next((tab["target"] for tab in states if tab["active"]), None)
+        animate = (self.active_tab is not None and active != self.active_tab
                    and self.window.get_settings().get_property("gtk-enable-animations"))
-        self.active_tab_index = active
+        self.active_tab = active
         if compact:
             style.add_class("compact")
         else:
@@ -803,19 +829,27 @@ class Desktop:
             after_parent.pack_start(after, False, False, 0)
             if not chats:
                 after_parent.reorder_child(after, 3)
-        while len(self.tab_buttons) > len(states):
-            self.tab_buttons.pop().destroy()
+        # A press and release on the same GTK widget must still refer to the same
+        # job, even if a peer update inserts a tab between those two GTK events.
+        previous = self.tab_buttons
+        buttons = {tuple(sorted(tab.state["target"].items())): tab for tab in previous}
+        self.tab_buttons = []
         spread = bool(f.get("before") or f.get("after"))
         for index, state in enumerate(states):
-            if index == len(self.tab_buttons):
+            tab = buttons.pop(tuple(sorted(state["target"].items())), None)
+            if tab is None:
                 tab = WorkspaceTab(self)
                 self.tabs.pack_start(tab, spread, True, 0)
-                self.tab_buttons.append(tab)
                 tab.show_all()
-            tab = self.tab_buttons[index]
+            self.tab_buttons.append(tab)
             self.tabs.set_child_packing(tab, spread, True, 0, Gtk.PackType.START)
             chat = index >= len(tabs)
             tab.update(state, compact, animate and state["active"], chat)
+        for old in buttons.values():
+            old.destroy()
+        if previous != self.tab_buttons:
+            for index, tab in enumerate(self.tab_buttons):
+                self.tabs.reorder_child(tab, index)
         if chats:
             self.tabs.reorder_child(after, len(tabs))
         self.sync_tab_indicators()

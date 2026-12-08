@@ -386,6 +386,7 @@ impl Session {
                         | "PI_TOOL_BRIDGE_URL"
                         | "PI_TOOL_BRIDGE_SESSION"
                         | "PI_EVAL_LOCAL_ROOTS"
+                        | "GHOSTTY_SURFACE_ID"
                         | "KITTY_WINDOW_ID"
                         | "KITTY_LISTEN_ON"
                         | "WINDOWID"
@@ -458,6 +459,9 @@ impl Session {
         responses.track_codex = kind == "codex";
         // Terminal queries and clipboard writes belong to the device running the program.
         responses.muted = kind == "remote";
+        // Only Linux adopts agents from a shell. A shell title on other platforms
+        // has no saved identity and does not need a PTY descriptor or index lookup.
+        #[cfg(target_os = "linux")]
         if kind == "shell"
             && let Some(fd) = pair.master.as_raw_fd()
         {

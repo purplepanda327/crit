@@ -410,6 +410,28 @@ impl Store {
         Self::open_in(state_directory()?)
     }
 
+    /// Give a closing window a short chance to finish its checkpoint. A concurrent window
+    /// can still open and work independently if the original window keeps the lock.
+    pub fn open_for_window() -> Result<Option<Self>> {
+        Self::open_window_in(&state_directory()?)
+    }
+
+    fn open_window_in(directory: &Path) -> Result<Option<Self>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        loop {
+            match Self::open_in(directory) {
+                Ok(store) => return Ok(Some(store)),
+                Err(error) if error.is::<Busy>() => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Uses this exact directory, without reading or changing global environment.
     pub fn open_in(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
@@ -1105,6 +1127,21 @@ mod tests {
         invalid.version += 1;
         assert!(store.back_up(&invalid).is_err());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn window_reopens_saved_state_when_a_closing_owner_releases_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Store::open_in(directory.path()).unwrap();
+        owner.save(&snapshot()).unwrap();
+        assert!(Store::open_window_in(directory.path()).unwrap().is_none());
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(owner);
+        });
+        let reopened = Store::open_window_in(directory.path()).unwrap().unwrap();
+        closing.join().unwrap();
+        assert_eq!(reopened.load().unwrap(), Some(snapshot()));
     }
 
     #[test]

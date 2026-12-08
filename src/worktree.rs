@@ -57,7 +57,7 @@ impl Worktree {
     }
 }
 
-fn git(cwd: &Path) -> Command {
+pub(crate) fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(cwd);
     // A parent process's Git routing must not redirect operations to another tree.
@@ -72,7 +72,7 @@ fn git(cwd: &Path) -> Command {
     command
 }
 
-fn checked(command: &mut Command, operation: &str) -> Result<Output> {
+pub(crate) fn checked(command: &mut Command, operation: &str) -> Result<Output> {
     let output = command
         .output()
         .with_context(|| format!("could not run {operation}"))?;
@@ -264,6 +264,34 @@ pub fn list(repository: &Repository) -> Result<Vec<Worktree>> {
         main.path = path;
     }
     Ok(trees)
+}
+
+/// A project's main checkout and the commit its history starts from.
+pub fn identity(repository: &Repository) -> Result<(PathBuf, String)> {
+    let main = list(repository)?
+        .into_iter()
+        .find(|tree| tree.is_main && tree.is_checkout())
+        .context("the repository has no main checkout")?;
+    let shallow = checked(
+        git(&main.path).args(["rev-parse", "--is-shallow-repository"]),
+        "inspect Git history",
+    )?;
+    ensure!(
+        shallow.stdout != b"true\n",
+        "a shallow clone does not hold its first commit; run git fetch --unshallow"
+    );
+    let roots = checked(
+        git(&main.path).args(["rev-list", "--max-parents=0", "HEAD"]),
+        "find the first commit",
+    )?;
+    // Merged unrelated histories start from several commits; every clone picks the same one.
+    let first = roots
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .min()
+        .context("the repository has no commits")?;
+    Ok((main.path, String::from_utf8(first.to_vec())?))
 }
 
 /// How long a listing is trusted while its fingerprint holds, for what `stat` cannot see: two
@@ -545,7 +573,7 @@ impl ListingCache {
     }
 }
 
-fn branch_exists(repository: &Repository, branch: &str) -> Result<bool> {
+pub(crate) fn branch_exists(repository: &Repository, branch: &str) -> Result<bool> {
     let exists = git(&repository.root)
         .args([
             "show-ref",
@@ -1393,6 +1421,42 @@ mod tests {
 
     fn run(command: &mut Command) {
         checked(command, "change test repository").unwrap();
+    }
+
+    #[test]
+    fn clones_and_worktrees_share_an_identity_that_a_shallow_clone_lacks() {
+        let (directory, repository) = repository();
+        commit(&repository.root, "second");
+        let (main, first) = identity(&repository).unwrap();
+        assert_eq!(main, repository.root);
+        assert_eq!(first.len(), 40);
+
+        let linked = directory.path().join("linked");
+        run(git(&repository.root)
+            .args(["worktree", "add", "-q", "-b", "topic"])
+            .arg(&linked));
+        assert_eq!(
+            identity(&discover(&linked).unwrap()).unwrap(),
+            (main, first.clone())
+        );
+
+        let clone = directory.path().join("clone");
+        run(git(directory.path())
+            .args(["clone", "-q"])
+            .arg(&repository.root)
+            .arg(&clone));
+        assert_eq!(
+            identity(&discover(&clone).unwrap()).unwrap(),
+            (fs::canonicalize(&clone).unwrap(), first)
+        );
+
+        let shallow = directory.path().join("shallow");
+        run(git(directory.path())
+            .args(["clone", "-q", "--depth", "1"])
+            .arg(format!("file://{}", repository.root.display()))
+            .arg(&shallow));
+        let error = identity(&discover(&shallow).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("shallow"), "{error}");
     }
 
     fn commit(checkout: &Path, message: &str) {

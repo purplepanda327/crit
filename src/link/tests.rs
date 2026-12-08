@@ -23,6 +23,8 @@ const NOW: SystemTime = UNIX_EPOCH;
 const CALLER: &str = "11111111111111111111111111111111";
 const OTHER: &str = "22222222222222222222222222222222";
 const KEY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const PROJECT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER_PROJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn dirs() -> (tempfile::TempDir, Dirs) {
     let root = tempfile::tempdir().unwrap();
@@ -490,4 +492,142 @@ fn a_dialed_peer_cannot_change_its_enrolled_class() {
     assert!(marker.exists());
     let status = peer_view(&dirs, NOW);
     assert!(!status[0].reachable && status[0].jobs.is_empty());
+}
+
+fn project(key: &str, path: &str) -> projects::Project {
+    serde_json::from_value(json!({"key":key, "path":path})).unwrap()
+}
+
+fn project_view(dirs: &Dirs) -> Vec<ProjectView> {
+    dirs.projects(&dirs.config().unwrap().unwrap()).unwrap()
+}
+
+fn linked(path: Option<&str>, peer: Option<&str>) -> ProjectView {
+    ProjectView {
+        path: path.map(str::to_owned),
+        peers: vec![("Linux".to_owned(), peer.map(str::to_owned))],
+    }
+}
+
+#[test]
+fn linked_projects_match_a_peers_by_first_commit_and_each_session_starts_without_them() {
+    let (_tmp, dirs) = dirs();
+    init(&dirs, false);
+    install_peer(&dirs, "Linux", CALLER, false, None);
+    assert_eq!(
+        dirs.link_project(project(PROJECT, "/mac/crit")).unwrap(),
+        None
+    );
+    let timing = Timing {
+        tick: Duration::from_millis(3),
+        ..Timing::DEFAULT
+    };
+    let (mut client, session) = server(&dirs, timing, NOW);
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+    assert_eq!(recv(&mut client)["type"], "jobs");
+    assert_eq!(
+        recv(&mut client),
+        json!({"type":"projects", "projects":[{"key":PROJECT, "path":"/mac/crit"}]})
+    );
+    assert_eq!(
+        dirs.link_project(project(PROJECT, "/mac/moved")).unwrap(),
+        Some("/mac/crit".to_owned())
+    );
+    assert_eq!(
+        recv(&mut client),
+        json!({"type":"projects", "projects":[{"key":PROJECT, "path":"/mac/moved"}]})
+    );
+
+    send(
+        &mut client,
+        &json!({"type":"projects", "projects":[
+            {"key":PROJECT, "path":"/linux/crit", "private":"ignore me"},
+            {"key":OTHER_PROJECT, "path":"/linux/other"},
+        ]}),
+    );
+    let both = [
+        linked(Some("/mac/moved"), Some("/linux/crit")),
+        linked(None, Some("/linux/other")),
+    ];
+    await_condition(|| project_view(&dirs) == both);
+    let cached = dirs.state.join(format!("link/projects/{CALLER}.json"));
+    assert!(!fs::read_to_string(&cached).unwrap().contains("ignore me"));
+
+    let many: Vec<_> = (0..65)
+        .map(|i| json!({"key":format!("{i:040x}"), "path":"/linux/many"}))
+        .collect();
+    for projects in [
+        json!([{"key":PROJECT, "path":"relative/crit"}]),
+        json!([{"key":PROJECT, "path":"/linux/hidden\ncontrol"}]),
+        json!([{"key":PROJECT, "path":format!("/{}", "a".repeat(512))}]),
+        json!([{"key":"../wrong", "path":"/linux/crit"}]),
+        json!([{"key":PROJECT, "path":"/linux/a"}, {"key":PROJECT, "path":"/linux/b"}]),
+        json!(many),
+    ] {
+        send(
+            &mut client,
+            &json!({"type":"projects", "projects":projects}),
+        );
+    }
+    client.get_mut().shutdown(Shutdown::Write).unwrap();
+    session.join().unwrap().unwrap();
+    assert_eq!(project_view(&dirs), both);
+
+    dirs.unlink_project("/mac/moved").unwrap();
+    assert!(dirs.unlink_project("/mac/moved").is_err());
+    let (mut client, _session) = server(&dirs, timing, NOW);
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+    await_condition(|| project_view(&dirs).is_empty());
+    dirs.unpair("Linux").unwrap();
+    assert!(!cached.exists());
+}
+
+#[test]
+fn work_profiles_neither_link_projects_nor_learn_a_peers() {
+    let (_tmp, work) = dirs();
+    init(&work, true);
+    let error = work
+        .link_project(project(PROJECT, "/work/crit"))
+        .unwrap_err();
+    assert!(error.to_string().contains("work profiles"), "{error}");
+
+    let (_tmp, dirs) = dirs();
+    init(&dirs, false);
+    install_peer(&dirs, "Workbox", CALLER, true, None);
+    dirs.link_project(project(PROJECT, "/mac/crit")).unwrap();
+    let timing = Timing {
+        tick: Duration::from_millis(3),
+        heartbeat: Duration::from_millis(3),
+        ..Timing::DEFAULT
+    };
+    let (mut client, session) = server(&dirs, timing, NOW);
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+    send(
+        &mut client,
+        &json!({"type":"projects", "projects":[{"key":PROJECT, "path":"/work/crit"}]}),
+    );
+    // A status frame after the project frame shows the session has read both.
+    send(
+        &mut client,
+        &json!({"type":"jobs", "jobs":[job_json(OTHER, true)]}),
+    );
+    await_condition(|| peer_view(&dirs, NOW)[0].reachable);
+    client.get_mut().shutdown(Shutdown::Write).unwrap();
+    session.join().unwrap().unwrap();
+    let mut line = String::new();
+    while client.read_line(&mut line).unwrap() != 0 {
+        assert!(line.starts_with("{\"type\":\"jobs\""), "{line}");
+        line.clear();
+    }
+    assert_eq!(
+        project_view(&dirs),
+        [ProjectView {
+            path: Some("/mac/crit".to_owned()),
+            peers: Vec::new(),
+        }]
+    );
+    assert!(!dirs.state.join("link/projects").exists());
 }

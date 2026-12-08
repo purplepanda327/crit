@@ -1,6 +1,8 @@
+mod projects;
 mod protocol;
 mod runtime;
 mod store;
+mod sync;
 mod transport;
 
 #[cfg(test)]
@@ -53,6 +55,13 @@ macro_rules! id {
 
 id!(DeviceId);
 id!(JobId);
+id!(SnapshotId);
+
+impl SnapshotId {
+    fn random() -> Result<Self> {
+        Ok(Self(store::random_hex::<16>()?))
+    }
+}
 
 impl JobId {
     pub fn random() -> Result<Self> {
@@ -169,6 +178,14 @@ pub fn view(config_dir: &Path, state_dir: &Path, now: SystemTime) -> Result<Vec<
     dirs.view(&config, now, protocol::Timing::DEFAULT.stale)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectView {
+    /// This profile's checkout, when the project is linked here.
+    path: Option<String>,
+    /// Every personal peer's label, with its checkout when it linked the project.
+    peers: Vec<(String, Option<String>)>,
+}
+
 fn class(work: bool) -> &'static str {
     if work { "work" } else { "personal" }
 }
@@ -216,6 +233,20 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                         print!(": {description}");
                     }
                     println!();
+                }
+            }
+            for project in dirs.projects(&config)? {
+                let known = project
+                    .path
+                    .as_deref()
+                    .or_else(|| project.peers.iter().find_map(|(_, path)| path.as_deref()));
+                println!(
+                    "project {}: {}",
+                    projects::name(known.unwrap_or_default()),
+                    project.path.as_deref().unwrap_or("not linked here")
+                );
+                for (label, path) in &project.peers {
+                    println!("  {label}: {}", path.as_deref().unwrap_or("not linked"));
                 }
             }
             Ok(())
@@ -273,7 +304,61 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             )
         }
         Some("unpair") if args.len() == 1 => dirs()?.unpair(args.next().unwrap()?),
-        _ => bail!("usage: crit link [status|init|invite|pair|unpair|serve]"),
+        Some("send") => {
+            const USAGE: &str = "usage: crit link send LABEL [PATH]";
+            let label = args.next().transpose()?.context(USAGE)?;
+            let path = args.next().transpose()?.unwrap_or(".");
+            ensure!(args.len() == 0, USAGE);
+            let sent = sync::send(&dirs()?, label, Path::new(path), protocol::Timing::DEFAULT)?;
+            println!("{sent}");
+            Ok(())
+        }
+        // Started by a status session when a peer offers a snapshot.
+        Some("pull") if args.len() == 3 => {
+            let mut next = || args.next().unwrap();
+            sync::pull(
+                &dirs()?,
+                &next()?.parse()?,
+                &next()?.to_owned().try_into()?,
+                &next()?.parse()?,
+                protocol::Timing::DEFAULT,
+            )
+        }
+        Some("project") => {
+            let mut remove = false;
+            let mut path = None;
+            for arg in args {
+                match arg? {
+                    "--remove" if !remove => remove = true,
+                    value if path.is_none() && !value.starts_with('-') => path = Some(value),
+                    _ => bail!("usage: crit link project [--remove] [PATH]"),
+                }
+            }
+            let path = std::path::absolute(path.unwrap_or("."))?;
+            let dirs = dirs()?;
+            if remove {
+                // A checkout that was deleted is still unlinked by the path it was linked at.
+                let path = match projects::identify(&path) {
+                    Ok(project) => project.path,
+                    Err(_) => path
+                        .into_os_string()
+                        .into_string()
+                        .ok()
+                        .context("a linked project's path must be UTF-8")?,
+                };
+                dirs.unlink_project(&path)?;
+                println!("Unlinked {path}");
+            } else {
+                let project = projects::identify(&path)?;
+                let path = project.path.clone();
+                match dirs.link_project(project)? {
+                    Some(previous) => println!("Linked {path} (was {previous})"),
+                    None => println!("Linked {path}"),
+                }
+            }
+            Ok(())
+        }
+        _ => bail!("usage: crit link [status|init|invite|pair|unpair|project|serve]"),
     }
 }
 

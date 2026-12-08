@@ -58,6 +58,8 @@ USAGE
   crit link invite LABEL
   crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
   crit link unpair LABEL
+  crit link project [--remove] [PATH]
+  crit link send LABEL [PATH]
   crit link serve
   crit setup kitty|agents|all
   crit keys
@@ -118,7 +120,7 @@ LINKED ENVIRONMENTS
   the owner's label and job state (or Waiting for LABEL if unreachable), plus
   a short pane description. Rows are read-only. Only the window that owns
   the saved workspace publishes; other windows can still see linked jobs.
-  Jobs stay in their own environments. Copy files yourself with ssh/scp.
+  Jobs stay in their own environments.
 
   Run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.
@@ -129,6 +131,22 @@ LINKED ENVIRONMENTS
     MacBook → Workbox: crit link pair Workbox --code CODE --ssh workbox
   From the desktop, run Workbox's own link commands as workbox run -- crit link ...
   Labels are local to each profile. Run crit link status to see peer job status.
+
+  Run crit link project in a Git project's checkout on each device to link
+  that project. Devices match a project by its first commit, so its folder
+  and remote URL may differ on each. crit link status lists every linked
+  project with each personal peer's checkout. crit link project --remove
+  unlinks it. A peer learns the first commit's ID and the checkout's path.
+  Work profiles do not link projects.
+
+  Run crit link send LABEL in a checkout to copy its commits and its
+  uncommitted changes into that peer's linked checkout of the same project.
+  Nothing is cloned: the peer must have linked the project. The branch opens
+  there at the same commit, in the checkout that already has it open when
+  that checkout is clean and only behind, otherwise in a new worktree. A
+  branch with other work there is left alone and the copy gets a new branch
+  beside it. Ignored files are not sent. The device that paired with --ssh
+  or a command opens every connection, so sending to it needs Crit open there.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,

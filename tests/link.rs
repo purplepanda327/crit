@@ -286,6 +286,236 @@ fn link_status_is_private_to_direct_peers_and_stops_when_the_publisher_exits() {
     );
 }
 
+fn git(directory: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "-c",
+            "user.name=Crit Test",
+            "-c",
+            "user.email=crit@example.invalid",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn a_project_linked_on_two_devices_shows_both_checkouts_and_unlinks_by_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    let (_, linux_argv) = pair(&mac, &linux, "Linux", "Mac");
+
+    let development = linux.home.join("development");
+    fs::create_dir_all(development.join("crit")).unwrap();
+    git(&development.join("crit"), &["init", "-q", "-b", "main"]);
+    git(
+        &development.join("crit"),
+        &["commit", "-q", "--allow-empty", "-m", "initial"],
+    );
+    let code = mac.home.join("code");
+    fs::create_dir_all(&code).unwrap();
+    git(
+        &code,
+        &["clone", "-q", "../../linux/development/crit", "crit"],
+    );
+    fs::create_dir(code.join("crit/src")).unwrap();
+    let linux_checkout = development.join("crit").canonicalize().unwrap();
+    let mac_checkout = code.join("crit").canonicalize().unwrap();
+    let (linux_checkout, mac_checkout) = (
+        linux_checkout.to_str().unwrap(),
+        mac_checkout.to_str().unwrap(),
+    );
+
+    assert_eq!(
+        linux.ok(&["project", linux_checkout]),
+        format!("Linked {linux_checkout}\n")
+    );
+    let output = mac
+        .command()
+        .current_dir(code.join("crit/src"))
+        .arg("project")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("Linked {mac_checkout}\n")
+    );
+    let outside = mac.run(&["project", temp.path().to_str().unwrap()]);
+    assert!(!outside.status.success());
+
+    let (mut mac_linux, mut linux_mac) = connect(&mac, &linux, "Linux", &linux_argv);
+    let linux_projects = linux_mac.recv();
+    assert_eq!(linux_projects["type"], "projects");
+    mac_linux.send(&linux_projects);
+    linux_mac.send(&mac_linux.recv());
+    let status = await_status(&mac, &format!("  Linux: {linux_checkout}\n"));
+    assert!(status.contains(&format!(
+        "project crit: {mac_checkout}\n  Linux: {linux_checkout}\n"
+    )));
+    await_status(
+        &linux,
+        &format!("project crit: {linux_checkout}\n  Mac: {mac_checkout}\n"),
+    );
+
+    assert_eq!(
+        mac.ok(&["project", "--remove", mac_checkout]),
+        format!("Unlinked {mac_checkout}\n")
+    );
+    assert!(mac.ok(&["status"]).contains(&format!(
+        "project crit: not linked here\n  Linux: {linux_checkout}\n"
+    )));
+}
+
+fn git_output(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn send(profile: &Profile, checkout: &Path, label: &str) -> Output {
+    profile
+        .command()
+        .current_dir(checkout)
+        .args(["send", label])
+        .output()
+        .unwrap()
+}
+
+/// The checkout named by `Sent crit to LABEL: PATH (branch BRANCH)`.
+#[track_caller]
+fn landed(sent: &Output, label: &str, branch: &str) -> PathBuf {
+    let stdout = String::from_utf8_lossy(&sent.stdout);
+    stdout
+        .strip_prefix(&format!("Sent crit to {label}: "))
+        .and_then(|rest| rest.strip_suffix(&format!(" (branch {branch})\n")))
+        .unwrap_or_else(|| {
+            panic!(
+                "unexpected output {stdout:?}: {}",
+                String::from_utf8_lossy(&sent.stderr)
+            )
+        })
+        .into()
+}
+
+#[test]
+fn a_sent_checkout_lands_in_the_peers_linked_project_with_its_uncommitted_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    let (_, linux_argv) = pair(&mac, &linux, "Linux", "Mac");
+
+    let linux_checkout = linux.home.join("development/crit");
+    fs::create_dir_all(&linux_checkout).unwrap();
+    git(&linux_checkout, &["init", "-q", "-b", "main"]);
+    fs::write(linux_checkout.join("tracked.txt"), "one\n").unwrap();
+    fs::write(linux_checkout.join(".gitignore"), "ignored.txt\n").unwrap();
+    git(&linux_checkout, &["add", "--all"]);
+    git(&linux_checkout, &["commit", "-q", "-m", "one"]);
+    let code = mac.home.join("code");
+    fs::create_dir_all(&code).unwrap();
+    git(
+        &code,
+        &["clone", "-q", "../../linux/development/crit", "crit"],
+    );
+    let mac_checkout = code.join("crit");
+
+    git(&mac_checkout, &["switch", "-q", "-c", "topic"]);
+    fs::write(mac_checkout.join("committed.txt"), "two\n").unwrap();
+    git(&mac_checkout, &["add", "--all"]);
+    git(&mac_checkout, &["commit", "-q", "-m", "two"]);
+    fs::write(mac_checkout.join("tracked.txt"), "changed\n").unwrap();
+    fs::write(mac_checkout.join("untracked.txt"), "new\n").unwrap();
+    fs::write(mac_checkout.join("ignored.txt"), "local\n").unwrap();
+    let uncommitted = " M tracked.txt\n?? untracked.txt\n";
+
+    let unlinked = send(&mac, &mac_checkout, "Linux");
+    assert!(!unlinked.status.success());
+    let error = String::from_utf8_lossy(&unlinked.stderr);
+    assert!(
+        error.contains("Linux: the project is not linked on that device"),
+        "{error}"
+    );
+
+    linux.ok(&["project", linux_checkout.to_str().unwrap()]);
+    let sent = landed(&send(&mac, &mac_checkout, "Linux"), "Linux", "topic");
+    assert!(sent.starts_with(linux.home.join("development").canonicalize().unwrap()));
+    assert_ne!(sent, linux_checkout.canonicalize().unwrap());
+    assert_eq!(git_output(&sent, &["log", "-1", "--format=%s"]), "two\n");
+    assert_eq!(git_output(&sent, &["status", "--porcelain"]), uncommitted);
+    assert_eq!(
+        fs::read_to_string(sent.join("tracked.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sent.join("untracked.txt")).unwrap(),
+        "new\n"
+    );
+    assert!(!sent.join("ignored.txt").exists());
+    assert_eq!(
+        git_output(&mac_checkout, &["status", "--porcelain"]),
+        uncommitted
+    );
+    for repository in [&mac_checkout, &linux_checkout] {
+        assert_eq!(git_output(repository, &["for-each-ref", "refs/crit"]), "");
+    }
+
+    // Linux cannot open a connection to the Mac: it offers, and the Mac fetches.
+    mac.ok(&["project", mac_checkout.to_str().unwrap()]);
+    fs::write(linux_checkout.join("tracked.txt"), "from linux\n").unwrap();
+    let (mut mac_linux, mut linux_mac) = connect(&mac, &linux, "Linux", &linux_argv);
+    let sender = {
+        let mut command = linux.command();
+        command.current_dir(&linux_checkout).args(["send", "Mac"]);
+        thread::spawn(move || command.output().unwrap())
+    };
+    let offer = loop {
+        let message = linux_mac.recv();
+        if message["type"] == "offer" {
+            break message;
+        }
+    };
+    mac_linux.send(&offer);
+    let sent = landed(&sender.join().unwrap(), "Mac", "main");
+    assert!(sent.starts_with(code.canonicalize().unwrap()));
+    assert_eq!(
+        git_output(&sent, &["status", "--porcelain"]),
+        " M tracked.txt\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sent.join("tracked.txt")).unwrap(),
+        "from linux\n"
+    );
+    assert_eq!(
+        git_output(&mac_checkout, &["status", "--porcelain"]),
+        uncommitted
+    );
+    for repository in [&mac_checkout, &linux_checkout] {
+        assert_eq!(git_output(repository, &["for-each-ref", "refs/crit"]), "");
+    }
+    assert!(
+        !linux
+            .state_dir()
+            .join("offers")
+            .read_dir()
+            .is_ok_and(|mut offers| {
+                offers.any(|device| device.unwrap().path().read_dir().unwrap().count() != 0)
+            })
+    );
+}
+
 struct Window {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     _master: Box<dyn portable_pty::MasterPty + Send>,

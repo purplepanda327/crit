@@ -85,6 +85,11 @@ impl<R: Read + AsRawFd, W: Write + AsRawFd> Stream<R, W> {
         self.watch = Some(watch);
     }
 
+    /// The descriptors, unless the peer sent more than the frames that were read.
+    pub fn into_inner(self) -> Option<(R, W)> {
+        (self.start == self.end).then_some((self.input, self.output))
+    }
+
     pub fn receive(&mut self, deadline: Instant, stop: Option<&Stop>) -> io::Result<Frame<'_>> {
         self.exchange(&mut &[][..], deadline, stop)
     }
@@ -249,7 +254,7 @@ pub(super) fn wait(stop: &Stop, watch: Option<&Subscription>, deadline: Instant)
     Ok(())
 }
 
-fn ready(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
+pub(super) fn ready(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<bool> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -315,6 +320,12 @@ pub(super) type DialStream = Stream<ChildStdout, ChildStdin>;
 
 impl DialChild {
     pub fn start(argv: &[String]) -> Result<(Self, DialStream)> {
+        let (child, output, input) = Self::spawn(argv)?;
+        Ok((child, Stream::new(output, input)?))
+    }
+
+    /// The transport with its output and its input.
+    pub fn spawn(argv: &[String]) -> Result<(Self, ChildStdout, ChildStdin)> {
         let mut child = Self(
             Command::new(&argv[0])
                 .args(&argv[1..])
@@ -325,11 +336,9 @@ impl DialChild {
                 .spawn()
                 .context("starting link transport")?,
         );
-        let stream = Stream::new(
-            child.0.stdout.take().unwrap(),
-            child.0.stdin.take().unwrap(),
-        )?;
-        Ok((child, stream))
+        let output = child.0.stdout.take().unwrap();
+        let input = child.0.stdin.take().unwrap();
+        Ok((child, output, input))
     }
 }
 

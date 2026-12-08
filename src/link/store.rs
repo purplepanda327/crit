@@ -1,4 +1,10 @@
-use super::{DeviceId, JobState, PeerView, Summary, protocol, valid_hex};
+use super::{
+    DeviceId, JobState, PeerView, ProjectView, SnapshotId, Summary,
+    projects::{self, Project, ProjectKey},
+    protocol,
+    sync::Outcome,
+    valid_hex,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -33,6 +39,8 @@ pub(super) struct Config {
     pub device: DeviceId,
     pub work: bool,
     pub peers: Vec<Peer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<Project>,
 }
 
 impl Config {
@@ -54,6 +62,11 @@ impl Config {
                 "duplicate link peer label or device"
             );
         }
+        ensure!(
+            !self.work || self.projects.is_empty(),
+            "work profiles cannot link projects"
+        );
+        projects::validate(&self.projects)?;
         Ok(())
     }
 }
@@ -77,6 +90,21 @@ struct Activity {
 struct Status {
     received_ms: u64,
     jobs: Vec<Summary>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PeerProjects {
+    projects: Vec<Project>,
+}
+
+/// A snapshot that waits for a peer to fetch it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Offer {
+    pub project: ProjectKey,
+    /// A checkout of the repository that holds the snapshot.
+    pub checkout: String,
 }
 
 #[derive(Clone)]
@@ -121,6 +149,26 @@ impl Dirs {
         self.state.join("link/peers").join(format!("{device}.json"))
     }
 
+    fn peer_projects_path(&self, device: &DeviceId) -> PathBuf {
+        self.state
+            .join("link/projects")
+            .join(format!("{device}.json"))
+    }
+
+    fn offers_path(&self, device: &DeviceId) -> PathBuf {
+        self.state.join("link/offers").join(device.to_string())
+    }
+
+    fn offer_path(&self, device: &DeviceId, snapshot: &SnapshotId) -> PathBuf {
+        self.offers_path(device).join(format!("{snapshot}.json"))
+    }
+
+    fn result_path(&self, snapshot: &SnapshotId) -> PathBuf {
+        self.state
+            .join("link/results")
+            .join(format!("{snapshot}.json"))
+    }
+
     pub fn config(&self) -> Result<Option<Config>> {
         let path = self.config_path();
         let config: Option<Config> = read_json(&path)?;
@@ -156,6 +204,7 @@ impl Dirs {
             device: DeviceId::try_from(random_hex::<16>()?)?,
             work,
             peers: Vec::new(),
+            projects: Vec::new(),
         };
         write_json(&self.config_path(), &config, true)
     }
@@ -264,14 +313,19 @@ impl Dirs {
             .position(|peer| peer.label == label)
             .context("no peer with that label")?;
         let peer = config.peers.remove(index);
-        let path = self.peer_path(&peer.device);
-        match fs::remove_file(&path) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => {
-                return Err(error).with_context(|| format!("removing {}", path.display()));
+        for path in [
+            self.peer_path(&peer.device),
+            self.peer_projects_path(&peer.device),
+        ] {
+            match fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
             }
         }
+        let _ = fs::remove_dir_all(self.offers_path(&peer.device));
         write_json(&self.config_path(), &config, true)?;
         self.notify_unpair();
         Ok(())
@@ -359,6 +413,154 @@ impl Dirs {
             protocol::validate_jobs(&mut status.jobs, peer.work)?;
         }
         Ok(status)
+    }
+
+    /// Links a project to its checkout here. Returns the checkout it was linked to before.
+    pub fn link_project(&self, project: Project) -> Result<Option<String>> {
+        let _lock = self.config_lock()?;
+        let mut config = self.initialized()?;
+        ensure!(!config.work, "work profiles cannot link projects");
+        // A repository created anew in the same folder replaces the one linked there.
+        config
+            .projects
+            .retain(|linked| linked.key == project.key || linked.path != project.path);
+        let previous = match config
+            .projects
+            .iter_mut()
+            .find(|linked| linked.key == project.key)
+        {
+            Some(linked) => {
+                let previous = std::mem::replace(&mut linked.path, project.path);
+                (previous != linked.path).then_some(previous)
+            }
+            None => {
+                config.projects.push(project);
+                None
+            }
+        };
+        config.validate()?;
+        write_json(&self.config_path(), &config, true)?;
+        Ok(previous)
+    }
+
+    pub fn unlink_project(&self, path: &str) -> Result<()> {
+        let _lock = self.config_lock()?;
+        let mut config = self.initialized()?;
+        let index = config
+            .projects
+            .iter()
+            .position(|linked| linked.path == path)
+            .context("no project is linked at that path")?;
+        config.projects.remove(index);
+        write_json(&self.config_path(), &config, true)
+    }
+
+    pub fn receive_projects(&self, peer: &Peer, projects: Vec<Project>) -> Result<()> {
+        let _lock = self.config_lock()?;
+        if self.initialized()?.peers.contains(peer) {
+            write_json(
+                &self.peer_projects_path(&peer.device),
+                &PeerProjects { projects },
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn peer_projects(&self, peer: &Peer) -> Result<Vec<Project>> {
+        let cached: Option<PeerProjects> = read_json(&self.peer_projects_path(&peer.device))?;
+        let projects = cached.map_or_else(Vec::new, |cached| cached.projects);
+        projects::validate(&projects)?;
+        Ok(projects)
+    }
+
+    /// Every project linked here or on a personal peer: this profile's first, in link order.
+    pub fn projects(&self, config: &Config) -> Result<Vec<ProjectView>> {
+        let peers = config
+            .peers
+            .iter()
+            .filter(|peer| !peer.work)
+            .map(|peer| Ok((peer.label.as_str(), self.peer_projects(peer)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keys: Vec<_> = config.projects.iter().map(|project| &project.key).collect();
+        for project in peers.iter().flat_map(|(_, projects)| projects) {
+            if !keys.contains(&&project.key) {
+                keys.push(&project.key);
+            }
+        }
+        let path = |projects: &[Project], key: &ProjectKey| {
+            projects
+                .iter()
+                .find(|project| project.key == *key)
+                .map(|project| project.path.clone())
+        };
+        Ok(keys
+            .into_iter()
+            .map(|key| ProjectView {
+                path: path(&config.projects, key),
+                peers: peers
+                    .iter()
+                    .map(|(label, projects)| ((*label).to_owned(), path(projects, key)))
+                    .collect(),
+            })
+            .collect())
+    }
+
+    pub(super) fn watch_offers(&self, device: &DeviceId) -> Watch {
+        Watch::new(self.offers_path(device))
+    }
+
+    pub fn offers(&self, device: &DeviceId) -> Result<Vec<(SnapshotId, Offer)>> {
+        let directory = self.offers_path(device);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", directory.display()));
+            }
+        };
+        let mut offers = Vec::new();
+        for entry in entries {
+            // A file that is still being written has a temporary name.
+            let name = entry?.file_name();
+            let snapshot = name.to_str().and_then(|name| name.strip_suffix(".json"));
+            if let Some(snapshot) = snapshot.and_then(|snapshot| snapshot.parse().ok())
+                && let Some(offer) = self.offer(device, &snapshot)?
+            {
+                offers.push((snapshot, offer));
+            }
+        }
+        Ok(offers)
+    }
+
+    pub fn offer(&self, device: &DeviceId, snapshot: &SnapshotId) -> Result<Option<Offer>> {
+        read_json(&self.offer_path(device, snapshot))
+    }
+
+    pub fn write_offer(
+        &self,
+        device: &DeviceId,
+        snapshot: &SnapshotId,
+        offer: &Offer,
+    ) -> Result<()> {
+        write_json(&self.offer_path(device, snapshot), offer, false)
+    }
+
+    pub fn remove_offer(&self, device: &DeviceId, snapshot: &SnapshotId) {
+        let _ = fs::remove_file(self.offer_path(device, snapshot));
+    }
+
+    pub fn write_result(&self, snapshot: &SnapshotId, outcome: &Outcome) -> Result<()> {
+        write_json(&self.result_path(snapshot), outcome, false)
+    }
+
+    pub fn take_result(&self, snapshot: &SnapshotId) -> Result<Option<Outcome>> {
+        let path = self.result_path(snapshot);
+        let outcome = read_json(&path)?;
+        if outcome.is_some() {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(outcome)
     }
 
     pub fn watch_peer(&self, peer: &Peer) -> PeerWatch {

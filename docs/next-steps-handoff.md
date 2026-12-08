@@ -7,6 +7,8 @@ Read this first when continuing on another machine. It records what is built, wh
 | Area | State | Details |
 | --- | --- | --- |
 | Linked environments | Built and tested on Linux | [linked-instances-handoff.md](linked-instances-handoff.md) |
+| Project links, `crit link send` | Built and tested on the Mac. The desktop still runs the older Crit. | [linked-instances-handoff.md](linked-instances-handoff.md) |
+| Offloading jobs | Not built. Design below. | |
 | macOS build | Type-checks for `aarch64-apple-darwin` from Linux. Never linked or run on a Mac. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Not built. Design below. | `src/attached.rs` is today's manual `crit attach` |
 | Usage, jobs table, stop | Not built. Design below. | |
@@ -15,9 +17,9 @@ Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-t
 
 ## What the owner decided
 
-1. Crit is the one place to see every job on every paired device. A job is hosted by the machine where it was started and never moves. No device is a server for the others. The desktop stays on as the hub.
-2. When one device needs files from another, the owner copies them with `ssh`/`scp`. Crit does not transfer chats, checkpoints, or files.
-3. Company jobs appear only in the **Work** view. Chats and prompts never leave their environment. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
+1. Crit is the one place to see every job on every paired device. Either personal device can host a job for the other: a job can be started on the other device, and a running job can be moved there with its code and chat. This replaces the earlier decision that a job never moves.
+2. Crit moves code between personal devices itself. Projects are linked, so a transfer lands in the checkout the receiver already has. Crit never clones. Everything travels over SSH connections that the MacBook opens; the MacBook runs no SSH server.
+3. Company jobs appear only in the **Work** view and are never offloaded. Work chats and prompts never leave their environment. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
 4. Crit runs natively on Linux and macOS.
 5. Keeping chats running must be automatic. The owner never types a tmux command or key.
 6. There is one place to see all jobs with each machine's hardware use, and to stop any job from any device.
@@ -93,6 +95,22 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 - A window and the endpoint that holds the connection (dialer thread or `crit link serve` process) exchange requests through spool files in the state directory, picked up within about a second. A request not sent within 30 s is discarded, never executed late. An unknown ID is dropped.
 - The requesting row reads `stopping` until the owner's summaries omit the job, and returns to its state after 15 s if they still list it.
 - On a local row, Enter opens the pane and `x` is the existing close flow. Preview, focus, and rename still cannot target a remote row.
+
+### 6. Offloading
+
+Built: project links and `crit link send` in both directions. See [linked-instances-handoff.md](linked-instances-handoff.md).
+
+How a transfer works, for whoever continues:
+
+- A snapshot is one commit under `refs/crit/sync/ID`: the checkout's commit as its parent, and a tree with every uncommitted change that Git does not ignore. Its message carries the branch name.
+- The side that holds the snapshot runs `git upload-pack` with every other ref hidden. The receiver runs `git fetch` over the connection's own descriptors (`fd::IN,OUT`) and then lands the snapshot (`src/link/sync.rs`). No side runs `receive-pack`.
+- The MacBook opens every connection. To send toward the MacBook, the desktop writes an offer in its state directory, its status session sends `{"type":"offer"}`, and the MacBook's session starts `crit link pull`, which fetches, lands, and reports the outcome on a third connection.
+
+Remaining, in order:
+
+1. **Start a job on the other device.** In New tab (**Ctrl+Shift+T**), a linked project gets a **Run on** choice beside the program: this device or a personal peer. The job starts either from the host's checkout as it is, or after this checkout is sent there first.
+2. **Move a running job.** Send the checkout, move the agent's chat with its paths rewritten for the other device, resume it there, and close it here. Afterwards the first device can shut down.
+3. **Show a hosted job's terminal on the other device.** Open decision: the MacBook can run `ssh -t desktop …`, but the desktop cannot reach a MacBook that runs no SSH server. Either turn on Remote Login on the Mac or relay the terminal over a connection the Mac opens. Hosted jobs also need to outlive the window that started them, which is item 2 above (automatic persistence).
 
 ## Things to know
 

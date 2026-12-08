@@ -1,6 +1,8 @@
 use super::{
-    DeviceId, Summary, WireSummary,
-    store::{Dirs, Peer, secret_eq},
+    DeviceId, SnapshotId, Summary, WireSummary,
+    projects::{self, Project, ProjectKey, WireProject},
+    store::{Config, Dirs, Peer, secret_eq},
+    sync::{self, Outcome},
     transport::{DialChild, Frame, MAX_LINE, Stop, Stream, stopped},
     valid_hex,
 };
@@ -9,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     os::fd::AsRawFd,
+    sync::{Arc, atomic::AtomicUsize},
     time::{Duration, Instant, SystemTime},
 };
 
-const VERSION: u64 = 1;
+pub(super) const VERSION: u64 = 1;
 const MAX_JOBS: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -62,6 +65,28 @@ enum Incoming {
     Jobs {
         jobs: Vec<WireSummary>,
     },
+    Projects {
+        projects: Vec<WireProject>,
+    },
+    Sync {
+        version: u64,
+        device: DeviceId,
+        key: String,
+        project: ProjectKey,
+        snapshot: SnapshotId,
+        send: bool,
+    },
+    Report {
+        version: u64,
+        device: DeviceId,
+        key: String,
+        snapshot: SnapshotId,
+        outcome: Outcome,
+    },
+    Offer {
+        project: ProjectKey,
+        snapshot: SnapshotId,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -91,6 +116,13 @@ enum Outgoing<'a> {
     },
     Jobs {
         jobs: &'a [Summary],
+    },
+    Projects {
+        projects: &'a [Project],
+    },
+    Offer {
+        project: &'a ProjectKey,
+        snapshot: &'a SnapshotId,
     },
 }
 
@@ -176,6 +208,22 @@ pub(super) fn pair(
     )
 }
 
+enum Accepted<'a> {
+    Session(Vec<u8>, Session<'a>),
+    Paired(Vec<u8>),
+    Transfer(sync::Accepted<'a>),
+}
+
+fn authenticate(dirs: &Dirs, device: &DeviceId, key: &str) -> Option<(Config, Peer)> {
+    let mut config = dirs.config().ok()??;
+    let index = config
+        .peers
+        .iter()
+        .position(|peer| peer.device == *device && secret_eq(&peer.key, key))?;
+    let peer = config.peers.swap_remove(index);
+    Some((config, peer))
+}
+
 pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
     dirs: Option<&Dirs>,
     mut stream: Stream<R, W>,
@@ -186,32 +234,31 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
         .receive(Instant::now() + timing.handshake, None)
         .ok()
         .and_then(decode);
-    let response = dirs.zip(request).and_then(|(dirs, request)| match request {
+    let transfer = |dirs, device, key: String, snapshot, action| {
+        let (config, peer) = authenticate(dirs, &device, &key)?;
+        Some(Accepted::Transfer(sync::Accepted {
+            dirs,
+            config,
+            peer,
+            snapshot,
+            action,
+        }))
+    };
+    let accepted = dirs.zip(request).and_then(|(dirs, request)| match request {
         Incoming::Hello {
             version: VERSION,
             device,
             key,
         } => {
-            let mut config = dirs.config().ok()??;
-            let index = config
-                .peers
-                .iter()
-                .position(|peer| peer.device == device && secret_eq(&peer.key, &key))?;
+            let (config, peer) = authenticate(dirs, &device, &key)?;
             let reply = encode(Outgoing::Welcome {
                 device: &config.device,
                 work: config.work,
             })
             .ok()?;
-            Some((
+            Some(Accepted::Session(
                 reply,
-                Some(Session::new(
-                    dirs,
-                    config.peers.swap_remove(index),
-                    config.work,
-                    timing,
-                    &now,
-                    None,
-                )),
+                Session::new(dirs, peer, config.work, timing, &now, None),
             ))
         }
         Incoming::Pair {
@@ -227,24 +274,46 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
                 key: &key,
             })
             .ok()?;
-            Some((reply, None))
+            Some(Accepted::Paired(reply))
         }
+        Incoming::Sync {
+            version: VERSION,
+            device,
+            key,
+            project,
+            snapshot,
+            send,
+        } => {
+            let action = if send {
+                sync::Action::Fetch(project)
+            } else {
+                sync::Action::Upload(project)
+            };
+            transfer(dirs, device, key, snapshot, action)
+        }
+        Incoming::Report {
+            version: VERSION,
+            device,
+            key,
+            snapshot,
+            outcome,
+        } => transfer(dirs, device, key, snapshot, sync::Action::Report(outcome)),
         _ => None,
     });
-    let Some((reply, session)) = response else {
-        let _ = stream.send(
-            b"{\"type\":\"refused\"}\n",
-            Instant::now() + timing.handshake,
-            None,
-        );
-        bail!("link refused");
-    };
-    stream.send(&reply, Instant::now() + timing.handshake, None)?;
-    if let Some(mut session) = session {
-        stream.watch_config(session.dirs.subscribe_unpair()?);
-        session.exchange(&mut stream)?;
+    let handshake = Instant::now() + timing.handshake;
+    match accepted {
+        Some(Accepted::Session(reply, mut session)) => {
+            stream.send(&reply, handshake, None)?;
+            stream.watch_config(session.dirs.subscribe_unpair()?);
+            session.exchange(&mut stream)
+        }
+        Some(Accepted::Paired(reply)) => Ok(stream.send(&reply, handshake, None)?),
+        Some(Accepted::Transfer(request)) => sync::accept(request, stream, timing),
+        None => {
+            let _ = stream.send(b"{\"type\":\"refused\"}\n", handshake, None);
+            bail!("link refused");
+        }
     }
-    Ok(())
 }
 
 pub(super) fn dial(
@@ -287,6 +356,8 @@ struct Session<'a> {
     now: &'a dyn Fn() -> SystemTime,
     stop: Option<&'a Stop>,
     seen_jobs: bool,
+    /// Running `crit link pull` processes for this peer's offers.
+    pulls: Arc<AtomicUsize>,
 }
 
 impl<'a> Session<'a> {
@@ -306,7 +377,13 @@ impl<'a> Session<'a> {
             now,
             stop,
             seen_jobs: false,
+            pulls: Arc::default(),
         }
+    }
+
+    /// Work profiles neither link projects nor learn a peer's.
+    fn shares_projects(&self) -> bool {
+        !self.work && !self.peer.work
     }
 
     fn exchange<R: Read + AsRawFd, W: Write + AsRawFd>(
@@ -316,45 +393,81 @@ impl<'a> Session<'a> {
         let mut expiry = Instant::now() + self.timing.stale;
         let mut next_poll = Instant::now();
         let mut heartbeat = next_poll;
+        // The status frame, then project and offer frames until each has been sent once.
         let mut sent = Vec::new();
+        let mut status_len = 0;
         let mut sent_jobs = None;
         let mut offset = 0;
+        // Both ends start a session knowing none of the other's projects.
+        let mut projects = Vec::new();
+        let mut projects_changed = false;
+        if self.shares_projects() {
+            self.dirs.receive_projects(&self.peer, Vec::new())?;
+        }
+        let mut offers = self.dirs.watch_offers(&self.peer.device);
+        let mut offered: Vec<SnapshotId> = Vec::new();
+        let mut pending = Vec::new();
         let mut config = self.dirs.watch_config();
         let mut activity = self.dirs.watch_activity();
         let mut publisher_present = false;
         while !stopped(self.stop) && Instant::now() < expiry {
             if Instant::now() >= next_poll {
-                if config.changed()?
-                    && !self
-                        .dirs
-                        .config()?
-                        .context("link is not initialized")?
-                        .peers
-                        .contains(&self.peer)
-                {
-                    return Ok(());
+                if config.changed()? {
+                    let current = self.dirs.config()?.context("link is not initialized")?;
+                    if !current.peers.contains(&self.peer) {
+                        return Ok(());
+                    }
+                    if self.shares_projects() && projects != current.projects {
+                        projects = current.projects;
+                        projects_changed = true;
+                    }
                 }
                 if offset == sent.len() {
                     let running = self.dirs.publisher_present()?;
-                    let changed = if activity.changed()? || running != publisher_present {
+                    let mut resend = Instant::now() >= heartbeat;
+                    if activity.changed()? || running != publisher_present {
                         publisher_present = running;
                         let jobs = self.dirs.outgoing(self.work, running)?;
                         if sent_jobs.as_ref() != Some(&jobs) {
                             sent = jobs_frame(&jobs)?;
+                            status_len = sent.len();
                             sent_jobs = Some(jobs);
-                            true
-                        } else {
-                            false
+                            resend = true;
                         }
-                    } else {
-                        false
-                    };
-                    if changed || Instant::now() >= heartbeat {
+                    }
+                    sent.truncate(status_len);
+                    if resend {
                         offset = 0;
                         heartbeat = Instant::now() + self.timing.heartbeat;
+                    } else {
+                        offset = status_len;
+                    }
+                    if projects_changed {
+                        sent.extend_from_slice(&encode(Outgoing::Projects {
+                            projects: &projects,
+                        })?);
+                        projects_changed = false;
                     }
                 }
                 next_poll = Instant::now() + self.timing.tick;
+                if self.shares_projects() && offers.changed()? {
+                    let current = self.dirs.offers(&self.peer.device)?;
+                    offered.retain(|sent| current.iter().any(|(snapshot, _)| snapshot == sent));
+                    for (snapshot, offer) in current {
+                        if !offered.contains(&snapshot) {
+                            pending.extend_from_slice(&encode(Outgoing::Offer {
+                                project: &offer.project,
+                                snapshot: &snapshot,
+                            })?);
+                            offered.push(snapshot);
+                        }
+                    }
+                }
+                if offset == sent.len() && !pending.is_empty() {
+                    sent.truncate(status_len);
+                    offset = status_len;
+                    sent.append(&mut pending);
+                }
                 if heartbeat > Instant::now() {
                     next_poll = next_poll.min(heartbeat);
                 }
@@ -387,6 +500,20 @@ impl<'a> Session<'a> {
                 } else {
                     Ok(false)
                 }
+            }
+            Some(Incoming::Projects { projects }) if self.shares_projects() => {
+                let projects: Vec<_> = projects.into_iter().map(Project::from).collect();
+                if projects::validate(&projects).is_ok() {
+                    self.dirs.receive_projects(&self.peer, projects)?;
+                }
+                Ok(false)
+            }
+            // Only the peer that paired with a command can open the transfer.
+            Some(Incoming::Offer { project, snapshot })
+                if self.shares_projects() && self.peer.command.is_some() =>
+            {
+                sync::spawn_pull(&self.peer.device, &project, &snapshot, &self.pulls);
+                Ok(false)
             }
             _ => Ok(false),
         }

@@ -1,5 +1,6 @@
 use super::{
     DeviceId, RequestId, SnapshotId, Summary, WireSummary,
+    ownership::{self, Grant},
     projects::{self, Project, ProjectKey, WireProject},
     requests::{Answer, Move, Note, Start, View},
     store::{Config, Dirs, Peer, secret_eq},
@@ -48,6 +49,8 @@ enum Incoming {
         version: u64,
         device: DeviceId,
         key: String,
+        #[serde(default)]
+        handoff: bool,
     },
     Pair {
         version: u64,
@@ -58,6 +61,8 @@ enum Incoming {
     Welcome {
         device: DeviceId,
         work: bool,
+        #[serde(default)]
+        handoff: bool,
     },
     Paired {
         device: DeviceId,
@@ -66,6 +71,7 @@ enum Incoming {
     },
     Jobs {
         jobs: Vec<WireSummary>,
+        cpus: Option<u16>,
     },
     Projects {
         projects: Vec<WireProject>,
@@ -108,6 +114,14 @@ enum Incoming {
         key: String,
         stream: RequestId,
     },
+    Release {
+        grant: Grant,
+    },
+    Receipt {
+        job: super::JobId,
+        request: RequestId,
+        installed: bool,
+    },
     Start(Start),
     Move(Move),
     View(View),
@@ -123,6 +137,8 @@ enum Outgoing<'a> {
         version: u64,
         device: &'a DeviceId,
         key: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        handoff: bool,
     },
     Pair {
         version: u64,
@@ -133,6 +149,8 @@ enum Outgoing<'a> {
     Welcome {
         device: &'a DeviceId,
         work: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        handoff: bool,
     },
     Paired {
         device: &'a DeviceId,
@@ -141,9 +159,19 @@ enum Outgoing<'a> {
     },
     Jobs {
         jobs: &'a [Summary],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<u16>,
     },
     Projects {
         projects: &'a [Project],
+    },
+    Release {
+        grant: &'a Grant,
+    },
+    Receipt {
+        job: &'a super::JobId,
+        request: &'a RequestId,
+        installed: bool,
     },
     Offer {
         project: &'a ProjectKey,
@@ -200,9 +228,9 @@ fn line(message: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn jobs_frame(jobs: &[Summary]) -> Result<Vec<u8>> {
+pub(super) fn jobs_frame(jobs: &[Summary], cpus: Option<u16>) -> Result<Vec<u8>> {
     ensure!(jobs.len() <= MAX_JOBS, "too many linked jobs");
-    encode(Outgoing::Jobs { jobs })
+    encode(Outgoing::Jobs { jobs, cpus })
 }
 
 pub(super) fn pair(
@@ -289,11 +317,15 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             version: VERSION,
             device,
             key,
+            handoff,
         } => {
             let (config, peer) = authenticate(dirs, &device, &key)?;
+            let handoff = handoff && !config.work && !peer.work;
+            ownership::negotiated(dirs, &peer, handoff).ok()?;
             let reply = encode(Outgoing::Welcome {
                 device: &config.device,
                 work: config.work,
+                handoff,
             })
             .ok()?;
             Some(Accepted::Session(
@@ -377,7 +409,7 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
         Some(Accepted::Terminal(dirs, peer, id)) => {
             // This device's end may take longer to arrive than a handshake lasts.
             let found = stream::Pairing::new(dirs, &peer)
-                .and_then(|pairing| Ok((stream::find(&pairing, &id)?, pairing)));
+                .and_then(|pairing| Ok((stream::find(&pairing, &id, stream.input_fd())?, pairing)));
             let deadline = Instant::now() + timing.handshake;
             match found {
                 Ok((local, pairing)) => {
@@ -417,13 +449,20 @@ pub(super) fn dial(
             version: VERSION,
             device: &config.device,
             key: &peer.key,
+            handoff: !config.work && !peer.work,
         })?;
         stream.send(&request, deadline, stop)?;
         let response = decode(stream.receive(deadline, stop)?);
-        ensure!(
-            matches!(response, Some(Incoming::Welcome { device, work }) if device == peer.device && work == peer.work),
-            "link refused"
-        );
+        let Some(Incoming::Welcome {
+            device,
+            work,
+            handoff,
+        }) = response
+        else {
+            bail!("link refused")
+        };
+        ensure!(device == peer.device && work == peer.work, "link refused");
+        ownership::negotiated(dirs, peer, handoff && !config.work && !peer.work)?;
         let mut session = Session::new(dirs, peer.clone(), config.work, timing, now, stop);
         let result = session.exchange(&mut stream);
         seen_jobs = session.seen_jobs;
@@ -490,13 +529,19 @@ impl<'a> Session<'a> {
         }
         let mut offers = self.dirs.watch_offers(&self.peer.device);
         let mut outbox = self.dirs.watch_outbox(&self.peer.device);
+        let mut ownership = self.dirs.watch_ownership();
+        let mut releases = Vec::new();
+        let mut next_release = Instant::now();
         let mut offered: Vec<SnapshotId> = Vec::new();
         let mut pending = Vec::new();
         let mut config = self.dirs.watch_config();
         let mut activity = self.dirs.watch_activity();
         let mut publisher_present = false;
+        let mut accepting = false;
+        let cpus = self.shares_projects().then(super::Capacity::cpus);
         while !stopped(self.stop) && Instant::now() < expiry {
             if Instant::now() >= next_poll {
+                let writable = offset == sent.len() && pending.is_empty();
                 if config.changed()? {
                     let current = self.dirs.config()?.context("link is not initialized")?;
                     if !current.peers.contains(&self.peer) {
@@ -510,11 +555,16 @@ impl<'a> Session<'a> {
                 if offset == sent.len() {
                     let running = self.dirs.publisher_present()?;
                     let mut resend = Instant::now() >= heartbeat;
-                    if activity.changed()? || running != publisher_present {
+                    let ready =
+                        running && self.shares_projects() && self.dirs.accepts_placement()?;
+                    let presence_changed = running != publisher_present || ready != accepting;
+                    accepting = ready;
+                    if activity.changed()? || presence_changed || sent_jobs.is_none() {
                         publisher_present = running;
                         let jobs = self.dirs.outgoing(self.work, running)?;
-                        if sent_jobs.as_ref() != Some(&jobs) {
-                            sent = jobs_frame(&jobs)?;
+                        if presence_changed || sent_jobs.as_ref() != Some(&jobs) {
+                            sent =
+                                jobs_frame(&jobs, cpus.map(|count| if ready { count } else { 0 }))?;
                             status_len = sent.len();
                             sent_jobs = Some(jobs);
                             resend = true;
@@ -549,6 +599,18 @@ impl<'a> Session<'a> {
                         }
                     }
                 }
+                if self.shares_projects() && writable {
+                    if ownership.changed()? {
+                        releases = ownership::releases(self.dirs, &self.peer)?;
+                        next_release = Instant::now();
+                    }
+                    if !releases.is_empty() && next_release <= Instant::now() {
+                        for grant in &releases {
+                            pending.extend_from_slice(&encode(Outgoing::Release { grant })?);
+                        }
+                        next_release = Instant::now() + self.timing.heartbeat;
+                    }
+                }
                 if self.shares_projects() && outbox.changed()? {
                     for note in self.dirs.take_outbox(&self.peer.device, (self.now)())? {
                         pending.extend_from_slice(&line(&note)?);
@@ -568,7 +630,7 @@ impl<'a> Session<'a> {
             offset = sent.len() - remaining.len();
             match frame {
                 Frame::Line(_) => {
-                    if self.dispatch(frame)? {
+                    if self.dispatch(frame, &mut pending)? {
                         expiry = Instant::now() + self.timing.stale;
                         self.seen_jobs = true;
                     }
@@ -582,12 +644,17 @@ impl<'a> Session<'a> {
     }
 
     /// All post-authentication message types are dispatched here.
-    fn dispatch(&self, frame: Frame<'_>) -> Result<bool> {
+    fn dispatch(&self, frame: Frame<'_>, pending: &mut Vec<u8>) -> Result<bool> {
         match decode(frame) {
-            Some(Incoming::Jobs { jobs }) if jobs.len() <= MAX_JOBS => {
+            Some(Incoming::Jobs { jobs, cpus }) if jobs.len() <= MAX_JOBS => {
                 let mut jobs: Vec<_> = jobs.into_iter().map(Summary::from).collect();
                 if validate_jobs(&mut jobs, self.peer.work).is_ok() {
-                    self.dirs.receive(&self.peer, jobs, (self.now)())
+                    self.dirs.receive(
+                        &self.peer,
+                        jobs,
+                        cpus.filter(|_| self.shares_projects()),
+                        (self.now)(),
+                    )
                 } else {
                     Ok(false)
                 }
@@ -606,6 +673,32 @@ impl<'a> Session<'a> {
                 chat,
             }) if self.shares_projects() && self.peer.command.is_some() => {
                 sync::spawn_pull(&self.peer.device, &project, &snapshot, chat, &self.pulls);
+                Ok(false)
+            }
+            Some(Incoming::Release { grant }) if self.shares_projects() => {
+                if let Some(installed) = ownership::receive_release(self.dirs, &self.peer, &grant)?
+                {
+                    pending.extend_from_slice(&encode(Outgoing::Receipt {
+                        job: &grant.job,
+                        request: &grant.request,
+                        installed,
+                    })?);
+                }
+                Ok(false)
+            }
+            Some(Incoming::Receipt {
+                job,
+                request,
+                installed,
+            }) if self.shares_projects() => {
+                ownership::receive_receipt(
+                    self.dirs,
+                    &self.peer,
+                    &job,
+                    &request,
+                    installed,
+                    (self.now)(),
+                )?;
                 Ok(false)
             }
             Some(Incoming::Start(start)) if self.shares_projects() => {
@@ -635,7 +728,9 @@ impl<'a> Session<'a> {
             Note::Result(_) => None,
             _ => Some(note.request().clone()),
         };
-        let refusal = if request.is_some() && !self.dirs.publisher_present()? {
+        let refusal = if matches!(&note, Note::Start(start) if start.resume.is_some()) {
+            "update both devices to safely move a chat"
+        } else if request.is_some() && !self.dirs.publisher_present()? {
             "Crit is not open there"
         } else if self.dirs.deliver(&self.peer.device, note, now)? {
             return Ok(false);

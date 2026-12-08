@@ -6,10 +6,10 @@
 //! session and the first one pulls it.
 
 use super::{
-    DeviceId, RequestId, SnapshotId, printable,
+    DeviceId, RequestId, SnapshotId, ownership, printable,
     projects::{self, Project, ProjectKey},
     protocol::{Timing, VERSION},
-    store::{Config, Dirs, Offer, Peer},
+    store::{Config, Dirs, Offer, Peer, flock, open_lock, read_json, write_json},
     transport::{DialChild, MAX_LINE, Stream, ready},
 };
 use crate::worktree::{self, checked, git};
@@ -57,6 +57,9 @@ pub(super) enum Outcome {
         /// What reopens the chat that came with the snapshot, on the device it landed on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<String>,
+        /// The receiver durably staged the chat for the named ownership transfer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<SnapshotId>,
     },
     Failed {
         reason: String,
@@ -78,6 +81,7 @@ impl Outcome {
                 path,
                 branch,
                 resume,
+                ..
             } => {
                 text(path, MAX_TEXT)
                     && text(branch, MAX_TEXT)
@@ -146,13 +150,14 @@ enum Reply {
         branch: String,
         #[serde(default)]
         resume: Option<String>,
+        #[serde(default)]
+        checkpoint: Option<SnapshotId>,
     },
     Failed {
         reason: String,
     },
-    /// The chat that the caller sent is in place.
-    Installed {
-        resume: String,
+    Staged {
+        checkpoint: SnapshotId,
     },
     #[serde(other)]
     Refused,
@@ -165,13 +170,15 @@ impl Reply {
                 path,
                 branch,
                 resume,
+                checkpoint,
             } => Outcome::Landed {
                 path,
                 branch,
                 resume,
+                checkpoint,
             },
             Self::Failed { reason } => Outcome::Failed { reason },
-            Self::Ready | Self::Installed { .. } | Self::Refused => return None,
+            Self::Ready | Self::Staged { .. } | Self::Refused => return None,
         };
         outcome.valid().then_some(outcome)
     }
@@ -219,11 +226,6 @@ fn chat_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Whether a peer's word for what reopens a chat can be passed on.
-fn resume_valid(resume: &str) -> bool {
-    !resume.is_empty() && resume.len() <= 2 * MAX_TEXT && !resume.chars().any(char::is_control)
-}
-
 /// A chat on the wire: one line that lists each file's name and size, then the files' bytes.
 pub(super) fn write_chat(files: &[(String, Vec<u8>)], mut output: impl Write) -> Result<()> {
     let index: Vec<_> = files
@@ -245,7 +247,7 @@ pub(super) fn write_chat(files: &[(String, Vec<u8>)], mut output: impl Write) ->
 }
 
 /// Reads a chat that a peer sent, which names its files and their sizes as it likes.
-fn read_chat(mut input: impl Read) -> Result<ChatFiles> {
+pub(super) fn read_chat(mut input: impl Read) -> Result<ChatFiles> {
     let mut line = Vec::new();
     loop {
         let mut byte = [0];
@@ -279,10 +281,8 @@ fn read_chat(mut input: impl Read) -> Result<ChatFiles> {
     Ok(files)
 }
 
-/// Records the checkout's commit and every uncommitted change that Git does not ignore as one
-/// commit, leaving the checkout and its index as they are.
-fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
-    let head = commit(checkout, "HEAD^{commit}").context("the checkout has no commits")?;
+/// Writes the current files to a Git tree without changing the checkout or its real index.
+fn working_tree(checkout: &Path) -> Result<String> {
     let index = checked(
         git(checkout).args(["rev-parse", "--path-format=absolute", "--git-path", "index"]),
         "locate the Git index",
@@ -308,6 +308,14 @@ fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
             .arg("write-tree"),
         "record uncommitted changes",
     )?;
+    Ok(std::str::from_utf8(&tree.stdout)?.trim_end().to_owned())
+}
+
+/// Records the checkout's commit and every uncommitted change that Git does not ignore as one
+/// commit, leaving the checkout and its index as they are.
+fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
+    let head = commit(checkout, "HEAD^{commit}").context("the checkout has no commits")?;
+    let tree = working_tree(checkout)?;
     let mut message = String::from("Crit snapshot\n");
     let branch = git(checkout)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -324,14 +332,7 @@ fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
             .env(format!("GIT_{role}_EMAIL"), "crit@localhost");
     }
     let snapshot = checked(
-        record.args([
-            "commit-tree",
-            std::str::from_utf8(&tree.stdout)?.trim_end(),
-            "-p",
-            &head,
-            "-m",
-            &message,
-        ]),
+        record.args(["commit-tree", &tree, "-p", &head, "-m", &message]),
         "record the snapshot",
     )?;
     checked(
@@ -408,17 +409,7 @@ fn land(checkout: &Path, id: &SnapshotId) -> Result<Outcome> {
     } else {
         worktree::create(&repository, &name, Some(&parent))?
     };
-    if commit(checkout, &format!("{snapshot}^{{tree}}"))?
-        != commit(checkout, &format!("{parent}^{{tree}}"))?
-    {
-        // The index then returns to the commit, which leaves the changes uncommitted.
-        for args in [
-            &["read-tree", "--reset", "-u", snapshot.as_str()][..],
-            &["reset", "--quiet"],
-        ] {
-            checked(git(&tree.path).args(args), "apply uncommitted changes")?;
-        }
-    }
+    apply_snapshot(&tree.path, &snapshot, &parent)?;
     discard(checkout, id);
     Ok(Outcome::Landed {
         path: tree
@@ -429,7 +420,171 @@ fn land(checkout: &Path, id: &SnapshotId) -> Result<Outcome> {
             .context("the checkout's path is not UTF-8")?,
         branch: tree.branch,
         resume: None,
+        checkpoint: None,
     })
+}
+
+fn apply_snapshot(checkout: &Path, snapshot: &str, parent: &str) -> Result<()> {
+    if commit(checkout, &format!("{snapshot}^{{tree}}"))?
+        != commit(checkout, &format!("{parent}^{{tree}}"))?
+    {
+        // The index then returns to the commit, which leaves the changes uncommitted.
+        for args in [
+            &["read-tree", "--reset", "-u", snapshot][..],
+            &["reset", "--quiet"],
+        ] {
+            checked(git(checkout).args(args), "apply uncommitted changes")?;
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_ref(id: &SnapshotId) -> String {
+    format!("refs/crit/checkpoints/{id}")
+}
+
+pub(super) fn preserve(checkout: &Path, id: &SnapshotId, snapshot: &str) -> Result<()> {
+    checked(
+        git(checkout).args(["update-ref", &checkpoint_ref(id), snapshot]),
+        "keep the acknowledged Git checkpoint",
+    )?;
+    Ok(())
+}
+
+pub(super) fn retire(checkout: &Path, id: &SnapshotId, snapshot: &str) -> Result<()> {
+    let reference = checkpoint_ref(id);
+    let status = git(checkout)
+        .args(["show-ref", "--verify", "--quiet", &reference])
+        .status()?;
+    if status.code() == Some(1) {
+        return Ok(());
+    }
+    ensure!(
+        status.success(),
+        "could not inspect the installed Git checkpoint"
+    );
+    checked(
+        git(checkout).args(["update-ref", "-d", &reference, snapshot]),
+        "retire the installed Git checkpoint",
+    )?;
+    Ok(())
+}
+
+/// Different snapshots can land in the same branch. Serialize their selection of an
+/// existing clean checkout with applying its tree, so concurrent sends preserve each other.
+fn project_lock(dirs: &Dirs, project: &ProjectKey) -> Result<File> {
+    let lock = open_lock(&dirs.root.join("project-locks").join(project.to_string()))?;
+    flock(&lock, libc::LOCK_EX)?;
+    Ok(lock)
+}
+
+/// Another local pane may have edited or replaced the landed checkout while this grant
+/// was offline. In that case open the sealed tree beside it and leave its edits alone.
+pub(super) fn checkpoint_checkout(
+    dirs: &Dirs,
+    project: &ProjectKey,
+    main: &Path,
+    path: &Path,
+    id: &SnapshotId,
+    snapshot: &str,
+) -> Result<std::path::PathBuf> {
+    let _project = project_lock(dirs, project)?;
+    let repository = worktree::discover(main)?;
+    ensure!(
+        commit(main, &checkpoint_ref(id))? == snapshot,
+        "the acknowledged Git checkpoint is missing"
+    );
+    let parent = commit(main, &format!("{snapshot}^1"))?;
+    let expected = commit(main, &format!("{snapshot}^{{tree}}"))?;
+    let trees = worktree::list(&repository)?;
+    let name = format!("crit-resume-{id}");
+    for tree in trees
+        .iter()
+        .filter(|tree| tree.is_checkout() && (tree.path == path || tree.branch == name))
+    {
+        if tree.head == parent && working_tree(&tree.path)? == expected {
+            return Ok(tree.path.clone());
+        }
+    }
+    let branch = if worktree::branch_exists(&repository, &name)? {
+        format!("{name}-{}", SnapshotId::random()?)
+    } else {
+        name
+    };
+    let tree = worktree::create(&repository, &branch, Some(&parent))?;
+    apply_snapshot(&tree.path, snapshot, &parent)?;
+    Ok(tree.path)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Landing {
+    project: ProjectKey,
+    commit: String,
+    outcome: Outcome,
+}
+
+fn cached_landing(path: &Path, project: &ProjectKey) -> Result<Option<Outcome>> {
+    let cached: Option<Landing> = read_json(path)?;
+    cached
+        .map(|cached| {
+            ensure!(
+                cached.project == *project,
+                "that snapshot landed for a different project"
+            );
+            Ok(cached.outcome)
+        })
+        .transpose()
+}
+
+fn save_landing(path: &Path, project: &ProjectKey, commit: &str, outcome: &Outcome) -> Result<()> {
+    write_json(
+        path,
+        &Landing {
+            project: project.clone(),
+            commit: commit.to_owned(),
+            outcome: outcome.clone(),
+        },
+        true,
+    )
+}
+
+pub(super) fn verify_landing(
+    dirs: &Dirs,
+    peer: &Peer,
+    snapshot: &SnapshotId,
+    project: &ProjectKey,
+    path: &Path,
+) -> Result<String> {
+    let cached: Landing = read_json(&ownership::landing_path(dirs, peer, snapshot))?
+        .context("the snapshot did not land here")?;
+    ensure!(
+        cached.project == *project
+            && matches!(cached.outcome, Outcome::Landed {path: landed, ..} if Path::new(&landed) == path),
+        "the snapshot did not land in that checkout"
+    );
+    Ok(cached.commit)
+}
+
+/// Persist the intent before touching the checkout. After a crash inside Git, a replay must
+/// leave any intervening user changes alone; the source still holds its authoritative copy.
+fn land_once(
+    dirs: &Dirs,
+    checkout: &Path,
+    id: &SnapshotId,
+    project: &ProjectKey,
+    receipt: &Path,
+) -> Result<Outcome> {
+    let interrupted = Outcome::Failed {
+        reason: "the transfer was interrupted while landing the checkout; send a fresh checkpoint"
+            .to_owned(),
+    };
+    let snapshot = commit(checkout, &format!("{}^{{commit}}", reference(id)))?;
+    save_landing(receipt, project, &snapshot, &interrupted)?;
+    let _project = project_lock(dirs, project)?;
+    let result = Outcome::of(land(checkout, id));
+    save_landing(receipt, project, &snapshot, &result)?;
+    Ok(result)
 }
 
 fn upload(checkout: &Path, id: &SnapshotId, input: Stdio, output: Stdio) -> Result<()> {
@@ -541,6 +696,16 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
         }
     };
     let checkout = Path::new(&checkout);
+    let landing = if let Action::Fetch(project) = &action {
+        let (path, lock) = ownership::landing_lock(dirs, &peer, &snapshot)?;
+        if let Some(landed) = cached_landing(&path, project)? {
+            stream.send(&landed.line()?, deadline, None)?;
+            return Ok(());
+        }
+        Some((path, lock))
+    } else {
+        None
+    };
     if let Action::Report(outcome) = &action {
         // The caller hangs up as soon as it reads the answer.
         dirs.write_result(&snapshot, outcome)?;
@@ -553,21 +718,23 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
         .into_inner()
         .context("the peer sent data before the transfer")?;
     match action {
-        Action::Fetch(_) => {
-            let outcome = Outcome::of(
-                fetch(checkout, &snapshot, &input, &output)
-                    .and_then(|()| land(checkout, &snapshot)),
-            );
+        Action::Fetch(project) => {
+            let outcome = Outcome::of(fetch(checkout, &snapshot, &input, &output).and_then(|()| {
+                let (receipt, _lock) = landing.as_ref().unwrap();
+                land_once(dirs, checkout, &snapshot, &project, receipt)
+            }));
             output.write_all(&outcome.line()?)?;
             Ok(())
         }
-        Action::Install(..) => {
-            let installed = read_chat(&mut input)
-                .and_then(|files| crate::chat_transfer::unpack(&files, checkout));
-            let line = match installed {
-                Ok(resume) => {
-                    let installed = serde_json::json!({"type":"installed", "resume":resume});
-                    let mut line = serde_json::to_vec(&installed)?;
+        Action::Install(project, _) => {
+            let staged = read_chat(&mut input).and_then(|files| {
+                ownership::stage(dirs, &peer, &snapshot, &project, checkout, files)
+            });
+            let line = match staged {
+                Ok(()) => {
+                    let mut line = serde_json::to_vec(
+                        &serde_json::json!({"type":"staged", "checkpoint":snapshot}),
+                    )?;
                     line.push(b'\n');
                     line
                 }
@@ -721,7 +888,7 @@ fn push(
         .context("the peer did not confirm the transfer")
 }
 
-/// Sends a chat to the peer for its checkout at `path`. Returns what reopens the chat there.
+/// Stages the checkpoint at the peer and verifies its acknowledgment.
 fn send_chat(
     config: &Config,
     peer: &Peer,
@@ -730,7 +897,7 @@ fn send_chat(
     path: &str,
     files: &[(String, Vec<u8>)],
     timing: Timing,
-) -> Result<String> {
+) -> Result<()> {
     let request = Request::Chat {
         version: VERSION,
         device: &config.device,
@@ -748,20 +915,22 @@ fn send_chat(
     }
     write_chat(files, &dialed.output)?;
     match read_reply(&dialed.input, Instant::now() + LANDING)? {
-        Reply::Installed { resume } if resume_valid(&resume) => Ok(resume),
+        Reply::Staged { checkpoint } if checkpoint == *id => Ok(()),
         Reply::Failed { reason } => bail!("{}", printable(&reason, MAX_TEXT)),
         _ => bail!("the peer did not confirm the chat"),
     }
 }
 
-/// Fetches the chat that the peer offered with a snapshot and installs it for `path` here.
+/// Fetches and durably stages the chat offered with this snapshot.
 fn fetch_chat(
+    dirs: &Dirs,
     config: &Config,
     peer: &Peer,
     id: &SnapshotId,
+    project: &ProjectKey,
     path: &str,
     timing: Timing,
-) -> Result<String> {
+) -> Result<()> {
     let request = Request::Chat {
         version: VERSION,
         device: &config.device,
@@ -777,7 +946,7 @@ fn fetch_chat(
     };
     let files = read_chat(&dialed.input)?;
     drop(dialed);
-    crate::chat_transfer::unpack(&files, Path::new(path))
+    ownership::stage(dirs, peer, id, project, Path::new(path), files)
 }
 
 /// Why a chat is missing from a checkout that landed at `path`.
@@ -839,6 +1008,7 @@ pub(super) fn send(
     chosen: impl Fn(&Peer) -> bool,
     path: &Path,
     chat: Option<(&str, &str)>,
+    job: Option<ownership::Moving<'_>>,
     timing: Timing,
 ) -> Result<Sent> {
     let config = dirs.config()?.context("run crit link init first")?;
@@ -854,6 +1024,14 @@ pub(super) fn send(
     let checkout = worktree::discover(path)?.root;
     let project = projects::identify(&checkout)?;
     let name = projects::name(&project.path).to_owned();
+    let id = SnapshotId::random()?;
+    let grant = match (job, chat) {
+        (Some(moving), Some((kind, _))) => {
+            Some(ownership::prepare(dirs, &config, peer, moving, &id, kind)?)
+        }
+        (None, None) => None,
+        _ => bail!("a chat transfer requires the stable job ID"),
+    };
     let files = match chat {
         Some((kind, resume)) => {
             // The chat is installed for the top folder of the checkout it lands in.
@@ -861,22 +1039,24 @@ pub(super) fn send(
                 fs::canonicalize(path)? == fs::canonicalize(&checkout)?,
                 "the agent runs in a subfolder of its checkout, where its chat cannot follow"
             );
-            Some(crate::chat_transfer::pack(kind, resume, path)?)
+            let mut files = crate::chat_transfer::pack(kind, resume, path)?;
+            ownership::seal(&mut files, grant.as_ref().unwrap())?;
+            Some(files)
         }
         None => None,
     };
-    let id = SnapshotId::random()?;
     snapshot(&checkout, &id)?;
     let outcome = if peer.command.is_some() {
         push(&config, peer, &checkout, &project.key, &id, timing).and_then(|outcome| {
             match (outcome, &files) {
                 (Outcome::Landed { path, branch, .. }, Some(files)) => {
-                    let resume = send_chat(&config, peer, &project.key, &id, &path, files, timing)
+                    send_chat(&config, peer, &project.key, &id, &path, files, timing)
                         .with_context(|| without_chat(&path))?;
                     Ok(Outcome::Landed {
                         path,
                         branch,
-                        resume: Some(resume),
+                        resume: None,
+                        checkpoint: Some(id.clone()),
                     })
                 }
                 (outcome, _) => Ok(outcome),
@@ -886,9 +1066,19 @@ pub(super) fn send(
         offer(dirs, peer, project, &id, files.as_deref())
     };
     discard(&checkout, &id);
+    let outcome = outcome.with_context(|| format!("sending to {}", peer.label))?;
+    if let Some(grant) = &grant
+        && let Outcome::Landed { checkpoint, .. } = &outcome
+    {
+        ensure!(
+            checkpoint.as_ref() == Some(&id),
+            "the peer did not acknowledge the chat checkpoint"
+        );
+        ownership::acknowledged(dirs, peer, grant)?;
+    }
     Ok(Sent {
         project: name,
-        outcome: outcome.with_context(|| format!("sending to {}", peer.label))?,
+        outcome,
     })
 }
 
@@ -912,29 +1102,45 @@ pub(super) fn pull(
     let outcome = Outcome::of((|| {
         let linked = config.projects.iter().find(|linked| linked.key == *project);
         let checkout = Path::new(&linked.context(NOT_LINKED)?.path);
-        let request = Request::Sync {
-            version: VERSION,
-            device: &config.device,
-            key: &peer.key,
-            project,
-            snapshot: id,
-            send: false,
+        let (receipt, _lock) = ownership::landing_lock(dirs, peer, id)?;
+        let landed = match cached_landing(&receipt, project)? {
+            Some(landed) => landed,
+            None => {
+                let request = Request::Sync {
+                    version: VERSION,
+                    device: &config.device,
+                    key: &peer.key,
+                    project,
+                    snapshot: id,
+                    send: false,
+                };
+                let (dialed, reply) = dial(peer, &request, timing)?;
+                let Reply::Ready = reply else {
+                    bail!("the offer was withdrawn")
+                };
+                fetch(checkout, id, &dialed.input, &dialed.output)?;
+                drop(dialed);
+                land_once(dirs, checkout, id, project, &receipt)?
+            }
         };
-        let (dialed, reply) = dial(peer, &request, timing)?;
-        let Reply::Ready = reply else {
-            bail!("the offer was withdrawn");
-        };
-        fetch(checkout, id, &dialed.input, &dialed.output)?;
-        drop(dialed);
-        match land(checkout, id)? {
-            Outcome::Landed { path, branch, .. } if chat => {
-                let resume = fetch_chat(&config, peer, id, &path, timing)
+        match landed {
+            Outcome::Landed {
+                path,
+                branch,
+                checkpoint: None,
+                ..
+            } if chat => {
+                fetch_chat(dirs, &config, peer, id, project, &path, timing)
                     .with_context(|| without_chat(&path))?;
-                Ok(Outcome::Landed {
+                let snapshot = verify_landing(dirs, peer, id, project, Path::new(&path))?;
+                let staged = Outcome::Landed {
                     path,
                     branch,
-                    resume: Some(resume),
-                })
+                    resume: None,
+                    checkpoint: Some(id.clone()),
+                };
+                save_landing(&receipt, project, &snapshot, &staged)?;
+                Ok(staged)
             }
             landed => Ok(landed),
         }
@@ -963,15 +1169,15 @@ pub(super) fn spawn_pull(
         running.fetch_sub(1, Ordering::AcqRel);
         return;
     }
-    let child = std::env::current_exe().and_then(|crit| {
-        Command::new(crit)
+    let child = crate::platform::running_executable().and_then(|crit| {
+        Ok(Command::new(crit)
             .args(["link", "pull"])
             .args([device.to_string(), project.to_string(), id.to_string()])
             .args(chat.then_some("chat"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn()?)
     });
     let running = Arc::clone(running);
     let reap = child.ok().and_then(|mut child| {

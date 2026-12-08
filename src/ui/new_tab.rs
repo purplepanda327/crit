@@ -26,7 +26,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 (None, _) => 11,
                 (Some(_), 0) => 14,
                 // A label and a blank line for the paired devices, and two rows for each.
-                (Some(_), hosts) => 16 + 2 * hosts,
+                (Some(_), hosts) => 17 + 2 * hosts,
             },
         ),
         4,
@@ -111,6 +111,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 }
                 let remote;
                 let (label, hint) = match destination {
+                    NewTabDestination::Automatic => {
+                        ("This checkout · automatic host", "Jobs / CPU")
+                    }
                     NewTabDestination::Home => ("Home", "~"),
                     NewTabDestination::Folder => ("Open folder", "›"),
                     NewTabDestination::NewWorktree => ("New branch", "›"),
@@ -126,10 +129,12 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                             } else {
                                 "send this checkout first"
                             },
-                            if host.reachable {
-                                ""
-                            } else {
+                            if !host.reachable {
                                 " (not connected)"
+                            } else if !host.accepts_jobs() {
+                                " (Crit unavailable)"
+                            } else {
+                                ""
                             },
                         );
                         (remote.as_str(), "")
@@ -146,7 +151,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 picker.pointer.add(line(content, y), NewTabHit::Row(idx));
                 y += 1;
             }
-            if host.is_some() {
+            if host.is_some()
+                || picker.destinations.get(picker.selected) == Some(&NewTabDestination::Automatic)
+            {
                 "Enter start"
             } else if matches!(
                 picker.destinations.get(picker.selected),

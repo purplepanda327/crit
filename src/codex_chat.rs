@@ -1,5 +1,8 @@
 use crate::{integration::Launch, native_chat::is_uuid};
+mod checkpoint;
+mod turn;
 use anyhow::{Context, Result, ensure};
+pub(crate) use checkpoint::prepare_checkpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     env,
@@ -10,6 +13,7 @@ use std::{
     process::Command,
     time::Duration,
 };
+pub(crate) use turn::checkpoint_needs_continuation;
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -22,6 +26,10 @@ use std::{
     process::Stdio,
     time::Instant,
 };
+
+// A dedicated native pane consumes this marker before exec. Shell, custom and helper
+// commands inherit neither this marker nor a managed backend selection.
+const DIRECT_CODEX_PANE: &str = "CRIT_DIRECT_CODEX_PANE";
 
 const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
 
@@ -41,7 +49,11 @@ pub fn launch(resume: Option<&str>, socket: &Path) -> Result<Launch> {
     Ok((
         program,
         args,
-        vec![("CRIT_SOCKET".into(), socket.to_string_lossy().into_owned())],
+        vec![
+            ("CRIT_SOCKET".into(), socket.to_string_lossy().into_owned()),
+            #[cfg(target_os = "macos")]
+            (DIRECT_CODEX_PANE.into(), "1".into()),
+        ],
     ))
 }
 
@@ -51,11 +63,57 @@ pub fn run(args: &[OsString]) -> Result<()> {
         .iter()
         .map(|arg| arg.to_str().context("invalid Codex argument"))
         .collect::<Result<Vec<_>>>()?;
-    Err(Command::new(&binary)
-        .args(shell_args(&binary, &parsed))
-        .args(args)
-        .exec()
-        .into())
+    let options = if crate::link::portable_checkout(&env::current_dir()?) {
+        managed_local_options(&binary, &parsed)
+    } else {
+        shell_args(&binary, &parsed)
+    };
+    Err(Command::new(&binary).args(options).args(args).exec().into())
+}
+
+fn managed_local_options(binary: &Path, args: &[&str]) -> Vec<String> {
+    // The supervised TUI and its embedded server exit together at handoff.
+    // Older CLIs without --no-daemon use the existing embedded title override.
+    let mut options = local_options(false, args);
+    if supports_no_daemon(binary) {
+        options.insert(0, "--no-daemon".into());
+    }
+    options
+}
+
+fn supports_no_daemon(binary: &Path) -> bool {
+    let help = crate::terminal::output_within(
+        Command::new(binary)
+            .arg("--help")
+            .env_remove(DIRECT_CODEX_PANE),
+        "check Codex local backend",
+        Duration::from_secs(2),
+    );
+    help.is_ok_and(|output| {
+        output.status.success()
+            && output
+                .stdout
+                .split(|b| b.is_ascii_whitespace())
+                .any(|word| word == b"--no-daemon")
+    })
+}
+
+/// Called in the supervised pane child, before appending its original native arguments.
+/// Project discovery and the bounded CLI probe both run outside the window's UI thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_direct_pane(command: &mut Command) {
+    let dedicated = env::var_os(DIRECT_CODEX_PANE).is_some_and(|value| value == "1");
+    prepare_direct_options(command, dedicated, || {
+        env::current_dir().is_ok_and(|cwd| crate::link::portable_checkout(&cwd))
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prepare_direct_options(command: &mut Command, dedicated: bool, portable: impl FnOnce() -> bool) {
+    command.env_remove(DIRECT_CODEX_PANE);
+    if dedicated && portable() && supports_no_daemon(Path::new(command.get_program())) {
+        command.arg("--no-daemon");
+    }
 }
 
 // Native backend overrides and options which Codex disallows for an explicit remote.
@@ -91,6 +149,10 @@ pub fn shell_args(_binary: &Path, args: &[&str]) -> Vec<String> {
     let shared = daemon_available(_binary, args);
     #[cfg(not(target_os = "linux"))]
     let shared = false;
+    local_options(shared, args)
+}
+
+fn local_options(shared: bool, args: &[&str]) -> Vec<String> {
     let mut options = tui_args(shared);
     if !explicit_permissions(args) {
         options.push(BYPASS.into());
@@ -547,7 +609,11 @@ mod tests {
     #[test]
     fn managed_launch_starts_codex_directly_with_the_requested_thread() {
         let socket = Path::new("/unused.socket");
-        let (program, fresh, _) = launch(None, socket).unwrap();
+        let (program, fresh, env) = launch(None, socket).unwrap();
+        assert!(
+            env.iter()
+                .any(|(key, value)| key == DIRECT_CODEX_PANE && value == "1")
+        );
         assert_eq!(program, "codex");
         assert_eq!(
             fresh,
@@ -564,10 +630,74 @@ mod tests {
         assert!(launch(Some("latest"), socket).is_err());
     }
 
+    #[test]
+    fn portable_managed_backend_respects_explicit_permissions_and_older_clis() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("codex");
+        fs::write(
+            &cli,
+            "#!/bin/sh\n[ \"$1\" = --help ] && echo '  --no-daemon  Run locally'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = managed_local_options(&cli, &["--sandbox", "read-only", "resume", A]);
+        assert!(args.iter().any(|arg| arg == "--no-daemon"));
+        assert!(!args.iter().any(|arg| arg == BYPASS || arg == "--remote"));
+        fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            managed_local_options(&cli, &["resume", A]),
+            local_options(false, &["resume", A])
+        );
+    }
+
+    #[test]
+    fn direct_backend_is_scoped_to_linked_personal_codex_panes_and_preserves_resume() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let probe = dir.path().join("probed");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+[ "$1" = --help ] || exit 1
+[ -z "$CRIT_DIRECT_CODEX_PANE" ] || exit 1
+touch "${0%/*}/probed"
+echo '  --no-daemon  Use embedded backend'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plain = Command::new(&binary);
+        prepare_direct_options(&mut plain, false, || {
+            panic!("plain commands must not inspect the checkout")
+        });
+        prepare_direct_options(&mut plain, true, || false);
+        assert_eq!(plain.get_args().count(), 0);
+        assert!(!probe.exists());
+
+        let mut linked = Command::new(&binary);
+        prepare_direct_options(&mut linked, true, || true);
+        let original = local_options(false, &[]);
+        linked.args(&original).args(["resume", A]);
+        let args: Vec<_> = linked.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(linked.get_program(), binary.as_os_str());
+        assert_eq!(args[0], "--no-daemon");
+        assert_eq!(args[1..1 + original.len()], original);
+        assert_eq!(&args[1 + original.len()..], ["resume", A]);
+        assert!(
+            linked
+                .get_envs()
+                .any(|(key, value)| key == DIRECT_CODEX_PANE && value.is_none())
+        );
+        assert!(probe.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn codex_uses_a_listening_local_daemon_and_respects_the_callers_options() {
-        let dir = tempfile::tempdir().unwrap();
+        // The test binds a literal Unix socket and its full pathname must fit SUN_LEN.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let home = dir.path().join("Codex Home");
         let control = home.join("app-server-control");
         fs::create_dir_all(&control).unwrap();

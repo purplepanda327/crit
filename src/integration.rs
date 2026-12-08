@@ -506,10 +506,23 @@ fn file_url(path: &Path) -> Result<String> {
 pub enum Resume<'a> {
     /// This exact chat: an OMP session file or an OpenCode session ID.
     Chat(&'a str),
+    /// The sole receiver of a fenced, interrupted turn may continue it once.
+    Interrupted(&'a str),
     /// The agent's own `--continue`. OMP's picks the newest chat of the working folder;
     /// OpenCode's searches the whole project, so restore names that folder's chat instead.
     Continue,
 }
+
+impl<'a> Resume<'a> {
+    pub(crate) fn identity(self) -> Option<&'a str> {
+        match self {
+            Self::Chat(id) | Self::Interrupted(id) => Some(id),
+            Self::Continue => None,
+        }
+    }
+}
+
+const CONTINUE_HANDOFF: &str = "This chat moved during the previous turn. Continue the user's unfinished task from the saved chat and checkout. Check the outcome of any interrupted command before repeating it.";
 
 /// What `command` launches: the program, its arguments, and the environment it adds.
 pub type Launch = (String, Vec<String>, Vec<(String, String)>);
@@ -528,11 +541,15 @@ pub fn command(
     match Agent::from_kind(kind) {
         Some(agent @ (Agent::Codex | Agent::Claude | Agent::Gemini)) => {
             let id = match resume {
-                Some(Resume::Chat(id)) if crate::native_chat::is_uuid(id) => Some(id),
+                Some(Resume::Chat(id) | Resume::Interrupted(id))
+                    if crate::native_chat::is_uuid(id) =>
+                {
+                    Some(id)
+                }
                 None => None,
                 _ => bail!("expected an exact {kind} chat UUID"),
             };
-            return match agent {
+            let (program, mut args, env) = match agent {
                 Agent::Codex => crate::codex_chat::launch(id, socket),
                 Agent::Claude => {
                     let args = crate::claude_chat::args(id)?;
@@ -568,7 +585,15 @@ pub fn command(
                     Ok((kind.into(), args, env))
                 }
                 _ => unreachable!(),
-            };
+            }?;
+            if matches!(resume, Some(Resume::Interrupted(_))) {
+                anyhow::ensure!(
+                    matches!(agent, Agent::Codex | Agent::Claude),
+                    "this agent cannot continue an interrupted turn"
+                );
+                args.push(CONTINUE_HANDOFF.into());
+            }
+            return Ok((program, args, env));
         }
         Some(Agent::Omp | Agent::OpenCode) => {}
         _ => bail!("unsupported agent {kind:?}"),
@@ -606,7 +631,7 @@ fn launch(
                 .to_owned(),
         ),
     ];
-    if let Some(Resume::Chat(identity)) = resume {
+    if let Some(identity) = resume.and_then(Resume::identity) {
         env.push(("CRIT_RESUME_ID".into(), identity.into()));
     }
     // OpenCode has no flag for it: Crit's plugin adds it to every request's system prompt.
@@ -630,6 +655,9 @@ fn launch(
         }
         match resume {
             Some(Resume::Chat(identity)) => args.extend(["--resume".into(), identity.into()]),
+            Some(Resume::Interrupted(identity)) => {
+                args.extend(["--restore".into(), identity.into()])
+            }
             Some(Resume::Continue) => args.push("--continue".into()),
             None => {}
         }
@@ -641,6 +669,7 @@ fn launch(
         args.push("--standalone".into());
         match resume {
             Some(Resume::Chat(identity)) => args.extend(["--session".into(), identity.into()]),
+            Some(Resume::Interrupted(_)) => bail!("this agent cannot continue an interrupted turn"),
             Some(Resume::Continue) => args.push("--continue".into()),
             None => {}
         }

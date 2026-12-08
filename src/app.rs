@@ -1257,6 +1257,8 @@ type LinkIds = HashMap<u64, PaneJob>;
 struct PaneJob {
     id: Option<link::JobId>,
     reporting_group: Option<libc::pid_t>,
+    /// Exact chat of the stopped supervisor while its checkpoint travels.
+    paused_resume: Option<String>,
     seen: bool,
 }
 
@@ -1268,6 +1270,13 @@ struct WindowLink {
     next_publish: Instant,
     next_refresh: Instant,
     next_inbox: Instant,
+    owns_workspace: bool,
+    /// Incoming claims stay locked until the workspace saves their stable job IDs.
+    settling: Vec<link::HandoffClaim>,
+    handoffs: Option<link::PendingHandoffs>,
+    preparing: Option<link::JobId>,
+    retry_handoffs: HashMap<link::JobId, Instant>,
+    drain: Option<offload::Drain>,
 }
 
 impl WindowLink {
@@ -1295,13 +1304,22 @@ impl WindowLink {
             }
         });
         let now = Instant::now();
+        let handoffs = state_dir
+            .as_ref()
+            .map(|dir| link::PendingHandoffs::new(&link::Requests::new(config_dir, dir)));
         Self {
+            handoffs,
             state_dir,
             publisher,
             inventory: Vec::new(),
             next_publish: now,
             next_refresh: now,
             next_inbox: now,
+            owns_workspace,
+            settling: Vec::new(),
+            preparing: None,
+            retry_handoffs: HashMap::new(),
+            drain: None,
         }
     }
 }
@@ -2123,7 +2141,11 @@ impl App {
         restore::SavedSession {
             label: pane.label.clone(),
             kind: kind.into(),
-            resume,
+            resume: self
+                .link_ids
+                .get(&pane.id)
+                .and_then(|job| job.paused_resume.clone())
+                .or(resume),
             cwd: (native && cwd != workspace && cwd.is_absolute() && cwd.to_str().is_some())
                 .then(|| cwd.to_owned()),
             job: self
@@ -2332,7 +2354,12 @@ impl App {
                 } else {
                     // A later owner may restore these IDs from the last successful
                     // checkpoint. The now-independent window needs its own IDs.
-                    self.link_ids.clear();
+                    self.link_ids.retain(|_, pane| {
+                        window
+                            .settling
+                            .iter()
+                            .any(|claim| pane.id.as_ref() == Some(&claim.handoff.job))
+                    });
                     window.next_publish = Instant::now();
                 }
             }
@@ -3335,7 +3362,16 @@ impl App {
         let Some((slot, workspace, index)) = self.find_session(id) else {
             return Ok(());
         };
+        let moving = self
+            .link_ids
+            .get(&id)
+            .is_some_and(|job| job.paused_resume.is_some());
         let session = &mut self.project_mut(slot).workspaces[workspace].sessions[index];
+        if moving {
+            session.state = AgentState::Exited;
+            session.completed = false;
+            return Ok(());
+        }
         session.refresh_program_status(true);
         let closes = match session.kind.as_str() {
             "shell" => true,
@@ -4265,6 +4301,13 @@ impl App {
                         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
                     let choice = match key.code {
                         KeyCode::Char('y' | 'Y') if confirm_key => Some(0),
+                        KeyCode::Char('m' | 'M')
+                            if confirm_key
+                                && matches!(confirm, Confirm::Quit)
+                                && self.offers_shutdown_handoff() =>
+                        {
+                            Some(1)
+                        }
                         KeyCode::Char('n' | 'N') if confirm_key => Some(2),
                         KeyCode::Enter => match confirm {
                             Confirm::CloseWorktree { selected } => Some(*selected),
@@ -4275,6 +4318,16 @@ impl App {
                     if let Some(choice @ (0 | 1)) = choice {
                         let index = self.focused_index();
                         match confirm {
+                            Confirm::Quit if choice == 1 => {
+                                retain = false;
+                                self.begin_shutdown_handoff(Duration::from_secs(600));
+                                if !self.should_quit {
+                                    self.show_alert(
+                                        "Linked devices",
+                                        "Handing off eligible chats before quitting.",
+                                    );
+                                }
+                            }
                             Confirm::Quit => self.should_quit = true,
                             Confirm::CloseWorktree { .. } if choice == 0 => {
                                 retain = false;
@@ -5534,6 +5587,8 @@ impl App {
                     return Ok(false);
                 }
             }
+            Event::HandoffPrepared { job, result } => self.handoff_prepared(job, result),
+            Event::DrainOnShutdown => self.begin_shutdown_handoff(Duration::from_secs(25)),
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
             Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
             Event::ViewResized {
@@ -5553,7 +5608,11 @@ impl App {
                 }
             }
             Event::Error(error) => self.show_error(error),
-            Event::Shutdown => self.should_quit = true,
+            Event::Shutdown => {
+                if self.link.as_ref().is_none_or(|w| w.drain.is_none()) {
+                    self.should_quit = true;
+                }
+            }
         }
         Ok(true)
     }
@@ -6157,7 +6216,8 @@ fn finish_startup_updates(
         }
         let next_frame = Duration::from_millis((step + 1) * FRAME_MS);
         match rx.recv_timeout(next_frame.saturating_sub(started.elapsed())) {
-            Ok(Event::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Ok(Event::Shutdown | Event::DrainOnShutdown)
+            | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
             Ok(Event::Input(crossterm::event::Event::Key(key)))
                 if key.kind != KeyEventKind::Release =>
             {
@@ -6339,7 +6399,7 @@ fn choose_project(
                 }
             },
             Event::Error(failure) => error = Some(failure),
-            Event::Shutdown => return Ok(None),
+            Event::Shutdown | Event::DrainOnShutdown => return Ok(None),
             _ => redraw = false,
         }
     }
@@ -6352,6 +6412,7 @@ fn choose_project(
 #[expect(clippy::too_many_arguments)]
 fn restore_projects(
     snapshot: &restore::Snapshot,
+    ownership: Option<&link::Requests>,
     settings: &Settings,
     socket: &Path,
     limiter: &limits::Limiter,
@@ -6443,6 +6504,7 @@ fn restore_projects(
     for (index, saved) in snapshot.projects.iter().enumerate() {
         let Some(mut project) = restore_project(
             saved,
+            ownership,
             settings,
             &mut opencode_chats,
             &mut spawn,
@@ -6469,6 +6531,7 @@ fn restore_projects(
 /// `spawn`. Every item that cannot be reopened adds a line to `skipped`.
 fn restore_project(
     saved: &restore::SavedProject,
+    ownership: Option<&link::Requests>,
     settings: &Settings,
     opencode_chats: &mut Result<integration::OpencodeChats, String>,
     spawn: &mut impl FnMut(&str, Option<integration::Resume<'_>>, &Path) -> Result<Session>,
@@ -6512,6 +6575,20 @@ fn restore_project(
         workspace.source = saved_workspace.source.clone();
         let mut sessions = Vec::with_capacity(saved_workspace.sessions.len());
         for saved_session in &saved_workspace.sessions {
+            if let (Some(ownership), Some(job)) = (ownership, &saved_session.job) {
+                match job.parse().and_then(|id| ownership.can_restore(&id)) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        sessions.push(None);
+                        continue;
+                    }
+                    Err(error) => {
+                        skipped.push(format!("Could not verify ownership of {job}: {error:#}"));
+                        sessions.push(None);
+                        continue;
+                    }
+                }
+            }
             if AgentKind::from_kind(&saved_session.kind)
                 .is_some_and(|agent| !settings.allows(agent))
             {
@@ -6720,8 +6797,8 @@ fn start_terminal_input(
         std::thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
-                if signals.forever().next().is_some() {
-                    let _ = signal_tx.send(Event::Shutdown);
+                if let Some(signal) = signals.forever().next() {
+                    let _ = signal_tx.send(Event::from_shutdown_signal(signal));
                 }
             })?;
         signal_handle
@@ -6837,7 +6914,7 @@ pub fn run_settings() -> Result<()> {
             }
             Event::WindowColors(_) => {}
             Event::Error(message) => anyhow::bail!("{message}"),
-            Event::Shutdown => break false,
+            Event::Shutdown | Event::DrainOnShutdown => break false,
             _ => redraw = false,
         }
     };
@@ -6939,9 +7016,20 @@ pub fn run(
     let limiter = limits::Limiter::new(server.directory(), cpu_percent, cpu_limited);
     let mut next_session = 1;
     let mut link_ids = LinkIds::new();
+    let settings_path = Settings::path()?;
+    let link_state = restore::state_directory();
+    let ownership = link_state
+        .as_ref()
+        .ok()
+        .map(|state| link::Requests::new(settings_path.parent().unwrap(), state));
+    anyhow::ensure!(
+        snapshot.is_none() || ownership.is_some(),
+        "Cannot check saved job ownership without the workspace state directory"
+    );
     let (restored, skipped) = match &snapshot {
         Some(snapshot) => restore_projects(
             snapshot,
+            ownership.as_ref(),
             &settings,
             &server.socket_path,
             &limiter,
@@ -7030,10 +7118,9 @@ pub fn run(
         }
     };
     let active = project.active;
-    let settings_path = Settings::path()?;
     let link = Some(WindowLink::open(
         settings_path.parent().unwrap(),
-        restore::state_directory().ok(),
+        link_state.ok(),
         store.is_some(),
         &tx,
         &mut warnings,
@@ -7222,6 +7309,8 @@ pub fn run(
             }
         }
         redraw |= app.checkpoint(&mut store);
+        app.settle_handoffs(store.is_some());
+        app.advance_shutdown_handoff();
         let deadline = if let Some(retry) = retry_at {
             // The reader wakes us early when a synchronized update ends or a resized pane
             // first repaints. A silent pane needs only its deadline.
@@ -8314,6 +8403,7 @@ mod tests {
             let mut skipped = Vec::new();
             let restored = restore_project(
                 &snapshot.projects[0],
+                None,
                 &Settings::default(),
                 &mut Ok(integration::OpencodeChats::default()),
                 &mut |_, _, cwd| {
@@ -8370,6 +8460,7 @@ mod tests {
         let mut skipped = Vec::new();
         let restored = restore_project(
             &snapshot.projects[0],
+            None,
             &Settings::default(),
             &mut Ok(integration::OpencodeChats::default()),
             &mut |_, _, cwd| {
@@ -9803,6 +9894,7 @@ mod tests {
         let mut next_session = 1;
         let (restored, skipped) = restore_projects(
             &both,
+            None,
             &Settings::default(),
             &socket,
             &limiter,
@@ -9858,6 +9950,7 @@ mod tests {
         let only_gone = snapshot(vec![saved(&gone, &["shell"], false)], 0);
         let (restored, skipped) = restore_projects(
             &only_gone,
+            None,
             &Settings::default(),
             &socket,
             &limiter,
@@ -9972,6 +10065,7 @@ mod tests {
             let mut skipped = Vec::new();
             restore_project(
                 &saved,
+                None,
                 &Settings::default(),
                 &mut discovery,
                 &mut |kind, resume, cwd| {
@@ -9980,8 +10074,10 @@ mod tests {
                     resumed.push(match resume {
                         Some(integration::Resume::Chat(identity)) => Some(identity.to_owned()),
                         None => None,
-                        Some(integration::Resume::Continue) => {
-                            panic!("project-wide continue is unsafe")
+                        Some(
+                            integration::Resume::Continue | integration::Resume::Interrupted(_),
+                        ) => {
+                            panic!("a workspace restore must only reopen the exact chat")
                         }
                     });
                     anyhow::bail!("recorded spawn")
@@ -10046,6 +10142,7 @@ mod tests {
         for fail in [true, false, false] {
             let project = restore_project(
                 &saved,
+                None,
                 &Settings::default(),
                 &mut chats,
                 &mut |_, resume, cwd| {
@@ -12353,6 +12450,7 @@ mod tests {
         let saved = app.snapshot();
         let restored = restore_project(
             &saved.projects[0],
+            None,
             &Settings::default(),
             &mut Ok(integration::OpencodeChats::default()),
             &mut |_, _, _| unreachable!(),

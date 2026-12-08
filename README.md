@@ -1,6 +1,6 @@
 # Crit
 
-Crit is a terminal workspace for Linux and macOS for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
+Crit is a Linux and macOS terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
 
 ## Get started
 
@@ -24,10 +24,11 @@ Closing the terminal tab or window ends a plain `crit` session and releases its 
 
 | Action | How |
 | --- | --- |
-| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. To run the agent elsewhere, select the row named for the paired device: **MacBook · its checkout as it is**, for example. The agent runs there; its terminal opens here. |
+| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked personal project, **This checkout · automatic host** picks a ready device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
 | See what’s running | Press **F4** for projects, workspaces, and live pane previews. Open **Tools** to manage Compose services and checks. |
 | See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Filtering leaves your current pane focused. Click a personal chat to use it on its host; Work chats on other profiles are status-only. **F4**, then **a**, lists all jobs. See [Linked environments](docs/linked-instances-handoff.md). |
 | Move a job to another device | In **F4**, select a session and press **m** to send it, with its checkout and chat, to a paired device. On a **Personal** row, **m** brings that job here. |
+| Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake personal peer before Crit quits. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |

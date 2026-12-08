@@ -85,9 +85,16 @@ impl<R: Read + AsRawFd, W: Write + AsRawFd> Stream<R, W> {
         self.watch = Some(watch);
     }
 
+    pub fn input_fd(&self) -> libc::c_int {
+        self.input.as_raw_fd()
+    }
+
     /// The descriptors, unless the peer sent more than the frames that were read.
     pub fn into_inner(self) -> Option<(R, W)> {
-        (self.start == self.end).then_some((self.input, self.output))
+        if self.start != self.end {
+            return None;
+        }
+        Some((self.input, self.output))
     }
 
     pub fn receive(&mut self, deadline: Instant, stop: Option<&Stop>) -> io::Result<Frame<'_>> {
@@ -282,13 +289,13 @@ pub(super) fn stopped(stop: Option<&Stop>) -> bool {
     stop.is_some_and(Stop::is_stopped)
 }
 
-struct Flags {
+pub(super) struct Flags {
     fd: libc::c_int,
     restore: Option<libc::c_int>,
 }
 
 impl Flags {
-    fn nonblocking(fd: libc::c_int) -> io::Result<Self> {
+    pub(super) fn nonblocking(fd: libc::c_int) -> io::Result<Self> {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags == -1 {
             return Err(io::Error::last_os_error());
@@ -318,6 +325,44 @@ impl Drop for Flags {
 pub(super) struct DialChild(Child);
 pub(super) type DialStream = Stream<ChildStdout, ChildStdin>;
 
+/// The argv stored by `crit link pair --ssh`, including in existing profiles.
+pub(super) fn ssh_command(destination: &str) -> [&str; 7] {
+    [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        destination,
+        "crit",
+        "link",
+        "serve",
+    ]
+}
+
+fn command(argv: &[String]) -> Command {
+    let mut command = Command::new(&argv[0]);
+    if let Some(destination) = argv.get(3)
+        && argv == ssh_command(destination)
+    {
+        // Keep the binary channel intact even for an interactive SSH alias. Use an
+        // existing control socket when configured, but a disposable Crit child should
+        // never become the master for other sessions. Keepalives bound a silent outage
+        // on the terminal and file connections that outlive the status handshake.
+        command.args([
+            "-T",
+            "-o",
+            "RemoteCommand=none",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
+    }
+    command.args(&argv[1..]);
+    command
+}
+
 impl DialChild {
     pub fn start(argv: &[String]) -> Result<(Self, DialStream)> {
         let (child, output, input) = Self::spawn(argv)?;
@@ -327,8 +372,7 @@ impl DialChild {
     /// The transport with its output and its input.
     pub fn spawn(argv: &[String]) -> Result<(Self, ChildStdout, ChildStdin)> {
         let mut child = Self(
-            Command::new(&argv[0])
-                .args(&argv[1..])
+            command(argv)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -349,5 +393,33 @@ impl Drop for DialChild {
             libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
         }
         let _ = self.0.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rejecting_early_data_restores_the_inherited_descriptors_flags() {
+        let (inherited, mut peer) = UnixStream::pair().unwrap();
+        let flags = || unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_GETFL) };
+        let before = flags();
+        let mut stream = Stream::new(
+            inherited.try_clone().unwrap(),
+            inherited.try_clone().unwrap(),
+        )
+        .unwrap();
+        assert_ne!(flags() & libc::O_NONBLOCK, 0);
+        peer.write_all(b"ready\nearly data").unwrap();
+        assert!(matches!(
+            stream
+                .receive(Instant::now() + Duration::from_secs(1), None)
+                .unwrap(),
+            Frame::Line(b"ready")
+        ));
+        assert!(stream.into_inner().is_none());
+        assert_eq!(flags(), before);
     }
 }

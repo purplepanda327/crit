@@ -499,6 +499,70 @@ fn a_dropped_transport_redials_without_duplicate_rows_and_dies_with_the_runtime(
 }
 
 #[test]
+fn a_stalled_ssh_handshake_cannot_delay_a_healthy_peers_jobs_or_reconnect_it() {
+    let (tmp, dirs) = dirs();
+    init(&dirs, false);
+    let fixture = |script: &str, args: Vec<String>| {
+        let mut command = vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            "link-fixture".into(),
+            tmp.path().to_str().unwrap().into(),
+        ];
+        command.extend(args);
+        Some(command)
+    };
+    install_peer(
+        &dirs,
+        "asleep",
+        CALLER,
+        false,
+        fixture(
+            r#"read -r hello && echo started > "$1/stalled" && read -r never"#,
+            vec![],
+        ),
+    );
+    let welcome = json!({"type":"welcome", "device":OTHER, "work":false});
+    let jobs = json!({"type":"jobs", "jobs":[job_json(OTHER, false)]});
+    install_peer(
+        &dirs,
+        "online",
+        OTHER,
+        false,
+        fixture(
+            r#"read -r hello || exit 1
+            echo started >> "$1/online"
+            echo "$2"
+            while read -r line; do
+                if test -e "$1/job"; then echo "$3"; else echo '{"type":"jobs","jobs":[]}'; fi
+            done"#,
+            vec![welcome.to_string(), jobs.to_string()],
+        ),
+    );
+    let timing = Timing {
+        handshake: Duration::from_secs(30),
+        heartbeat: Duration::from_millis(20),
+        tick: Duration::from_millis(3),
+        ..Timing::DEFAULT
+    };
+    let _runtime = Runtime::with_timing(dirs.clone(), true, || {}, timing, || NOW)
+        .unwrap()
+        .unwrap();
+    await_condition(|| tmp.path().join("stalled").is_file() && peer_view(&dirs, NOW)[1].reachable);
+    dirs.unpair("asleep").unwrap();
+    fs::write(tmp.path().join("job"), "").unwrap();
+    await_condition(|| peer_view(&dirs, NOW)[0].jobs.len() == 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("online"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn dropping_or_unpairing_interrupts_a_blocked_dialer_and_reaps_the_child() {
     for unpair in [false, true] {
         let (temp, dirs) = dirs();
@@ -966,7 +1030,7 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
         !answers.is_empty()
     });
     assert!(
-        matches!(&answers[..], [Inbound::Answer { request: answered, ok: true, text }] if *answered == request && text.is_empty())
+        matches!(&answers[..], [Inbound::Answer { device: sender, request: answered, ok: true, text }] if *sender == device && *answered == request && text.is_empty())
     );
 
     client.get_mut().shutdown(Shutdown::Write).unwrap();

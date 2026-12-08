@@ -171,7 +171,10 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
             }
             libc::pthread_sigmask(libc::SIG_SETMASK, &inherited, std::ptr::null_mut());
         }
-        let error = Command::new(&command[0])
+        let mut child = Command::new(&command[0]);
+        #[cfg(target_os = "macos")]
+        crate::codex_chat::prepare_direct_pane(&mut child);
+        let error = child
             .args(&command[1..])
             .env("CRIT_AGENT_PID", std::process::id().to_string())
             .env("CRIT_PANE_PID", pane)
@@ -344,6 +347,21 @@ impl PaneChild {
     #[cfg(not(target_os = "linux"))]
     pub(super) fn is_reaped(&self) -> bool {
         *self.reaped.lock()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn wait_for_handoff(&self) -> io::Result<()> {
+        let mut reaped = self.reaped.lock();
+        self.done
+            .wait_while_for(&mut reaped, |done| !*done, Duration::from_secs(5));
+        if *reaped {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the source supervisor is still running",
+            ))
+        }
     }
 
     pub(super) fn until_reaped(&self) {

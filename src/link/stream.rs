@@ -12,7 +12,7 @@ use super::{
     requests::{Note, View},
     store::{Config, Dirs, Peer, Subscription, secret_eq},
     sync,
-    transport::DialChild,
+    transport::{DialChild, Flags, ready},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -27,10 +27,6 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -268,14 +264,22 @@ fn join(
                 if let Some(reason) = refused() {
                     break Err(anyhow::anyhow!("{reason}"));
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     break Err(anyhow::anyhow!(
                         "{} did not connect. Check that Crit is open there and is this version.",
                         peer.label
                     ));
                 }
-                thread::sleep(Duration::from_millis(50));
+                // A new connection or an unpair wakes us immediately. Check the request's
+                // answer between waits in case the owner refused it through the status link.
+                let mut fds = [
+                    pollfd(listener.as_raw_fd(), libc::POLLIN),
+                    pollfd(pairing.watch.fd(), libc::POLLIN),
+                ];
+                ready(&mut fds, deadline.min(now + Duration::from_millis(200)))?;
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => break Err(error.into()),
         }
     };
@@ -290,15 +294,34 @@ fn join(
 
 /// `crit link serve`, called for a stream: finds this device's end by its socket, where that
 /// end may still be on its way.
-pub(super) fn find(pairing: &Pairing<'_>, stream: &RequestId) -> Result<(File, File)> {
+pub(super) fn find(
+    pairing: &Pairing<'_>,
+    stream: &RequestId,
+    input: RawFd,
+) -> Result<(File, File)> {
     std::env::set_current_dir(socket_folder(pairing.dirs)?)?;
-    find_at(
+    let local = find_at(
         Path::new("."),
         &pairing.peer.device,
         stream,
         Instant::now() + PATIENCE - Duration::from_secs(3),
-        || pairing.check_notification(),
-    )
+        |until| {
+            let mut fds = [
+                pollfd(input, libc::POLLIN),
+                pollfd(pairing.watch.fd(), libc::POLLIN),
+            ];
+            ready(&mut fds, until)?;
+            // The dialer waits for "ready" before sending terminal data. EOF or early
+            // data ends the wait for a local socket that may never appear.
+            ensure!(fds[0].revents == 0, "the terminal connection closed");
+            if fds[1].revents != 0 {
+                pairing.notified()?;
+            }
+            Ok(())
+        },
+    )?;
+    pairing.check_notification()?;
+    Ok(local)
 }
 
 fn find_at(
@@ -306,11 +329,10 @@ fn find_at(
     device: &DeviceId,
     stream: &RequestId,
     deadline: Instant,
-    mut check: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(Instant) -> Result<()>,
 ) -> Result<(File, File)> {
     let path = folder.join(socket_name(device, stream));
     loop {
-        check()?;
         match UnixStream::connect(&path) {
             Ok(socket) => return halves(socket),
             Err(error)
@@ -319,12 +341,9 @@ fn find_at(
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                ensure!(
-                    !remaining.is_zero(),
-                    "no terminal waits for this connection"
-                );
-                thread::sleep(remaining.min(Duration::from_millis(100)));
+                let now = Instant::now();
+                ensure!(now < deadline, "no terminal waits for this connection");
+                wait(deadline.min(now + Duration::from_millis(100)))?;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error).context("connecting to the waiting terminal"),
@@ -374,12 +393,12 @@ fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
 /// All I/O in a relay waits for the descriptor or the shared cancellation socket. A hung
 /// writer cannot keep the other direction alive after EOF, or escape the transport's guard.
 struct RelayIo<'a> {
+    _flags: Flags,
     file: File,
     stop: &'a UnixStream,
     pairing: &'a Pairing<'a>,
     /// A stalled write must also wake when the endpoint it got bytes from closes.
     source: RawFd,
-    flags: libc::c_int,
 }
 
 impl<'a> RelayIo<'a> {
@@ -389,39 +408,35 @@ impl<'a> RelayIo<'a> {
         pairing: &'a Pairing<'a>,
         source: RawFd,
     ) -> io::Result<Self> {
-        let fd = file.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0
-            || (flags & libc::O_NONBLOCK == 0
-                && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0)
-        {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Self {
+            _flags: Flags::nonblocking(file.as_raw_fd())?,
             file,
             stop,
             pairing,
             source,
-            flags,
         })
     }
 
-    fn ready(&self, event: libc::c_short, timeout: libc::c_int) -> io::Result<bool> {
+    /// False when the additional descriptor woke the caller before I/O.
+    fn ready(&self, event: libc::c_short, wake: Option<RawFd>) -> io::Result<bool> {
         let mut fds = [
             pollfd(self.file.as_raw_fd(), event),
             pollfd(self.stop.as_raw_fd(), libc::POLLIN),
             pollfd(self.pairing.watch.fd(), libc::POLLIN),
             pollfd(self.source, 0),
+            pollfd(wake.unwrap_or(-1), libc::POLLIN),
         ];
         loop {
-            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } {
-                0 => return Ok(false),
+            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } {
                 n if n > 0 => {
                     if fds[1].revents != 0 {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
                     if fds[2].revents != 0 {
                         self.pairing.notified().map_err(io::Error::other)?;
+                    }
+                    if fds[4].revents != 0 {
+                        return Ok(false);
                     }
                     if fds[0].revents != 0 {
                         return Ok(true);
@@ -446,7 +461,7 @@ impl<'a> RelayIo<'a> {
         mut io: impl FnMut(&mut File) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
-            self.ready(event, -1)?;
+            self.ready(event, None)?;
             match io(&mut self.file) {
                 Err(error)
                     if matches!(
@@ -455,14 +470,6 @@ impl<'a> RelayIo<'a> {
                     ) => {}
                 result => return result,
             }
-        }
-    }
-}
-
-impl Drop for RelayIo<'_> {
-    fn drop(&mut self) {
-        if self.flags & libc::O_NONBLOCK == 0 {
-            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, self.flags) };
         }
     }
 }
@@ -598,8 +605,10 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
         reader.file.as_raw_fd(),
     )?;
     let raw = Raw::enter()?;
-    let resized = Arc::new(AtomicBool::new(true));
-    let signal = signal_hook::flag::register(libc::SIGWINCH, Arc::clone(&resized))?;
+    let (resized, mut wake_resize) = UnixStream::pair()?;
+    // The size may have changed since we originally asked to view this job.
+    wake_resize.write_all(b"x")?;
+    let signal = signal_hook::low_level::pipe::register(libc::SIGWINCH, wake_resize)?;
     let viewed = thread::scope(|scope| -> Result<bool> {
         let displayed = thread::Builder::new().spawn_scoped(scope, || {
             let result = display(&mut reader, &mut output);
@@ -644,15 +653,19 @@ fn display(mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
 fn type_in(
     input: &mut RelayIo<'_>,
     writer: &mut RelayIo<'_>,
-    resized: &AtomicBool,
+    mut resized: &UnixStream,
 ) -> io::Result<()> {
     let mut bytes = [0; 8192];
     loop {
-        if resized.swap(false, Ordering::AcqRel) {
+        if !input.ready(libc::POLLIN, Some(resized.as_raw_fd()))? {
+            match resized.read(&mut [0; 256]) {
+                Ok(0) => return Ok(()),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
             let (rows, cols) = terminal_size()?;
             write_frame(&mut *writer, RESIZE, &resize_frame(rows, cols))?;
-        }
-        if !input.ready(libc::POLLIN, 100)? {
             continue;
         }
         match input.file.read(&mut bytes) {
@@ -744,7 +757,7 @@ mod tests {
         let stream = "3".repeat(32).parse().unwrap();
         let other_stream = "4".repeat(32).parse().unwrap();
         let (listener, path) = listen(folder, &owner, &stream).unwrap();
-        let find = |peer, stream| find_at(folder, peer, stream, Instant::now(), || Ok(()));
+        let find = |peer, stream| find_at(folder, peer, stream, Instant::now(), |_| Ok(()));
         assert!(find(&other_peer, &stream).is_err());
         assert!(find(&owner, &other_stream).is_err());
         assert!(listen(folder, &owner, &stream).is_err());

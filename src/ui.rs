@@ -3213,7 +3213,12 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         }
         Modal::Confirm(confirm) => {
             let panel = dialog(frame, "Confirm", 76, 14, 6);
-            let message = confirmation_message(confirm, panel.content);
+            let mut message = confirmation_message(confirm, panel.content);
+            if matches!(confirm, Confirm::Quit) && app.offers_shutdown_handoff() {
+                message
+                    .to_mut()
+                    .push_str("\nm  Hand off eligible chats and quit");
+            }
             draw_confirmation(frame, panel, &message, &ink);
         }
         Modal::Removal { tree, error, .. } => {
@@ -3470,7 +3475,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             } else if detail.width < 48 {
                 "Checkout + chat move.\nSession closes here."
             } else {
-                "Its checkout and chat go there. The session closes here once it is open there."
+                "Crit stops this agent, then sends its checkout and saved chat to the other device."
             };
             frame.render_widget(
                 Paragraph::new(consequences)

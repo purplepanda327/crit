@@ -32,6 +32,13 @@ pub fn pack(kind: &str, resume: &str, cwd: &Path) -> Result<Vec<(String, Vec<u8>
     pack_in(&Store::locate(kind, cwd)?, resume, cwd)
 }
 
+/// Checks the package layout and the agent named by a linked chat checkpoint before storage.
+pub(crate) fn validate_checkpoint(files: &[(String, Vec<u8>)], kind: &str) -> Result<()> {
+    let package = Package::open(files)?;
+    ensure!(package.meta.kind == kind, INVALID);
+    validate_layout(&package)
+}
+
 /// Installs a packed chat for a pane that will run `kind`'s agent in `cwd` on this device.
 /// Returns the identity to resume it with.
 pub fn unpack(files: &[(String, Vec<u8>)], cwd: &Path) -> Result<String> {
@@ -222,8 +229,96 @@ fn pack_in(store: &Store, resume: &str, cwd: &Path) -> Result<Vec<(String, Vec<u
     Ok(packed)
 }
 
+/// All package-level checks run before acknowledging a checkpoint or touching a native store.
+fn validate_layout(package: &Package<'_>) -> Result<()> {
+    match package.meta.kind.as_str() {
+        "claude" => {
+            let id = &package.meta.id;
+            let transcript = format!("{id}.jsonl");
+            ensure!(
+                is_uuid(id)
+                    && package
+                        .files()
+                        .enumerate()
+                        .all(|(index, (path, _))| match index {
+                            0 => path == transcript,
+                            _ => path
+                                .strip_prefix(id.as_str())
+                                .is_some_and(|rest| rest.starts_with('/')),
+                        })
+                    && !package.data.is_empty(),
+                INVALID
+            );
+        }
+        "codex" => {
+            let id = &package.meta.id;
+            let mut files = package.files();
+            let (Some((path, _)), None) = (files.next(), files.next()) else {
+                bail!(INVALID);
+            };
+            let mut parts = path.split('/');
+            let mut date = |digits| {
+                parts.next().is_some_and(|part| {
+                    part.len() == digits && part.bytes().all(|b| b.is_ascii_digit())
+                })
+            };
+            ensure!(
+                is_uuid(id)
+                    && date(4)
+                    && date(2)
+                    && date(2)
+                    && parts
+                        .next()
+                        .is_some_and(|name| rollout_thread(name) == Some(id.as_str()))
+                    && parts.next().is_none()
+                    && path.bytes().all(
+                        |b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')
+                    ),
+                INVALID
+            );
+        }
+        "gemini" => {
+            let id = &package.meta.id;
+            let mut files = package.files();
+            let (Some((name, data)), None) = (files.next(), files.next()) else {
+                bail!(INVALID);
+            };
+            ensure!(
+                is_uuid(id)
+                    && !name.contains('/')
+                    && gemini_named(name, id)
+                    && gemini_holds(data, id),
+                INVALID
+            );
+        }
+        "omp" => {
+            let mut files = package.files();
+            let (session, data) = files.next().context(INVALID)?;
+            let name = session.strip_prefix("sessions/").context(INVALID)?;
+            let stem = name.strip_suffix(".jsonl").context(INVALID)?;
+            ensure!(
+                !name.contains('/') && omp_session(data).as_ref() == Some(&package.meta.id),
+                INVALID
+            );
+            let beside = format!("sessions/{stem}/");
+            for (path, data) in files {
+                ensure!(
+                    match path.strip_prefix("blobs/") {
+                        Some(hash) => is_blob(hash) && hex(Sha256::digest(data)) == hash,
+                        None => path.starts_with(&beside),
+                    },
+                    INVALID
+                );
+            }
+        }
+        _ => bail!(INVALID),
+    }
+    Ok(())
+}
+
 fn unpack_in(store: &Store, package: &Package<'_>, cwd: &Path) -> Result<String> {
     ensure!(package.meta.kind == store.kind(), INVALID);
+    validate_layout(package)?;
     let folder = cwd
         .canonicalize()
         .with_context(|| format!("{} is not a folder on this device", cwd.display()))?;
@@ -510,6 +605,7 @@ fn install(path: &Path, data: &[u8]) -> Result<()> {
         file.write_all(data)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
+        fs::File::open(dir)?.sync_all()?;
         Ok(())
     };
     write().with_context(|| format!("writing {}", path.display()))
@@ -617,21 +713,6 @@ fn unpack_claude(
     here: &str,
 ) -> Result<String> {
     let id = &package.meta.id;
-    let transcript = format!("{id}.jsonl");
-    ensure!(
-        is_uuid(id)
-            && package
-                .files()
-                .enumerate()
-                .all(|(index, (path, _))| match index {
-                    0 => path == transcript,
-                    _ => path
-                        .strip_prefix(id.as_str())
-                        .is_some_and(|rest| rest.starts_with('/')),
-                })
-            && !package.data.is_empty(),
-        INVALID
-    );
     let dir = projects.join(project.map_or_else(|| claude_project(here), str::to_owned));
     let rewriter = package.rewriter(here, &dir);
     // The transcript goes in last: only a whole chat can be resumed.
@@ -737,30 +818,7 @@ fn pack_codex(home: &Path, id: &str, budget: &mut u64) -> Result<Chat> {
 
 fn unpack_codex(home: &Path, index: &Path, package: &Package<'_>, here: &str) -> Result<String> {
     let id = &package.meta.id;
-    let mut files = package.files();
-    let (Some((path, data)), None) = (files.next(), files.next()) else {
-        bail!(INVALID);
-    };
-    let mut parts = path.split('/');
-    let mut date = |digits| {
-        parts
-            .next()
-            .is_some_and(|part| part.len() == digits && part.bytes().all(|b| b.is_ascii_digit()))
-    };
-    ensure!(
-        is_uuid(id)
-            && date(4)
-            && date(2)
-            && date(2)
-            && parts
-                .next()
-                .is_some_and(|name| rollout_thread(name) == Some(id.as_str()))
-            && parts.next().is_none()
-            && path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')),
-        INVALID
-    );
+    let (path, data) = package.files().next().context(INVALID)?;
     let sessions = home.join("sessions");
     let rollout = match codex_rollout(&sessions, id)? {
         Some((_, true)) => {
@@ -897,14 +955,7 @@ fn pack_gemini(root: &Path, id: &str, cwd: &str) -> Result<Chat> {
 
 fn unpack_gemini(root: &Path, package: &Package<'_>, here: &str) -> Result<String> {
     let id = &package.meta.id;
-    let mut files = package.files();
-    let (Some((name, data)), None) = (files.next(), files.next()) else {
-        bail!(INVALID);
-    };
-    ensure!(
-        is_uuid(id) && !name.contains('/') && gemini_named(name, id) && gemini_holds(data, id),
-        INVALID
-    );
+    let (name, data) = package.files().next().context(INVALID)?;
     let (known, hashed, taken) = gemini_projects(root, here)?;
     let project = match known.into_iter().next() {
         Some(project) => project,
@@ -1082,21 +1133,6 @@ fn unpack_omp(dir: &Path, blobs: &Path, package: &Package<'_>, here: &str) -> Re
     let mut files = package.files();
     let (session, data) = files.next().context(INVALID)?;
     let name = session.strip_prefix("sessions/").context(INVALID)?;
-    let stem = name.strip_suffix(".jsonl").context(INVALID)?;
-    ensure!(
-        !name.contains('/') && omp_session(data).as_ref() == Some(&package.meta.id),
-        INVALID
-    );
-    let beside = format!("sessions/{stem}/");
-    for (path, data) in files.clone() {
-        ensure!(
-            match path.strip_prefix("blobs/") {
-                Some(hash) => is_blob(hash) && hex(Sha256::digest(data)) == hash,
-                None => path.starts_with(&beside),
-            },
-            INVALID
-        );
-    }
     let rewriter = package.rewriter(here, dir);
     for (path, data) in files {
         if let Some(path) = path.strip_prefix("sessions/") {

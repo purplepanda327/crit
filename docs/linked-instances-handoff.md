@@ -96,15 +96,18 @@ A peer can fetch only a copy that was offered to it; the rest of the repository 
 Either personal device can host a linked project's jobs. Link the project on both devices first.
 
 1. On the device you want to **type on**, press **Ctrl+Shift+T** in the linked project.
-2. Choose an agent with **←/→**. Use **↑/↓** to select a row named for the device you want to **run it on**.
+2. Choose an agent with **←/→**. Keep **This checkout · automatic host** selected, or choose a device with **↑/↓**.
 3. Press **Enter**. For example, select **MacBook · its checkout as it is** on Linux to use Linux as the UI and the MacBook as the host.
 
    | Choice | Where the agent starts |
    | --- | --- |
+   | `This checkout · automatic host` | Crit chooses among this device and ready personal peers for this project. A remote host receives a copy of the focused checkout first. |
    | `LABEL · its checkout as it is` | The project's main checkout on that device, untouched. |
    | `LABEL · send this checkout first` | A copy of the focused checkout, which lands there as a sent checkout does. |
 
 The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Closing the viewer or losing the link does not end the host's job. Reopen it with **F4 → Personal**, select the job and press **Enter**. Both devices can type into the same session. Viewing does not transfer a chat file.
+
+Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 
 The shared terminal uses the smallest available row count and column count across the host pane and its viewers. A larger pane can have unused space; a smaller pane still shows the prompt and footer. Resizing a pane or closing a viewer updates the shared size.
 
@@ -118,7 +121,7 @@ The shared terminal uses the smallest available row count and column count acros
 
 ## Move a job
 
-Moving a job sends its checkout and its agent's chat to the other device, reopens the chat there, and closes the pane on the device it left.
+Moving a personal job sends its checkout and saved conversation to the receiving device. Crit stops the source agent, stages both on the receiver, and records which device now owns the original job ID. The receiving tab shows **(inherited)**.
 
 | To move | Do this |
 | --- | --- |
@@ -129,17 +132,31 @@ The checkout lands as a sent checkout does. The chat is installed for the folder
 
 | Situation | What happens |
 | --- | --- |
-| The agent is in the middle of a turn | Crit refuses. Move the job once the agent waits for you. |
+| You request a move in the middle of a turn | Wait until the agent is ready for input, or use the shutdown handoff described below for supported agents. |
 | The pane is a terminal | It does not move. |
 | Crit does not know which chat the pane has open | Crit refuses. On macOS this includes Claude Code panes that did not reopen a saved chat. |
 | The chat is an OpenCode chat | `OpenCode chats cannot be moved yet`. |
-| The checkout lands but the chat cannot be opened there | The pane stays open on its device. The message names the checkout's path on the other device. |
+| The transfer fails | Before ownership changes, the source retains the chat. After ownership changes, the destination retries from its saved checkpoint. If the destination checkout has since been edited, Crit lands the checkpoint in a separate worktree. |
 | You send your last pane to another device | A live view of the hosted agent replaces it. If the peer requested the move instead, the original pane closes normally. |
 | You press **Esc** while the job moves | The dialog closes and the move goes on. |
 
 The chat's files stay in the agent's store on the device the job left. Crit does not remove them.
 
-Everything travels between the two devices over the SSH connections that pairing set up: the checkout as a Git snapshot, the chat as a stream of its own. No Git host takes part, and the chat is never written into a repository.
+Git sends the checkout directly over the paired SSH connection. The conversation travels in a separate stream. Use `crit link send LABEL [PATH]` when you want to copy updated files back without moving the chat.
+
+## When a machine goes away
+
+| What happens | Where work runs |
+| --- | --- |
+| Both personal devices are awake and running Crit | Existing chats keep their host. New chats in a linked project can use automatic placement. Any paired personal instance can reopen an active terminal in F4. |
+| You plan to shut down the host | Press **F10**, then **m** on the host. Keep the receiving Crit workspace running until the handoff finishes. On a normal system termination signal, Crit also tries to hand off within the time the OS allows. |
+| The host loses power or connectivity | New jobs can run on the available machine. An existing job stays assigned to its last owner until that owner can release it or its previously granted checkpoint reaches the destination. |
+| The old host comes back | Its dashboard shows the current owner. Use **Enter** to view the running chat or **m** to bring an eligible chat and its files back. |
+| Both devices are off or asleep | Execution pauses. The current owner can reopen its saved workspace when it returns. |
+
+An eligible chat belongs to a linked personal checkout, has an identified conversation, and has a ready personal peer running this version. A shutdown handoff can continue interrupted Claude Code, managed local Codex, and OMP turns. Crit checks the native Codex writer before exporting a chat. A daemon-backed or unidentifiable conversation can stay on the original host. Continue an interactive or approval prompt yourself. A resumed agent starts a new process from its saved conversation and files. External processes or commands that were already running may need inspection.
+
+To keep a host available when its terminal closes, start its workspace with `crit attach` and keep the machine awake. Use `ssh workbox` for a terminal in the company environment. Work-linked files, chat history, and execution stay there.
 
 ## What a peer learns
 
@@ -147,7 +164,7 @@ A paired profile receives a job’s Crit ID, state, work classification, and sho
 
 For each linked project, a personal peer also receives the ID of its first commit and the path of its checkout.
 
-A paired personal peer can open a dedicated agent's terminal: its visible screen and subsequent output cross the link, and keys typed on the peer go to the host. Viewing does not copy the agent's stored transcript. An explicit move gives the receiving personal peer the checkout and the agent's chat files.
+A paired personal peer can open a dedicated agent's terminal: its visible screen and subsequent output cross the link, and keys typed on the peer go to the host. Viewing does not copy the agent's stored transcript. A manual or shutdown handoff gives the receiving personal peer the checkout and the agent's chat files. Automatic placement of a new chat sends its checkout when a peer is selected.
 
 A paired personal peer can do the following without a confirmation on the host:
 
@@ -159,4 +176,4 @@ Pair personal profiles only with devices you trust to control your agents. Work 
 
 ## Later
 
-Not in this version: stopping a paired device's job from the dashboard, moving OpenCode chats, checkpoints, or takeover after shutdown.
+Moving an existing OpenCode conversation and stopping another device's job from the dashboard remain open work.

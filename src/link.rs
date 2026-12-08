@@ -1,3 +1,4 @@
+mod ownership;
 mod projects;
 mod protocol;
 mod requests;
@@ -23,6 +24,7 @@ use std::{
     time::SystemTime,
 };
 
+pub use ownership::HandoffClaim;
 use requests::{Answer, Note};
 pub use runtime::Runtime;
 use store::Dirs;
@@ -70,6 +72,10 @@ impl SnapshotId {
 }
 
 impl RequestId {
+    pub(crate) fn job_id(&self) -> JobId {
+        JobId(self.0.clone())
+    }
+
     fn random() -> Result<Self> {
         Ok(Self(store::random_hex::<16>()?))
     }
@@ -220,13 +226,68 @@ pub struct Host {
     pub device: DeviceId,
     pub label: String,
     pub reachable: bool,
+    pub(crate) capacity: Option<Capacity>,
+}
+
+impl Host {
+    pub(crate) fn accepts_jobs(&self) -> bool {
+        self.reachable && self.capacity.is_none_or(|capacity| capacity.cpus > 0)
+    }
+}
+
+/// A score for placing one more agent. Capacity is advertised only by personal peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Capacity {
+    cpus: u16,
+    busy: usize,
+}
+
+impl Capacity {
+    pub(crate) fn cpus() -> u16 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(u16::MAX as usize) as u16)
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn new(cpus: u16, jobs: &[Summary]) -> Self {
+        Self {
+            cpus,
+            busy: jobs
+                .iter()
+                .filter(|job| job.state == JobState::Running)
+                .count(),
+        }
+    }
+
+    fn compare_load(self, other: Self) -> std::cmp::Ordering {
+        ((self.busy as u64 + 1) * u64::from(other.cpus))
+            .cmp(&((other.busy as u64 + 1) * u64::from(self.cpus)))
+    }
+}
+
+/// A returning device can host new work without moving running jobs. With equal
+/// projected load prefer local execution, then the lowest stable peer ID.
+pub(crate) fn execution_host(hosts: &[Host], local: Option<Capacity>) -> Option<&Host> {
+    let (peer, capacity) = hosts
+        .iter()
+        .filter(|h| h.reachable)
+        .filter_map(|h| Some((h, h.capacity.filter(|c| c.cpus > 0)?)))
+        .min_by(|(a, left), (b, right)| {
+            left.compare_load(*right)
+                .then_with(|| a.device.cmp(&b.device))
+        })?;
+    local
+        .is_none_or(|here| capacity.compare_load(here).is_lt())
+        .then_some(peer)
 }
 
 /// Where a sent checkout landed on a peer, and what reopens the chat that went with it there.
 #[derive(Debug)]
 pub struct Landed {
     pub path: String,
-    pub resume: Option<String>,
+    pub checkpoint: Option<SnapshotId>,
+    /// The source's native writer stays fenced until the UI commits the ownership release.
+    pub(crate) writer_guard: Option<std::fs::File>,
 }
 
 /// What a peer asks of this profile's window, or answers it.
@@ -259,9 +320,35 @@ pub enum Inbound {
     },
     Answer {
         request: RequestId,
+        device: DeviceId,
         ok: bool,
         text: String,
     },
+}
+
+/// Idle windows only stat the ledger directory. A changed ownership record triggers a rescan.
+pub(crate) struct PendingHandoffs {
+    revision: store::Watch,
+    pending: Option<Vec<JobId>>,
+}
+
+impl PendingHandoffs {
+    pub(crate) fn new(requests: &Requests) -> Self {
+        Self {
+            revision: requests.dirs.watch_ownership(),
+            pending: None,
+        }
+    }
+
+    pub(crate) fn read(&mut self, requests: &Requests) -> Result<&[JobId]> {
+        if self.revision.changed()? {
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            self.pending = Some(requests.pending_handoffs()?);
+        }
+        Ok(self.pending.as_deref().unwrap())
+    }
 }
 
 /// A window's side of the requests that paired personal profiles make of each other.
@@ -275,6 +362,10 @@ impl Requests {
         Self {
             dirs: Dirs::new(config_dir, state_dir),
         }
+    }
+
+    pub(crate) fn drain_lease(&self) -> Result<std::fs::File> {
+        self.dirs.drain_lease()
     }
 
     /// The personal peers that linked the project whose main checkout here is `checkout`.
@@ -422,6 +513,7 @@ impl Requests {
                         cols: view.cols,
                     },
                     Note::Result(answer) => Inbound::Answer {
+                        device,
                         request: answer.request,
                         ok: answer.ok,
                         text: answer.text,
@@ -437,13 +529,53 @@ impl Requests {
     /// happens in a process of its own, as a window's panes would inherit the connection
     /// that Git reads until its last writer closes it.
     pub fn offload(device: &DeviceId, cwd: &Path, chat: Option<(&str, &str)>) -> Result<Landed> {
-        let mut command = Command::new(std::env::current_exe()?);
+        Self::offload_to(device, cwd, chat, None)
+    }
+
+    /// Stages a stopped job's checkout and chat, bound to its current ownership generation.
+    pub fn offload_job(
+        device: &DeviceId,
+        cwd: &Path,
+        job: &JobId,
+        kind: &str,
+        resume: &str,
+        interrupted: bool,
+        label: Option<&str>,
+    ) -> Result<Landed> {
+        Self::offload_to(
+            device,
+            cwd,
+            Some((kind, resume)),
+            Some(ownership::Moving {
+                job,
+                interrupted,
+                label,
+            }),
+        )
+    }
+
+    fn offload_to(
+        device: &DeviceId,
+        cwd: &Path,
+        chat: Option<(&str, &str)>,
+        job: Option<ownership::Moving<'_>>,
+    ) -> Result<Landed> {
+        let mut command = Command::new(crate::platform::running_executable()?);
         command
             .args(["link", "offload"])
             .arg(device.to_string())
             .arg(cwd);
         if let Some((agent, identity)) = chat {
             command.args([agent, identity]);
+        }
+        if let Some(moving) = job {
+            command.arg(moving.job.to_string());
+            if moving.interrupted {
+                command.arg("interrupted");
+            }
+            if let Some(label) = moving.label {
+                command.args(["--label", label]);
+            }
         }
         let output = command
             .stdin(Stdio::null())
@@ -455,7 +587,13 @@ impl Requests {
             .filter(sync::Outcome::valid)
             .context("the transfer ended without a result")?;
         match outcome {
-            sync::Outcome::Landed { path, resume, .. } => Ok(Landed { path, resume }),
+            sync::Outcome::Landed {
+                path, checkpoint, ..
+            } => Ok(Landed {
+                path,
+                checkpoint,
+                writer_guard: None,
+            }),
             sync::Outcome::Failed { reason } => bail!("{reason}"),
         }
     }
@@ -467,6 +605,26 @@ struct ProjectView {
     path: Option<String>,
     /// Every personal peer's label, with its checkout when it linked the project.
     peers: Vec<(String, Option<String>)>,
+}
+
+/// A managed Codex pane in one of these checkouts needs its own stoppable writer.
+pub(crate) fn portable_checkout(cwd: &Path) -> bool {
+    let read = || -> Result<bool> {
+        let settings = crate::settings::Settings::path()?;
+        let dirs = Dirs::new(
+            settings.parent().unwrap(),
+            &crate::restore::state_directory()?,
+        );
+        let Some(config) = dirs.config()? else {
+            return Ok(false);
+        };
+        if config.work || config.projects.is_empty() {
+            return Ok(false);
+        }
+        let actual = projects::identify(cwd)?;
+        Ok(config.projects.contains(&actual))
+    };
+    read().unwrap_or(false)
 }
 
 fn class(work: bool) -> &'static str {
@@ -567,7 +725,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                         !dest.is_empty() && !dest.starts_with('-'),
                         "invalid SSH destination"
                     );
-                    ["ssh", "-o", "BatchMode=yes", dest, "crit", "link", "serve"]
+                    transport::ssh_command(dest)
                         .into_iter()
                         .map(str::to_owned)
                         .collect()
@@ -597,6 +755,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                 |peer| peer.label == label,
                 Path::new(path),
                 None,
+                None,
                 protocol::Timing::DEFAULT,
             )?;
             match sent.outcome {
@@ -608,20 +767,37 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         // Started by a window to send a checkout, and the chat of an agent in it, to a peer.
-        Some("offload") if matches!(args.len(), 2 | 4) => {
+        Some("offload") if matches!(args.len(), 2 | 4..=8) => {
             let mut next = || args.next().unwrap();
             let device: DeviceId = next()?.parse()?;
             let path = next()?;
             let chat = match args.len() {
-                2 => Some((args.next().unwrap()?, args.next().unwrap()?)),
+                2.. => Some((args.next().unwrap()?, args.next().unwrap()?)),
                 _ => None,
             };
+            let job: Option<JobId> = args.next().transpose()?.map(str::parse).transpose()?;
+            let mut interrupted = false;
+            let mut label = None;
+            while let Some(flag) = args.next().transpose()? {
+                match flag {
+                    "interrupted" if !interrupted => interrupted = true,
+                    "--label" if label.is_none() => {
+                        label = Some(args.next().transpose()?.context("missing pane label")?)
+                    }
+                    _ => bail!("invalid chat handoff"),
+                }
+            }
             let sent = dirs().and_then(|dirs| {
                 sync::send(
                     &dirs,
                     |peer| peer.device == device,
                     Path::new(path),
                     chat,
+                    job.as_ref().map(|job| ownership::Moving {
+                        job,
+                        interrupted,
+                        label,
+                    }),
                     protocol::Timing::DEFAULT,
                 )
             });
@@ -715,4 +891,38 @@ pub(crate) fn local_host_name() -> &'static str {
             .unwrap_or_else(|| std::env::consts::OS.to_owned())
     });
     &NAME
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    fn host(id: u8, cpus: Option<u16>, busy: usize, reachable: bool) -> Host {
+        Host {
+            label: format!("Device {id}"),
+            device: format!("{id:032x}").parse().unwrap(),
+            capacity: cpus.map(|cpus| Capacity { cpus, busy }),
+            reachable,
+        }
+    }
+
+    #[test]
+    fn selects_fresh_capacity_and_keeps_a_local_tie() {
+        let hosts = [
+            host(1, Some(32), 0, false),
+            host(2, None, 0, true),
+            host(3, Some(0), 0, true),
+            host(5, Some(8), 1, true),
+            host(4, Some(4), 0, true),
+        ];
+        assert_eq!(execution_host(&hosts, None), Some(&hosts[4]));
+        assert_eq!(
+            execution_host(&hosts, Some(Capacity { cpus: 8, busy: 1 })),
+            None
+        );
+        assert_eq!(
+            execution_host(&hosts, Some(Capacity { cpus: 8, busy: 2 })),
+            Some(&hosts[4])
+        );
+        assert_eq!(execution_host(&hosts[..3], None), None);
+    }
 }

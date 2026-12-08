@@ -8,7 +8,7 @@ Read this first when continuing on another machine. It records what is built, wh
 | --- | --- | --- |
 | Linked environments | Built and tested on Linux | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | Project links, `crit link send` | Available on Linux and macOS. | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| Offloading jobs | Start a job elsewhere, attach a viewer without transferring its chat, or explicitly move it. | [linked-instances-handoff.md](linked-instances-handoff.md) |
+| Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Not built. Design below. | `src/attached.rs` is today's manual `crit attach` |
 | Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Hardware usage and remote stop remain unimplemented. | |
@@ -98,7 +98,7 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 
 ### 6. Offloading
 
-Built: project links, `crit link send` in both directions, starting a job from a paired-device row in New tab, opening its live terminal (**Enter** in F4 → Personal), and moving a job with its chat (`m` in F4). See [linked-instances-handoff.md](linked-instances-handoff.md).
+New tabs offer automatic host selection. Existing chats can move with their checkout, including during orderly shutdown. The current behavior and recovery rules are in [Linked environments](linked-instances-handoff.md).
 
 How a transfer works, for whoever continues:
 

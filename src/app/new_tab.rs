@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewTabDestination {
+    Automatic,
     Home,
     Folder,
     NewWorktree,
@@ -87,7 +88,12 @@ impl NewTabPicker {
         });
         Ok(Self {
             step: NewTabStep::Destinations,
-            destinations: local.iter().copied().chain(remote).collect(),
+            destinations: (!hosts.is_empty())
+                .then_some(NewTabDestination::Automatic)
+                .into_iter()
+                .chain(local.iter().copied())
+                .chain(remote)
+                .collect(),
             hosts,
             checkout,
             selected: 0,
@@ -169,6 +175,29 @@ impl NewTabPicker {
                 if key.code == KeyCode::Enter {
                     self.pointer.invalidate();
                     match self.destinations[self.selected] {
+                        NewTabDestination::Automatic => {
+                            let program = self.programs[self.program];
+                            // The selection may have stayed open through a disconnect.
+                            let hosts = app
+                                .requests()
+                                .and_then(|r| r.hosts(&self.checkout))
+                                .unwrap_or_default();
+                            let local =
+                                link::Capacity::new(link::Capacity::cpus(), app.local_link_jobs());
+                            if program != AgentKind::Shell
+                                && let Some(host) = link::execution_host(&hosts, Some(local))
+                            {
+                                self.opening = Some(app.launch_on(
+                                    host,
+                                    &self.checkout,
+                                    Some(&self.base),
+                                    program,
+                                    true,
+                                )?);
+                            } else {
+                                self.open_path(app, self.base.clone(), true)?;
+                            }
+                        }
                         NewTabDestination::Home => {
                             self.open_path(app, project_path("~", &self.base)?, true)?;
                         }
@@ -210,9 +239,14 @@ impl NewTabPicker {
                             let send = matches!(destination, NewTabDestination::SendCheckout(_))
                                 .then_some(self.base.as_path());
                             let program = self.programs[self.program];
-                            let host = &self.hosts[host];
+                            let selected = &self.hosts[host].device;
+                            let hosts = app.requests()?.hosts(&self.checkout)?;
+                            let host = hosts
+                                .iter()
+                                .find(|host| &host.device == selected)
+                                .context("The selected device no longer shares this project")?;
                             self.opening =
-                                Some(app.launch_on(host, &self.checkout, send, program)?);
+                                Some(app.launch_on(host, &self.checkout, send, program, false)?);
                         }
                     }
                 }

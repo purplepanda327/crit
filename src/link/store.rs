@@ -97,6 +97,13 @@ struct Status {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct HostCapacity {
+    received_ms: u64,
+    cpus: u16,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PeerProjects {
     projects: Vec<Project>,
 }
@@ -143,6 +150,10 @@ impl Dirs {
         }
     }
 
+    pub(super) fn watch_ownership(&self) -> Watch {
+        Watch::new(self.root.join("ownership"))
+    }
+
     pub(super) fn watch_config(&self) -> Watch {
         Watch::new(self.config_path())
     }
@@ -152,6 +163,7 @@ impl Dirs {
             saved: Watch::new(self.activity_path()),
             saved_lease: self.publisher_path(),
             windows: Watch::new(self.windows_path()),
+            ownership: Watch::new(self.root.join("ownership")),
             saved_live: None,
             leases: Vec::new(),
         }
@@ -179,6 +191,10 @@ impl Dirs {
 
     fn peer_path(&self, device: &DeviceId) -> PathBuf {
         self.root.join("peers").join(format!("{device}.json"))
+    }
+
+    fn capacity_path(&self, device: &DeviceId) -> PathBuf {
+        self.root.join("capacity").join(format!("{device}.json"))
     }
 
     fn peer_projects_path(&self, device: &DeviceId) -> PathBuf {
@@ -222,7 +238,7 @@ impl Dirs {
         self.config()?.context("run crit link init first")
     }
 
-    fn config_lock(&self) -> Result<File> {
+    pub(super) fn config_lock(&self) -> Result<File> {
         let lock = self.config.join("link.lock");
         let file = open_lock(&lock)?;
         flock(&file, libc::LOCK_EX).with_context(|| format!("locking {}", lock.display()))?;
@@ -353,6 +369,7 @@ impl Dirs {
         let peer = config.peers.remove(index);
         for path in [
             self.peer_path(&peer.device),
+            self.capacity_path(&peer.device),
             self.peer_projects_path(&peer.device),
         ] {
             match fs::remove_file(&path) {
@@ -375,6 +392,24 @@ impl Dirs {
     pub fn try_lead(&self) -> Result<Option<File>> {
         let file = open_lock(&self.root.join("dialer.lock"))?;
         Ok(try_lock(&file, libc::LOCK_EX)?.then_some(file))
+    }
+
+    pub(super) fn drain_lease(&self) -> Result<File> {
+        let file = open_lock(&self.root.join("drain.lock"))?;
+        flock(&file, libc::LOCK_SH)?;
+        Ok(file)
+    }
+
+    /// Automatic launches and durable handoffs need a window that can save its workspace.
+    pub(super) fn accepts_placement(&self) -> Result<bool> {
+        if !held(&self.publisher_path())? {
+            return Ok(false);
+        }
+        match File::open(self.root.join("drain.lock")) {
+            Ok(file) => try_lock(&file, libc::LOCK_EX),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn publisher_present(&self) -> Result<bool> {
@@ -434,28 +469,42 @@ impl Dirs {
                 }
             }
         }
+        super::ownership::reconcile_local(self, &mut jobs)?;
         protocol::validate_inventory(&mut jobs, work)?;
         Ok(jobs)
     }
 
-    pub fn receive(&self, peer: &Peer, jobs: Vec<Summary>, now: SystemTime) -> Result<bool> {
+    pub fn receive(
+        &self,
+        peer: &Peer,
+        jobs: Vec<Summary>,
+        cpus: Option<u16>,
+        now: SystemTime,
+    ) -> Result<bool> {
         let _lock = self.config_lock()?;
         if !self.initialized()?.peers.contains(peer) {
             return Ok(false);
         }
+        let received_ms = millis(now);
+        // Keep the v1 status file readable by older windows during rolling upgrades.
+        let capacity = self.capacity_path(&peer.device);
+        if let Some(cpus) = cpus {
+            write_json(&capacity, &HostCapacity { received_ms, cpus }, false)?;
+        } else if let Err(error) = fs::remove_file(&capacity)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         write_json(
             &self.peer_path(&peer.device),
-            &Status {
-                received_ms: millis(now),
-                jobs,
-            },
+            &Status { received_ms, jobs },
             false,
         )?;
         Ok(true)
     }
 
     pub fn view(&self, config: &Config, now: SystemTime, stale: Duration) -> Result<Vec<PeerView>> {
-        config
+        let mut peers = config
             .peers
             .iter()
             .map(|peer| {
@@ -471,7 +520,9 @@ impl Dirs {
                     jobs,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        super::ownership::reconcile_peers(self, &mut peers)?;
+        Ok(peers)
     }
 
     fn peer_status(&self, peer: &Peer) -> Result<Option<Status>> {
@@ -588,12 +639,21 @@ impl Dirs {
                 .iter()
                 .any(|project| project.key == *key)
             {
+                let status = self.peer_status(peer)?;
+                let reachable = status.as_ref().is_some_and(|s| s.reachable(now, stale));
+                let capacity = match &status {
+                    Some(status) if reachable => {
+                        read_json::<HostCapacity>(&self.capacity_path(&peer.device))?
+                            .filter(|sample| sample.received_ms == status.received_ms)
+                            .map(|sample| super::Capacity::new(sample.cpus, &status.jobs))
+                    }
+                    _ => None,
+                };
                 hosts.push(super::Host {
                     device: peer.device.clone(),
                     label: peer.label.clone(),
-                    reachable: self
-                        .peer_status(peer)?
-                        .is_some_and(|status| status.reachable(now, stale)),
+                    reachable,
+                    capacity,
                 });
             }
         }
@@ -850,6 +910,7 @@ pub(super) struct ActivityWatch {
     saved: Watch,
     saved_lease: PathBuf,
     windows: Watch,
+    ownership: Watch,
     saved_live: Option<bool>,
     leases: Vec<PathBuf>,
 }
@@ -857,6 +918,7 @@ pub(super) struct ActivityWatch {
 impl ActivityWatch {
     pub fn changed(&mut self) -> Result<bool> {
         let mut changed = self.saved.changed()?;
+        changed |= self.ownership.changed()?;
         let live = held(&self.saved_lease)?;
         changed |= self.saved_live.replace(live) != Some(live);
         if self.windows.changed()? {
@@ -936,7 +998,9 @@ impl Subscription {
 
 impl Status {
     fn reachable(&self, now: SystemTime, stale: Duration) -> bool {
-        Duration::from_millis(millis(now).saturating_sub(self.received_ms)) < stale
+        millis(now)
+            .checked_sub(self.received_ms)
+            .is_some_and(|age| Duration::from_millis(age) < stale)
     }
 }
 
@@ -1018,7 +1082,7 @@ pub(super) fn random_hex<const N: usize>() -> Result<String> {
     Ok(hex)
 }
 
-fn open_lock(path: &Path) -> Result<File> {
+pub(super) fn open_lock(path: &Path) -> Result<File> {
     fs::create_dir_all(path.parent().unwrap())?;
     OpenOptions::new()
         .read(true)
@@ -1031,7 +1095,7 @@ fn open_lock(path: &Path) -> Result<File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-fn try_lock(file: &File, mode: libc::c_int) -> Result<bool> {
+pub(super) fn try_lock(file: &File, mode: libc::c_int) -> Result<bool> {
     match flock(file, mode | libc::LOCK_NB) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
@@ -1039,7 +1103,7 @@ fn try_lock(file: &File, mode: libc::c_int) -> Result<bool> {
     }
 }
 
-fn flock(file: &File, mode: libc::c_int) -> io::Result<()> {
+pub(super) fn flock(file: &File, mode: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
             return Ok(());
@@ -1091,7 +1155,7 @@ impl Watch {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1103,7 +1167,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         .map_err(|_| anyhow::anyhow!("invalid JSON in {}", path.display()))
 }
 
-fn write_json(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
+pub(super) fn write_json(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     fn replace(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;

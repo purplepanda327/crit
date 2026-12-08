@@ -4,8 +4,11 @@
 //! `Event::LinkOffloaded`; requests and their answers pass through the link's spool files,
 //! which `poll_link_requests` reads about once a second.
 
+mod handoff;
+pub(super) use handoff::Drain;
+
 use super::*;
-use crate::link::{DeviceId, Host, Inbound, JobId, Landed, RequestId, Requests};
+use crate::link::{DeviceId, HandoffClaim, Host, Inbound, JobId, Landed, RequestId, Requests};
 
 /// How long a peer has to answer a request.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -35,7 +38,11 @@ pub(super) struct Pending {
 
 enum Purpose {
     /// The launcher whose `opening` is `token` waits for the pane to open there.
-    Launch { token: u64, program: AgentKind },
+    Launch {
+        token: u64,
+        program: AgentKind,
+        local_fallback: Option<PathBuf>,
+    },
     /// Pane `session` closes here once its chat is open in `path` there. `asked` is that
     /// device's own request for the job, when the move was its idea.
     Moved {
@@ -45,7 +52,7 @@ enum Purpose {
         asked: Option<RequestId>,
     },
     /// The device was asked to move one of its jobs here.
-    Fetch { accepted: bool },
+    Fetch { job: JobId, accepted: bool },
 }
 
 /// A checkout on its way to `host`. `checkout` is the project's main checkout here.
@@ -58,10 +65,13 @@ pub(super) struct Transfer {
 enum Sending {
     Launch {
         program: AgentKind,
+        local_fallback: Option<PathBuf>,
     },
     Move {
         session: u64,
+        job: JobId,
         kind: String,
+        stopped: Arc<AtomicBool>,
         asked: Option<RequestId>,
     },
 }
@@ -74,6 +84,7 @@ pub(super) struct Opening {
     path: PathBuf,
     program: AgentKind,
     resume: Option<String>,
+    claim: Option<HandoffClaim>,
 }
 
 /// Refuses a chat that a peer names but this device does not hold.
@@ -92,7 +103,7 @@ fn check_resume(kind: &str, identity: &str, cwd: &Path) -> Result<()> {
 }
 
 impl App {
-    fn requests(&self) -> Result<Requests> {
+    pub(super) fn requests(&self) -> Result<Requests> {
         let window = self
             .link
             .as_ref()
@@ -130,8 +141,14 @@ impl App {
             "Only an agent's chat can move. A terminal stays on its device."
         );
         anyhow::ensure!(live_link_pane(pane), "The session has ended");
+        let state = ui::state_name(pane);
+        let draining = self.link.as_ref().is_some_and(|w| w.drain.is_some());
         anyhow::ensure!(
-            ui::state_name(pane) != "working",
+            matches!(state, "idle" | "done" | "input" | "blocked" | "error")
+                || (pane.kind == "codex" && matches!(state, "running" | "unknown"))
+                || (draining
+                    && state == "working"
+                    && matches!(pane.kind.as_str(), "claude" | "omp" | "codex")),
             "The agent is in the middle of a turn. Move it once it waits for you."
         );
         anyhow::ensure!(
@@ -162,7 +179,7 @@ impl App {
         self.modal = Some(Modal::MoveJob(MoveJob {
             session: id,
             name,
-            selected: hosts.iter().position(|host| host.reachable).unwrap_or(0),
+            selected: hosts.iter().position(Host::accepts_jobs).unwrap_or(0),
             hosts,
             moving: None,
             error: None,
@@ -219,7 +236,11 @@ impl App {
         checkout: PathBuf,
         asked: Option<RequestId>,
     ) -> Result<u64> {
-        anyhow::ensure!(host.reachable, "{} is not connected", host.label);
+        anyhow::ensure!(
+            host.accepts_jobs(),
+            "{} is unavailable to run this chat",
+            host.label
+        );
         let (_, kind, resume, cwd) = self.movable(session)?;
         let moving = self.link_transfers.values().any(|transfer| {
             matches!(transfer.purpose, Sending::Move { session: moving, .. } if moving == session)
@@ -228,7 +249,79 @@ impl App {
         });
         anyhow::ensure!(!moving, "This session is already moving");
         let token = self.new_request();
-        self.offload(token, &host, cwd, Some((kind.clone(), resume)))?;
+        let job = match self.link_ids.get(&session).and_then(|pane| pane.id.clone()) {
+            Some(job) => job,
+            None => JobId::random()?,
+        };
+        let requests = self.requests()?;
+        requests.can_handoff(&job, &host.device)?;
+        let (slot, workspace, index) = self
+            .find_session(session)
+            .context("The session has closed")?;
+        let draining = self.link.as_ref().is_some_and(|w| w.drain.is_some());
+        let pane = &self.project_mut(slot).workspaces[workspace].sessions[index];
+        let reported = ui::state_name(pane);
+        let label = pane.label.clone();
+        let stop = pane.stop_for_handoff()?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let finished = stopped.clone();
+        let (device, moving, program, identity, tx) = (
+            host.device.clone(),
+            job.clone(),
+            kind.clone(),
+            resume.clone(),
+            self.tx.clone(),
+        );
+        self.project_mut(slot).workspaces[workspace].sessions[index].pause_handoff_input(true);
+        let worker = std::thread::Builder::new()
+            .name("crit-move".into())
+            .spawn(move || {
+                let result = (|| -> Result<Landed> {
+                    let writer = (program == "codex")
+                        .then(|| crate::codex_chat::prepare_checkpoint(&identity))
+                        .transpose()?;
+                    let interrupted = match &writer {
+                        Some(writer) => match (writer.active_turn(), reported) {
+                            (_, "input" | "blocked" | "error") => false,
+                            (Some(active), _) => active,
+                            (None, "working") => true,
+                            (None, "idle" | "done") => false,
+                            _ => anyhow::bail!("Could not verify the last Codex turn in this chat"),
+                        },
+                        None => reported == "working",
+                    };
+                    anyhow::ensure!(draining || !interrupted, "The agent is still working");
+                    stop().context("stopping the source agent")?;
+                    finished.store(true, Ordering::Release);
+                    let guard = writer
+                        .map(|writer| writer.wait(Duration::from_secs(4)))
+                        .transpose()?;
+                    let interrupted = interrupted
+                        && (guard.is_none()
+                            || crate::codex_chat::checkpoint_needs_continuation(&identity));
+                    let mut landed = Requests::offload_job(
+                        &device,
+                        &cwd,
+                        &moving,
+                        &program,
+                        &identity,
+                        interrupted,
+                        label.as_deref(),
+                    )?;
+                    landed.writer_guard = guard;
+                    Ok(landed)
+                })()
+                .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(Event::LinkOffloaded { token, result });
+            });
+        if let Err(error) = worker {
+            self.project_mut(slot).workspaces[workspace].sessions[index].pause_handoff_input(false);
+            return Err(error.into());
+        }
+        let pane = self.link_ids.entry(session).or_default();
+        pane.id = Some(job.clone());
+        pane.paused_resume = Some(resume);
+        self.state_dirty = true;
         self.link_transfers.insert(
             token,
             Transfer {
@@ -236,7 +329,9 @@ impl App {
                 checkout,
                 purpose: Sending::Move {
                     session,
+                    job,
                     kind,
+                    stopped,
                     asked,
                 },
             },
@@ -253,12 +348,17 @@ impl App {
         checkout: &Path,
         send: Option<&Path>,
         program: AgentKind,
+        automatic: bool,
     ) -> Result<u64> {
         anyhow::ensure!(
             program != AgentKind::Shell,
             "Choose an agent: remote jobs run agents, not standalone terminals"
         );
-        anyhow::ensure!(host.reachable, "{} is not connected", host.label);
+        anyhow::ensure!(
+            host.accepts_jobs(),
+            "{} is unavailable to run this chat",
+            host.label
+        );
         let token = self.new_request();
         match send {
             Some(cwd) => {
@@ -268,7 +368,10 @@ impl App {
                     Transfer {
                         host: host.clone(),
                         checkout: checkout.to_owned(),
-                        purpose: Sending::Launch { program },
+                        purpose: Sending::Launch {
+                            program,
+                            local_fallback: automatic.then(|| cwd.to_owned()),
+                        },
                     },
                 );
             }
@@ -278,7 +381,11 @@ impl App {
                 None,
                 program.as_str(),
                 None,
-                Purpose::Launch { token, program },
+                Purpose::Launch {
+                    token,
+                    program,
+                    local_fallback: None,
+                },
             )?,
         }
         Ok(token)
@@ -336,7 +443,23 @@ impl App {
             return;
         };
         match purpose {
-            Sending::Launch { program } => {
+            Sending::Launch {
+                program,
+                local_fallback,
+            } => {
+                // A failed copy cannot have started a job. Once Start is posted only its
+                // owner can establish the outcome, even if its reply goes missing.
+                if result.is_err()
+                    && let Some(path) = &local_fallback
+                    && matches!(&self.modal, Some(Modal::NewTab(p)) if p.opening == Some(token))
+                {
+                    if let Err(error) =
+                        self.queue_open_path(token, path.clone(), Some(program), true)
+                    {
+                        self.launch_failed(token, "This device", &format!("{error:#}"));
+                    }
+                    return;
+                }
                 let started = result.and_then(|landed| {
                     self.request_start(
                         host.clone(),
@@ -344,7 +467,11 @@ impl App {
                         Some(&landed.path),
                         program.as_str(),
                         None,
-                        Purpose::Launch { token, program },
+                        Purpose::Launch {
+                            token,
+                            program,
+                            local_fallback,
+                        },
                     )
                     .map_err(|error| format!("{error:#}"))
                 });
@@ -354,37 +481,95 @@ impl App {
             }
             Sending::Move {
                 session,
+                job,
                 kind,
+                stopped,
                 asked,
             } => {
-                let started = result.and_then(|landed| {
-                    let Some(resume) = &landed.resume else {
-                        return Err(format!(
-                            "its Crit is too old to take a chat. The checkout is at {} there.",
-                            landed.path
-                        ));
+                let released = (|| -> Result<()> {
+                    let landed = result.map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        self.find_session(session).is_some(),
+                        "The source pane closed while sending the checkout"
+                    );
+                    let request = self
+                        .requests()?
+                        .release(&job, &host.device, &landed, &kind)?;
+                    self.link_requests.insert(
+                        request,
+                        Pending {
+                            host: host.clone(),
+                            deadline: Instant::now() + ANSWER,
+                            purpose: Purpose::Moved {
+                                token,
+                                session,
+                                path: landed.path,
+                                asked: asked.clone(),
+                            },
+                        },
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = released {
+                    // A durable grant may already exist after an I/O error. Consult it before
+                    // reviving anything here. A failure after release stays fenced.
+                    let recovery = if !stopped.load(Ordering::Acquire) {
+                        if let Some((slot, workspace, pane)) = self.find_session(session) {
+                            self.project_mut(slot).workspaces[workspace].sessions[pane]
+                                .pause_handoff_input(false);
+                        }
+                        if let Some(entry) = self.link_ids.get_mut(&session) {
+                            entry.paused_resume = None;
+                        }
+                        Ok(())
+                    } else if self.link.as_ref().is_some_and(|w| w.drain.is_some()) {
+                        Ok(())
+                    } else {
+                        self.reopen_after_failed_move(session, &job, &kind)
                     };
-                    let purpose = Purpose::Moved {
-                        token,
-                        session,
-                        path: landed.path.clone(),
-                        asked: asked.clone(),
+                    let text = match recovery {
+                        Ok(()) => format!("{error:#}"),
+                        Err(recovery) => format!("{error:#}. {recovery:#}"),
                     };
-                    self.request_start(
-                        host.clone(),
-                        &checkout,
-                        Some(&landed.path),
-                        &kind,
-                        Some(resume),
-                        purpose,
-                    )
-                    .map_err(|error| format!("{error:#}"))
-                });
-                if let Err(error) = started {
-                    self.move_failed(token, &host, asked.as_ref(), &error);
+                    self.move_failed(token, &host, asked.as_ref(), &text);
                 }
             }
         }
+    }
+
+    fn reopen_after_failed_move(&mut self, session: u64, job: &JobId, kind: &str) -> Result<()> {
+        let Some((slot, workspace, index)) = self.find_session(session) else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.requests()?.can_restore(job)?,
+            "Ownership was released to the other device"
+        );
+        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+        let pane = &project.workspaces[workspace].sessions[index];
+        let label = pane.label.clone();
+        let identity = self
+            .link_ids
+            .get(&session)
+            .and_then(|old| old.paused_resume.clone())
+            .context("Missing source chat identity")?;
+        self.spawn_session(
+            slot,
+            workspace,
+            kind,
+            None,
+            Some(integration::Resume::Chat(&identity)),
+            false,
+        )?;
+        let pane = self.project_mut(slot).workspaces[workspace]
+            .sessions
+            .last_mut()
+            .unwrap();
+        pane.label = label;
+        let new = pane.id;
+        self.link_ids.remove(&session);
+        self.link_ids.entry(new).or_default().id = Some(job.clone());
+        self.close_session(slot, workspace, index)
     }
 
     fn launch_failed(&mut self, token: u64, label: &str, error: &str) {
@@ -445,6 +630,13 @@ impl App {
             )
             .unwrap_or_default();
         let mut changed = !inbound.is_empty();
+        if self
+            .link
+            .as_ref()
+            .is_some_and(|w| w.owns_workspace && w.drain.is_none())
+        {
+            self.prepare_next_handoff(&requests);
+        }
         for message in inbound {
             match message {
                 Inbound::Start {
@@ -455,6 +647,18 @@ impl App {
                     program,
                     resume,
                 } => {
+                    let job = request.job_id();
+                    if self.local_job_session(&job).is_some() {
+                        let _ = requests.answer(&device, &request, true, job.as_str());
+                        continue;
+                    }
+                    if self
+                        .link_opens
+                        .values()
+                        .any(|opening| opening.request == request)
+                    {
+                        continue;
+                    }
                     let opening = self.start_for_peer(&program).map(|program| Opening {
                         request: request.clone(),
                         device: device.clone(),
@@ -462,6 +666,7 @@ impl App {
                         path,
                         program,
                         resume,
+                        claim: None,
                     });
                     let queued = opening.and_then(|opening| {
                         let token = self.new_request();
@@ -497,7 +702,12 @@ impl App {
                         let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
                     }
                 }
-                Inbound::Answer { request, ok, text } => self.link_answered(&request, ok, &text),
+                Inbound::Answer {
+                    device,
+                    request,
+                    ok,
+                    text,
+                } => self.link_answered(&device, &request, ok, &text),
             }
         }
         let unanswered: Vec<_> = self
@@ -515,6 +725,10 @@ impl App {
 
     /// The agent a paired device may start here.
     fn start_for_peer(&mut self, program: &str) -> Result<AgentKind> {
+        anyhow::ensure!(
+            self.link.as_ref().is_none_or(|w| w.drain.is_none()),
+            "This device is shutting down"
+        );
         self.refresh_settings()?;
         let program = AgentKind::from_kind(program)
             .filter(|agent| *agent != AgentKind::Shell)
@@ -522,6 +736,11 @@ impl App {
         anyhow::ensure!(
             self.settings.allows(program),
             "{} is disabled in Crit settings there",
+            program.label()
+        );
+        anyhow::ensure!(
+            crate::updates::locate(program.as_str())?.is_some(),
+            "{} is not installed on this device",
             program.label()
         );
         Ok(program)
@@ -533,6 +752,13 @@ impl App {
         let opened = result
             .map_err(anyhow::Error::msg)
             .and_then(|project| self.spawn_for_peer(&opening, project));
+        if let Some(claim) = opening.claim {
+            match opened {
+                Ok(_) => self.link.as_mut().unwrap().settling.push(claim),
+                Err(error) => self.handoff_retry(&claim.handoff.job, &format!("{error:#}")),
+            }
+            return;
+        }
         if let Ok(requests) = self.requests() {
             let text = match &opened {
                 Ok(job) => job.to_string(),
@@ -556,6 +782,19 @@ impl App {
                     .any(|tree| tree.is_main && tree.path == opening.checkout),
             "that folder is not a checkout of the linked project there"
         );
+        let job = match &opening.claim {
+            Some(claim) => claim.handoff.job.clone(),
+            None => opening.request.job_id(),
+        };
+        let previous = self.local_job_session(&job);
+        if let Some(old) = previous {
+            anyhow::ensure!(
+                self.link_ids
+                    .get(&old)
+                    .is_some_and(|entry| entry.paused_resume.is_some()),
+                "This chat already has a local owner"
+            );
+        }
         let kind = opening.program.as_str();
         if let Some(identity) = &opening.resume {
             check_resume(kind, identity, &tree.path)?;
@@ -593,7 +832,19 @@ impl App {
         if added {
             self.workspace_changed();
         }
-        let resume = opening.resume.as_deref().map(integration::Resume::Chat);
+        let continue_turn = match &opening.claim {
+            Some(claim) if claim.handoff.interrupted => {
+                self.requests()?.take_continuation(claim)?
+            }
+            _ => false,
+        };
+        let resume = opening.resume.as_deref().map(|id| {
+            if continue_turn {
+                integration::Resume::Interrupted(id)
+            } else {
+                integration::Resume::Chat(id)
+            }
+        });
         if let Err(error) = self.spawn_session(slot, index, kind, None, resume, false) {
             if added && open.is_none() {
                 self.saved_projects.pop();
@@ -606,9 +857,21 @@ impl App {
         let session = &mut self.project_mut(slot).workspaces[index].sessions[pane];
         // The tab shows that something waits in it, as after a finished turn.
         session.completed = true;
+        if let Some(claim) = &opening.claim {
+            let name = claim
+                .handoff
+                .label
+                .as_deref()
+                .unwrap_or(kind)
+                .trim_end_matches(" (inherited)");
+            // Match the workspace label length limit while reserving room for the marker.
+            let mut end = name.len().min(96 - " (inherited)".len());
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            session.label = Some(format!("{} (inherited)", &name[..end]));
+        }
         let session = session.id;
-        // The device that asked can name the job at once, before it is first published.
-        let job = JobId::random()?;
         self.link_ids.entry(session).or_default().id = Some(job.clone());
         self.state_dirty = true;
         let awaited = self
@@ -616,12 +879,22 @@ impl App {
             .iter()
             .find(|(_, pending)| {
                 pending.host.device == opening.device
-                    && matches!(pending.purpose, Purpose::Fetch { accepted: true })
+                    && matches!(&pending.purpose, Purpose::Fetch { job: wanted, .. } if *wanted == job)
             })
             .map(|(request, _)| request.clone());
         if let Some(request) = awaited {
             self.link_requests.remove(&request);
-            self.focus_tab(slot, index, Some(pane))?;
+            if let Err(error) = self.focus_tab(slot, index, Some(pane)) {
+                self.show_error(format!("{error:#}"));
+            }
+        }
+        if let Some(old) = previous
+            && let Some((slot, workspace, pane)) = self.find_session(old)
+        {
+            self.link_ids.remove(&old);
+            if let Err(error) = self.close_session(slot, workspace, pane) {
+                self.show_error(format!("{error:#}"));
+            }
         }
         Ok(job)
     }
@@ -666,9 +939,12 @@ impl App {
         std::thread::Builder::new()
             .name("crit-stream".into())
             .spawn(move || {
-                if let Err(error) = cmd.status() {
-                    let _ = requests.answer(&device, &request, false, &error.to_string());
-                }
+                let error = match cmd.status() {
+                    Ok(status) if status.success() => return,
+                    Ok(status) => format!("terminal bridge exited with {status}"),
+                    Err(error) => error.to_string(),
+                };
+                let _ = requests.answer(&device, &request, false, &error);
             })?;
         let tx = self.tx.clone();
         self.project_mut(slot).workspaces[workspace].sessions[index].mirror(size, socket, tx)
@@ -801,19 +1077,55 @@ impl App {
                     device: device.clone(),
                     label: owner.to_owned(),
                     reachable: true,
+                    capacity: None,
                 },
                 deadline: Instant::now() + ANSWER,
-                purpose: Purpose::Fetch { accepted: false },
+                purpose: Purpose::Fetch {
+                    job: job.clone(),
+                    accepted: false,
+                },
             },
         );
         Ok(())
     }
 
-    fn link_answered(&mut self, request: &RequestId, ok: bool, text: &str) {
-        let Some(pending) = self.link_requests.get_mut(request) else {
+    fn show_remote_launch(&mut self, token: u64, program: AgentKind, host: &Host, text: &str) {
+        if matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.opening == Some(token)) {
+            self.modal = None;
+            self.tool_dialog = None;
+        }
+        // The job runs there and is used from here. An older Crit names no job.
+        let description = format!("{} · {}", program.as_str(), self.project.name);
+        let target = (None, self.focused_index());
+        let shown = text.parse().and_then(|job| {
+            self.open_view(
+                target,
+                &host.device,
+                &job,
+                Some((&host.label, &description)),
+            )
+        });
+        if let Err(error) = shown {
+            self.show_alert(
+                TITLE,
+                format!(
+                    "{} is starting on {}, but its terminal could not be shown here: {error:#}",
+                    program.label(),
+                    host.label
+                ),
+            );
+        }
+    }
+
+    fn link_answered(&mut self, device: &DeviceId, request: &RequestId, ok: bool, text: &str) {
+        let Some(pending) = self
+            .link_requests
+            .get_mut(request)
+            .filter(|pending| &pending.host.device == device)
+        else {
             return;
         };
-        if ok && let Purpose::Fetch { accepted } = &mut pending.purpose {
+        if ok && let Purpose::Fetch { accepted, .. } = &mut pending.purpose {
             // The job itself arrives as that device's request to start it here.
             *accepted = true;
             pending.deadline = Instant::now() + ARRIVAL;
@@ -826,34 +1138,23 @@ impl App {
         }
         let Pending { host, purpose, .. } = self.link_requests.remove(request).unwrap();
         match purpose {
-            Purpose::Launch { token, .. } if !ok => self.launch_failed(token, &host.label, text),
-            Purpose::Launch { token, program } => {
-                if matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.opening == Some(token))
+            Purpose::Launch {
+                token,
+                program,
+                local_fallback,
+            } if !ok => {
+                if let Some(path) = local_fallback
+                    && matches!(&self.modal, Some(Modal::NewTab(p)) if p.opening == Some(token))
                 {
-                    self.modal = None;
-                    self.tool_dialog = None;
+                    if let Err(error) = self.queue_open_path(token, path, Some(program), true) {
+                        self.launch_failed(token, "This device", &format!("{error:#}"));
+                    }
+                } else {
+                    self.launch_failed(token, &host.label, text);
                 }
-                // The job runs there and is used from here. An older Crit names no job.
-                let description = format!("{} · {}", program.as_str(), self.project.name);
-                let target = (None, self.focused_index());
-                let shown = text.parse().and_then(|job| {
-                    self.open_view(
-                        target,
-                        &host.device,
-                        &job,
-                        Some((&host.label, &description)),
-                    )
-                });
-                if let Err(error) = shown {
-                    self.show_alert(
-                        TITLE,
-                        format!(
-                            "{} is starting on {}, but its terminal could not be shown here: {error:#}",
-                            program.label(),
-                            host.label
-                        ),
-                    );
-                }
+            }
+            Purpose::Launch { token, program, .. } => {
+                self.show_remote_launch(token, program, &host, text);
             }
             Purpose::Moved {
                 token,
@@ -867,9 +1168,7 @@ impl App {
                 token,
                 &host,
                 asked.as_ref(),
-                &format!(
-                    "{text}. The checkout is at {path} there, and the session stays open here."
-                ),
+                &format!("{text}. The checkpoint is at {path} there. That device owns the chat."),
             ),
             Purpose::Fetch { .. } => self.show_alert(TITLE, format!("{}: {text}", host.label)),
         }
@@ -888,7 +1187,8 @@ impl App {
             return;
         };
         // Opened before the pane closes, so that the tab and the window stay.
-        let shown = !asked && {
+        let draining = self.link.as_ref().is_some_and(|w| w.drain.is_some());
+        let shown = !asked && !draining && {
             let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
             let open = &project.workspaces[workspace];
             let pane = &open.sessions[index];
@@ -914,7 +1214,7 @@ impl App {
             self.show_error(format!("{error:#}"));
         }
         // Nobody reads a dialog on the device that gave the job away on request.
-        if !asked && !shown && !self.should_quit {
+        if !asked && !shown && !draining && !self.should_quit {
             self.show_alert(
                 TITLE,
                 format!(
@@ -931,7 +1231,20 @@ impl App {
         };
         requests.retract(&host.device, request);
         match purpose {
-            Purpose::Launch { token, .. } => self.launch_failed(token, &host.label, SILENT),
+            Purpose::Launch { token, program, .. } => {
+                // The remote could have committed its start and lost only the reply.
+                let job = request.job_id();
+                let running = self.remote_jobs.iter().any(|row| {
+                    row.device == host.device && row.id == job.as_str()
+                        && row.reachable && !row.work && row.state != link::JobState::Stopped
+                });
+                if running {
+                    self.show_remote_launch(token, program, &host, job.as_str());
+                } else {
+                    self.launch_failed(token, &host.label,
+                        "Start is unconfirmed. Check All jobs when the device reconnects.");
+                }
+            }
             Purpose::Moved {
                 token, path, asked, ..
             } => self.move_failed(
@@ -939,14 +1252,49 @@ impl App {
                 &host,
                 asked.as_ref(),
                 &format!(
-                    "did not confirm that the chat opened. The checkout is at {path} there, and \
-                     the session stays open here."
+                    "has yet to confirm the handoff. It owns the staged chat at {path}. Crit retries when connected."
                 ),
             ),
-            Purpose::Fetch { accepted: false } => {
+            Purpose::Fetch { accepted: false, .. } => {
                 self.show_alert(TITLE, format!("{} {SILENT}", host.label));
             }
-            Purpose::Fetch { accepted: true } => {}
+            Purpose::Fetch { accepted: true, .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_requested_host_can_accept_or_refuse_a_launch() {
+        let (mut app, _, _) = crate::app::tests::interaction_app();
+        let request: RequestId = "1".repeat(32).parse().unwrap();
+        let owner: DeviceId = "2".repeat(32).parse().unwrap();
+        let other: DeviceId = "3".repeat(32).parse().unwrap();
+        app.link_requests.insert(
+            request.clone(),
+            Pending {
+                host: Host {
+                    device: owner.clone(),
+                    label: "host".into(),
+                    reachable: true,
+                    capacity: None,
+                },
+                deadline: Instant::now() + ANSWER,
+                purpose: Purpose::Launch {
+                    token: 1,
+                    program: AgentKind::Claude,
+                    local_fallback: None,
+                },
+            },
+        );
+        for ok in [false, true] {
+            app.link_answered(&other, &request, ok, "another device's answer");
+            assert!(app.link_requests.contains_key(&request));
+        }
+        app.link_answered(&owner, &request, false, "agent disabled");
+        assert!(!app.link_requests.contains_key(&request));
     }
 }

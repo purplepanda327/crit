@@ -134,6 +134,12 @@ pub enum Event {
     /// A pass over the sandbox ended: what it removed, or why the sandbox could not be read.
     SandboxCleaned(Result<CleanReport, String>),
     LinkedJobsChanged,
+    HandoffPrepared {
+        job: crate::link::JobId,
+        result: Result<Option<crate::link::HandoffClaim>, String>,
+    },
+    /// An orderly termination gives eligible chats a bounded chance to move.
+    DrainOnShutdown,
     /// A checkout sent to a paired device landed there, or why it did not.
     LinkOffloaded {
         token: u64,
@@ -150,4 +156,14 @@ pub enum Event {
     ViewClosed(u64),
     Error(String),
     Shutdown,
+}
+
+impl Event {
+    pub(crate) fn from_shutdown_signal(signal: i32) -> Self {
+        if signal == libc::SIGTERM {
+            Self::DrainOnShutdown
+        } else {
+            Self::Shutdown
+        }
+    }
 }

@@ -18,7 +18,7 @@ use std::os::{fd::FromRawFd, unix::process::CommandExt};
 pub(crate) mod posix;
 use std::{
     ffi::OsString,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::Shutdown,
     os::fd::{AsRawFd, OwnedFd},
     os::unix::net::UnixStream,
@@ -257,6 +257,7 @@ pub struct Session {
     /// Execution host of a mirrored pane. Kept separate from its user-editable title.
     pub(crate) remote_host: Option<RemoteHost>,
     pub id: u64,
+    handoff_input_paused: bool,
     pub kind: String,
     pub launch_cwd: PathBuf,
     pub state: AgentState,
@@ -323,7 +324,9 @@ impl Session {
         let window = std::process::id();
         let executable = crate::platform::executable_argument()?;
         let initial_resume = match resume {
-            Some(Resume::Chat(identity)) => Some(identity.to_owned()),
+            Some(Resume::Chat(identity) | Resume::Interrupted(identity)) => {
+                Some(identity.to_owned())
+            }
             _ if kind == "gemini" => args
                 .windows(2)
                 .find(|a| a[0] == "--session-id")
@@ -615,6 +618,7 @@ impl Session {
         Ok(Self {
             label: None,
             remote_host: None,
+            handoff_input_paused: false,
             id,
             kind: kind.into(),
             launch_cwd: cwd.to_owned(),
@@ -672,6 +676,7 @@ impl Session {
         use crate::link::stream::{DATA, RESIZE, frame_size, read_frame, valid_size, write_frame};
         ensure!(valid_size(size.0, size.1), "invalid viewer size");
         ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
+        ensure!(!self.handoff_input_paused, "that job is moving");
         static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
         let viewer = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let id = self.id;
@@ -978,6 +983,49 @@ impl Session {
         Some(group)
     }
 
+    pub(crate) fn pause_handoff_input(&mut self, paused: bool) {
+        self.handoff_input_paused = paused;
+        if paused {
+            self.parser.lock().callbacks_mut().mirrors.clear();
+        }
+    }
+
+    /// A receiver that lost its workspace store keeps the per-job claim until the waiter
+    /// reports exit. Signaling once lets the window keep serving unrelated sessions.
+    pub(crate) fn stop_unsaved_handoff(&mut self) {
+        if self.handoff_input_paused {
+            return;
+        }
+        self.pause_handoff_input(true);
+        #[cfg(target_os = "linux")]
+        signal_fd(&self.supervisor, libc::SIGTERM);
+        #[cfg(not(target_os = "linux"))]
+        self.supervisor.terminate();
+    }
+
+    /// Quiesce this pane on a worker. The pinned supervisor owns cleanup on both
+    /// platforms; its exit is the boundary after which a checkpoint can be captured.
+    pub(crate) fn stop_for_handoff(
+        &self,
+    ) -> io::Result<impl FnOnce() -> io::Result<()> + Send + use<>> {
+        #[cfg(target_os = "linux")]
+        let supervisor = self.supervisor.try_clone()?;
+        #[cfg(not(target_os = "linux"))]
+        let supervisor = self.supervisor.clone();
+        Ok(move || {
+            #[cfg(target_os = "linux")]
+            {
+                signal_fd(&supervisor, libc::SIGTERM);
+                wait_readable(&supervisor, 5000)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                supervisor.terminate();
+                supervisor.wait_for_handoff()
+            }
+        })
+    }
+
     /// Snapshot the parser's latest title even if its queued UI event is still pending on quit.
     pub fn codex_identity(&self) -> Option<String> {
         let captured = self.parser.lock().callbacks().codex_title.clone();
@@ -1182,8 +1230,15 @@ fn wait_readable(fd: &OwnedFd, timeout: i32) -> std::io::Result<()> {
         revents: 0,
     };
     loop {
-        if unsafe { libc::poll(&mut poll, 1, timeout) } >= 0 {
-            return Ok(());
+        match unsafe { libc::poll(&mut poll, 1, timeout) } {
+            result if result > 0 => return Ok(()),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the source supervisor is still running",
+                ));
+            }
+            _ => (),
         }
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINTR) {

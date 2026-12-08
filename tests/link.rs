@@ -583,10 +583,14 @@ impl Window {
     }
 
     fn open_at(profile: &Profile, rows: u16, cols: u16) -> Self {
-        Self::open_binary(profile, rows, cols, Path::new(CRIT))
+        Self::open_with(profile, rows, cols, &[])
     }
 
-    fn open_binary(profile: &Profile, rows: u16, cols: u16, binary: &Path) -> Self {
+    fn open_with(profile: &Profile, rows: u16, cols: u16, args: &[&str]) -> Self {
+        Self::open_binary(profile, rows, cols, Path::new(CRIT), args)
+    }
+
+    fn open_binary(profile: &Profile, rows: u16, cols: u16, binary: &Path, args: &[&str]) -> Self {
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
                 rows,
@@ -597,6 +601,7 @@ impl Window {
             .unwrap();
         let mut command = CommandBuilder::new(binary);
         command.arg("--no-kitty");
+        command.args(args);
         command.cwd(&profile.home);
         for (key, value) in [
             ("HOME", profile.home.clone()),
@@ -929,6 +934,35 @@ fn refused(profile: &Profile, request: Value) -> Vec<u8> {
 }
 
 #[test]
+fn closing_a_terminal_request_wakes_the_server_waiting_for_its_socket() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = Profile::new(temp.path(), "host");
+    let viewer = Profile::new(temp.path(), "viewer");
+    host.ok(&["init"]);
+    viewer.ok(&["init"]);
+    pair(&viewer, &host, "Host", "Viewer");
+    let peer = &host.config()["peers"][0];
+    let request = json!({
+        "type": "terminal", "version": 1, "device": peer["device"],
+        "key": peer["key"], "stream": LINUX_JOB,
+    });
+    let mut server = host
+        .command()
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+    let output = server.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["type"], "failed");
+    assert_eq!(reply["reason"], "the terminal connection closed");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
 fn link_serve_refusals_leave_no_status_or_new_peer() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
@@ -1106,7 +1140,7 @@ exec /usr/bin/env "$@"
 
     let binary = temp.path().join("crit");
     fs::copy(CRIT, &binary).unwrap();
-    let mut host = Window::open_binary(&linux, 25, 160, &binary);
+    let mut host = Window::open_binary(&linux, 25, 160, &binary, &[]);
     host.drive(b"", "claude ready on linux");
     // An update can replace the installed executable while the Linux host runs.
     #[cfg(target_os = "linux")]
@@ -1575,3 +1609,6 @@ fn jobs_move_between_paired_windows_with_their_chats() {
         devices.any(|device| device.unwrap().path().read_dir().unwrap().count() != 0)
     }));
 }
+
+#[path = "link/placement.rs"]
+mod placement;

@@ -45,10 +45,14 @@ pub(super) fn watch(tty: RawFd, tx: SyncSender<Event>) -> io::Result<Handle> {
                 if signals.handle().is_closed() {
                     return;
                 }
-                if events.iter().any(|event| match event.token() {
-                    SIGNAL => signals.pending().next().is_some(),
-                    TERMINAL => event.is_read_closed() || event.is_error(),
-                    _ => false,
+                if events.iter().any(|event| event.token() == SIGNAL)
+                    && let Some(signal) = signals.pending().max_by_key(|s| *s == libc::SIGTERM)
+                {
+                    let _ = tx.send(Event::from_shutdown_signal(signal));
+                    return;
+                }
+                if events.iter().any(|event| {
+                    event.token() == TERMINAL && (event.is_read_closed() || event.is_error())
                 }) {
                     break;
                 }

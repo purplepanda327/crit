@@ -160,13 +160,16 @@ LINKED ENVIRONMENTS
   beside it. Ignored files are not sent. The device that paired with --ssh
   or a command opens every connection, so sending to it needs Crit open there.
 
-  In New tab, select the row named for a paired device and press Enter. The
-  agent runs in that device's linked checkout (or a copy of this checkout)
-  and its live terminal opens here. Closing the viewer does not stop the agent;
-  reopen it with F4 → Personal → Enter. Keep the host Crit window running.
-  To move the job itself instead, press m in F4. Its checkout and chat go to
-  the other device, where the chat resumes. On a Personal row, m asks that
-  device to move its job here. A busy agent, terminal or work job cannot move.
+  In a linked personal project, New tab defaults to This checkout · automatic
+  host. Crit compares running jobs per available CPU on ready devices, keeps
+  a tie local, and sends the focused checkout if the agent will run elsewhere.
+  You can also choose a device by name. Its live terminal opens here. Reopen
+  the terminal with F4 → Personal → Enter. The job keeps running on its host.
+  In F4, select an idle chat and press m to move its checkout, results and
+  conversation. F10 then m hands eligible jobs to an awake peer before quitting.
+  Crit also tries an orderly handoff on SIGTERM. An (inherited) job keeps its
+  ID. If the owner disappears before releasing it, Crit waits for that owner.
+  Work files, conversations and execution stay in the company environment.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,

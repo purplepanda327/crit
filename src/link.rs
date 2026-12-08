@@ -1,5 +1,6 @@
 mod projects;
 mod protocol;
+mod requests;
 mod runtime;
 mod store;
 mod sync;
@@ -12,13 +13,16 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, OsString},
-    fmt, io,
+    fmt,
+    io::{self, Write},
     os::fd::AsFd,
-    path::Path,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     str::FromStr,
     time::SystemTime,
 };
 
+use requests::{Answer, Note};
 pub use runtime::Runtime;
 use store::Dirs;
 
@@ -56,8 +60,15 @@ macro_rules! id {
 id!(DeviceId);
 id!(JobId);
 id!(SnapshotId);
+id!(RequestId);
 
 impl SnapshotId {
+    fn random() -> Result<Self> {
+        Ok(Self(store::random_hex::<16>()?))
+    }
+}
+
+impl RequestId {
     fn random() -> Result<Self> {
         Ok(Self(store::random_hex::<16>()?))
     }
@@ -78,6 +89,20 @@ fn valid_hex(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `text` on one line of at most `max` bytes, for a terminal or a dialog.
+fn printable(text: &str, max: usize) -> String {
+    let mut text: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -176,6 +201,234 @@ pub fn view(config_dir: &Path, state_dir: &Path, now: SystemTime) -> Result<Vec<
         return Ok(Vec::new());
     };
     dirs.view(&config, now, protocol::Timing::DEFAULT.stale)
+}
+
+/// A personal peer that holds a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    pub device: DeviceId,
+    pub label: String,
+    pub reachable: bool,
+}
+
+/// Where a sent checkout landed on a peer, and what reopens the chat that went with it there.
+#[derive(Debug)]
+pub struct Landed {
+    pub path: String,
+    pub resume: Option<String>,
+}
+
+/// What a peer asks of this profile's window, or answers it.
+#[derive(Debug)]
+pub enum Inbound {
+    /// Start `program` in `path`, which the peer says is a checkout of the project whose main
+    /// checkout here is `checkout`.
+    Start {
+        request: RequestId,
+        device: DeviceId,
+        checkout: PathBuf,
+        path: PathBuf,
+        program: String,
+        resume: Option<String>,
+    },
+    /// Move the job to the peer that asks.
+    Move {
+        request: RequestId,
+        device: DeviceId,
+        job: JobId,
+    },
+    Answer {
+        request: RequestId,
+        ok: bool,
+        text: String,
+    },
+}
+
+/// A window's side of the requests that paired personal profiles make of each other.
+#[derive(Clone)]
+pub struct Requests {
+    dirs: Dirs,
+}
+
+impl Requests {
+    pub fn new(config_dir: &Path, state_dir: &Path) -> Self {
+        Self {
+            dirs: Dirs::new(config_dir, state_dir),
+        }
+    }
+
+    /// The personal peers that linked the project whose main checkout here is `checkout`.
+    /// An error says what is missing before any device can host the project.
+    pub fn hosts(&self, checkout: &Path) -> Result<Vec<Host>> {
+        let config = self.dirs.config()?.context("run crit link init first")?;
+        ensure!(!config.work, "work profiles keep their jobs");
+        let project = config
+            .projects
+            .iter()
+            .find(|linked| Path::new(&linked.path) == checkout)
+            .context("this project is not linked; run crit link project in its checkout")?;
+        let hosts = self.dirs.holders(
+            &config,
+            &project.key,
+            SystemTime::now(),
+            protocol::Timing::DEFAULT.stale,
+        )?;
+        ensure!(
+            !hosts.is_empty(),
+            "no paired device has linked this project; run crit link project in its checkout there"
+        );
+        Ok(hosts)
+    }
+
+    fn post(&self, device: &DeviceId, note: Note) -> Result<()> {
+        self.dirs.post(device, note, SystemTime::now())
+    }
+
+    /// Asks the window on `device` to start `program` in the project whose main checkout here
+    /// is `checkout`: in `path` there, or in its main checkout there. `resume` reopens a chat
+    /// that device holds.
+    pub fn start(
+        &self,
+        device: &DeviceId,
+        checkout: &Path,
+        path: Option<&str>,
+        program: &str,
+        resume: Option<&str>,
+    ) -> Result<RequestId> {
+        let config = self.dirs.config()?.context("run crit link init first")?;
+        let project = config
+            .projects
+            .iter()
+            .find(|linked| Path::new(&linked.path) == checkout)
+            .context("this project is not linked; run crit link project in its checkout")?;
+        let request = RequestId::random()?;
+        let note = Note::Start(requests::Start {
+            request: request.clone(),
+            project: project.key.clone(),
+            path: path.map(str::to_owned),
+            program: program.to_owned(),
+            resume: resume.map(str::to_owned),
+        });
+        ensure!(note.valid(), "the request does not fit a link message");
+        self.post(device, note)?;
+        Ok(request)
+    }
+
+    /// Asks the window on `device` to move its job here.
+    pub fn fetch(&self, device: &DeviceId, job: &JobId) -> Result<RequestId> {
+        let request = RequestId::random()?;
+        self.post(
+            device,
+            Note::Move(requests::Move {
+                request: request.clone(),
+                job: job.clone(),
+            }),
+        )?;
+        Ok(request)
+    }
+
+    /// Tells `device` how its request went. A request may be answered more than once: accepted
+    /// first, and failed later.
+    pub fn answer(
+        &self,
+        device: &DeviceId,
+        request: &RequestId,
+        ok: bool,
+        text: &str,
+    ) -> Result<()> {
+        self.post(device, Note::Result(Answer::new(request.clone(), ok, text)))
+    }
+
+    /// Withdraws a request that has not left this device.
+    pub fn retract(&self, device: &DeviceId, request: &RequestId) {
+        self.dirs.retract(device, request);
+    }
+
+    /// What personal peers sent this profile's windows: answers to the requests that `mine`
+    /// knows, and, for the window that publishes this profile's jobs, their requests.
+    pub fn inbox(
+        &self,
+        publisher: bool,
+        mine: impl Fn(&RequestId) -> bool,
+    ) -> Result<Vec<Inbound>> {
+        let Some(config) = self.dirs.config()? else {
+            return Ok(Vec::new());
+        };
+        let now = SystemTime::now();
+        let mut inbound = Vec::new();
+        for peer in config
+            .peers
+            .iter()
+            .filter(|peer| !config.work && !peer.work)
+        {
+            let wanted = |note: &Note| match note {
+                Note::Result(answer) => mine(&answer.request),
+                _ => publisher,
+            };
+            for note in self.dirs.take_inbox(&peer.device, now, wanted)? {
+                let device = peer.device.clone();
+                inbound.push(match note {
+                    Note::Start(start) => {
+                        let linked = config
+                            .projects
+                            .iter()
+                            .find(|linked| linked.key == start.project);
+                        let Some(linked) = linked else {
+                            self.answer(&device, &start.request, false, sync::NOT_LINKED)?;
+                            continue;
+                        };
+                        Inbound::Start {
+                            request: start.request,
+                            device,
+                            checkout: PathBuf::from(&linked.path),
+                            path: PathBuf::from(start.path.as_deref().unwrap_or(&linked.path)),
+                            program: start.program,
+                            resume: start.resume,
+                        }
+                    }
+                    Note::Move(moved) => Inbound::Move {
+                        request: moved.request,
+                        device,
+                        job: moved.job,
+                    },
+                    Note::Result(answer) => Inbound::Answer {
+                        request: answer.request,
+                        ok: answer.ok,
+                        text: answer.text,
+                    },
+                });
+            }
+        }
+        Ok(inbound)
+    }
+
+    /// Sends the checkout that holds `cwd` to `device`, with the chat `(agent, identity)` of
+    /// the agent that runs there. Waits for it to land: call it off the UI thread. The work
+    /// happens in a process of its own, as a window's panes would inherit the connection
+    /// that Git reads until its last writer closes it.
+    pub fn offload(device: &DeviceId, cwd: &Path, chat: Option<(&str, &str)>) -> Result<Landed> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["link", "offload"])
+            .arg(device.to_string())
+            .arg(cwd);
+        if let Some((agent, identity)) = chat {
+            command.args([agent, identity]);
+        }
+        let output = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .context("could not start the transfer")?;
+        let outcome = serde_json::from_slice(&output.stdout)
+            .ok()
+            .filter(sync::Outcome::valid)
+            .context("the transfer ended without a result")?;
+        match outcome {
+            sync::Outcome::Landed { path, resume, .. } => Ok(Landed { path, resume }),
+            sync::Outcome::Failed { reason } => bail!("{reason}"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -309,18 +562,58 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             let label = args.next().transpose()?.context(USAGE)?;
             let path = args.next().transpose()?.unwrap_or(".");
             ensure!(args.len() == 0, USAGE);
-            let sent = sync::send(&dirs()?, label, Path::new(path), protocol::Timing::DEFAULT)?;
-            println!("{sent}");
+            let sent = sync::send(
+                &dirs()?,
+                |peer| peer.label == label,
+                Path::new(path),
+                None,
+                protocol::Timing::DEFAULT,
+            )?;
+            match sent.outcome {
+                sync::Outcome::Landed { path, branch, .. } => {
+                    println!("Sent {} to {label}: {path} (branch {branch})", sent.project);
+                }
+                sync::Outcome::Failed { reason } => bail!("{label}: {reason}"),
+            }
             Ok(())
         }
-        // Started by a status session when a peer offers a snapshot.
-        Some("pull") if args.len() == 3 => {
+        // Started by a window to send a checkout, and the chat of an agent in it, to a peer.
+        Some("offload") if matches!(args.len(), 2 | 4) => {
             let mut next = || args.next().unwrap();
+            let device: DeviceId = next()?.parse()?;
+            let path = next()?;
+            let chat = match args.len() {
+                2 => Some((args.next().unwrap()?, args.next().unwrap()?)),
+                _ => None,
+            };
+            let sent = dirs().and_then(|dirs| {
+                sync::send(
+                    &dirs,
+                    |peer| peer.device == device,
+                    Path::new(path),
+                    chat,
+                    protocol::Timing::DEFAULT,
+                )
+            });
+            let outcome = sync::Outcome::of(sent.map(|sent| sent.outcome));
+            io::stdout().write_all(&outcome.line()?)?;
+            Ok(())
+        }
+        // Started by a status session when a peer offers a snapshot, with or without a chat.
+        Some("pull") if matches!(args.len(), 3 | 4) => {
+            let mut next = || args.next().unwrap();
+            let (device, project, snapshot) = (next()?, next()?, next()?);
+            let chat = match args.next().transpose()? {
+                None => false,
+                Some("chat") => true,
+                Some(_) => bail!("usage: crit link pull DEVICE PROJECT SNAPSHOT [chat]"),
+            };
             sync::pull(
                 &dirs()?,
-                &next()?.parse()?,
-                &next()?.to_owned().try_into()?,
-                &next()?.parse()?,
+                &device.parse()?,
+                &project.to_owned().try_into()?,
+                &snapshot.parse()?,
+                chat,
                 protocol::Timing::DEFAULT,
             )
         }

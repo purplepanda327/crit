@@ -1,6 +1,7 @@
 use super::{
     DeviceId, SnapshotId, Summary, WireSummary,
     projects::{self, Project, ProjectKey, WireProject},
+    requests::{Answer, Move, Note, Start},
     store::{Config, Dirs, Peer, secret_eq},
     sync::{self, Outcome},
     transport::{DialChild, Frame, MAX_LINE, Stop, Stream, stopped},
@@ -86,7 +87,23 @@ enum Incoming {
     Offer {
         project: ProjectKey,
         snapshot: SnapshotId,
+        #[serde(default)]
+        chat: bool,
     },
+    Chat {
+        version: u64,
+        device: DeviceId,
+        key: String,
+        snapshot: SnapshotId,
+        #[serde(default)]
+        project: Option<ProjectKey>,
+        #[serde(default)]
+        path: Option<String>,
+        send: bool,
+    },
+    Start(Start),
+    Move(Move),
+    Result(Answer),
     #[serde(other)]
     Unknown,
 }
@@ -123,6 +140,9 @@ enum Outgoing<'a> {
     Offer {
         project: &'a ProjectKey,
         snapshot: &'a SnapshotId,
+        /// Whether an agent's chat comes with the snapshot.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
     },
 }
 
@@ -156,7 +176,11 @@ fn decode(frame: Frame<'_>) -> Option<Incoming> {
 }
 
 fn encode(message: Outgoing<'_>) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(&message)?;
+    line(&message)
+}
+
+fn line(message: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(message)?;
     ensure!(bytes.len() <= MAX_LINE, "link message exceeds 64 KiB");
     bytes.push(b'\n');
     Ok(bytes)
@@ -298,6 +322,22 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             snapshot,
             outcome,
         } => transfer(dirs, device, key, snapshot, sync::Action::Report(outcome)),
+        Incoming::Chat {
+            version: VERSION,
+            device,
+            key,
+            snapshot,
+            project,
+            path,
+            send,
+        } => {
+            let action = match (send, project, path) {
+                (true, Some(project), Some(path)) => sync::Action::Install(project, path),
+                (false, None, None) => sync::Action::Chat,
+                _ => return None,
+            };
+            transfer(dirs, device, key, snapshot, action)
+        }
         _ => None,
     });
     let handshake = Instant::now() + timing.handshake;
@@ -405,6 +445,7 @@ impl<'a> Session<'a> {
             self.dirs.receive_projects(&self.peer, Vec::new())?;
         }
         let mut offers = self.dirs.watch_offers(&self.peer.device);
+        let mut outbox = self.dirs.watch_outbox(&self.peer.device);
         let mut offered: Vec<SnapshotId> = Vec::new();
         let mut pending = Vec::new();
         let mut config = self.dirs.watch_config();
@@ -458,9 +499,15 @@ impl<'a> Session<'a> {
                             pending.extend_from_slice(&encode(Outgoing::Offer {
                                 project: &offer.project,
                                 snapshot: &snapshot,
+                                chat: offer.chat,
                             })?);
                             offered.push(snapshot);
                         }
+                    }
+                }
+                if self.shares_projects() && outbox.changed()? {
+                    for note in self.dirs.take_outbox(&self.peer.device, (self.now)())? {
+                        pending.extend_from_slice(&line(&note)?);
                     }
                 }
                 if offset == sent.len() && !pending.is_empty() {
@@ -509,13 +556,49 @@ impl<'a> Session<'a> {
                 Ok(false)
             }
             // Only the peer that paired with a command can open the transfer.
-            Some(Incoming::Offer { project, snapshot })
-                if self.shares_projects() && self.peer.command.is_some() =>
-            {
-                sync::spawn_pull(&self.peer.device, &project, &snapshot, &self.pulls);
+            Some(Incoming::Offer {
+                project,
+                snapshot,
+                chat,
+            }) if self.shares_projects() && self.peer.command.is_some() => {
+                sync::spawn_pull(&self.peer.device, &project, &snapshot, chat, &self.pulls);
                 Ok(false)
+            }
+            Some(Incoming::Start(start)) if self.shares_projects() => {
+                self.receive_note(Note::Start(start))
+            }
+            Some(Incoming::Move(moved)) if self.shares_projects() => {
+                self.receive_note(Note::Move(moved))
+            }
+            Some(Incoming::Result(answer)) if self.shares_projects() => {
+                self.receive_note(Note::Result(answer))
             }
             _ => Ok(false),
         }
+    }
+
+    /// Keeps a peer's note for this profile's window. A request that no window will see is
+    /// answered here, so that the peer does not wait for it.
+    fn receive_note(&self, note: Note) -> Result<bool> {
+        if !note.valid() {
+            return Ok(false);
+        }
+        let now = (self.now)();
+        let request = match &note {
+            Note::Result(_) => None,
+            _ => Some(note.request().clone()),
+        };
+        let refusal = if request.is_some() && !self.dirs.publisher_present()? {
+            "Crit is not open there"
+        } else if self.dirs.deliver(&self.peer.device, note, now)? {
+            return Ok(false);
+        } else {
+            "too many requests are waiting there"
+        };
+        if let Some(request) = request {
+            let answer = Note::Result(Answer::new(request, false, refusal));
+            self.dirs.post(&self.peer.device, answer, now)?;
+        }
+        Ok(false)
     }
 }

@@ -6,7 +6,7 @@
 //! session and the first one pulls it.
 
 use super::{
-    DeviceId, SnapshotId,
+    DeviceId, SnapshotId, printable,
     projects::{self, Project, ProjectKey},
     protocol::{Timing, VERSION},
     store::{Config, Dirs, Offer, Peer},
@@ -36,42 +36,60 @@ const ANSWER: Duration = Duration::from_secs(60);
 const MAX_PULLS: usize = 4;
 const MAX_TEXT: usize = 512;
 const READY: &[u8] = b"{\"type\":\"ready\"}\n";
-const NOT_LINKED: &str =
+pub(super) const NOT_LINKED: &str =
     "the project is not linked on that device; run crit link project in its checkout there";
+
+/// The files of one chat.
+type ChatFiles = Vec<(String, Vec<u8>)>;
+/// A chat's own files, with what it spilled and the images it shows.
+const MAX_CHAT_FILES: usize = 1 << 15;
+/// The line that lists a chat's files.
+const MAX_CHAT_INDEX: usize = 1 << 20;
+/// What an agent's chat may weigh on the wire.
+const MAX_CHAT: u64 = 600 << 20;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(super) enum Outcome {
-    Landed { path: String, branch: String },
-    Failed { reason: String },
+    Landed {
+        path: String,
+        branch: String,
+        /// What reopens the chat that came with the snapshot, on the device it landed on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl Outcome {
-    fn of(result: Result<Self>) -> Self {
-        result.unwrap_or_else(|error| {
-            let mut reason: String = format!("{error:#}")
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
-            let mut end = reason.len().min(MAX_TEXT);
-            while !reason.is_char_boundary(end) {
-                end -= 1;
-            }
-            reason.truncate(end);
-            Self::Failed { reason }
+    pub(super) fn of(result: Result<Self>) -> Self {
+        result.unwrap_or_else(|error| Self::Failed {
+            reason: printable(&format!("{error:#}"), MAX_TEXT),
         })
     }
 
     /// A peer's outcome is printed to a terminal.
     pub fn valid(&self) -> bool {
-        let text = |text: &str| text.len() <= MAX_TEXT && !text.chars().any(char::is_control);
+        let text = |text: &str, max| text.len() <= max && !text.chars().any(char::is_control);
         match self {
-            Self::Landed { path, branch } => text(path) && text(branch),
-            Self::Failed { reason } => text(reason),
+            Self::Landed {
+                path,
+                branch,
+                resume,
+            } => {
+                text(path, MAX_TEXT)
+                    && text(branch, MAX_TEXT)
+                    && resume
+                        .as_deref()
+                        .is_none_or(|resume| text(resume, 2 * MAX_TEXT))
+            }
+            Self::Failed { reason } => text(reason, MAX_TEXT),
         }
     }
 
-    fn line(&self) -> Result<Vec<u8>> {
+    pub(super) fn line(&self) -> Result<Vec<u8>> {
         let mut line = serde_json::to_vec(self)?;
         line.push(b'\n');
         Ok(line)
@@ -97,6 +115,19 @@ enum Request<'a> {
         snapshot: &'a SnapshotId,
         outcome: &'a Outcome,
     },
+    /// A chat: the caller sends it for the checkout `path` of `project`, or fetches the one
+    /// that was offered with `snapshot`.
+    Chat {
+        version: u64,
+        device: &'a DeviceId,
+        key: &'a str,
+        snapshot: &'a SnapshotId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<&'a ProjectKey>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<&'a str>,
+        send: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -106,9 +137,15 @@ enum Reply {
     Landed {
         path: String,
         branch: String,
+        #[serde(default)]
+        resume: Option<String>,
     },
     Failed {
         reason: String,
+    },
+    /// The chat that the caller sent is in place.
+    Installed {
+        resume: String,
     },
     #[serde(other)]
     Refused,
@@ -117,9 +154,17 @@ enum Reply {
 impl Reply {
     fn outcome(self) -> Option<Outcome> {
         let outcome = match self {
-            Self::Landed { path, branch } => Outcome::Landed { path, branch },
+            Self::Landed {
+                path,
+                branch,
+                resume,
+            } => Outcome::Landed {
+                path,
+                branch,
+                resume,
+            },
             Self::Failed { reason } => Outcome::Failed { reason },
-            Self::Ready | Self::Refused => return None,
+            Self::Ready | Self::Installed { .. } | Self::Refused => return None,
         };
         outcome.valid().then_some(outcome)
     }
@@ -141,6 +186,10 @@ pub(super) enum Action {
     Upload(ProjectKey),
     /// The caller landed, or could not land, a snapshot that this profile offered.
     Report(Outcome),
+    /// The caller sends a chat for this checkout of the project.
+    Install(ProjectKey, String),
+    /// This profile offered a chat with the snapshot and the caller fetches it.
+    Chat,
 }
 
 fn reference(id: &SnapshotId) -> String {
@@ -153,6 +202,74 @@ fn commit(checkout: &Path, revision: &str) -> Result<String> {
         "resolve a commit",
     )?;
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+}
+
+fn chat_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Whether a peer's word for what reopens a chat can be passed on.
+fn resume_valid(resume: &str) -> bool {
+    !resume.is_empty() && resume.len() <= 2 * MAX_TEXT && !resume.chars().any(char::is_control)
+}
+
+/// A chat on the wire: one line that lists each file's name and size, then the files' bytes.
+pub(super) fn write_chat(files: &[(String, Vec<u8>)], mut output: impl Write) -> Result<()> {
+    let index: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.len()))
+        .collect();
+    let mut line = serde_json::to_vec(&index)?;
+    ensure!(
+        files.len() <= MAX_CHAT_FILES && line.len() < MAX_CHAT_INDEX,
+        "the chat has too many files"
+    );
+    line.push(b'\n');
+    output.write_all(&line)?;
+    for (_, bytes) in files {
+        output.write_all(bytes)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+/// Reads a chat that a peer sent, which names its files and their sizes as it likes.
+fn read_chat(mut input: impl Read) -> Result<ChatFiles> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0];
+        input
+            .read_exact(&mut byte)
+            .context("the chat did not arrive")?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        ensure!(line.len() < MAX_CHAT_INDEX, "invalid chat");
+        line.push(byte[0]);
+    }
+    let index: Vec<(String, u64)> = serde_json::from_slice(&line).ok().context("invalid chat")?;
+    let total = index
+        .iter()
+        .try_fold(0u64, |total, (_, size)| total.checked_add(*size));
+    ensure!(
+        index.len() <= MAX_CHAT_FILES
+            && index.iter().all(|(name, _)| chat_name(name))
+            && total.is_some_and(|total| total <= MAX_CHAT),
+        "invalid chat"
+    );
+    let mut files = Vec::with_capacity(index.len());
+    for (name, size) in index {
+        let mut bytes = vec![0; size as usize];
+        input
+            .read_exact(&mut bytes)
+            .context("the chat did not arrive")?;
+        files.push((name, bytes));
+    }
+    Ok(files)
 }
 
 /// Records the checkout's commit and every uncommitted change that Git does not ignore as one
@@ -304,6 +421,7 @@ fn land(checkout: &Path, id: &SnapshotId) -> Result<Outcome> {
             .ok()
             .context("the checkout's path is not UTF-8")?,
         branch: tree.branch,
+        resume: None,
     })
 }
 
@@ -385,6 +503,22 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
                 linked.context(NOT_LINKED)?.path.clone()
             }
             Action::Upload(project) => offered(Some(project))?.checkout,
+            Action::Install(project, path) => {
+                let linked = config.projects.iter().find(|linked| linked.key == *project);
+                let repository = worktree::discover(Path::new(&linked.context(NOT_LINKED)?.path))?;
+                ensure!(
+                    worktree::list(&repository)?
+                        .iter()
+                        .any(|tree| tree.is_checkout() && tree.path == Path::new(path)),
+                    "that folder is not a checkout of the project"
+                );
+                path.clone()
+            }
+            Action::Chat => {
+                let offer = offered(None)?;
+                ensure!(offer.chat, "no chat is on offer");
+                offer.checkout
+            }
             Action::Report(outcome) => {
                 ensure!(outcome.valid(), "invalid outcome");
                 offered(None)?.checkout
@@ -408,7 +542,7 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
     if let Action::Report(_) = action {
         return Ok(());
     }
-    let (input, mut output) = stream
+    let (mut input, mut output) = stream
         .into_inner()
         .context("the peer sent data before the transfer")?;
     match action {
@@ -418,6 +552,26 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
                     .and_then(|()| land(checkout, &snapshot)),
             );
             output.write_all(&outcome.line()?)?;
+            Ok(())
+        }
+        Action::Install(..) => {
+            let installed = read_chat(&mut input)
+                .and_then(|files| crate::chat_transfer::unpack(&files, checkout));
+            let line = match installed {
+                Ok(resume) => {
+                    let installed = serde_json::json!({"type":"installed", "resume":resume});
+                    let mut line = serde_json::to_vec(&installed)?;
+                    line.push(b'\n');
+                    line
+                }
+                Err(error) => Outcome::of(Err(error)).line()?,
+            };
+            output.write_all(&line)?;
+            Ok(())
+        }
+        Action::Chat => {
+            let mut chat = File::open(dirs.offer_chat_path(&peer.device, &snapshot))?;
+            io::copy(&mut chat, &mut output)?;
             Ok(())
         }
         _ => upload(
@@ -500,15 +654,97 @@ fn push(
         .context("the peer did not confirm the transfer")
 }
 
-fn offer(dirs: &Dirs, peer: &Peer, project: Project, id: &SnapshotId) -> Result<Outcome> {
-    dirs.write_offer(
-        &peer.device,
-        id,
-        &Offer {
-            project: project.key,
-            checkout: project.path,
-        },
-    )?;
+/// Sends a chat to the peer for its checkout at `path`. Returns what reopens the chat there.
+fn send_chat(
+    config: &Config,
+    peer: &Peer,
+    project: &ProjectKey,
+    id: &SnapshotId,
+    path: &str,
+    files: &[(String, Vec<u8>)],
+    timing: Timing,
+) -> Result<String> {
+    let request = Request::Chat {
+        version: VERSION,
+        device: &config.device,
+        key: &peer.key,
+        snapshot: id,
+        project: Some(project),
+        path: Some(path),
+        send: true,
+    };
+    let (dialed, reply) = dial(peer, &request, timing)?;
+    match reply {
+        Reply::Ready => (),
+        Reply::Failed { reason } => bail!("{}", printable(&reason, MAX_TEXT)),
+        _ => bail!("link refused; the peer may run an older Crit"),
+    }
+    write_chat(files, &dialed.output)?;
+    match read_reply(&dialed.input, Instant::now() + LANDING)? {
+        Reply::Installed { resume } if resume_valid(&resume) => Ok(resume),
+        Reply::Failed { reason } => bail!("{}", printable(&reason, MAX_TEXT)),
+        _ => bail!("the peer did not confirm the chat"),
+    }
+}
+
+/// Fetches the chat that the peer offered with a snapshot and installs it for `path` here.
+fn fetch_chat(
+    config: &Config,
+    peer: &Peer,
+    id: &SnapshotId,
+    path: &str,
+    timing: Timing,
+) -> Result<String> {
+    let request = Request::Chat {
+        version: VERSION,
+        device: &config.device,
+        key: &peer.key,
+        snapshot: id,
+        project: None,
+        path: None,
+        send: false,
+    };
+    let (dialed, reply) = dial(peer, &request, timing)?;
+    let Reply::Ready = reply else {
+        bail!("the chat was withdrawn");
+    };
+    let files = read_chat(&dialed.input)?;
+    drop(dialed);
+    crate::chat_transfer::unpack(&files, Path::new(path))
+}
+
+/// Why a chat is missing from a checkout that landed at `path`.
+fn without_chat(path: &str) -> String {
+    format!("the checkout landed at {path}, but its chat could not be opened there")
+}
+
+fn offer(
+    dirs: &Dirs,
+    peer: &Peer,
+    project: Project,
+    id: &SnapshotId,
+    chat: Option<&[(String, Vec<u8>)]>,
+) -> Result<Outcome> {
+    // The chat is in place before the peer hears of the offer.
+    let offered = chat
+        .map_or(Ok(()), |files| {
+            dirs.write_offer_chat(&peer.device, id, |file| write_chat(files, file))
+        })
+        .and_then(|()| {
+            dirs.write_offer(
+                &peer.device,
+                id,
+                &Offer {
+                    project: project.key,
+                    checkout: project.path,
+                    chat: chat.is_some(),
+                },
+            )
+        });
+    if let Err(error) = offered {
+        dirs.remove_offer(&peer.device, id);
+        return Err(error);
+    }
     let deadline = Instant::now() + ANSWER;
     let outcome = loop {
         match dirs.take_result(id) {
@@ -522,13 +758,27 @@ fn offer(dirs: &Dirs, peer: &Peer, project: Project, id: &SnapshotId) -> Result<
     outcome
 }
 
-/// Sends the checkout at `path` to the peer's linked checkout of the same project.
-pub(super) fn send(dirs: &Dirs, label: &str, path: &Path, timing: Timing) -> Result<String> {
+/// What became of a checkout of the project named `project` that was sent to a peer.
+pub(super) struct Sent {
+    pub project: String,
+    pub outcome: Outcome,
+}
+
+/// Sends the checkout at `path` to the linked checkout of the same project on the peer that
+/// `chosen` picks. `chat` names an agent and what reopens its chat here: that chat goes along
+/// and is installed for the checkout that the snapshot lands in.
+pub(super) fn send(
+    dirs: &Dirs,
+    chosen: impl Fn(&Peer) -> bool,
+    path: &Path,
+    chat: Option<(&str, &str)>,
+    timing: Timing,
+) -> Result<Sent> {
     let config = dirs.config()?.context("run crit link init first")?;
     let peer = config
         .peers
         .iter()
-        .find(|peer| peer.label == label)
+        .find(|peer| chosen(peer))
         .context("no peer with that label")?;
     ensure!(
         !config.work && !peer.work,
@@ -537,28 +787,52 @@ pub(super) fn send(dirs: &Dirs, label: &str, path: &Path, timing: Timing) -> Res
     let checkout = worktree::discover(path)?.root;
     let project = projects::identify(&checkout)?;
     let name = projects::name(&project.path).to_owned();
+    let files = match chat {
+        Some((kind, resume)) => {
+            // The chat is installed for the top folder of the checkout it lands in.
+            ensure!(
+                fs::canonicalize(path)? == fs::canonicalize(&checkout)?,
+                "the agent runs in a subfolder of its checkout, where its chat cannot follow"
+            );
+            Some(crate::chat_transfer::pack(kind, resume, path)?)
+        }
+        None => None,
+    };
     let id = SnapshotId::random()?;
     snapshot(&checkout, &id)?;
     let outcome = if peer.command.is_some() {
-        push(&config, peer, &checkout, &project.key, &id, timing)
+        push(&config, peer, &checkout, &project.key, &id, timing).and_then(|outcome| {
+            match (outcome, &files) {
+                (Outcome::Landed { path, branch, .. }, Some(files)) => {
+                    let resume = send_chat(&config, peer, &project.key, &id, &path, files, timing)
+                        .with_context(|| without_chat(&path))?;
+                    Ok(Outcome::Landed {
+                        path,
+                        branch,
+                        resume: Some(resume),
+                    })
+                }
+                (outcome, _) => Ok(outcome),
+            }
+        })
     } else {
-        offer(dirs, peer, project, &id)
+        offer(dirs, peer, project, &id, files.as_deref())
     };
     discard(&checkout, &id);
-    match outcome.with_context(|| format!("sending to {label}"))? {
-        Outcome::Landed { path, branch } => {
-            Ok(format!("Sent {name} to {label}: {path} (branch {branch})"))
-        }
-        Outcome::Failed { reason } => bail!("{label}: {reason}"),
-    }
+    Ok(Sent {
+        project: name,
+        outcome: outcome.with_context(|| format!("sending to {}", peer.label))?,
+    })
 }
 
-/// Fetches a snapshot that `device` offered, lands it, and tells that peer how it went.
+/// Fetches a snapshot that `device` offered, lands it, and tells that peer how it went. With
+/// `chat`, the offer holds an agent's chat, which is installed for the landed checkout.
 pub(super) fn pull(
     dirs: &Dirs,
     device: &DeviceId,
     project: &ProjectKey,
     id: &SnapshotId,
+    chat: bool,
     timing: Timing,
 ) -> Result<()> {
     let config = dirs.config()?.context("link is not initialized")?;
@@ -585,7 +859,18 @@ pub(super) fn pull(
         };
         fetch(checkout, id, &dialed.input, &dialed.output)?;
         drop(dialed);
-        land(checkout, id)
+        match land(checkout, id)? {
+            Outcome::Landed { path, branch, .. } if chat => {
+                let resume = fetch_chat(&config, peer, id, &path, timing)
+                    .with_context(|| without_chat(&path))?;
+                Ok(Outcome::Landed {
+                    path,
+                    branch,
+                    resume: Some(resume),
+                })
+            }
+            landed => Ok(landed),
+        }
     })());
     let report = Request::Report {
         version: VERSION,
@@ -604,6 +889,7 @@ pub(super) fn spawn_pull(
     device: &DeviceId,
     project: &ProjectKey,
     id: &SnapshotId,
+    chat: bool,
     running: &Arc<AtomicUsize>,
 ) {
     if running.fetch_add(1, Ordering::AcqRel) >= MAX_PULLS {
@@ -614,6 +900,7 @@ pub(super) fn spawn_pull(
         Command::new(crit)
             .args(["link", "pull"])
             .args([device.to_string(), project.to_string(), id.to_string()])
+            .args(chat.then_some("chat"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -666,11 +953,50 @@ mod tests {
             ],
         );
         discard(sender, &id);
-        let Outcome::Landed { path, branch } = land(receiver, &id).unwrap() else {
+        let Outcome::Landed { path, branch, .. } = land(receiver, &id).unwrap() else {
             panic!("landing failed");
         };
         assert_eq!(run(receiver, &["for-each-ref", "refs/crit"]), "");
         (path.into(), branch, id.to_string())
+    }
+
+    #[test]
+    fn a_chat_crosses_as_named_sized_files_and_an_untrusted_index_is_refused() {
+        use serde_json::json;
+        let files = vec![
+            ("b.jsonl".to_owned(), vec![0, 159, 10, 13, 255]),
+            ("a-1_meta.json".to_owned(), b"{}".to_vec()),
+            ("empty".to_owned(), Vec::new()),
+        ];
+        let mut wire = Vec::new();
+        write_chat(&files, &mut wire).unwrap();
+        // What follows a chat on its connection is left unread.
+        wire.extend_from_slice(b"{\"type\":\"next\"}\n");
+        let mut input = &wire[..];
+        assert_eq!(read_chat(&mut input).unwrap(), files);
+        assert_eq!(input, b"{\"type\":\"next\"}\n");
+
+        let many: Vec<_> = (0..=MAX_CHAT_FILES)
+            .map(|i| json!([format!("f{i}"), 0]))
+            .collect();
+        for index in [
+            json!([["../escape", 0]]),
+            json!([[".hidden", 0]]),
+            json!([["a/b", 0]]),
+            json!([["", 0]]),
+            json!([["n".repeat(129), 0]]),
+            json!([["huge", MAX_CHAT + 1]]),
+            json!([["a", u64::MAX], ["b", 2]]),
+            json!(many),
+            json!({"not": "a list"}),
+        ] {
+            let wire = format!("{index}\n");
+            assert!(read_chat(wire.as_bytes()).is_err(), "{index}");
+        }
+
+        // A stream that ends early is an error, not a shorter chat.
+        wire.truncate(wire.len() - b"{\"type\":\"next\"}\n".len() - 3);
+        assert!(read_chat(&wire[..]).is_err());
     }
 
     #[test]

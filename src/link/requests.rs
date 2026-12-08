@@ -1,0 +1,99 @@
+//! What one profile asks of a peer's window: to start a job there, or to move one of its jobs
+//! here. A request waits in a spool file for the endpoint that holds the connection, crosses as
+//! one status-session message, and waits in the receiver's spool for its window.
+
+use super::{JobId, RequestId, printable, projects::ProjectKey};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// A request that has not reached a window by then is dropped, never carried out late.
+pub(super) const REQUEST_TTL: Duration = Duration::from_secs(30);
+/// How long an answer waits for the window that asked.
+pub(super) const ANSWER_TTL: Duration = Duration::from_secs(600);
+const MAX_TEXT: usize = 512;
+const MAX_RESUME: usize = 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Start {
+    pub request: RequestId,
+    pub project: ProjectKey,
+    /// A checkout of the project on the receiving device; its main checkout when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub program: String,
+    /// The chat to reopen, as the receiving device names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Move {
+    pub request: RequestId,
+    pub job: JobId,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Answer {
+    pub request: RequestId,
+    pub ok: bool,
+    pub text: String,
+}
+
+impl Answer {
+    pub fn new(request: RequestId, ok: bool, text: &str) -> Self {
+        Self {
+            request,
+            ok,
+            text: printable(text, MAX_TEXT),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(super) enum Note {
+    Start(Start),
+    Move(Move),
+    Result(Answer),
+}
+
+fn text(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.chars().any(char::is_control)
+}
+
+impl Note {
+    pub fn request(&self) -> &RequestId {
+        match self {
+            Self::Start(start) => &start.request,
+            Self::Move(moved) => &moved.request,
+            Self::Result(answer) => &answer.request,
+        }
+    }
+
+    /// A peer's note reaches a command line and a dialog.
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Start(start) => {
+                start
+                    .path
+                    .as_deref()
+                    .is_none_or(|path| path.starts_with('/') && text(path, MAX_TEXT))
+                    && (1..=32).contains(&start.program.len())
+                    && start.program.bytes().all(|byte| byte.is_ascii_lowercase())
+                    && start
+                        .resume
+                        .as_deref()
+                        .is_none_or(|resume| !resume.is_empty() && text(resume, MAX_RESUME))
+            }
+            Self::Move(_) => true,
+            Self::Result(answer) => text(&answer.text, MAX_TEXT),
+        }
+    }
+
+    pub fn ttl(&self) -> Duration {
+        match self {
+            Self::Result(_) => ANSWER_TTL,
+            _ => REQUEST_TTL,
+        }
+    }
+}

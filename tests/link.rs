@@ -634,8 +634,14 @@ impl Window {
 
     #[track_caller]
     fn drive(&mut self, input: &[u8], expected: &str) -> String {
+        self.drive_within(input, expected, Duration::from_secs(5))
+    }
+
+    /// `drive` for what another device has to answer first.
+    #[track_caller]
+    fn drive_within(&mut self, input: &[u8], expected: &str, patience: Duration) -> String {
         self.send(input);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + patience;
         loop {
             let screen = self.screen.screen().contents();
             if screen.contains(expected) {
@@ -790,4 +796,173 @@ fn link_serve_refusals_leave_no_status_or_new_peer() {
     }
     assert_eq!(fs::read(local.config_path()).unwrap(), before);
     assert!(!local.state_dir().join("peers").exists());
+}
+
+/// Where Claude Code keeps the chats of the agent that runs in `cwd`.
+fn claude_chats(profile: &Profile, cwd: &Path) -> PathBuf {
+    let folder: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    profile.home.join(".claude/projects").join(folder)
+}
+
+/// A window with a terminal and a stand-in for Claude Code, which waits for its user and
+/// records how it was launched. The agent's pane reopens the saved chat `chat`: that is how
+/// Crit knows a pane's chat on every platform.
+fn seed_idle_claude(profile: &Profile, project: &str, checkout: &Path, chat: &str) {
+    Window::seed(profile, project, "claude");
+    let path = profile.home.join("bin/claude");
+    fs::write(
+        &path,
+        "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.0; exit 0;; esac\n\
+         printf '%s\\n' \"$*\" >> \"$HOME/claude-launches\"\n\
+         printf '\\033]7501;state=idle\\007claude pane ready\\n'\nexec /bin/sleep 120\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = profile.state.join("crit/workspace.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+    saved["projects"][0]["workspaces"][0]["sessions"] =
+        json!([{"kind":"claude", "resume":chat}, {"kind":"shell"}]);
+    fs::write(&workspace, saved.to_string()).unwrap();
+    let chats = claude_chats(profile, checkout);
+    fs::create_dir_all(&chats).unwrap();
+    let turn = json!({
+        "type":"user", "sessionId":chat, "cwd":checkout, "uuid":chat,
+        "message":{"role":"user", "content":format!("read {}/note.txt", checkout.display())},
+    });
+    fs::write(chats.join(format!("{chat}.jsonl")), format!("{turn}\n")).unwrap();
+}
+
+/// The first turn of the chat `chat` as Claude Code would find it for an agent in `cwd`.
+fn claude_turn(profile: &Profile, cwd: &Path, chat: &str) -> Value {
+    let path = claude_chats(profile, cwd).join(format!("{chat}.jsonl"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(text.lines().next().unwrap()).unwrap()
+}
+
+#[track_caller]
+fn eventually(description: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holds() {
+        assert!(Instant::now() < deadline, "{description}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn jobs_move_between_paired_windows_with_their_chats_and_start_on_either() {
+    const LINUX_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11";
+    const MAC_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e22";
+    let patience = Duration::from_secs(30);
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    pair(&mac, &linux, "Linux", "Mac");
+
+    let linux_checkout = linux.home.join("development/crit");
+    fs::create_dir_all(&linux_checkout).unwrap();
+    git(&linux_checkout, &["init", "-q", "-b", "main"]);
+    git(
+        &linux_checkout,
+        &["commit", "-q", "--allow-empty", "-m", "initial"],
+    );
+    fs::create_dir_all(mac.home.join("code")).unwrap();
+    git(
+        &mac.home.join("code"),
+        &["clone", "-q", "../../linux/development/crit", "crit"],
+    );
+    let linux_checkout = linux_checkout.canonicalize().unwrap();
+    let mac_checkout = mac.home.join("code/crit").canonicalize().unwrap();
+    linux.ok(&["project", linux_checkout.to_str().unwrap()]);
+    mac.ok(&["project", mac_checkout.to_str().unwrap()]);
+    seed_idle_claude(&linux, "development/crit", &linux_checkout, LINUX_CHAT);
+    seed_idle_claude(&mac, "code/crit", &mac_checkout, MAC_CHAT);
+    let launches = |profile: &Profile| -> Vec<String> {
+        let text = fs::read_to_string(profile.home.join("claude-launches")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    };
+    let resumes = |profile: &Profile, chat: &str| {
+        let resumed = format!("--resume {chat}");
+        launches(profile)
+            .iter()
+            .filter(|line| line.ends_with(&resumed))
+            .count()
+    };
+
+    let mut linux_window = Window::open(&linux);
+    linux_window.drive(b"", "claude pane ready");
+    let mut mac_window = Window::open(&mac);
+    mac_window.drive(b"", "claude pane ready");
+    await_status(&mac, &format!("  Linux: {}", linux_checkout.display()));
+    await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
+    await_status(&mac, "Linux · idle");
+
+    // F4, Personal, the Linux job, m: Linux sends the job, and the Mac fetches it and its chat.
+    mac_window.drive(b"\x1bOS", "Workspace overview");
+    mac_window.drive(b"]", "Linux · idle · claude");
+    mac_window.drive(b"j", "m moves the job here");
+    mac_window.drive(b"m", "Move this job from Linux to this device?");
+    mac_window.drive_within(b"y", "Linux is moving the job here", patience);
+    eventually("the Linux job did not open on the Mac", || {
+        resumes(&mac, LINUX_CHAT) == 1
+    });
+    let turn = claude_turn(&mac, &mac_checkout, LINUX_CHAT);
+    assert_eq!(turn["cwd"], json!(mac_checkout));
+    assert_eq!(
+        turn["message"]["content"],
+        json!(format!("read {}/note.txt", mac_checkout.display()))
+    );
+    // It closed on Linux, whose window keeps its terminal.
+    eventually("the job is still listed on Linux", || {
+        !mac.ok(&["status"]).contains("Linux · ")
+    });
+    linux_window.drive(b"", "MAC_SHELL>");
+
+    // Ctrl+Shift+T, then Tab: the program runs on Linux, in its checkout as it is.
+    mac_window.drive(b"\r\x1b[116;6u", "Run on");
+    mac_window.drive(b"\t", "Linux: its checkout as it is");
+    mac_window.drive_within(b"\r", "is starting on Linux", patience);
+    eventually("the job started from the Mac is not listed", || {
+        mac.ok(&["status"]).matches("Linux · idle").count() == 1
+    });
+    assert_eq!(
+        launches(&linux).last().map(String::as_str),
+        Some("--dangerously-skip-permissions")
+    );
+    // It opened behind what the Linux window shows.
+    linux_window.drive(b"", "MAC_SHELL>");
+
+    // F4, then m: the Mac's focused session goes to Linux with the checkout's uncommitted
+    // change. That session holds the chat that came from Linux, which so returns there.
+    fs::write(mac_checkout.join("note.txt"), "uncommitted\n").unwrap();
+    mac_window.drive(b"\r\x1bOS", "Workspace overview");
+    mac_window.drive(b"m", "to which device?");
+    mac_window.drive_within(b"\r", "The session now runs on Linux", patience);
+    assert_eq!(resumes(&linux, LINUX_CHAT), 2, "{:?}", launches(&linux));
+    assert_eq!(
+        fs::read_to_string(linux_checkout.join("note.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    let turn = claude_turn(&linux, &linux_checkout, LINUX_CHAT);
+    assert_eq!(turn["cwd"], json!(linux_checkout));
+    assert_eq!(
+        turn["message"]["content"],
+        json!(format!("read {}/note.txt", linux_checkout.display()))
+    );
+    eventually("the moved session is not a job of Linux", || {
+        mac.ok(&["status"]).matches("Linux · idle").count() == 2
+    });
+    for repository in [&mac_checkout, &linux_checkout] {
+        assert_eq!(git_output(repository, &["for-each-ref", "refs/crit"]), "");
+    }
+    let offers = linux.state_dir().join("offers");
+    assert!(!offers.read_dir().is_ok_and(|mut devices| {
+        devices.any(|device| device.unwrap().path().read_dir().unwrap().count() != 0)
+    }));
 }

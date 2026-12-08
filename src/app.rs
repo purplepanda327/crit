@@ -1,6 +1,7 @@
 mod cleanup;
 mod new_tab;
 mod new_tab_pointer;
+mod offload;
 mod overview_actions;
 mod resize;
 mod services;
@@ -34,6 +35,7 @@ use crossterm::{
 };
 pub(crate) use new_tab::{NewTabDestination, NewTabPicker, NewTabStep};
 pub(crate) use new_tab_pointer::{NewTabHit, NewTabPointer};
+pub(crate) use offload::MoveJob;
 use overview_actions::OverviewTarget;
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 pub(crate) use services::{ServiceAction, ServiceInventory, StopService};
@@ -75,6 +77,13 @@ pub enum Confirm {
     /// Delete a checkout: `None` is the focused worktree, `Some` the one a worktree pane row names.
     RemoveWorktree {
         tree: Option<Worktree>,
+    },
+    /// Ask the owner of a linked job to move it to this device.
+    Fetch {
+        device: link::DeviceId,
+        job: link::JobId,
+        owner: String,
+        description: String,
     },
 }
 
@@ -370,6 +379,7 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Zoom / restore focused pane", IntentCommand::Zoom),
     ("Tile open panes / restore layout", IntentCommand::Tile),
     ("Rename focused pane", IntentCommand::Rename),
+    ("Move session to another device", IntentCommand::MoveSession),
     ("Toggle global resources", IntentCommand::Worktrees),
     ("Start project services (Compose)", IntentCommand::ComposeUp),
     (
@@ -533,6 +543,7 @@ pub enum Modal {
         urls: Vec<(String, String)>,
         selected: usize,
     },
+    MoveJob(MoveJob),
     Confirm(Confirm),
     Removal {
         tree: String,
@@ -1093,6 +1104,12 @@ pub struct App {
     pub(crate) remote_jobs: Vec<crate::overview::RemoteJob>,
     link: Option<WindowLink>,
     link_ids: LinkIds,
+    /// Requests this window made of paired devices, until their answers.
+    link_requests: HashMap<link::RequestId, offload::Pending>,
+    /// Checkouts on their way to a paired device, by the request that started each.
+    link_transfers: HashMap<u64, offload::Transfer>,
+    /// Projects that open because a paired device asked for a job in them.
+    link_opens: HashMap<u64, offload::Opening>,
     pub resource_width: Option<u16>,
     /// The agent CPU limit (F3), saved with the workspace like `native_keys`.
     pub limiter: limits::Limiter,
@@ -1172,11 +1189,13 @@ struct WindowLink {
     published: Option<Vec<link::Published>>,
     next_publish: Instant,
     next_refresh: Instant,
+    next_inbox: Instant,
 }
 
 impl WindowLink {
     const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
     const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+    const INBOX_INTERVAL: Duration = Duration::from_secs(1);
 
     fn open(
         config_dir: &Path,
@@ -1209,6 +1228,7 @@ impl WindowLink {
             published: None,
             next_publish: now,
             next_refresh: now,
+            next_inbox: now,
         })
     }
 }
@@ -1331,6 +1351,7 @@ fn remote_rows(peers: Vec<link::PeerView>) -> Vec<crate::overview::RemoteJob> {
             peer.jobs
                 .into_iter()
                 .map(move |job| crate::overview::RemoteJob {
+                    device: peer.device.clone(),
                     id: job.id.to_string(),
                     owner: peer.label.clone(),
                     reachable: peer.reachable,
@@ -1528,15 +1549,16 @@ impl App {
             self.show_error(format!("Could not publish linked jobs: {error:#}"));
             return true;
         }
+        let mut changed = self.poll_link_requests();
         if self.overview_visible()
             && self
                 .link
                 .as_ref()
                 .is_some_and(|window| Instant::now() >= window.next_refresh)
         {
-            return self.refresh_link_jobs();
+            changed |= self.refresh_link_jobs();
         }
-        false
+        changed
     }
 
     pub fn check_status(&self) -> Option<&checks::View> {
@@ -1586,10 +1608,16 @@ impl App {
             .as_ref()
             .filter(|_| self.overview_visible())
             .map(|window| window.next_refresh);
+        let inbox = self
+            .link
+            .as_ref()
+            .filter(|window| window.publisher.is_some() || !self.link_requests.is_empty())
+            .map(|window| window.next_inbox);
         poll.into_iter()
             .chain(clean)
             .chain(publish)
             .chain(refresh)
+            .chain(inbox)
             .min()
     }
 
@@ -2648,6 +2676,20 @@ impl App {
         kind: &str,
         command: Option<(String, Vec<String>)>,
     ) -> Result<()> {
+        self.spawn_session(slot, index, kind, command, None, true)
+    }
+
+    /// Starts a session in workspace `index` of the project in `slot`, reopening the chat
+    /// `resume` names. Unless `select` is set, the tab keeps showing the session it shows.
+    fn spawn_session(
+        &mut self,
+        slot: Option<usize>,
+        index: usize,
+        kind: &str,
+        command: Option<(String, Vec<String>)>,
+        resume: Option<integration::Resume<'_>>,
+        select: bool,
+    ) -> Result<()> {
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
         self.ensure_checkout_available(&project.workspaces[index].tree.path)?;
         if let Some(agent) = AgentKind::from_kind(kind) {
@@ -2666,7 +2708,7 @@ impl App {
         let session = Session::spawn(
             self.next_session,
             kind,
-            None,
+            resume,
             &project.workspaces[index].tree.path,
             &self.socket,
             self.tx.clone(),
@@ -2681,7 +2723,9 @@ impl App {
         workspace.sessions.push(session);
         let selected = workspace.sessions.len() - 1;
         self.tab_views.clear();
-        if slot.is_none() && index == self.focused_index() {
+        if !select {
+            self.state_dirty = true;
+        } else if slot.is_none() && index == self.focused_index() {
             self.select_session(selected);
         } else {
             self.project_mut(slot).workspaces[index].selected = selected;
@@ -3420,6 +3464,10 @@ impl App {
                 self.workspace_changed();
             }
             Rename => self.rename_focused(),
+            MoveSession => {
+                let session = self.focused_session().context("No session to move")?.id;
+                self.begin_move(session)?;
+            }
             Settings => {
                 self.refresh_settings()?;
                 self.modal = Some(Modal::Settings(SettingsDialog::new(
@@ -4046,6 +4094,7 @@ impl App {
                         retain = false;
                     }
                 }
+                Modal::MoveJob(dialog) => self.move_key(dialog, key),
                 Modal::Preview { urls, selected } => {
                     navigate(key, selected, urls.len());
                     if key.code == KeyCode::Enter {
@@ -4111,6 +4160,9 @@ impl App {
                                     self.check_target(selected, CheckOperation::Release)?;
                                 }
                             }
+                            Confirm::Fetch {
+                                device, job, owner, ..
+                            } => self.fetch_job(device, owner, job)?,
                             Confirm::StopEnvironment => {
                                 self.check(index, CheckOperation::Release)?
                             }
@@ -4939,6 +4991,10 @@ impl App {
                 agent,
                 fresh_tab,
             } => {
+                if let Some(opening) = self.link_opens.remove(&request) {
+                    self.open_for_peer(opening, result);
+                    return Ok(true);
+                }
                 if matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.opening == Some(request))
                 {
                     let Some(Modal::NewTab(mut picker)) = self.modal.take() else {
@@ -5260,6 +5316,7 @@ impl App {
                 }
             }
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
+            Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
             Event::Error(error) => self.show_error(error),
             Event::Shutdown => self.should_quit = true,
         }
@@ -6636,6 +6693,9 @@ pub fn run(
         remote_jobs: Vec::new(),
         link,
         link_ids,
+        link_requests: HashMap::new(),
+        link_transfers: HashMap::new(),
+        link_opens: HashMap::new(),
         resource_width: snapshot.as_ref().and_then(|s| s.resource_width),
         limiter: limiter.clone(),
         modal: None,
@@ -10983,6 +11043,9 @@ mod tests {
             remote_jobs: Vec::new(),
             link: None,
             link_ids: LinkIds::new(),
+            link_requests: HashMap::new(),
+            link_transfers: HashMap::new(),
+            link_opens: HashMap::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -11820,6 +11883,9 @@ mod tests {
             remote_jobs: Vec::new(),
             link: None,
             link_ids: LinkIds::new(),
+            link_requests: HashMap::new(),
+            link_transfers: HashMap::new(),
+            link_opens: HashMap::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -11892,6 +11958,9 @@ mod tests {
             remote_jobs: Vec::new(),
             link: None,
             link_ids: LinkIds::new(),
+            link_requests: HashMap::new(),
+            link_transfers: HashMap::new(),
+            link_opens: HashMap::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -12593,6 +12662,9 @@ mod tests {
             remote_jobs: Vec::new(),
             link: None,
             link_ids: LinkIds::new(),
+            link_requests: HashMap::new(),
+            link_transfers: HashMap::new(),
+            link_opens: HashMap::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,
@@ -12804,6 +12876,9 @@ mod tests {
             remote_jobs: Vec::new(),
             link: None,
             link_ids: LinkIds::new(),
+            link_requests: HashMap::new(),
+            link_transfers: HashMap::new(),
+            link_opens: HashMap::new(),
             resource_width: None,
             limiter: limits::Limiter::off(),
             modal: None,

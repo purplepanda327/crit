@@ -118,14 +118,27 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
     header(frame, line(body, header_y), picker, &ink);
 
     let root = matches!(picker.step, NewTabStep::Destinations);
+    let host = picker
+        .host
+        .and_then(|host| picker.hosts.get(host))
+        .map(|host| host.label.as_str());
+    // The spacer under the header names the device, where a paired one can host the project.
+    if roomy && root && !picker.hosts.is_empty() {
+        run_on(
+            frame,
+            line(body, header_y + 1),
+            host.unwrap_or("This device"),
+            picker,
+            &ink,
+        );
+    }
     let accept = match &picker.step {
         _ if picker.opening.is_some() => {
-            write(
-                frame,
-                line(content, content.y),
-                "Opening tab…",
-                ink.secondary,
+            let waiting = host.map_or_else(
+                || "Opening tab…".to_owned(),
+                |host| format!("Starting on {host}…"),
             );
+            write(frame, line(content, content.y), &waiting, ink.secondary);
             ""
         }
         NewTabStep::Destinations => {
@@ -152,11 +165,20 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                     write(frame, line(indented(content, 2), y), &label, ink.secondary);
                     y += 1;
                 }
+                let remote;
                 let (label, hint) = match destination {
                     NewTabDestination::Home => ("Home", "~"),
                     NewTabDestination::Folder => ("Open folder", "›"),
                     NewTabDestination::NewWorktree => ("New branch", "›"),
                     NewTabDestination::ExistingWorktree => ("Open worktree", "›"),
+                    NewTabDestination::HostCheckout => {
+                        remote = format!("{}: its checkout as it is", host.unwrap_or_default());
+                        (remote.as_str(), "")
+                    }
+                    NewTabDestination::SendCheckout => {
+                        remote = format!("{}: send this checkout first", host.unwrap_or_default());
+                        (remote.as_str(), "")
+                    }
                 };
                 option(
                     frame,
@@ -169,7 +191,9 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 picker.pointer.add(line(content, y), NewTabHit::Row(idx));
                 y += 1;
             }
-            if matches!(
+            if host.is_some() {
+                "Enter start"
+            } else if matches!(
                 picker.destinations.get(picker.selected),
                 Some(NewTabDestination::Home)
             ) {
@@ -264,6 +288,42 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         });
     }
     footer_controls(frame, footer, picker, root, accept, &ink);
+}
+
+/// The device that runs the tab's program, under the program: Tab or a click changes it.
+fn run_on(frame: &mut Frame, area: Rect, name: &str, picker: &NewTabPicker, ink: &Ink) {
+    if area.width < 16 {
+        return;
+    }
+    let editable = picker.opening.is_none();
+    let arrows = if editable { 4 } else { 0 };
+    let shown = (name.width() as u16).min(area.width.saturating_sub(arrows + 8));
+    let width = shown + arrows;
+    let x = area.right() - width;
+    write(
+        frame,
+        Rect::new(x - 7, area.y, 7, 1),
+        "Run on",
+        ink.secondary,
+    );
+    if editable {
+        write(frame, Rect::new(x, area.y, 1, 1), "‹", ink.secondary);
+        write(
+            frame,
+            Rect::new(area.right() - 1, area.y, 1, 1),
+            "›",
+            ink.secondary,
+        );
+        picker
+            .pointer
+            .add(Rect::new(x, area.y, width, 1), NewTabHit::RunOn);
+    }
+    write(
+        frame,
+        Rect::new(x + arrows / 2, area.y, shown, 1),
+        name,
+        Style::default().bold(),
+    );
 }
 
 fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
@@ -455,10 +515,16 @@ fn footer_controls(
             (false, true) => "←→ program",
             (false, false) => "",
         };
+        let devices = root && !picker.hosts.is_empty() && usize::from(room) >= hint.width() + 12;
+        let hint = if devices {
+            format!("{hint}  Tab device")
+        } else {
+            hint.to_owned()
+        };
         write(
             frame,
             Rect::new(area.x, area.y, room, 1),
-            hint,
+            &hint,
             ink.secondary,
         );
     }

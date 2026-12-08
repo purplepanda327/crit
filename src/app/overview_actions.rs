@@ -254,6 +254,7 @@ impl App {
             Rename => {
                 return self.overview_action(overview::Action::Rename(Column::Session, target));
             }
+            MoveSession => return self.overview_action(overview::Action::Move(target)),
             NewSession => {
                 let workspace = &self.overview_project(target).workspaces[target.workspace];
                 self.choose_agent(AgentTarget::Session {
@@ -376,6 +377,30 @@ impl App {
                 self.modal = Some(Modal::Cleanup(Cleanup::new(project, target.workspace)));
             }
             A::Rename(column, target) => self.begin_rename(column, target),
+            A::Move(target) => {
+                let workspace = &self.overview_project(target).workspaces[target.workspace];
+                let Some(pane) = target.session.and_then(|i| workspace.sessions.get(i)) else {
+                    self.show_error("Select a session to move.");
+                    return Ok(true);
+                };
+                let session = pane.id;
+                self.begin_move(session)?;
+            }
+            A::Fetch(id) => {
+                let job = self
+                    .remote_jobs
+                    .iter()
+                    .find(|job| job.id == id)
+                    .context("That job is no longer listed.")?;
+                anyhow::ensure!(!job.work, "Work jobs stay in their environment.");
+                anyhow::ensure!(job.reachable, "{} is not connected.", job.owner);
+                self.modal = Some(Modal::Confirm(Confirm::Fetch {
+                    device: job.device.clone(),
+                    job: job.id.parse()?,
+                    owner: job.owner.clone(),
+                    description: job.description.clone().unwrap_or_default(),
+                }));
+            }
             A::Close(column, target) => {
                 let project = self.overview_project(target);
                 let workspace = &project.workspaces[target.workspace];
@@ -500,6 +525,7 @@ mod tests {
         .enumerate()
         .map(
             |(i, (owner, reachable, state, work, description))| RemoteJob {
+                device: format!("{:032x}", i + 100).parse().unwrap(),
                 id: format!("{:032x}", i + 1),
                 owner: owner.into(),
                 reachable,

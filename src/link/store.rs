@@ -1,7 +1,8 @@
 use super::{
-    DeviceId, JobState, PeerView, ProjectView, SnapshotId, Summary,
+    DeviceId, JobState, PeerView, ProjectView, RequestId, SnapshotId, Summary,
     projects::{self, Project, ProjectKey},
     protocol,
+    requests::Note,
     sync::Outcome,
     valid_hex,
 };
@@ -21,6 +22,8 @@ use std::{
 };
 
 const INVITE_TTL: Duration = Duration::from_secs(600);
+/// Notes one peer may leave waiting for this profile's window.
+const MAX_INBOX: usize = 64;
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +101,14 @@ struct PeerProjects {
     projects: Vec<Project>,
 }
 
+/// A note and when it entered its spool.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Spooled {
+    ms: u64,
+    note: Note,
+}
+
 /// A snapshot that waits for a peer to fetch it.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +116,9 @@ pub(super) struct Offer {
     pub project: ProjectKey,
     /// A checkout of the repository that holds the snapshot.
     pub checkout: String,
+    /// Whether an agent's chat waits with the snapshot, in the file beside this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
 }
 
 #[derive(Clone)]
@@ -163,10 +177,20 @@ impl Dirs {
         self.offers_path(device).join(format!("{snapshot}.json"))
     }
 
+    pub(super) fn offer_chat_path(&self, device: &DeviceId, snapshot: &SnapshotId) -> PathBuf {
+        self.offers_path(device).join(format!("{snapshot}.chat"))
+    }
+
     fn result_path(&self, snapshot: &SnapshotId) -> PathBuf {
         self.state
             .join("link/results")
             .join(format!("{snapshot}.json"))
+    }
+
+    /// Notes that wait for the connection to `device` (`outbox`) or, having come from it,
+    /// for this profile's window (`inbox`).
+    fn spool_path(&self, spool: &str, device: &DeviceId) -> PathBuf {
+        self.state.join("link").join(spool).join(device.to_string())
     }
 
     pub fn config(&self) -> Result<Option<Config>> {
@@ -324,6 +348,9 @@ impl Dirs {
                     return Err(error).with_context(|| format!("removing {}", path.display()));
                 }
             }
+        }
+        for spool in ["outbox", "inbox"] {
+            let _ = fs::remove_dir_all(self.spool_path(spool, &peer.device));
         }
         let _ = fs::remove_dir_all(self.offers_path(&peer.device));
         write_json(&self.config_path(), &config, true)?;
@@ -506,6 +533,33 @@ impl Dirs {
             .collect())
     }
 
+    /// The personal peers that linked the project `key`.
+    pub fn holders(
+        &self,
+        config: &Config,
+        key: &ProjectKey,
+        now: SystemTime,
+        stale: Duration,
+    ) -> Result<Vec<super::Host>> {
+        let mut hosts = Vec::new();
+        for peer in config.peers.iter().filter(|peer| !peer.work) {
+            if self
+                .peer_projects(peer)?
+                .iter()
+                .any(|project| project.key == *key)
+            {
+                hosts.push(super::Host {
+                    device: peer.device.clone(),
+                    label: peer.label.clone(),
+                    reachable: self
+                        .peer_status(peer)?
+                        .is_some_and(|status| status.reachable(now, stale)),
+                });
+            }
+        }
+        Ok(hosts)
+    }
+
     pub(super) fn watch_offers(&self, device: &DeviceId) -> Watch {
         Watch::new(self.offers_path(device))
     }
@@ -546,8 +600,25 @@ impl Dirs {
         write_json(&self.offer_path(device, snapshot), offer, false)
     }
 
+    /// Keeps the chat that goes with an offered snapshot, as `write` writes it.
+    pub fn write_offer_chat(
+        &self,
+        device: &DeviceId,
+        snapshot: &SnapshotId,
+        write: impl FnOnce(&File) -> Result<()>,
+    ) -> Result<()> {
+        let path = self.offer_chat_path(device, snapshot);
+        let directory = path.parent().unwrap();
+        fs::create_dir_all(directory)?;
+        let file = tempfile::NamedTempFile::new_in(directory)?;
+        write(file.as_file())?;
+        file.persist(&path)?;
+        Ok(())
+    }
+
     pub fn remove_offer(&self, device: &DeviceId, snapshot: &SnapshotId) {
         let _ = fs::remove_file(self.offer_path(device, snapshot));
+        let _ = fs::remove_file(self.offer_chat_path(device, snapshot));
     }
 
     pub fn write_result(&self, snapshot: &SnapshotId, outcome: &Outcome) -> Result<()> {
@@ -561,6 +632,56 @@ impl Dirs {
             let _ = fs::remove_file(&path);
         }
         Ok(outcome)
+    }
+
+    pub(super) fn watch_outbox(&self, device: &DeviceId) -> Watch {
+        Watch::new(self.spool_path("outbox", device))
+    }
+
+    /// Queues a note for the endpoint that holds the connection to `device`.
+    pub fn post(&self, device: &DeviceId, note: Note, now: SystemTime) -> Result<()> {
+        let path = self
+            .spool_path("outbox", device)
+            .join(format!("{}.json", note.request()));
+        let ms = millis(now);
+        write_json(&path, &Spooled { ms, note }, false)
+    }
+
+    /// Withdraws a queued note that no endpoint has sent.
+    pub fn retract(&self, device: &DeviceId, request: &RequestId) {
+        let _ = fs::remove_file(
+            self.spool_path("outbox", device)
+                .join(format!("{request}.json")),
+        );
+    }
+
+    /// The notes queued for `device`, oldest first. Each is returned once.
+    pub fn take_outbox(&self, device: &DeviceId, now: SystemTime) -> Result<Vec<Note>> {
+        drain(&self.spool_path("outbox", device), now, |_| true)
+    }
+
+    /// Keeps a peer's note for this profile's window. False when its spool is full.
+    pub fn deliver(&self, device: &DeviceId, note: Note, now: SystemTime) -> Result<bool> {
+        let directory = self.spool_path("inbox", device);
+        let waiting = fs::read_dir(&directory).map_or(0, Iterator::count);
+        if waiting >= MAX_INBOX {
+            return Ok(false);
+        }
+        let path = directory.join(format!("{}.json", note.request()));
+        let ms = millis(now);
+        write_json(&path, &Spooled { ms, note }, false)?;
+        Ok(true)
+    }
+
+    /// The notes from `device` that `wanted` accepts, oldest first. Each is returned once;
+    /// the others stay until their time is up.
+    pub fn take_inbox(
+        &self,
+        device: &DeviceId,
+        now: SystemTime,
+        wanted: impl Fn(&Note) -> bool,
+    ) -> Result<Vec<Note>> {
+        drain(&self.spool_path("inbox", device), now, wanted)
     }
 
     pub fn watch_peer(&self, peer: &Peer) -> PeerWatch {
@@ -626,6 +747,39 @@ impl Dirs {
             }
         }
     }
+}
+
+/// Removes and returns the notes in `directory` that `wanted` accepts, oldest first. A note
+/// past its time, or one that cannot be read, is removed without being returned.
+fn drain(directory: &Path, now: SystemTime, wanted: impl Fn(&Note) -> bool) -> Result<Vec<Note>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", directory.display()));
+        }
+    };
+    let now = millis(now);
+    let mut notes = Vec::new();
+    for entry in entries {
+        // A file that is still being written has a temporary name.
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let spooled = read_json::<Spooled>(&path).ok().flatten();
+        let fresh = spooled.as_ref().is_some_and(|spooled| {
+            Duration::from_millis(now.saturating_sub(spooled.ms)) < spooled.note.ttl()
+        });
+        match spooled {
+            Some(spooled) if fresh && !wanted(&spooled.note) => continue,
+            Some(spooled) if fresh => notes.push((spooled.ms, spooled.note)),
+            _ => (),
+        }
+        let _ = fs::remove_file(&path);
+    }
+    notes.sort_by_key(|(ms, _)| *ms);
+    Ok(notes.into_iter().map(|(_, note)| note).collect())
 }
 
 pub(super) struct Subscription {

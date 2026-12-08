@@ -6,6 +6,10 @@ pub enum NewTabDestination {
     Folder,
     NewWorktree,
     ExistingWorktree,
+    /// On a paired device: the project's main checkout there, as it is.
+    HostCheckout,
+    /// On a paired device: a copy of the focused checkout, sent there first.
+    SendCheckout,
 }
 
 const DESTINATIONS: &[NewTabDestination] = &[
@@ -13,6 +17,11 @@ const DESTINATIONS: &[NewTabDestination] = &[
     NewTabDestination::Folder,
     NewTabDestination::NewWorktree,
     NewTabDestination::ExistingWorktree,
+];
+
+const REMOTE: &[NewTabDestination] = &[
+    NewTabDestination::HostCheckout,
+    NewTabDestination::SendCheckout,
 ];
 
 pub enum NewTabStep {
@@ -38,11 +47,19 @@ pub struct NewTabPicker {
     pub project_name: Option<String>,
     pub opening: Option<u64>,
     pub error: Option<String>,
+    /// The paired devices that can host this project.
+    pub hosts: Vec<link::Host>,
+    /// Where the tab's program runs: one of `hosts`, or this device.
+    pub host: Option<usize>,
     pub(crate) pointer: NewTabPointer,
     explicit_program: bool,
     base: PathBuf,
     repository: Option<worktree::Repository>,
     origin: String,
+    /// The destinations on this device.
+    local: &'static [NewTabDestination],
+    /// The project's main checkout, by which paired devices know the project.
+    checkout: PathBuf,
 }
 
 enum Outcome {
@@ -63,13 +80,20 @@ impl NewTabPicker {
                 root: base.clone(),
                 common_dir: repo.common_dir.clone(),
             });
+        let local = if repository.is_some() {
+            DESTINATIONS
+        } else {
+            &DESTINATIONS[..2]
+        };
+        // A project that no paired device holds simply has no choice of device.
+        let (checkout, hosts) = app.link_hosts(None).unwrap_or_default();
         Ok(Self {
             step: NewTabStep::Destinations,
-            destinations: if repository.is_some() {
-                DESTINATIONS
-            } else {
-                &DESTINATIONS[..2]
-            },
+            destinations: local,
+            hosts,
+            host: None,
+            local,
+            checkout,
             selected: 0,
             programs,
             program,
@@ -143,6 +167,23 @@ impl NewTabPicker {
             self.select_program((self.program + offset) % count);
             return Ok(Outcome::Stay);
         }
+        if key.code == KeyCode::Tab
+            && matches!(self.step, NewTabStep::Destinations)
+            && !self.hosts.is_empty()
+        {
+            self.host = match self.host {
+                None => Some(0),
+                Some(host) => Some(host + 1).filter(|next| *next < self.hosts.len()),
+            };
+            self.destinations = if self.host.is_some() {
+                REMOTE
+            } else {
+                self.local
+            };
+            self.selected = 0;
+            self.pointer.invalidate();
+            return Ok(Outcome::Stay);
+        }
         match &mut self.step {
             NewTabStep::Destinations => {
                 navigate(key, &mut self.selected, self.destinations.len());
@@ -184,6 +225,18 @@ impl NewTabPicker {
                                 trees: None,
                                 selected: 0,
                             };
+                        }
+                        destination @ (NewTabDestination::HostCheckout
+                        | NewTabDestination::SendCheckout) => {
+                            let host = self
+                                .host
+                                .and_then(|host| self.hosts.get(host))
+                                .context("Choose a device")?;
+                            let send = (destination == NewTabDestination::SendCheckout)
+                                .then_some(self.base.as_path());
+                            let program = self.programs[self.program];
+                            self.opening =
+                                Some(app.launch_on(host, &self.checkout, send, program)?);
                         }
                     }
                 }
@@ -282,7 +335,9 @@ impl App {
             picker.pointer.invalidate();
             picker.error = None;
             // Cancel a pending open in place; the request ID prevents its reply stealing focus.
-            if picker.opening.take().is_none() {
+            if let Some(opening) = picker.opening.take() {
+                self.cancel_launch(opening);
+            } else {
                 if matches!(picker.step, NewTabStep::Destinations) {
                     self.modal = self
                         .tool_dialog

@@ -71,6 +71,10 @@ pub enum Action {
     Command(crate::intent::Command, Target),
     Commands(Target),
     Service(Target, crate::app::ServiceAction),
+    /// Move a session of this window to a paired device.
+    Move(Target),
+    /// Ask a paired device to move its job, named by Crit ID, here.
+    Fetch(String),
 }
 
 #[derive(Clone)]
@@ -309,6 +313,7 @@ impl Overview {
             KeyCode::Char('c') => return Action::Create(column, selected.target),
             KeyCode::Char('r') => return Action::Rename(column, selected.target),
             KeyCode::Char('x') => return Action::Close(column, selected.target),
+            KeyCode::Char('m') => return Action::Move(selected.target),
             KeyCode::Char('d') => return Action::Clean(selected.target),
             _ => {}
         }
@@ -795,6 +800,7 @@ fn shortcuts(
         if area.width >= 105 {
             add("c", "create");
             add("r", "rename");
+            add("m", "move");
         }
         if area.width >= 54 {
             add("x", "close");
@@ -822,6 +828,7 @@ fn linked_shortcuts(layout: &Layout, mut visit: impl FnMut(Rect, &str, &str)) {
     for (key, label) in [
         ("]", "view"),
         ("↑↓", "browse"),
+        ("m", "move here"),
         ("p", "preview"),
         ("v", "layout"),
         ("?", "keys"),
@@ -1145,6 +1152,10 @@ const HELP: &[(&str, &str)] = &[
     ("c", "Create"),
     ("r", "Rename"),
     ("x", "Close the selected item in Crit"),
+    (
+        "m",
+        "Move the session to a paired device, or a paired device's job here",
+    ),
     ("d", "Clean worktrees in the selected project"),
     ("v", "Switch sidebar layout in wide windows"),
     ("p", "Toggle preview"),
@@ -1158,7 +1169,7 @@ const HELP: &[(&str, &str)] = &[
     ("Click", "Select entry"),
     ("Double-click", "Enter or open"),
     ("Scroll", "Move selection"),
-    ("[ / ]", "Switch linked-job views (status only)"),
+    ("[ / ]", "Switch linked-job views"),
 ];
 
 fn help_entries(app: &App) -> &'static [(&'static str, &'static str)] {

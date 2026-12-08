@@ -6,6 +6,7 @@ use ratatui::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemoteJob {
+    pub device: crate::link::DeviceId,
     pub id: String,
     pub owner: String,
     pub reachable: bool,
@@ -201,7 +202,14 @@ fn details(frame: &mut Frame, area: Rect, job: &RemoteJob, theme: Theme) {
             "Work-linked: no"
         }),
         Line::from(format!("Crit ID: {}", job.id)),
-        Line::styled("Chat and terminal stay on the owner.", theme.muted),
+        Line::styled(
+            if job.work {
+                "Chat and terminal stay on the owner."
+            } else {
+                "Chat and terminal are on the owner. m moves the job here."
+            },
+            theme.muted,
+        ),
     ]);
     frame.render_widget(
         Paragraph::new(lines)
@@ -292,6 +300,11 @@ impl Overview {
             }
             KeyCode::Char('[' | ']') => {
                 self.cycle_view(app, Some(rows.view), key.code == KeyCode::Char('['))
+            }
+            KeyCode::Char('m') => {
+                if let Some(job) = rows.index.and_then(|index| rows.jobs().nth(index)) {
+                    return Action::Fetch(job.id.clone());
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_job(rows, -1),
             KeyCode::Down | KeyCode::Char('j') => self.move_job(rows, 1),

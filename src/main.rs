@@ -1,5 +1,6 @@
 mod app;
 mod attached;
+mod chat_transfer;
 mod checks;
 mod claude_chat;
 mod clipboard;
@@ -118,9 +119,9 @@ AGENT SETTINGS
 LINKED ENVIRONMENTS
   In F4, Personal and Work show linked jobs from those profiles. A row shows
   the owner's label and job state (or Waiting for LABEL if unreachable), plus
-  a short pane description. Rows are read-only. Only the window that owns
-  the saved workspace publishes; other windows can still see linked jobs.
-  Jobs stay in their own environments.
+  a short pane description. A row cannot be opened, renamed or closed. Only
+  the window that owns the saved workspace publishes; other windows can
+  still see linked jobs. A job stays in its environment until it is moved.
 
   Run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.
@@ -147,6 +148,16 @@ LINKED ENVIRONMENTS
   branch with other work there is left alone and the copy gets a new branch
   beside it. Ignored files are not sent. The device that paired with --ssh
   or a command opens every connection, so sending to it needs Crit open there.
+
+  A linked project's jobs can run on either device. In New tab, Tab changes
+  Run on from this device to a personal peer that linked the project: the
+  program starts there, in that device's checkout as it is or in a copy of
+  this checkout sent first. Move session to another device (m in F4) sends a
+  session's checkout and chat to the peer, reopens the chat there, and closes
+  it here. On a Personal row in F4, m asks that device to move its job here.
+  Either way the job is an ordinary pane of the Crit window on the device
+  that runs it, so Crit must be open there. An agent in the middle of a
+  turn, a terminal, and a work job do not move.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,

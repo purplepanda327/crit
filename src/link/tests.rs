@@ -631,3 +631,207 @@ fn work_profiles_neither_link_projects_nor_learn_a_peers() {
     );
     assert!(!dirs.state.join("link/projects").exists());
 }
+
+fn recv_type(socket: &mut BufReader<UnixStream>, wanted: &str) -> Value {
+    loop {
+        let message = recv(socket);
+        if message["type"] == wanted {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
+    const ASKED: &str = "33333333333333333333333333333333";
+    const MOVED: &str = "44444444444444444444444444444444";
+    let (_tmp, dirs) = dirs();
+    init(&dirs, false);
+    install_peer(&dirs, "Linux", CALLER, false, None);
+    dirs.link_project(project(PROJECT, "/mac/crit")).unwrap();
+    let requests = Requests::new(&dirs.config, &dirs.state);
+    let device: DeviceId = CALLER.parse().unwrap();
+    let timing = Timing {
+        tick: Duration::from_millis(3),
+        ..Timing::DEFAULT
+    };
+    let (mut client, session) = server(&dirs, timing, SystemTime::now());
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+
+    let request = requests
+        .start(
+            &device,
+            Path::new("/mac/crit"),
+            Some("/linux/crit-topic"),
+            "codex",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        recv_type(&mut client, "start"),
+        json!({
+            "type":"start", "request":request.to_string(), "project":PROJECT,
+            "path":"/linux/crit-topic", "program":"codex",
+        })
+    );
+    assert!(
+        requests
+            .start(&device, Path::new("/mac/other"), None, "codex", None)
+            .is_err()
+    );
+
+    // No window publishes this profile's jobs: the peer hears so at once.
+    let start = json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"codex"});
+    send(&mut client, &start);
+    assert_eq!(
+        recv_type(&mut client, "result"),
+        json!({"type":"result", "request":ASKED, "ok":false, "text":"Crit is not open there"})
+    );
+    assert!(requests.inbox(true, |_| false).unwrap().is_empty());
+
+    let _publisher = dirs.try_publish_lock().unwrap().unwrap();
+    for invalid in [
+        json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"codex", "path":"relative"}),
+        json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"rm -rf"}),
+        json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"codex", "resume":"a\nb"}),
+        json!({"type":"start", "request":"short", "project":PROJECT, "program":"codex"}),
+        json!({"type":"result", "request":request.to_string(), "ok":false, "text":"a\u{1b}[2Jb"}),
+    ] {
+        send(&mut client, &invalid);
+    }
+    send(&mut client, &start);
+    send(
+        &mut client,
+        &json!({"type":"move", "request":MOVED, "job":OTHER}),
+    );
+    // A window that does not publish leaves a peer's requests to the one that does.
+    let mut inbound = Vec::new();
+    await_condition(|| {
+        assert!(requests.inbox(false, |_| false).unwrap().is_empty());
+        inbound.extend(requests.inbox(true, |_| false).unwrap());
+        inbound.len() == 2
+    });
+    let [
+        Inbound::Start {
+            request: started,
+            device: from,
+            checkout,
+            path,
+            program,
+            resume: None,
+        },
+        Inbound::Move {
+            request: moved,
+            job,
+            ..
+        },
+    ] = &inbound[..]
+    else {
+        panic!("unexpected requests {inbound:?}");
+    };
+    assert_eq!(
+        (started.to_string(), moved.to_string()),
+        (ASKED.into(), MOVED.into())
+    );
+    assert_eq!((from, job.to_string()), (&device, OTHER.to_owned()));
+    assert_eq!(
+        (checkout, path),
+        (&PathBuf::from("/mac/crit"), &PathBuf::from("/mac/crit"))
+    );
+    assert_eq!(program, "codex");
+
+    // A project that is not linked here is refused by the window that would have opened it.
+    send(
+        &mut client,
+        &json!({"type":"start", "request":ASKED, "project":OTHER_PROJECT, "program":"codex"}),
+    );
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let window = {
+        let (requests, closed) = (requests.clone(), Arc::clone(&closed));
+        thread::spawn(move || {
+            while !closed.load(Ordering::Acquire) {
+                assert!(requests.inbox(true, |_| false).unwrap().is_empty());
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    let refused = recv_type(&mut client, "result");
+    closed.store(true, Ordering::Release);
+    window.join().unwrap();
+    assert_eq!(
+        (&refused["request"], &refused["ok"]),
+        (&json!(ASKED), &json!(false))
+    );
+    assert!(refused["text"].as_str().unwrap().contains("not linked"));
+
+    // An answer waits for the window that made the request, whichever it is.
+    requests.answer(&device, started, true, "").unwrap();
+    assert_eq!(
+        recv_type(&mut client, "result"),
+        json!({"type":"result", "request":ASKED, "ok":true, "text":""})
+    );
+    send(
+        &mut client,
+        &json!({"type":"result", "request":request.to_string(), "ok":true, "text":""}),
+    );
+    let mut answers = Vec::new();
+    await_condition(|| {
+        assert!(requests.inbox(true, |_| false).unwrap().is_empty());
+        answers.extend(requests.inbox(false, |known| *known == request).unwrap());
+        !answers.is_empty()
+    });
+    assert!(
+        matches!(&answers[..], [Inbound::Answer { request: answered, ok: true, text }] if *answered == request && text.is_empty())
+    );
+
+    client.get_mut().shutdown(Shutdown::Write).unwrap();
+    session.join().unwrap().unwrap();
+    dirs.unpair("Linux").unwrap();
+    assert!(!dirs.state.join(format!("link/inbox/{CALLER}")).exists());
+}
+
+#[test]
+fn a_work_peer_can_neither_start_nor_move_a_job() {
+    let (_tmp, dirs) = dirs();
+    init(&dirs, false);
+    install_peer(&dirs, "Workbox", CALLER, true, None);
+    dirs.link_project(project(PROJECT, "/mac/crit")).unwrap();
+    let _publisher = dirs.try_publish_lock().unwrap().unwrap();
+    let requests = Requests::new(&dirs.config, &dirs.state);
+    let device: DeviceId = CALLER.parse().unwrap();
+    requests
+        .start(&device, Path::new("/mac/crit"), None, "codex", None)
+        .unwrap();
+    let timing = Timing {
+        tick: Duration::from_millis(3),
+        heartbeat: Duration::from_millis(3),
+        ..Timing::DEFAULT
+    };
+    let (mut client, session) = server(&dirs, timing, SystemTime::now());
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+    send(
+        &mut client,
+        &json!({"type":"start", "request":OTHER, "project":PROJECT, "program":"codex"}),
+    );
+    send(
+        &mut client,
+        &json!({"type":"move", "request":OTHER, "job":OTHER}),
+    );
+    // A status frame after the requests shows the session has read them.
+    send(
+        &mut client,
+        &json!({"type":"jobs", "jobs":[job_json(OTHER, true)]}),
+    );
+    await_condition(|| peer_view(&dirs, SystemTime::now())[0].reachable);
+    client.get_mut().shutdown(Shutdown::Write).unwrap();
+    session.join().unwrap().unwrap();
+    let mut line = String::new();
+    while client.read_line(&mut line).unwrap() != 0 {
+        assert!(line.starts_with("{\"type\":\"jobs\""), "{line}");
+        line.clear();
+    }
+    assert!(!dirs.state.join("link/inbox").exists());
+    assert!(requests.inbox(true, |_| true).unwrap().is_empty());
+}

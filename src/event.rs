@@ -133,6 +133,11 @@ pub enum Event {
     /// A pass over the sandbox ended: what it removed, or why the sandbox could not be read.
     SandboxCleaned(Result<CleanReport, String>),
     LinkedJobsChanged,
+    /// A checkout sent to a paired device landed there, or why it did not.
+    LinkOffloaded {
+        token: u64,
+        result: Result<crate::link::Landed, String>,
+    },
     Error(String),
     Shutdown,
 }

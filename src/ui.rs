@@ -2778,6 +2778,10 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             return draw_split_picker(frame, &app.dialogs, available, *selected);
         }
         Modal::Preview { urls, .. } => (" open endpoint ", urls.len().min(16) as u16 + 4),
+        Modal::MoveJob(dialog) => (
+            " move session ",
+            dialog.hosts.len().min(6) as u16 + 8 + if dialog.error.is_some() { 3 } else { 0 },
+        ),
         Modal::Confirm(_) => (" confirm ", 9),
         Modal::Removal { error, .. } => (
             if error.is_some() {
@@ -3053,6 +3057,57 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 format!("{name}  {url}")
             })
         }
+        Modal::MoveJob(dialog) => {
+            let host = dialog
+                .hosts
+                .get(dialog.selected)
+                .map_or("", |host| host.label.as_str());
+            let moving = dialog.moving.is_some();
+            let message = if moving {
+                format!(
+                    "Moving {} to {host}…\nIts checkout and chat are on the way. The session closes here once it is open there.",
+                    dialog.name
+                )
+            } else {
+                format!(
+                    "Move {} to which device?\nIts checkout and chat go there. The session closes here once it is open there.",
+                    dialog.name
+                )
+            };
+            let text = Rect::new(inner.x, inner.y, inner.width, inner.height.min(4));
+            frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), text);
+            let mut rest = Rect::new(
+                inner.x,
+                text.bottom(),
+                inner.width,
+                inner.height - text.height,
+            );
+            if let Some(error) = &dialog.error {
+                let rows = rest.height.min(3);
+                frame.render_widget(
+                    Paragraph::new(error.replace(char::is_control, " "))
+                        .style(Style::default().fg(AMBER))
+                        .wrap(Wrap { trim: false }),
+                    Rect::new(rest.x, rest.y, rest.width, rows),
+                );
+                rest = Rect::new(rest.x, rest.y + rows, rest.width, rest.height - rows);
+            }
+            if moving {
+                frame.render_widget(
+                    Paragraph::new("Esc hides this · the move goes on")
+                        .style(Style::default().fg(MUTED)),
+                    Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+                );
+            } else {
+                menu_list(frame, rest, &dialog.hosts, dialog.selected, |host| {
+                    if host.reachable {
+                        Cow::Borrowed(host.label.as_str())
+                    } else {
+                        Cow::Owned(format!("{} (not connected)", host.label))
+                    }
+                });
+            }
+        }
         Modal::Confirm(confirm) => {
             let named;
             let message = match confirm {
@@ -3081,6 +3136,14 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 }
                 Confirm::StopCompose => {
                     "Stop this folder's Docker Compose project?\nIts containers and networks are removed.\nNamed volumes and source files remain."
+                }
+                Confirm::Fetch {
+                    owner, description, ..
+                } => {
+                    named = format!(
+                        "Move this job from {owner} to this device?\n{description}\nIts checkout and chat come here. It closes on {owner} once it is open here."
+                    );
+                    &named
                 }
                 Confirm::RemoveWorktree { tree: None } => {
                     "Delete this checkout?\nIgnored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."

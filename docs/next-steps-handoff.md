@@ -28,6 +28,30 @@ Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-t
 
 Follow [macos-port-handoff.md](macos-port-handoff.md). First goals: `cargo build`, open a shell pane, open an agent pane, close it, then the listed tests. Then pair the MacBook with the desktop and check that F4 shows `Linux · running`.
 
+#### Pair the MacBook with the desktop
+
+Do these on the MacBook yourself. Ask the owner only for the two things marked **owner**.
+
+Desktop facts: user `jyq`, Tailscale address `100.67.170.104` (LAN `192.168.1.84`), sshd on port 22, `crit` at `/home/jyq/.local/bin/crit`, already enrolled with `crit link init` (personal). The desktop has no `~/.ssh/authorized_keys` yet.
+
+1. Make sure a key exists: `ls ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519`.
+2. Add to `~/.ssh/config` if no `Host desktop` entry exists:
+
+   ```
+   Host desktop
+       HostName 100.67.170.104
+       User jyq
+   ```
+3. **Owner:** authorize the key on the desktop. Either run `ssh-copy-id desktop` in a MacBook terminal and type the desktop password, or append the contents of `~/.ssh/id_ed25519.pub` to `~/.ssh/authorized_keys` on the desktop (mode 600, directory 700).
+4. Verify without prompts: `ssh -o BatchMode=yes desktop crit link status` prints a line starting with `personal`. If `crit` is not found, use `/home/jyq/.local/bin/crit` here and pair in step 7 with `-- ssh -o BatchMode=yes desktop /home/jyq/.local/bin/crit link serve` instead of `--ssh desktop`.
+5. Enroll the MacBook: `crit link init`.
+6. Get a code from the desktop: `ssh desktop crit link invite MacBook`. It prints a one-time code valid for ten minutes.
+7. Pair: `crit link pair Linux --code CODE --ssh desktop`.
+8. Check: `crit link status` lists `Linux (personal)`.
+9. **Owner:** restart Crit on the MacBook and on the desktop. Crit starts publishing a profile's jobs only at startup. Then F4 → Personal shows `Linux · …` on the MacBook and `MacBook · …` on the desktop.
+
+Do not pair the MacBook with Workbox unless the owner asks: that connection starts Workbox on the desktop whenever it is stopped.
+
 ### 2. Automatic persistence
 
 Plain `crit` in an interactive terminal starts the profile's persistent workspace or rejoins it. Closing the terminal, or losing an SSH connection, leaves every pane running.

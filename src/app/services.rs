@@ -1,6 +1,7 @@
 use super::*;
 use crate::compose::services::{self, Operation};
 use crate::overview::Target;
+use crate::ui::picker::Actions;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceAction {
@@ -24,7 +25,7 @@ pub struct StopService {
     pub path: PathBuf,
     pub workspace: u64,
     pub back: Option<crate::overview::Overview>,
-    pub controls: Cell<Rect>,
+    pub(crate) controls: Cell<Actions>,
     pub click: Option<(u16, u16, Instant)>,
 }
 
@@ -34,20 +35,18 @@ impl StopService {
             return None;
         }
         let controls = self.controls.get();
-        if !controls.contains((event.column, event.row).into()) {
-            return None;
+        let point = (event.column, event.row).into();
+        if controls.back.contains(point) {
+            return Some(KeyCode::Esc);
         }
-        match event.column - controls.x {
-            0..=5
-                if !self.click.is_some_and(|(x, y, t)| {
-                    x == event.column && y == event.row && t.elapsed() < Duration::from_millis(500)
-                }) =>
-            {
-                Some(KeyCode::Char('y'))
-            }
-            9..=18 => Some(KeyCode::Esc),
-            _ => None,
+        if controls.accept.contains(point)
+            && !self.click.is_some_and(|(x, y, t)| {
+                x == event.column && y == event.row && t.elapsed() < Duration::from_millis(500)
+            })
+        {
+            return Some(KeyCode::Char('y'));
         }
+        None
     }
 }
 
@@ -82,7 +81,7 @@ impl App {
                     path,
                     workspace: instance,
                     back: None,
-                    controls: Cell::new(Rect::default()),
+                    controls: Cell::default(),
                     click: None,
                 }));
                 return Ok(false);

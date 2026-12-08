@@ -119,14 +119,20 @@ pub enum JobState {
     Stopped,
 }
 
-impl fmt::Display for JobState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl JobState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
             Self::Running => "running",
             Self::Waiting => "waiting",
             Self::Idle => "idle",
             Self::Stopped => "stopped",
-        })
+        }
+    }
+}
+
+impl fmt::Display for JobState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

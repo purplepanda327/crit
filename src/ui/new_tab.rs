@@ -1,68 +1,24 @@
 use super::{
-    input_line, message_chunks, middle_ellipsis, project_row_label, put_clipped, tab_color,
+    input_line, message_chunks, middle_ellipsis,
+    picker::{Ink, footer, indented, line, option, write},
+    project_row_label,
 };
-use crate::{
-    app::{App, NewTabDestination, NewTabHit, NewTabPicker, NewTabStep, ProjectPicker},
-    kitty::WindowColors,
-};
+use crate::app::{App, NewTabDestination, NewTabHit, NewTabPicker, NewTabStep, ProjectPicker};
 use ratatui::{
     Frame,
     layout::{Rect, Size},
     style::Style,
-    widgets::{Block, BorderType, Clear},
 };
 use unicode_width::UnicodeWidthStr;
 
-struct Ink {
-    surface: Style,
-    selection: Style,
-    secondary: Style,
-    rule: Style,
-}
-
-impl Ink {
-    fn new(colors: Option<WindowColors>) -> Self {
-        let tone = |weight| {
-            colors.map_or_else(
-                || Style::default().dim(),
-                |c| Style::default().fg(tab_color(c, weight)),
-            )
-        };
-        let wash = |weight| {
-            colors.map_or_else(Style::default, |c| {
-                Style::default().bg(tab_color(c, weight))
-            })
-        };
-        Self {
-            surface: wash(16),
-            selection: wash(46),
-            secondary: tone(174),
-            rule: tone(89),
-        }
-    }
-
-    fn block(&self) -> Block<'static> {
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .style(self.surface)
-            .border_style(self.rule)
-    }
-}
-
-fn line(area: Rect, y: u16) -> Rect {
-    Rect::new(area.x, y, area.width, 1)
-}
-
-fn write(frame: &mut Frame, area: Rect, value: &str, style: Style) {
-    if !area.is_empty() {
-        put_clipped(frame.buffer_mut(), area.x, area.y, value, area.width, style);
-    }
-}
-
 pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
     picker.pointer.begin();
-    let area = app.dialogs.bounds(
-        frame.area(),
+    let ink = Ink::for_window(app);
+    let bounds = frame.area();
+    let panel = ink.dialog(
+        frame,
+        &app.dialogs,
+        bounds,
         " New tab ",
         Size::new(
             56,
@@ -73,50 +29,28 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 (Some(_), hosts) => 16 + 2 * hosts,
             },
         ),
+        4,
     );
-    let ink = Ink::new(
-        app.window_colors
-            .filter(|_| !crossterm::style::Colored::ansi_color_disabled_memoized()),
-    );
-    frame.render_widget(Clear, area);
-    let block = ink.block();
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let pad = if inner.width >= 42 { 2 } else { 1 };
-    let body = Rect::new(
-        inner.x + pad,
-        inner.y,
-        inner.width.saturating_sub(2 * pad),
-        inner.height,
-    );
-    if body.width < 5 || body.height < 4 {
+    if panel.content.width < 5 || panel.content.height < 2 {
         return;
     }
 
-    // Keep all four choices, the program and the controls visible even at 30 × 10.
-    let roomy = body.height >= 9;
-    let header_y = body.y + u16::from(body.height >= 10);
-    let footer_y = body.bottom() - 1 - u16::from(body.height >= 10);
-    let content_y = header_y + 1 + u16::from(roomy);
     let error = picker
         .error
         .as_ref()
         .map(|s| s.replace(char::is_control, " "));
     let error_rows = error.as_deref().map_or(0, |error| {
-        if footer_y - content_y >= 5 && error.width() > usize::from(body.width) {
+        if panel.content.height >= 5 && error.width() > usize::from(panel.content.width) {
             2
         } else {
             1
         }
     });
-    let content_end = footer_y - error_rows;
-    let content = Rect::new(
-        body.x,
-        content_y,
-        body.width,
-        content_end.saturating_sub(content_y),
-    );
-    header(frame, line(body, header_y), picker, &ink);
+    let content = Rect {
+        height: panel.content.height - error_rows,
+        ..panel.content
+    };
+    header(frame, panel.header, picker, &ink);
 
     let root = matches!(picker.step, NewTabStep::Destinations);
     // The paired device that the selected row starts the program on.
@@ -293,23 +227,21 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         }
     };
 
-    let footer = line(body, footer_y);
     if let Some(error) = error {
         // The first words explain the operation and the final words often carry Git's reason.
-        let message = middle_ellipsis(&error, usize::from(body.width) * usize::from(error_rows));
-        let mut y = content_end;
-        message_chunks(&message, body.width, |part| {
-            if y < footer_y {
-                write(frame, line(body, y), part, Style::default().bold());
+        let message = middle_ellipsis(&error, usize::from(content.width) * usize::from(error_rows));
+        let mut y = content.bottom();
+        message_chunks(&message, content.width, |part| {
+            if y < panel.footer.y {
+                write(frame, line(content, y), part, Style::default().bold());
                 y += 1;
             }
         });
     }
-    footer_controls(frame, footer, picker, root, accept, &ink);
+    footer_controls(frame, panel.footer, picker, root, accept, &ink);
 }
 
 fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
-    write(frame, area, "New tab", Style::default().bold());
     let name = picker.programs[picker.program].label();
     let editable = picker.programs.len() > 1 && picker.opening.is_none();
     let width = name.width() as u16 + if editable { 4 } else { 0 };
@@ -349,32 +281,6 @@ fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
         name,
         Style::default().bold(),
     );
-}
-
-fn option(frame: &mut Frame, row: Rect, label: &str, hint: &str, selected: bool, ink: &Ink) {
-    let trailing = if hint.is_empty() { 0 } else { 3 };
-    write(
-        frame,
-        Rect::new(row.x + 2, row.y, row.width.saturating_sub(2 + trailing), 1),
-        label,
-        if selected {
-            Style::default().bold()
-        } else {
-            Style::default()
-        },
-    );
-    if !hint.is_empty() {
-        write(
-            frame,
-            Rect::new(row.right() - 2, row.y, 1, 1),
-            hint,
-            ink.secondary,
-        );
-    }
-    if selected {
-        write(frame, Rect::new(row.x, row.y, 1, 1), "▎", Style::default());
-        frame.buffer_mut().set_style(row, ink.selection);
-    }
 }
 
 fn edit(frame: &mut Frame, row: Rect, value: &str, placeholder: &str, ink: &Ink) {
@@ -466,58 +372,30 @@ fn footer_controls(
         accept
     };
 
-    let back = Rect::new(
-        area.right() - close.width() as u16,
-        area.y,
-        close.width() as u16,
-        1,
-    );
-    write(frame, back, close, ink.secondary);
-    picker.pointer.add(back, NewTabHit::Back);
-
-    let mut right = back.x.saturating_sub(2);
-    if !submit.is_empty() {
-        let hit = Rect::new(
-            right - submit.width() as u16,
-            area.y,
-            submit.width() as u16,
-            1,
-        );
-        write(frame, hit, submit, Style::default());
-        picker.pointer.add(hit, NewTabHit::Accept);
-        right = hit.x.saturating_sub(2);
-    }
-    if picker.opening.is_none() {
-        let room = right.saturating_sub(area.x);
+    let hint = if picker.opening.is_some() {
+        ""
+    } else {
         let vertical = !matches!(picker.step, NewTabStep::Branch { .. });
-        let hint = match (vertical, picker.programs.len() > 1) {
-            (true, true) if room >= 21 => "↑↓ choose  ←→ program",
+        match (vertical, picker.programs.len() > 1) {
+            (true, true) if usize::from(area.width) >= close.width() + submit.width() + 25 => {
+                "↑↓ choose  ←→ program"
+            }
             (true, true) => "↑↓  ←→",
             (true, false) => "↑↓ choose",
             (false, true) => "←→ program",
             (false, false) => "",
-        };
-        write(
-            frame,
-            Rect::new(area.x, area.y, room, 1),
-            hint,
-            ink.secondary,
-        );
-    }
-}
-
-fn indented(row: Rect, columns: u16) -> Rect {
-    Rect::new(
-        row.x + columns,
-        row.y,
-        row.width.saturating_sub(columns),
-        row.height,
-    )
+        }
+    };
+    let actions = footer(frame, area, hint, submit, close, ink);
+    picker.pointer.add(actions.accept, NewTabHit::Accept);
+    picker.pointer.add(actions.back, NewTabHit::Back);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tab_color;
     use super::*;
+    use crate::kitty::WindowColors;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     #[test]

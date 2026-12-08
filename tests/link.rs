@@ -698,7 +698,7 @@ impl Window {
     }
 
     #[track_caller]
-    fn choose_chat_device(&mut self, title: &str) {
+    fn click_chat_menu(&mut self, title: &str) {
         let screen = self.screen.screen();
         let (row, x) = screen
             .rows(0, screen.size().1)
@@ -1131,11 +1131,13 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     });
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
     assert_eq!(top.matches("Linux:").count(), 1, "{top}");
-    assert!(top.contains("All ▾"), "{top}");
+    assert!(top.starts_with("  All ▾"), "{top}");
     assert!(top.find("Local Build") < top.find(remote_title), "{top}");
 
     let hosts = [&mac, &linux, &work];
     let before = hosts.map(launches);
+    // The gutter is not part of the filter button.
+    viewer.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
     viewer.click_top(remote_title);
     viewer.drive_within(b"", "claude ready on linux", patience);
     viewer.drive(b"first\r", "linux reply #1: first");
@@ -1149,7 +1151,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     viewer.click_top("All ▾");
     viewer.drive(b"", "Filter chats by device");
-    viewer.choose_chat_device("Linux");
+    viewer.click_chat_menu("Linux");
     let top = top_with(&mut viewer, "Linux ▾");
     assert_eq!(top.matches("Build API").count(), 1, "{top}");
     assert_eq!(top.matches(unopened).count(), 1, "{top}");
@@ -1177,7 +1179,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     viewer.click_top("Linux ▾");
     viewer.drive(b"", "Filter chats by device");
-    viewer.choose_chat_device("Workbox");
+    viewer.click_chat_menu("Workbox");
     let top = top_with(&mut viewer, "Workbox ▾");
     assert_eq!(top.matches("Audit").count(), 1, "{top}");
     assert!(!top.contains("Build"), "{top}");
@@ -1190,7 +1192,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     viewer.click_top("Workbox ▾");
     viewer.drive(b"", "Filter chats by device");
-    viewer.choose_chat_device(this_device);
+    viewer.click_chat_menu(this_device);
     let top = top_with(&mut viewer, this_device);
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
     assert!(!top.contains("Build API"), "{top}");
@@ -1199,7 +1201,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     // Refresh the live Linux catalog while the filter is active, not just the layout.
     viewer.drive(b"\x1b[112;6uFilter chats by device\r", "All devices");
-    viewer.choose_chat_device("Linux");
+    viewer.click_chat_menu("Linux");
     top_with(&mut viewer, "Linux ▾");
     linux_host.wait_for_frame(b"", unopened, patience, |screen| {
         Window::top_row(screen).contains(unopened).then_some(())
@@ -1215,7 +1217,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     viewer.click_top("Linux ▾");
     viewer.drive(b"", "Filter chats by device");
-    viewer.choose_chat_device("All devices");
+    viewer.drive(b"\x1b[H", "▎ All devices");
+    viewer.click_chat_menu("Enter select");
     let top = top_with(&mut viewer, "All ▾");
     assert_eq!(top.matches("Build API @ Linux").count(), 1, "{top}");
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");

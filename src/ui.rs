@@ -1,4 +1,7 @@
 mod new_tab;
+pub(crate) mod picker;
+
+use picker::{Ink, Panel, footer, line, option, write};
 
 use crate::dialog_size::{DialogSizes, Layer as DialogLayer};
 use crate::tiles::{Axis, Cut};
@@ -20,7 +23,7 @@ use ratatui::{
     layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListState, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -408,6 +411,8 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     app.chat_strip.filter_hit = None;
     if let Some(Modal::ChatMenu(menu)) = &app.modal {
         menu.list.set(Rect::default());
+        menu.bounds.set(Rect::default());
+        menu.actions.set(Default::default());
     }
     app.chrome_hits.clear();
     app.worktree_hits.clear();
@@ -437,14 +442,26 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             _ => draw_modal(frame, app, modal),
         }
         if let Some(alert) = &app.alert {
-            draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+            alert_dialog(
+                frame,
+                &app.dialogs,
+                alert.title,
+                &alert.text,
+                &Ink::for_window(app),
+            );
         }
         return None;
     }
     if let Some(Modal::Overview(browser)) = &app.modal {
         let tick = crate::overview::draw(frame, app, browser);
         if let Some(alert) = &app.alert {
-            draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+            alert_dialog(
+                frame,
+                &app.dialogs,
+                alert.title,
+                &alert.text,
+                &Ink::for_window(app),
+            );
             return None;
         }
         return tick;
@@ -506,7 +523,13 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         );
     }
     if let Some(alert) = &app.alert {
-        draw_alert(frame, &app.dialogs, alert.title, &alert.text);
+        alert_dialog(
+            frame,
+            &app.dialogs,
+            alert.title,
+            &alert.text,
+            &Ink::for_window(app),
+        );
     } else if let Some(Modal::Find(find)) = &app.modal {
         if let Some(pane) = app.panes.iter().find(|pane| {
             app.project.workspaces[pane.workspace]
@@ -857,12 +880,14 @@ fn more_width(count: usize) -> u16 {
 const NO_LIVE_CHATS: &str = "No live chats";
 
 impl ChatStrip {
-    // The five-cell form keeps the trailing click target, but omits the space
-    // before the chevron when the selector competes with both toolbar modes.
+    // Only paired windows reserve a gutter. Compact controls can drop their
+    // internal padding, not the gap from the window edge or the overflow count.
     fn place_filter(&mut self, right: u16) -> u16 {
         let Some(label) = self.filter_label() else {
             return 0;
         };
+        let gutter = if right < 40 { 1 } else { 2 };
+        let available = right - gutter;
         // Reserve content before sizing long host names. At the minimum window the All
         // selector, a focused tab, overflow, and the mode/unsaved controls must coexist.
         let reserve = if self.is_filtered() {
@@ -874,10 +899,10 @@ impl ChatStrip {
         } else {
             more_width(self.chips.len()) + 3
         };
-        let width =
-            (label.width().min(LABEL_WIDTH) as u16 + 3).min(right.saturating_sub(reserve).max(5));
-        self.filter_hit = Some(Rect::new(0, 0, width, 1));
-        width
+        let width = (label.width().min(LABEL_WIDTH) as u16 + 3)
+            .min(available.saturating_sub(reserve).max(4));
+        self.filter_hit = Some(Rect::new(gutter, 0, width, 1));
+        gutter + width
     }
 
     fn local_budget(&self, width: u16, views: &[WorkspaceView], focus: usize) -> u16 {
@@ -913,7 +938,7 @@ impl ChatStrip {
 
     fn place(&mut self, mut x: u16, right: u16) {
         let width = right - x;
-        let strip_width = right - self.filter_hit.map_or(0, |area| area.width);
+        let strip_width = right - self.filter_hit.map_or(0, |area| area.right());
         let mut used = 0;
         let mut missing = 0u32;
         // Admit a readable prefix, always accounting for the *remaining* hidden jobs.
@@ -959,11 +984,10 @@ impl ChatStrip {
         let filtered = self.is_filtered();
         if let (Some(area), Some(label)) = (self.filter_hit, self.filter_label()) {
             let style = ink(ACCENT).bold();
-            let label_width = area.width - 2 - u16::from(area.width > 5);
+            let chevron = area.right() - 1 - u16::from(filtered || area.width > 4);
+            let label_width = chevron - area.x - u16::from(area.width > 5);
             put_clipped(buffer, area.x, 0, label, label_width, style);
-            buffer[(area.right() - 2, 0)]
-                .set_symbol("▾")
-                .set_style(style);
+            buffer[(chevron, 0)].set_symbol("▾").set_style(style);
             if filtered && self.chips.is_empty() {
                 let width = right - area.right();
                 put_clipped(buffer, area.right(), 0, NO_LIVE_CHATS, width, ink(MUTED));
@@ -2491,34 +2515,28 @@ fn draw_toolbar(
 
 /// Draws a centered message without changing the terminal layout.
 pub fn draw_alert(frame: &mut Frame, dialogs: &DialogSizes, title: &'static str, text: &str) {
+    alert_dialog(frame, dialogs, title, text, &Ink::new(None));
+}
+
+fn alert_dialog(
+    frame: &mut Frame,
+    dialogs: &DialogSizes,
+    title: &'static str,
+    text: &str,
+    ink: &Ink,
+) {
     let bounds = frame.area();
-    let width = bounds.width.saturating_sub(6).min(74);
-    let mut rows = 0_u16;
-    message_chunks(text, width, |_| rows = rows.saturating_add(1));
-    let inner = modal_area_in(
+    let rows = message_rows(text, bounds.width.saturating_sub(10).min(70));
+    let panel = ink.dialog(
         frame,
         dialogs,
         bounds,
         title,
-        Size::new(width + 2, rows.saturating_add(4)),
+        Size::new(76, rows.saturating_add(7)),
+        rows,
     );
-    if inner.is_empty() {
-        return;
-    }
-    draw_message(
-        frame,
-        text,
-        Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        ),
-    );
-    frame.render_widget(
-        Paragraph::new("Enter / Esc dismiss").style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-    );
+    draw_message(frame, text, panel.content, ink);
+    footer(frame, panel.footer, "", "Enter dismiss", "Esc", ink);
 }
 
 pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
@@ -2530,13 +2548,38 @@ pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
         return;
     }
 
+    let ink = Ink::new(None);
+    // Startup has no resizable layer. Use a panel without a drag handle,
+    // falling back to the progress line when there isn't room for its frame.
+    let bounds = if bounds.width >= 30 && bounds.height >= 6 {
+        let width = bounds.width.saturating_sub(2).min(50);
+        let height = bounds.height.min(9);
+        let area = Rect::new(
+            bounds.x + (bounds.width - width) / 2,
+            bounds.y + (bounds.height - height) / 2,
+            width,
+            height,
+        );
+        let panel = ink.panel(frame, area, 2);
+        write(
+            frame,
+            panel.header,
+            "Starting Crit",
+            Style::default().bold(),
+        );
+        footer(frame, panel.footer, "", "", "Esc quit", &ink);
+        panel.content
+    } else {
+        bounds
+    };
     let label_width = LABEL.len() as u16;
-    let wave_width =
-        if bounds.width >= 30 && (bounds.height > 1 || bounds.width >= label_width + GAP + WAVE) {
-            WAVE
-        } else {
-            1
-        };
+    let wave_width = if bounds.width >= label_width
+        && (bounds.height > 1 || bounds.width >= label_width + GAP + WAVE)
+    {
+        WAVE
+    } else {
+        1
+    };
     let combined = label_width + GAP + wave_width;
     let (x, y) = if combined <= bounds.width {
         let x = bounds.x + (bounds.width - combined) / 2;
@@ -2558,19 +2601,21 @@ pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
     let buffer = frame.buffer_mut();
     if wave_width == 1 {
         const FRAMES: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
-        buffer[(x, y)].set_symbol(FRAMES[tick % 4]).set_fg(ACCENT);
+        buffer[(x, y)]
+            .set_symbol(FRAMES[tick % 4])
+            .set_style(ink.secondary);
     } else {
         let step = tick % 24;
         let head = if step < 12 { step } else { 23 - step };
         for column in 0..WAVE {
-            let (glyph, ink) = match usize::from(column).abs_diff(head) {
-                0 => ("⣿", ACCENT),
-                1 => ("⣶", Color::Rgb(120, 162, 220)),
-                2 => ("⣤", Color::Rgb(85, 118, 164)),
-                3 => ("⣀", Color::Rgb(60, 80, 110)),
-                _ => ("·", BORDER),
+            let (glyph, style) = match usize::from(column).abs_diff(head) {
+                0 => ("⣿", Style::default().bold()),
+                1 => ("⣶", Style::default()),
+                2 => ("⣤", ink.secondary),
+                3 => ("⣀", ink.secondary),
+                _ => ("·", ink.rule),
             };
-            buffer[(x + column, y)].set_symbol(glyph).set_fg(ink);
+            buffer[(x + column, y)].set_symbol(glyph).set_style(style);
         }
     }
 }
@@ -2599,129 +2644,114 @@ pub fn draw_project_chooser(
         Paragraph::new(" crit · start").style(Style::default().fg(FG).bold()),
         Rect::new(0, 0, bounds.width.saturating_sub(mode_width), 1),
     );
-    let available = bounds;
-    let inner = modal_area_in(
-        frame,
-        dialogs,
-        available,
-        " new terminal / open project ",
-        Size::new(76, 22),
-    );
     if let Some(error) = error {
         draw_alert(frame, dialogs, "Error", error);
     } else {
-        project_folder(frame, inner, picker);
+        let ink = Ink::new(None);
+        let panel = ink.dialog(frame, dialogs, bounds, "Open project", Size::new(76, 22), 4);
+        project_folder(frame, panel, picker, &ink);
     }
 }
 
-fn project_folder(frame: &mut Frame, inner: Rect, picker: &ProjectPicker) {
-    if inner.height < 4 || inner.width < 3 {
-        frame.render_widget(
-            Paragraph::new("Enlarge the terminal to choose a project."),
-            inner,
+fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: &Ink) {
+    let mut body = panel.content;
+    if body.height >= 7 {
+        write(
+            frame,
+            take_top(&mut body, 1),
+            "Type to filter projects, or enter any folder path:",
+            ink.secondary,
         );
-        return;
     }
-    let show_intro = inner.height >= 9;
-    let show_base = inner.height >= 11;
-    if show_intro {
-        let full_hint = "Type to filter projects, or enter any folder path:";
-        let compact_hint = "Filter or enter a folder path";
-        let width = usize::from(inner.width);
-        frame.render_widget(
-            Paragraph::new(if width >= full_hint.len() {
-                full_hint
-            } else if width >= compact_hint.len() {
-                compact_hint
+    let input = take_top(&mut body, 1);
+    input_line(frame, input, &picker.input, !picker.pending);
+    if picker.input.is_empty() {
+        write(
+            frame,
+            picker::indented(input, 2),
+            if input.width < 24 {
+                "Filter or type path"
             } else {
                 "Filter or enter a path"
-            }),
-            Rect::new(inner.x, inner.y, inner.width, 1),
+            },
+            ink.secondary,
         );
     }
-    let input_y = inner.y + u16::from(show_intro);
-    input_line(
-        frame,
-        Rect::new(inner.x, input_y, inner.width, 1),
-        &picker.input,
-        !picker.pending,
-    );
-    let list_y = input_y + 2;
-    let footer_y = inner.bottom() - 1 - u16::from(show_base);
-    let list = Rect::new(inner.x, list_y, inner.width, footer_y - list_y);
-    let rows = picker.visible_rows(usize::from(list.height));
     let status = if picker.pending {
         "Opening project..."
     } else if picker.searching {
-        "Finding projects near this folder and under home..."
+        "Finding projects…"
     } else if picker.shows_terminal() {
         "New terminal or detected Git projects"
     } else if picker.projects.is_empty() {
-        "No nearby projects found. Enter a folder above."
-    } else if picker.visible_projects(0).len() == 0 {
-        "No matches. Edit the search or enter a folder path."
+        "No nearby projects. Enter a folder path."
+    } else if picker.row_count() == 0 {
+        "No matches. Enter a folder path."
     } else {
         "Detected projects"
     };
-    frame.render_widget(
-        Paragraph::new(if picker.row_count() > rows.len() && !picker.pending {
-            Cow::Owned(format!(
-                "{}/{}  {status}",
-                picker.selected + 1,
-                picker.row_count()
-            ))
-        } else {
-            Cow::Borrowed(status)
-        })
-        .style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, input_y + 1, inner.width, 1),
-    );
-    let terminal_row = usize::from(picker.shows_terminal());
-    let label_width = usize::from(list.width.saturating_sub(2)); // Highlight marker.
-    draw_choice_rows(
-        frame,
-        list,
-        picker
-            .terminal_path
-            .as_ref()
-            .filter(|_| terminal_row == 1 && rows.start == 0)
-            .map(|path| project_row_label("New terminal", Some(path), label_width))
-            .into_iter()
-            .chain(
-                picker
-                    .visible_projects(rows.start.saturating_sub(terminal_row))
-                    .map(|path| {
-                        let name = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy();
-                        project_row_label(&name, path.parent(), label_width)
-                    }),
-            )
-            .take(rows.len()),
-        picker.selected.saturating_sub(rows.start),
-    );
-    let controls = if inner.width >= 68 {
-        "↑↓ select · PgUp/PgDn page · Enter open · Esc cancel · Ctrl+U clear"
-    } else if inner.width >= 40 {
-        "↑↓ select · PgUp/PgDn · Enter open · Esc"
-    } else {
-        "↑↓ choose · Enter · Esc"
-    };
-    frame.render_widget(
-        Paragraph::new(controls).style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, footer_y, inner.width, 1),
-    );
-    if show_base {
-        frame.render_widget(
-            Paragraph::new(format!(
-                "Paths: absolute, ~/ or relative to {}",
-                picker.base.display()
-            ))
-            .style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
+    if body.height >= 5 || picker.pending || picker.row_count() == 0 {
+        let row = take_top(&mut body, 1);
+        frame.render_widget(Paragraph::new(status).style(ink.secondary), row);
     }
+    if body.height >= 8 {
+        let base = picker.base.to_string_lossy().replace(char::is_control, "�");
+        let row = line(body, body.bottom() - 1);
+        write(
+            frame,
+            row,
+            &format!("Paths: absolute, ~/ or relative to {base}"),
+            ink.secondary,
+        );
+        body.height -= 1;
+    }
+    let rows = picker.visible_rows(usize::from(body.height));
+    let terminal = usize::from(picker.shows_terminal());
+    let label_width = usize::from(body.width.saturating_sub(2));
+    let mut y = body.y;
+    if rows.start == 0
+        && !rows.is_empty()
+        && let Some(path) = picker.terminal_path.as_deref().filter(|_| terminal == 1)
+    {
+        let label = project_row_label("New terminal", Some(path), label_width);
+        option(frame, line(body, y), &label, "", picker.selected == 0, ink);
+        y += 1;
+    }
+    for (index, path) in (rows.start.max(terminal)..rows.end)
+        .zip(picker.visible_projects(rows.start.saturating_sub(terminal)))
+    {
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let label = project_row_label(&name, path.parent(), label_width);
+        option(
+            frame,
+            line(body, y),
+            &label,
+            "",
+            picker.selected == index,
+            ink,
+        );
+        y += 1;
+    }
+    let hint = if rows.len() < picker.row_count() {
+        Cow::Owned(format!(
+            "{}/{}  ↑↓  PgUp/PgDn",
+            picker.selected + 1,
+            picker.row_count()
+        ))
+    } else {
+        Cow::Borrowed("↑↓ choose  PgUp/PgDn  Ctrl+U clear")
+    };
+    picker_footer(
+        frame,
+        panel.footer,
+        &hint,
+        if picker.pending { "" } else { "Enter open" },
+        "Esc cancel",
+        ink,
+    );
 }
 
 /// Keep the nearest parent directories visible when several projects share a basename.
@@ -2762,74 +2792,65 @@ fn project_row_label(name: &str, location: Option<&Path>, width: usize) -> Strin
     label
 }
 
-fn intent_dialog(frame: &mut Frame, inner: Rect, dialog: &IntentDialog) {
-    let compact = inner.height < 14 || inner.width < 40;
-    let question = dialog.question();
-    let example = if dialog.ask_enabled {
-        "Start a branch for login fixes in a separate worktree.\nShow this workspace’s logs."
-    } else {
-        "Type /setting to choose this profile’s agents. Ctrl+Shift+P opens commands."
-    };
-    let (prompt, prompt_y, prompt_height, input_y, status_y) = if compact {
-        let prompt_height = if question.is_some() { 3 } else { 1 };
-        let input_y = inner.y + prompt_height;
-        (
-            question.unwrap_or(if dialog.ask_enabled {
-                "Ask about this workspace or type /setting"
-            } else {
-                "/setting for agent settings"
-            }),
-            inner.y,
-            prompt_height,
-            input_y,
-            input_y + 1,
-        )
-    } else {
-        frame.render_widget(
-            Paragraph::new(if dialog.ask_enabled {
+fn intent_dialog(frame: &mut Frame, panel: Panel, dialog: &IntentDialog, ink: &Ink) {
+    let mut body = panel.content;
+    let roomy = body.height >= 10 && body.width >= 40;
+    if roomy {
+        write(
+            frame,
+            take_top(&mut body, 1),
+            if dialog.ask_enabled {
                 "Describe a workspace action or type /setting."
             } else {
                 "Crit commands"
-            }),
-            Rect::new(inner.x, inner.y, inner.width, 2),
+            },
+            Style::default().bold(),
         );
-        frame.render_widget(
-            Paragraph::new(if dialog.ask_enabled {
+        write(
+            frame,
+            take_top(&mut body, 2),
+            if dialog.ask_enabled {
                 "Ask Crit · Haiku 5.5 through OMP"
             } else {
                 "Natural-language requests require OMP."
-            })
-            .style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, inner.y + 2, inner.width, 2),
+            },
+            ink.secondary,
         );
-        (
-            question.unwrap_or(example),
-            inner.y + 4,
-            4,
-            inner.y + 9,
-            inner.y + 11,
-        )
-    };
+    }
+    let question = dialog.question();
+    let prompt = question.unwrap_or(match (dialog.ask_enabled, roomy) {
+        (true, true) => {
+            "Start a branch for login fixes in a separate worktree.\nShow this workspace’s logs."
+        }
+        (false, true) => {
+            "Type /setting to choose this profile’s agents. Ctrl+Shift+P opens commands."
+        }
+        (true, false) => "Ask Crit or type /setting",
+        (false, false) => "/setting for agents",
+    });
+    // Reserve the input and at least one status row before allocating prompt rows.
+    let rows = body
+        .height
+        .saturating_sub(2)
+        .min(if question.is_some() || roomy { 4 } else { 1 });
     frame.render_widget(
         Paragraph::new(prompt)
-            .style(Style::default().fg(if question.is_some() { ACCENT } else { MUTED }))
+            .style(if question.is_some() {
+                Style::default().bold()
+            } else {
+                ink.secondary
+            })
             .wrap(Wrap { trim: false }),
-        Rect::new(inner.x, prompt_y, inner.width, prompt_height),
+        take_top(&mut body, rows),
     );
     input_line(
         frame,
-        Rect::new(inner.x, input_y, inner.width, 1),
+        take_top(&mut body, 1),
         &dialog.input,
         dialog.editable(),
     );
-    let status_area = Rect::new(
-        inner.x,
-        status_y,
-        inner.width,
-        inner.bottom() - status_y - if compact { 1 } else { 2 },
-    );
     if let Some(error) = &dialog.error {
-        draw_message(frame, error, status_area);
+        draw_message(frame, error, body, ink);
     } else {
         let status = if dialog.loading && !dialog.editable() {
             "Waiting for projects before sending…"
@@ -2837,183 +2858,153 @@ fn intent_dialog(frame: &mut Frame, inner: Rect, dialog: &IntentDialog) {
             "Finding projects and worktrees…"
         } else if dialog.pending {
             "Interpreting with Haiku 5.5... Esc cancels."
-        } else if compact || !dialog.ask_enabled {
-            ""
-        } else {
+        } else if roomy && dialog.ask_enabled {
             "Enter to act · destructive actions still require confirmation."
+        } else {
+            ""
         };
         frame.render_widget(
             Paragraph::new(status)
-                .style(Style::default().fg(MUTED))
+                .style(ink.secondary)
                 .wrap(Wrap { trim: false }),
-            status_area,
+            body,
         );
     }
-    frame.render_widget(
-        Paragraph::new(if inner.width < 58 {
-            "Enter send · Esc close"
+    footer(
+        frame,
+        panel.footer,
+        if panel.footer.width >= 40 && dialog.editable() {
+            "Ctrl+U clear"
         } else {
-            "Enter send · Esc cancel · Ctrl+U clear"
-        })
-        .style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            ""
+        },
+        if dialog.editable() { "Enter send" } else { "" },
+        "Esc close",
+        ink,
     );
 }
 
-pub(crate) fn draw_dialog_grip(frame: &mut Frame, area: Rect) {
-    if !area.is_empty() {
-        frame.buffer_mut()[(area.right() - 1, area.bottom() - 1)].set_symbol("◢");
-    }
-}
-
-fn modal_area_in(
+fn draw_split_picker(
     frame: &mut Frame,
     dialogs: &DialogSizes,
     bounds: Rect,
-    title: &'static str,
-    desired: Size,
-) -> Rect {
-    let area = dialogs.bounds(bounds, title, desired);
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .style(Style::default().fg(FG).bg(SURFACE))
-        .border_style(Style::default().fg(ACCENT));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    draw_dialog_grip(frame, area);
-    inner
-}
-
-fn draw_split_picker(frame: &mut Frame, dialogs: &DialogSizes, bounds: Rect, selected: usize) {
-    let choices = ["New worktree", "Split terminal"];
-    let controls = "↑/↓ select · Enter · Esc";
-    let width = choices
-        .iter()
-        .map(|choice| choice.width() + 2)
-        .max()
-        .unwrap()
-        .max(controls.width());
-    let inner = modal_area_in(
+    selected: usize,
+    ink: &Ink,
+) {
+    let panel = ink.dialog(frame, dialogs, bounds, "Split", Size::new(48, 10), 2);
+    menu_list(
         frame,
-        dialogs,
-        bounds,
-        " split ",
-        Size::new(width as u16 + 2, choices.len() as u16 + 3),
-    );
-    choice_list(
-        frame,
-        Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        ),
-        &choices,
+        panel,
+        &["New worktree", "Split terminal"],
         selected,
-        |choice| *choice,
-    );
-    frame.render_widget(
-        Paragraph::new(controls).style(Style::default().fg(MUTED)),
-        Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+        |&choice| (choice, ""),
+        ink,
     );
 }
 
 pub fn draw_settings(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog) {
+    settings_dialog(frame, dialogs, dialog, &Ink::new(None));
+}
+
+fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog, ink: &Ink) {
     let bounds = frame.area();
     if bounds.width < 30 || bounds.height < 10 {
         frame.render_widget(Paragraph::new("Enlarge to 30×10 or press Esc"), bounds);
         return;
     }
-    let inner = modal_area_in(
+    let panel = ink.dialog(
         frame,
         dialogs,
         bounds,
-        " Crit settings · agents ",
-        Size::new(68, 15),
+        "Crit settings · agents",
+        Size::new(68, 17),
+        8,
     );
-    let mut top = inner.y;
-    if inner.height >= 9 {
-        frame.render_widget(
-            Paragraph::new(dialog.path.to_string_lossy().replace(char::is_control, "�"))
-                .style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, top, inner.width, 1),
-        );
-        top += 2;
+    let mut body = panel.content;
+    if body.height >= 8 {
+        let path = dialog.path.to_string_lossy().replace(char::is_control, "�");
+        write(frame, take_top(&mut body, 1), &path, ink.secondary);
     }
-    let footer = inner.bottom() - 2;
-    let status_height = if dialog.error.is_some() {
-        2
+    let narrow = body.width < 48;
+    let status_rows = if dialog.error.is_some() {
+        1 + u16::from(body.height >= 7)
     } else {
-        u16::from(footer - top > Agent::ALL_AGENTS.len() as u16)
+        u16::from(body.height >= Agent::ALL_AGENTS.len() as u16 + 2)
     };
+    let rows = body.height.saturating_sub(status_rows + u16::from(narrow));
     choice_list(
         frame,
-        Rect::new(inner.x, top, inner.width, footer - top - status_height),
+        take_top(&mut body, rows),
         &Agent::ALL_AGENTS,
         dialog.selected,
         |&agent| {
-            format!(
-                "[{}] {}{}",
-                if dialog.draft.allows(agent) { "x" } else { " " },
-                agent.label(),
-                if dialog.draft.default_agent() == agent {
-                    "  (default)"
-                } else {
+            (
+                format!(
+                    "[{}] {}",
+                    if dialog.draft.allows(agent) { 'x' } else { ' ' },
+                    agent.label()
+                ),
+                if dialog.draft.default_agent() != agent {
                     ""
-                }
+                } else if narrow {
+                    "★"
+                } else {
+                    "default"
+                },
             )
         },
+        ink,
     );
+    let status = take_top(&mut body, status_rows);
     if let Some(error) = &dialog.error {
-        frame.render_widget(
-            Paragraph::new(error.as_str())
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(AMBER)),
-            Rect::new(inner.x, footer - status_height, inner.width, status_height),
-        );
-    } else if status_height > 0 {
-        frame.render_widget(
-            Paragraph::new(if dialog.draft.enabled.is_empty() {
+        draw_message(frame, error, status, ink);
+    } else {
+        write(
+            frame,
+            status,
+            if dialog.draft.enabled.is_empty() {
                 "Terminal is the default."
             } else {
                 "Terminal is always available."
-            })
-            .style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, footer - 1, inner.width, 1),
+            },
+            ink.secondary,
         );
     }
-    let controls = if inner.width < 36 {
-        "↑↓ move · Space toggle\nD default · ↵ save · Esc"
+    let hint = if narrow {
+        write(frame, body, "Space toggle D default", ink.secondary);
+        "↑↓"
     } else {
-        "↑/↓ select · Space toggle · D default\nEnter save · Esc cancel"
+        "↑↓ choose  Space toggle  D default"
     };
-    frame.render_widget(
-        Paragraph::new(controls).style(Style::default().fg(ACCENT)),
-        Rect::new(inner.x, footer, inner.width, 2),
+    footer(
+        frame,
+        panel.footer,
+        hint,
+        "Enter save",
+        if narrow { "Esc" } else { "Esc cancel" },
+        ink,
     );
 }
 
 /// The native toolbar replaces the same top rows as the TUI strip. Start the
 /// popup at the pane origin, never in a row hidden by the desktop wrapper.
-fn draw_chat_menu(frame: &mut Frame, menu: &crate::app::ChatMenu) {
+fn draw_chat_menu(frame: &mut Frame, app: &App, menu: &crate::app::ChatMenu) {
     let body = terminal_area(frame.area().as_size(), 0);
-    let height = (menu.rows.len().min(12) as u16 + 3).min(body.height);
-    let area = Rect::new(body.x, body.y, body.width.min(44), height);
-    let block = Block::bordered()
-        .title(menu.title)
-        .style(Style::default().fg(FG).bg(SURFACE))
-        .border_style(Style::default().fg(ACCENT));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let list = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width,
-        inner.height.saturating_sub(1),
+    let x = app.chat_strip.filter_hit.map_or(body.x, |hit| hit.x);
+    let count = menu.rows.len().min(12) as u16;
+    let area = Rect::new(
+        x,
+        body.y,
+        (body.right() - x).min(48),
+        (count + 7).min(body.height),
     );
+    let ink = picker::Ink::for_window(app);
+    let panel = ink.panel(frame, area, count);
+    picker::write(frame, panel.header, menu.title, Style::default().bold());
+    let list = Rect {
+        height: panel.content.height.min(count),
+        ..panel.content
+    };
     let rows = usize::from(list.height);
     let first = menu
         .first
@@ -3023,432 +3014,459 @@ fn draw_chat_menu(frame: &mut Frame, menu: &crate::app::ChatMenu) {
         .min(menu.rows.len().saturating_sub(rows));
     menu.first.set(first);
     menu.list.set(list);
-    draw_choice_rows(
-        frame,
-        list,
-        menu.rows[first..]
-            .iter()
-            .take(rows)
-            .map(|row| row.label.as_str()),
-        menu.selected - first,
-    );
-    draw_menu_controls(frame, list, menu.selected, menu.rows.len());
+    menu.bounds.set(area);
+    for (offset, item) in menu.rows[first..].iter().take(rows).enumerate() {
+        let row = picker::line(list, list.y + offset as u16);
+        picker::option(
+            frame,
+            row,
+            &item.label,
+            item.hint,
+            menu.selected == first + offset,
+            &ink,
+        );
+    }
+    let hint = if menu.rows.len() > rows {
+        Cow::Owned(format!("↑↓ {}/{}", menu.selected + 1, menu.rows.len()))
+    } else {
+        Cow::Borrowed("↑↓ choose")
+    };
+    let (enter, esc) = if panel.footer.width < 38 {
+        ("Enter", "Esc")
+    } else {
+        ("Enter select", "Esc close")
+    };
+    menu.actions
+        .set(picker::footer(frame, panel.footer, &hint, enter, esc, &ink));
 }
 
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     let available = frame.area();
-    let (title, desired_height) = match modal {
-        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) => {
-            unreachable!("overview draws the full frame")
-        }
-        Modal::Rename { .. } => (" Rename ", 6),
-        Modal::CloseGroup { .. } => (" Close ", 7),
-        Modal::Settings(dialog) => return draw_settings(frame, &app.dialogs, dialog),
-        Modal::Find(_) => unreachable!("Find draws over the searched pane"),
-        Modal::ChatMenu(menu) => return draw_chat_menu(frame, menu),
-        Modal::Intent(_) => (" ask Crit ", 22),
-        Modal::Commands(_) => (" command palette · manual controls ", 24),
-        Modal::NewTab(picker) => return new_tab::draw(frame, app, picker),
-        Modal::OpenProject(_) => (" open project ", 22),
-        Modal::Loading { .. } => (" opening ", 7),
-        Modal::SwitchProject { .. } => (
-            " switch project ",
-            app.saved_projects.len().min(16) as u16 + 4,
-        ),
-        Modal::NewWorktree { split: None, .. } => (" new worktree tab ", 12),
-        Modal::NewWorktree { .. } => (" new worktree in split ", 12),
-        Modal::ChooseAgent { choices, .. } => (" choose agent ", choices.len() as u16 + 4),
-        Modal::OpenWorktree { trees, .. } => {
-            (" open existing worktree ", trees.len().min(16) as u16 + 4)
-        }
-        Modal::Split { selected, .. } => {
-            return draw_split_picker(frame, &app.dialogs, available, *selected);
-        }
-        Modal::Preview { urls, .. } => (" open endpoint ", urls.len().min(16) as u16 + 4),
-        Modal::MoveJob(dialog) => (
-            " move session ",
-            dialog.hosts.len().min(6) as u16 + 8 + if dialog.error.is_some() { 3 } else { 0 },
-        ),
-        Modal::Confirm(_) => (" confirm ", 9),
-        Modal::Removal { error, .. } => (
-            if error.is_some() {
-                " deletion blocked "
-            } else {
-                " deleting worktree "
-            },
-            0,
-        ),
-    };
-    if let Modal::Confirm(Confirm::CloseWorktree { selected }) = modal {
-        let prompt = "End this session instance?";
-        let controls = "↑/↓ select · Enter · Esc";
-        let choices = ["Yes", "Yes, delete worktree", "No"];
-        let width = prompt.width().max(controls.width()).max(
-            choices
-                .iter()
-                .map(|choice| choice.width() + 2)
-                .max()
-                .unwrap(),
-        );
-        let inner = modal_area_in(
+    let ink = Ink::for_window(app);
+    let dialog = |frame: &mut Frame, title, width, height, minimum| {
+        ink.dialog(
             frame,
             &app.dialogs,
             available,
-            " close tab ",
-            Size::new(width as u16 + 2, choices.len() as u16 + 4),
-        );
-        // Keep all three choices and the controls visible at the minimum size.
-        let show_prompt = inner.height >= choices.len() as u16 + 2;
-        if show_prompt {
-            frame.render_widget(
-                Paragraph::new(prompt),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-        }
-        let top = inner.y + u16::from(show_prompt);
-        choice_list(
-            frame,
-            Rect::new(
-                inner.x,
-                top,
-                inner.width,
-                inner.bottom().saturating_sub(top + 1),
-            ),
-            &choices,
-            *selected,
-            |choice| *choice,
-        );
-        frame.render_widget(
-            Paragraph::new(controls).style(Style::default().fg(MUTED)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-        );
-        return;
-    }
-    // A checkout deleted from the worktree pane may have no tab to close or keep.
-    let tabless = matches!(modal, Modal::Removal { tree, .. }
-        if !app.project.workspaces.iter().any(|workspace| workspace.tree.id == *tree));
-    let kept = if tabless {
-        "Checkout kept."
-    } else {
-        "Tab and checkout kept."
+            title,
+            Size::new(width, height),
+            minimum,
+        )
     };
-    let removal_message = match modal {
-        Modal::Removal { error, .. } => Some(error.as_deref().unwrap_or(if tabless {
-            "Checking and removing worktree…\nEsc hides this; removal continues."
-        } else {
-            "Checking and removing worktree…\nThe tab will close on success.\nEsc hides this; removal continues."
-        })),
-        _ => None,
-    };
-    let desired = if let Some(message) = removal_message {
-        let failed = matches!(modal, Modal::Removal { error: Some(_), .. });
-        let width = message
-            .lines()
-            .map(str::width)
-            .max()
-            .unwrap_or(0)
-            .max(kept.width())
-            .min(60) as u16;
-        let mut rows = 0_u16;
-        message_chunks(
-            message,
-            width.min(available.width.saturating_sub(6)),
-            |_| {
-                rows = rows.saturating_add(1);
-            },
-        );
-        Size::new(width + 2, rows.saturating_add(if failed { 4 } else { 2 }))
-    } else if matches!(modal, Modal::ChooseAgent { .. }) {
-        Size::new(27, desired_height)
-    } else {
-        Size::new(76, desired_height)
-    };
-    let inner = modal_area_in(frame, &app.dialogs, available, title, desired);
     match modal {
-        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) => {
-            unreachable!("overview draws the full frame")
+        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) | Modal::Find(_) => {
+            unreachable!("drawn over their own workspace")
+        }
+        Modal::ChatMenu(menu) => draw_chat_menu(frame, app, menu),
+        Modal::NewTab(picker) => new_tab::draw(frame, app, picker),
+        Modal::Settings(settings) => settings_dialog(frame, &app.dialogs, settings, &ink),
+        Modal::Split { selected, .. } => {
+            draw_split_picker(frame, &app.dialogs, available, *selected, &ink)
         }
         Modal::Rename { input, .. } => {
-            input_line(frame, inner, input, true);
-            frame.render_widget(
-                Paragraph::new("Ctrl+U clear · Enter save · Esc cancel")
-                    .style(Style::default().fg(MUTED)),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+            let panel = dialog(frame, "Rename", 56, 9, 1);
+            input_line(frame, panel.content, input, true);
+            picker_footer(
+                frame,
+                panel.footer,
+                "Ctrl+U clear",
+                "Enter save",
+                "Esc cancel",
+                &ink,
             );
+        }
+        Modal::Intent(intent) => {
+            let panel = dialog(frame, "Ask Crit", 76, 22, 4);
+            intent_dialog(frame, panel, intent, &ink);
         }
         Modal::CloseGroup { name, sessions, .. } => {
-            draw_confirmation(
+            let panel = dialog(frame, "Close", 68, 11, 4);
+            let width = usize::from(panel.content.width);
+            let name = middle_ellipsis(name, width.saturating_sub("Close ?".len()));
+            let message = if sessions.is_empty() {
+                format!("Close {name}?\nFiles and Git worktrees stay on disk.")
+            } else {
+                format!(
+                    "Close {name}?\n{} {} will end.\nFiles and Git worktrees stay on disk.",
+                    sessions.len(),
+                    if sessions.len() == 1 {
+                        "process"
+                    } else {
+                        "processes"
+                    }
+                )
+            };
+            draw_confirmation(frame, panel, &message, &ink);
+        }
+        Modal::Confirm(Confirm::CloseWorktree { selected }) => {
+            let panel = dialog(frame, "Close tab", 48, 11, 4);
+            let mut body = panel.content;
+            write(
                 frame,
-                inner,
-                &if sessions.is_empty() {
-                    format!("Close {name} in Crit? Files and Git worktrees stay on disk.")
-                } else {
-                    format!(
-                        "Close {name} in Crit? {} {} will end. Files and Git worktrees stay on disk.",
-                        sessions.len(),
-                        if sessions.len() == 1 {
-                            "process"
-                        } else {
-                            "processes"
-                        }
-                    )
+                take_top(&mut body, 1),
+                "End this session?",
+                Style::default(),
+            );
+            menu_list(
+                frame,
+                Panel {
+                    content: body,
+                    ..panel
                 },
+                &["Yes", "Yes, delete worktree", "No"],
+                *selected,
+                |&choice| (choice, ""),
+                &ink,
             );
         }
-        Modal::Settings(_) | Modal::Find(_) | Modal::ChatMenu(_) => unreachable!("rendered above"),
-        Modal::Intent(dialog) => intent_dialog(frame, inner, dialog),
-        Modal::Removal { error, .. } => {
-            let failed = error.is_some();
-            let message_area = Rect::new(
-                inner.x,
-                inner.y,
-                inner.width,
-                inner.height.saturating_sub(if failed { 2 } else { 0 }),
+        Modal::Confirm(confirm) => {
+            let panel = dialog(frame, "Confirm", 76, 14, 6);
+            let message = confirmation_message(confirm, panel.content);
+            draw_confirmation(frame, panel, &message, &ink);
+        }
+        Modal::Removal { tree, error, .. } => {
+            let tab = app
+                .project
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.tree.id == *tree);
+            let message = error.as_deref().unwrap_or(if tab {
+                "Checking and removing worktree…\nThe tab will close on success."
+            } else {
+                "Checking and removing worktree…"
+            });
+            let rows = message_rows(message, available.width.saturating_sub(10).min(70));
+            let rows = rows.saturating_add(u16::from(error.is_some()));
+            let panel = dialog(
+                frame,
+                if error.is_some() {
+                    "Deletion blocked"
+                } else {
+                    "Deleting worktree"
+                },
+                76,
+                rows.saturating_add(7),
+                rows,
             );
-            draw_message(frame, removal_message.unwrap(), message_area);
-            if failed {
-                frame.render_widget(
-                    Paragraph::new(kept).style(Style::default().fg(AMBER)),
-                    Rect::new(inner.x, inner.bottom() - 2, inner.width, 1),
+            let mut body = panel.content;
+            if error.is_some() {
+                let rows = body.height.saturating_sub(1);
+                draw_message(frame, message, take_top(&mut body, rows), &ink);
+                write(
+                    frame,
+                    body,
+                    if tab {
+                        "Tab and checkout kept."
+                    } else {
+                        "Checkout kept."
+                    },
+                    Style::default().bold(),
                 );
-                frame.render_widget(
-                    Paragraph::new("Enter back · Esc dismiss").style(Style::default().fg(MUTED)),
-                    Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+                let dismiss = if panel.footer.width < 23 {
+                    "Esc"
+                } else {
+                    "Esc dismiss"
+                };
+                footer(frame, panel.footer, "", "Enter back", dismiss, &ink);
+            } else {
+                draw_message(frame, message, body, &ink);
+                footer(
+                    frame,
+                    panel.footer,
+                    "Removal continues",
+                    "",
+                    "Esc hide",
+                    &ink,
                 );
             }
         }
         Modal::Loading { message, .. } => {
-            frame.render_widget(Paragraph::new(*message).wrap(Wrap { trim: false }), inner);
+            let panel = dialog(frame, "Opening", 56, 10, 2);
             frame.render_widget(
-                Paragraph::new("Esc cancel").style(Style::default().fg(MUTED)),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+                Paragraph::new(*message).wrap(Wrap { trim: false }),
+                panel.content,
             );
+            footer(frame, panel.footer, "", "", "Esc cancel", &ink);
         }
         Modal::Commands(palette) => {
-            let input = Rect::new(inner.x, inner.y, inner.width, 1);
+            let panel = dialog(frame, "Command palette · manual controls", 76, 24, 4);
+            let mut body = panel.content;
+            let input = take_top(&mut body, 1);
             input_line(frame, input, &palette.query, true);
             if palette.query.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("Search commands…").style(Style::default().fg(MUTED)),
-                    Rect::new(inner.x + 2, inner.y, inner.width.saturating_sub(2), 1),
+                write(
+                    frame,
+                    picker::indented(input, 2),
+                    "Search commands…",
+                    ink.secondary,
                 );
             }
-            let results = Rect::new(
-                inner.x,
-                inner.y + 1,
-                inner.width,
-                inner.height.saturating_sub(2),
-            );
             if palette.matches.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("No matching commands").style(Style::default().fg(MUTED)),
-                    results,
-                );
+                write(frame, body, "No matching commands", ink.secondary);
+                footer(frame, panel.footer, "Ctrl+U clear", "", "Esc close", &ink);
             } else {
-                choice_list(
+                menu_list(
                     frame,
-                    results,
+                    Panel {
+                        content: body,
+                        ..panel
+                    },
                     &palette.matches,
                     palette.selected,
-                    |(label, _)| *label,
+                    |(label, _)| (*label, ""),
+                    &ink,
                 );
             }
-            frame.render_widget(
-                Paragraph::new(if inner.width < 48 {
-                    "↑↓ · Enter · Esc"
-                } else {
-                    "↑/↓ choose · Enter run · Esc close"
-                })
-                .style(Style::default().fg(MUTED)),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
-            );
         }
-        Modal::NewTab(_) => unreachable!("new tab draws its own launcher"),
-        Modal::OpenProject(picker) => project_folder(frame, inner, picker),
+        Modal::OpenProject(picker) => {
+            let panel = dialog(frame, "Open project", 76, 22, 4);
+            project_folder(frame, panel, picker, &ink);
+        }
         Modal::SwitchProject { selected } => {
-            menu_list(frame, inner, &app.saved_projects, *selected, |project| {
-                format!(
-                    "{}  {}  ({} sessions)",
-                    project.name,
-                    project.path().display(),
-                    project
+            let rows = app.saved_projects.len().min(16) as u16;
+            let panel = dialog(frame, "Switch project", 76, rows + 7, rows);
+            let width = panel.content.width.saturating_sub(2);
+            menu_list(
+                frame,
+                panel,
+                &app.saved_projects,
+                *selected,
+                |project| {
+                    let sessions = project
                         .workspaces
                         .iter()
                         .map(|w| w.sessions.len())
-                        .sum::<usize>(),
-                )
-            })
+                        .sum::<usize>();
+                    let hint = format!("{sessions} sessions");
+                    let room = width.saturating_sub(hint.len() as u16 + 2);
+                    (
+                        project_row_label(&project.name, Some(project.path()), room.into()),
+                        hint,
+                    )
+                },
+                &ink,
+            );
         }
         Modal::NewWorktree { input, split, .. } => {
-            let outcome = match split {
-                Some(LayoutMode::Vertical) => "opens it side by side with",
-                Some(_) => "opens it below",
-                None => "opens it in a new tab next to",
-            };
-            frame.render_widget(
-                Paragraph::new("Branch name (existing or new):"),
-                Rect::new(inner.x, inner.y, inner.width, 1),
+            let panel = dialog(
+                frame,
+                if split.is_some() {
+                    "New worktree in split"
+                } else {
+                    "New worktree tab"
+                },
+                76,
+                13,
+                4,
             );
-            if inner.height > 2 {
-                input_line(
+            let mut body = panel.content;
+            write(frame, take_top(&mut body, 1), "Branch name", ink.secondary);
+            let field = take_top(&mut body, 1);
+            input_line(frame, field, input, true);
+            if input.is_empty() {
+                write(
                     frame,
-                    Rect::new(inner.x, inner.y + 2, inner.width, 1),
-                    input,
-                    true,
+                    picker::indented(field, 2),
+                    "Existing or new branch",
+                    ink.secondary,
                 );
             }
-            if inner.height > 5 {
+            if body.height > 2 {
+                take_top(&mut body, 1);
+                let outcome = match split {
+                    Some(LayoutMode::Vertical) => "side by side with",
+                    Some(_) => "below",
+                    None => "in a new tab next to",
+                };
+                let detail = format!(
+                    "Choose a program next. The worktree opens {outcome} {}. Docker starts only on a check request.",
+                    app.focused().label()
+                );
                 frame.render_widget(
-                    Paragraph::new(format!(
-                        "Enter selects the branch, then asks which program to run. Crit {outcome} {base}. Docker starts only on a check request.",
-                        base = app.focused().label(),
-                    )).wrap(Wrap { trim: false }),
-                    Rect::new(inner.x, inner.y + 4, inner.width, inner.height - 5),
+                    Paragraph::new(detail)
+                        .style(ink.secondary)
+                        .wrap(Wrap { trim: false }),
+                    body,
                 );
             }
-            frame.render_widget(
-                Paragraph::new("Enter next · Esc cancel").style(Style::default().fg(MUTED)),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+            picker_footer(
+                frame,
+                panel.footer,
+                "Ctrl+U clear",
+                "Enter next",
+                "Esc cancel",
+                &ink,
             );
         }
         Modal::ChooseAgent {
             choices, selected, ..
         } => {
-            choice_list(
+            let rows = choices.len() as u16;
+            let panel = dialog(frame, "Choose agent", 48, rows + 7, rows);
+            menu_list(
                 frame,
-                Rect::new(
-                    inner.x,
-                    inner.y,
-                    inner.width,
-                    inner.height.saturating_sub(1),
-                ),
+                panel,
                 choices,
                 *selected,
-                |choice| choice.label(),
-            );
-            frame.render_widget(
-                Paragraph::new("↑/↓ select · Enter · Esc").style(Style::default().fg(MUTED)),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+                |choice| (choice.label(), ""),
+                &ink,
             );
         }
         Modal::OpenWorktree {
             trees, selected, ..
-        } => menu_list(frame, inner, trees, *selected, |tree| {
-            project_row_label(tree.label(), Some(&tree.path), usize::from(inner.width - 2))
-        }),
-        Modal::Split { .. } => {
-            unreachable!("split dialogs are rendered above")
+        } => {
+            let rows = trees.len().min(16) as u16;
+            let panel = dialog(frame, "Open existing worktree", 76, rows + 7, rows);
+            let width = panel.content.width.saturating_sub(2).into();
+            menu_list(
+                frame,
+                panel,
+                trees,
+                *selected,
+                |tree| (project_row_label(tree.label(), Some(&tree.path), width), ""),
+                &ink,
+            );
         }
         Modal::Preview { urls, selected } => {
-            menu_list(frame, inner, urls, *selected, |(name, url)| {
-                format!("{name}  {url}")
-            })
-        }
-        Modal::MoveJob(dialog) => {
-            let host = dialog
-                .hosts
-                .get(dialog.selected)
-                .map_or("", |host| host.label.as_str());
-            let moving = dialog.moving.is_some();
-            let message = if moving {
-                format!(
-                    "Moving {} to {host}…\nIts checkout and chat are on the way. The session closes here once it is open there.",
-                    dialog.name
-                )
-            } else {
-                format!(
-                    "Move {} to which device?\nIts checkout and chat go there. The session closes here once it is open there.",
-                    dialog.name
-                )
-            };
-            let text = Rect::new(inner.x, inner.y, inner.width, inner.height.min(4));
-            frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), text);
-            let mut rest = Rect::new(
-                inner.x,
-                text.bottom(),
-                inner.width,
-                inner.height - text.height,
+            let rows = urls.len().min(16) as u16;
+            let panel = dialog(frame, "Open endpoint", 76, rows + 7, rows);
+            menu_list(
+                frame,
+                panel,
+                urls,
+                *selected,
+                |(name, url)| (format!("{name}  {url}"), ""),
+                &ink,
             );
-            if let Some(error) = &dialog.error {
-                let rows = rest.height.min(3);
-                frame.render_widget(
-                    Paragraph::new(error.replace(char::is_control, " "))
-                        .style(Style::default().fg(AMBER))
-                        .wrap(Wrap { trim: false }),
-                    Rect::new(rest.x, rest.y, rest.width, rows),
-                );
-                rest = Rect::new(rest.x, rest.y + rows, rest.width, rest.height - rows);
+        }
+        Modal::MoveJob(job) => {
+            let rows = job.hosts.len().min(6) as u16;
+            let panel = dialog(
+                frame,
+                "Move session",
+                76,
+                rows + 12 + 2 * u16::from(job.error.is_some()),
+                rows + 4,
+            );
+            let moving = job.moving.is_some();
+            let mut body = panel.content;
+            // Even with an error, keep the selected destination on screen.
+            let list_rows = u16::from(!moving);
+            let details = body
+                .height
+                .saturating_sub(list_rows + u16::from(job.error.is_some()))
+                .min(3);
+            let message = if moving {
+                let host = job.hosts.get(job.selected).map_or("", |h| h.label.as_str());
+                format!("Moving {} to {host}…", job.name)
+            } else {
+                format!("Move {} to which device?", job.name)
+            };
+            let mut detail = take_top(&mut body, details);
+            write(
+                frame,
+                take_top(&mut detail, 1),
+                &message,
+                Style::default().bold(),
+            );
+            let consequences = if detail.height == 1 && detail.width < 48 {
+                "Moves & closes here."
+            } else if detail.width < 48 {
+                "Checkout + chat move.\nSession closes here."
+            } else {
+                "Its checkout and chat go there. The session closes here once it is open there."
+            };
+            frame.render_widget(
+                Paragraph::new(consequences)
+                    .style(ink.secondary)
+                    .wrap(Wrap { trim: false }),
+                detail,
+            );
+            if let Some(error) = &job.error {
+                let rows = body.height.saturating_sub(list_rows).min(3);
+                draw_message(frame, error, take_top(&mut body, rows), &ink);
             }
             if moving {
-                frame.render_widget(
-                    Paragraph::new("Esc hides this · the move goes on")
-                        .style(Style::default().fg(MUTED)),
-                    Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
-                );
+                footer(frame, panel.footer, "Move continues", "", "Esc hide", &ink);
             } else {
-                menu_list(frame, rest, &dialog.hosts, dialog.selected, |host| {
-                    if host.reachable {
-                        Cow::Borrowed(host.label.as_str())
-                    } else {
-                        Cow::Owned(format!("{} (not connected)", host.label))
-                    }
-                });
+                menu_list(
+                    frame,
+                    Panel {
+                        content: body,
+                        ..panel
+                    },
+                    &job.hosts,
+                    job.selected,
+                    |host| {
+                        (
+                            host.label.as_str(),
+                            if host.reachable { "" } else { "offline" },
+                        )
+                    },
+                    &ink,
+                );
             }
         }
-        Modal::Confirm(confirm) => {
-            let named;
-            let message = match confirm {
-                Confirm::Quit => {
-                    "Exit Crit; stop sessions and owned checks?\nSaved chats reopen.\nCheckouts and volumes stay."
-                }
-                Confirm::CloseWorktree { .. } => unreachable!("close tab is rendered above"),
-                Confirm::CloseSession => {
-                    "End the focused session?\nA tab left empty closes, like a Kitty window.\nIts check turn ends; checkouts and volumes remain."
-                }
-                Confirm::OverviewStop { compose, path, .. } => {
-                    let path = middle_ellipsis(&path.to_string_lossy(), usize::from(inner.width));
-                    named = if *compose {
-                        format!(
-                            "Stop this Compose project?\n{path}\nContainers and networks are removed. Named volumes stay."
-                        )
-                    } else {
-                        format!(
-                            "Release the check turn?\n{path}\nOwned checks stop before the next queued turn."
-                        )
-                    };
-                    &named
-                }
-                Confirm::StopEnvironment => {
-                    "Release your project check turn?\nOwned checks stop before the next queued turn.\nCheckouts and volumes remain."
-                }
-                Confirm::StopCompose => {
-                    "Stop this folder's Docker Compose project?\nIts containers and networks are removed.\nNamed volumes and source files remain."
-                }
-                Confirm::Fetch {
-                    owner, description, ..
-                } => {
-                    named = format!(
-                        "Move this job from {owner} to this device?\n{description}\nIts checkout and chat come here. It closes on {owner} once it is open here."
-                    );
-                    &named
-                }
-                Confirm::RemoveWorktree { tree: None } => {
-                    "Delete this checkout?\nIgnored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
-                }
-                Confirm::RemoveWorktree { tree: Some(tree) } => {
-                    // The branch shares one line with the question, so the warnings keep their rows.
-                    let room = usize::from(inner.width).saturating_sub("Delete worktree ?".width());
-                    let (label, cut) = clip_width(tree.label(), room);
-                    let ellipsis = if cut { "…" } else { "" };
-                    named = format!(
-                        "Delete worktree {label}{ellipsis}?\nIgnored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
-                    );
-                    named.as_str()
-                }
-            };
-            draw_confirmation(frame, inner, message);
-        }
     }
+}
+
+fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
+    let compact = area.width < 48 || area.height < 5;
+    let width = usize::from(area.width);
+    match confirm {
+        Confirm::CloseWorktree { .. } => unreachable!("close tab has three choices"),
+        Confirm::Quit => if compact {
+            "Exit Crit?\nSessions/checks stop.\nSaved chats reopen.\nFiles & volumes stay."
+        } else {
+            "Exit Crit; stop sessions and owned checks?\nSaved chats reopen.\nCheckouts and volumes stay."
+        },
+        Confirm::CloseSession => if compact {
+            "End focused session?\nEmpty tab closes.\nCheck turn ends.\nFiles & volumes stay."
+        } else {
+            "End the focused session?\nA tab left empty closes, like a Kitty window.\nIts check turn ends; checkouts and volumes remain."
+        },
+        Confirm::StopEnvironment => if compact {
+            "Release check turn?\nOwned checks stop.\nNext turn can start.\nFiles & volumes stay."
+        } else {
+            "Release your project check turn?\nOwned checks stop before the next queued turn.\nCheckouts and volumes remain."
+        },
+        Confirm::StopCompose => if compact {
+            "Stop this Compose app?\nContainers/networks go\nNamed volumes stay.\nSource files stay."
+        } else {
+            "Stop this folder's Docker Compose project?\nIts containers and networks are removed.\nNamed volumes and source files remain."
+        },
+        Confirm::OverviewStop { compose, path, .. } => {
+            let path = middle_ellipsis(&path.to_string_lossy(), width);
+            return Cow::Owned(if *compose {
+                format!("Stop Compose here?\n{path}\nContainers/networks go\nNamed volumes stay.")
+            } else {
+                format!("Release check turn?\n{path}\nOwned checks stop.\nNext turn can start.")
+            });
+        }
+        Confirm::Fetch { owner, description, .. } => {
+            let description = middle_ellipsis(description, width);
+            return Cow::Owned(if compact {
+                let owner = middle_ellipsis(owner, width.saturating_sub("Fetch from ?".len()));
+                format!("Fetch from {owner}?\n{description}\nCheckout + chat move.\nSource session closes.")
+            } else {
+                let owner = middle_ellipsis(owner, width.saturating_sub("Move this job from  to this device?".len()));
+                format!("Move this job from {owner} to this device?\n{description}\nIts checkout and chat come here. It closes on {owner} once it is open here.")
+            });
+        }
+        Confirm::RemoveWorktree { tree } => {
+            let prompt = if let Some(tree) = tree {
+                let action = if compact { "Delete " } else { "Delete worktree " };
+                let label = middle_ellipsis(tree.label(), width.saturating_sub(action.len() + 1));
+                format!("{action}{label}?")
+            } else { "Delete this checkout?".to_owned() };
+            let consequences = if compact {
+                "Ignored files go too.\nClean idle trees only.\nBranch remains."
+            } else {
+                "Ignored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
+            };
+            return Cow::Owned(format!("{prompt}\n{consequences}"));
+        }
+    }.into()
 }
 
 fn draw_find(frame: &mut Frame, find: &crate::find::Find, body: Rect, first_visible: u16) {
@@ -3566,22 +3584,51 @@ fn input_line(frame: &mut Frame, area: Rect, input: &str, show_cursor: bool) {
     }
 }
 
-fn draw_confirmation(frame: &mut Frame, inner: Rect, message: &str) {
-    if inner.is_empty() {
-        return;
-    }
+fn draw_confirmation(frame: &mut Frame, panel: Panel, message: &str, ink: &Ink) {
     frame.render_widget(
         Paragraph::new(message).wrap(Wrap { trim: false }),
-        Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        ),
+        panel.content,
     );
-    frame.render_widget(
-        Paragraph::new("y confirm · Esc/n cancel").style(Style::default().fg(AMBER)),
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+    footer(
+        frame,
+        panel.footer,
+        "",
+        "y confirm",
+        if panel.footer.width < 23 {
+            "Esc/n no"
+        } else {
+            "Esc/n cancel"
+        },
+        ink,
+    );
+}
+
+/// Split off only as many rows as the content actually has, not the requested
+/// height. A short dialog must never paint into its footer or the pane behind it.
+fn take_top(area: &mut Rect, rows: u16) -> Rect {
+    let top = Rect {
+        height: area.height.min(rows),
+        ..*area
+    };
+    area.y = top.bottom();
+    area.height -= top.height;
+    top
+}
+
+fn picker_footer(frame: &mut Frame, row: Rect, hint: &str, accept: &str, back: &str, ink: &Ink) {
+    let compact = row.width < 38;
+    let accept = if compact && !accept.is_empty() {
+        "Enter"
+    } else {
+        accept
+    };
+    footer(
+        frame,
+        row,
+        hint,
+        accept,
+        if compact { "Esc" } else { back },
+        ink,
     );
 }
 
@@ -3622,72 +3669,86 @@ fn message_chunks<'a>(text: &'a str, width: u16, mut emit: impl FnMut(&'a str)) 
     }
 }
 
-fn draw_message(frame: &mut Frame, message: &str, area: Rect) {
+fn message_rows(message: &str, width: u16) -> u16 {
+    let mut rows = 0_u16;
+    message_chunks(message, width, |_| rows = rows.saturating_add(1));
+    rows
+}
+
+fn draw_message(frame: &mut Frame, message: &str, mut area: Rect, ink: &Ink) {
     if area.is_empty() {
         return;
     }
-    let mut lines = Vec::new();
-    message_chunks(message, area.width, |line| lines.push(Line::raw(line)));
-    let overflow = lines.len() > area.height as usize;
-    if overflow && area.height == 1 {
-        frame.render_widget(
-            Paragraph::new(lines.pop().unwrap()).style(Style::default().fg(AMBER)),
-            Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1),
-        );
-        frame.buffer_mut()[(area.x, area.y)]
-            .set_symbol("↑")
-            .set_fg(AMBER);
-        return;
-    }
-    let visible = area.height.saturating_sub(u16::from(overflow));
-    let scroll = lines
-        .len()
-        .saturating_sub(visible as usize)
-        .min(u16::MAX as usize) as u16;
-    let content = Rect::new(area.x, area.y + u16::from(overflow), area.width, visible);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll, 0))
-            .style(Style::default().fg(AMBER).bg(BG)),
-        content,
-    );
+    // Only retain rows that could actually be shown, even for long subprocess logs.
+    let mut lines = VecDeque::new();
+    let mut overflow = false;
+    message_chunks(message, area.width, |part| {
+        if lines.len() == usize::from(area.height) {
+            lines.pop_front();
+            overflow = true;
+        }
+        lines.push_back(part);
+    });
     if overflow {
-        frame.render_widget(
-            Paragraph::new("↑ earlier message text").style(Style::default().fg(AMBER)),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if area.height == 1 {
+            write(frame, area, "↑", ink.secondary);
+            area = picker::indented(area, 1);
+            let last = lines.pop_back().unwrap();
+            let tail = if last.width() > usize::from(area.width) {
+                last.grapheme_indices(true)
+                    .find(|(_, glyph)| glyph.width() != 0)
+                    .map_or("", |(start, glyph)| &last[start + glyph.len()..])
+            } else {
+                last
+            };
+            frame.render_widget(Paragraph::new(tail), area);
+            return;
+        } else {
+            write(
+                frame,
+                take_top(&mut area, 1),
+                "↑ earlier message text",
+                ink.secondary,
+            );
+            lines.pop_front();
+        }
+    }
+    for part in lines {
+        frame.render_widget(Paragraph::new(part), take_top(&mut area, 1));
     }
 }
-fn menu_list<'a, T, S: Into<Cow<'a, str>>>(
+
+fn menu_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
     frame: &mut Frame,
-    area: Rect,
+    panel: Panel,
     items: &'a [T],
     selected: usize,
-    label: impl FnMut(&'a T) -> S,
+    label: impl FnMut(&'a T) -> (S, H),
+    ink: &Ink,
 ) {
-    let list = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-    choice_list(frame, list, items, selected, label);
-    draw_menu_controls(frame, list, selected, items.len());
-}
-
-fn draw_menu_controls(frame: &mut Frame, list: Rect, selected: usize, count: usize) {
-    let controls = if count > usize::from(list.height) {
-        Cow::Owned(format!("↑↓ Enter Esc · {}/{}", selected + 1, count))
+    choice_list(frame, panel.content, items, selected, label, ink);
+    let hint = if usize::from(panel.content.height) < items.len() {
+        Cow::Owned(format!("{}/{}  ↑↓", selected + 1, items.len()))
     } else {
-        Cow::Borrowed("↑↓ choose · Enter · Esc")
+        Cow::Borrowed("↑↓ choose")
     };
-    frame.render_widget(
-        Paragraph::new(controls).style(Style::default().fg(MUTED)),
-        Rect::new(list.x, list.bottom(), list.width, 1),
+    picker_footer(
+        frame,
+        panel.footer,
+        &hint,
+        if items.is_empty() { "" } else { "Enter select" },
+        "Esc close",
+        ink,
     );
 }
 
-fn choice_list<'a, T, S: Into<Cow<'a, str>>>(
+fn choice_list<'a, T, S: AsRef<str>, H: AsRef<str>>(
     frame: &mut Frame,
     area: Rect,
     items: &'a [T],
     selected: usize,
-    label: impl FnMut(&'a T) -> S,
+    mut label: impl FnMut(&'a T) -> (S, H),
+    ink: &Ink,
 ) {
     if area.is_empty() {
         return;
@@ -3695,32 +3756,17 @@ fn choice_list<'a, T, S: Into<Cow<'a, str>>>(
     let height = usize::from(area.height);
     let selected = selected.min(items.len().saturating_sub(1));
     let first = (selected / height * height).min(items.len().saturating_sub(height));
-    draw_choice_rows(
-        frame,
-        area,
-        items[first..].iter().take(height).map(label),
-        selected.saturating_sub(first),
-    );
-}
-
-fn draw_choice_rows<'a>(
-    frame: &mut Frame,
-    area: Rect,
-    items: impl IntoIterator<Item = impl Into<Cow<'a, str>>>,
-    selected: usize,
-) {
-    let rows = items.into_iter().map(|label| {
-        let mut label = label.into();
-        if label.contains(char::is_control) {
-            label = Cow::Owned(label.replace(char::is_control, "�"));
-        }
-        Line::from(Span::raw(label))
-    });
-    let list = List::new(rows)
-        .highlight_style(Style::default().fg(ACCENT).bg(BG))
-        .highlight_symbol("› ");
-    let mut state = ListState::default().with_selected(Some(selected));
-    frame.render_stateful_widget(list, area, &mut state);
+    for (offset, item) in items[first..].iter().take(height).enumerate() {
+        let (name, hint) = label(item);
+        option(
+            frame,
+            line(area, area.y + offset as u16),
+            name.as_ref(),
+            hint.as_ref(),
+            first + offset == selected,
+            ink,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4396,19 +4442,30 @@ mod tests {
 
     #[test]
     fn split_picker_keeps_every_selection_and_controls_inside_available_space() {
+        let ink = Ink::new(Some(crate::kitty::WindowColors {
+            foreground: [55, 30, 20],
+            background: [245, 230, 210],
+        }));
         for size in [Size::new(30, 10), Size::new(80, 24)] {
             let bounds = Rect::new(0, 0, size.width, size.height);
             let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
             let mut selected_rows = Vec::new();
             for selected in 0..2 {
                 terminal
-                    .draw(|frame| draw_split_picker(frame, &Default::default(), bounds, selected))
+                    .draw(|frame| {
+                        draw_split_picker(frame, &Default::default(), bounds, selected, &ink)
+                    })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 let row = (0..bounds.bottom())
-                    .find(|&row| row_text(buffer, bounds, row).contains('›'))
+                    .find(|&row| row_text(buffer, bounds, row).contains('▎'))
                     .expect("selected split action must be visible");
                 selected_rows.push(row);
+                let marker = (0..bounds.width)
+                    .find(|&x| buffer[(x, row)].symbol() == "▎")
+                    .unwrap();
+                assert_eq!(Some(buffer[(marker, row)].bg), ink.selection.bg);
+                assert_eq!(Some(buffer[(marker - 1, row)].bg), ink.surface.bg);
                 assert!((row + 1..bounds.bottom()).any(|row| {
                     let text = row_text(buffer, bounds, row);
                     text.contains("Enter") && text.contains("Esc")
@@ -4613,27 +4670,38 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_controls_survive_long_wrapped_message() {
+    fn minimum_size_confirmation_keeps_deletion_consequences_and_controls_visible() {
         let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
         terminal
             .draw(|frame| {
-                let bounds = frame.area();
-                let inner = modal_area_in(
+                let ink = Ink::new(None);
+                let panel = ink.dialog(
                     frame,
                     &Default::default(),
-                    bounds,
-                    " confirm ",
-                    Size::new(76, 9),
+                    frame.area(),
+                    "Confirm",
+                    Size::new(76, 14),
+                    6,
                 );
-                draw_confirmation(frame, inner, &"Long destructive consequences ".repeat(20));
-                let buffer = frame.buffer_mut();
-                assert_eq!(buffer[(inner.x, inner.bottom() - 1)].fg, AMBER);
-                assert_ne!(
-                    buffer[(inner.right() - 2, inner.bottom() - 1)].symbol(),
-                    " "
-                );
+                let message =
+                    confirmation_message(&Confirm::RemoveWorktree { tree: None }, panel.content);
+                draw_confirmation(frame, panel, &message, &ink);
             })
             .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<_> = (0..10).map(|y| row_text(buffer, buffer.area, y)).collect();
+        for text in [
+            "Delete this checkout?",
+            "Ignored files",
+            "Branch remains.",
+            "y confirm",
+            "Esc/n",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.contains(text)),
+                "{text}: {rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -4645,6 +4713,7 @@ mod tests {
                     frame,
                     "preparing\nchecking\nprogress\nFATAL\n",
                     Rect::new(1, 8, 28, 2),
+                    &Ink::new(None),
                 );
             })
             .unwrap();
@@ -4683,17 +4752,29 @@ mod tests {
         let choices: Vec<_> = (0..4000).collect();
         terminal
             .draw(|frame| {
-                menu_list(frame, Rect::new(2, 2, 24, 4), &choices, 3999, |&index| {
-                    formatted.push(index);
-                    format!("item {index}\ncontinued")
-                })
+                let panel = Panel {
+                    header: Rect::default(),
+                    content: Rect::new(2, 2, 24, 3),
+                    footer: Rect::new(2, 5, 24, 1),
+                };
+                menu_list(
+                    frame,
+                    panel,
+                    &choices,
+                    3999,
+                    |&index| {
+                        formatted.push(index);
+                        (format!("item {index}\ncontinued"), "")
+                    },
+                    &Ink::new(None),
+                )
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(formatted, [3997, 3998, 3999]);
-        assert!(row_text(buffer, buffer.area, 4).contains("› item 3999�continued"));
-        assert_eq!(buffer[(4, 4)].fg, ACCENT);
-        assert!(row_text(buffer, buffer.area, 5).contains("↑↓ Enter Esc · 4000/4000"));
+        assert!(row_text(buffer, buffer.area, 4).contains("▎ item 3999�continued"));
+        let footer = row_text(buffer, buffer.area, 5);
+        assert!(footer.contains("4000/4000") && footer.contains("Enter") && footer.contains("Esc"));
     }
 
     #[test]
@@ -4747,8 +4828,16 @@ mod tests {
                 .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(rows(80, 10, 0), ["Checking for updates...  ⣿⣶⣤⣀········"]);
-        assert_eq!(rows(80, 10, 11), ["Checking for updates...  ········⣀⣤⣶⣿"]);
+        assert!(
+            rows(80, 10, 0)
+                .iter()
+                .any(|row| row.contains("Checking for updates...  ⣿⣶⣤⣀········"))
+        );
+        assert!(
+            rows(80, 10, 11)
+                .iter()
+                .any(|row| row.contains("Checking for updates...  ········⣀⣤⣶⣿"))
+        );
         assert_eq!(rows(80, 10, 12), rows(80, 10, 11));
         assert_eq!(rows(80, 10, 23), rows(80, 10, 0));
         assert_eq!(rows(30, 4, 0), ["Checking for updates...", "⣿⣶⣤⣀········"]);
@@ -5005,6 +5094,8 @@ mod tests {
         let mut app = chat_strip_app();
         let buffer = render_chat_strip(&mut app, 160, false);
         let filter = app.chat_strip.filter_hit.unwrap();
+        assert_eq!(filter.x, 2);
+        assert_eq!(row_text(&buffer, Rect::new(0, 0, filter.x, 1), 0), "  ");
         assert_eq!(row_text(&buffer, filter, 0).trim_end(), "All ▾");
         assert_eq!(filter.right(), app.tab_hits[0].area.x);
         let mut last = app.tab_hits.last().unwrap().area.right();
@@ -5125,6 +5216,7 @@ mod tests {
         let right = 10;
         place_tabs(&mut app, right);
         let filter = app.chat_strip.filter_hit.unwrap();
+        assert_eq!(filter.x, 1);
         let focus = app.tab_hits.iter().find(|hit| hit.active).unwrap().area;
         let [(more, None)] = app.chat_strip.hits[..] else {
             panic!("expected a narrow overflow control");
@@ -5172,8 +5264,14 @@ mod tests {
             let y = list.y + (selected - menu.first.get()) as u16;
             let buffer = terminal.backend().buffer();
             assert!(list.y > app.panes[0].area.y && y < list.bottom());
-            assert!(row_text(buffer, buffer.area, list.y - 1).contains("Filter chats by device"));
-            assert!(row_text(buffer, list, y).contains("› studio"));
+            let bounds = menu.bounds.get();
+            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "╭");
+            assert!(
+                (bounds.y + 1..list.y)
+                    .any(|y| row_text(buffer, bounds, y).contains("Filter chats by device"))
+            );
+            assert!(row_text(buffer, list, y).starts_with("▎ studio"));
+            assert!(row_text(buffer, bounds, menu.actions.get().back.y).contains("Esc"));
         }
         let Some(Modal::ChatMenu(menu)) = &app.modal else {
             unreachable!()

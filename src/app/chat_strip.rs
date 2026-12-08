@@ -105,6 +105,7 @@ enum Choice {
 
 pub struct ChatMenuRow {
     pub label: String,
+    pub hint: &'static str,
     choice: Choice,
 }
 
@@ -112,6 +113,8 @@ pub struct ChatMenu {
     pub title: &'static str,
     pub rows: Vec<ChatMenuRow>,
     pub selected: usize,
+    pub bounds: Cell<Rect>,
+    pub actions: Cell<ui::picker::Actions>,
     pub list: Cell<Rect>,
     pub first: Cell<usize>,
 }
@@ -122,6 +125,8 @@ impl ChatMenu {
             title,
             rows,
             selected,
+            bounds: Cell::default(),
+            actions: Cell::default(),
             list: Cell::default(),
             first: Cell::default(),
         }
@@ -246,22 +251,23 @@ impl App {
         let mut rows = Vec::with_capacity(2 + self.chat_strip.peers.len());
         rows.push(ChatMenuRow {
             label: "All devices".into(),
+            hint: "",
             choice: Choice::Filter(Scope::All),
         });
         rows.push(ChatMenuRow {
             label: local.into(),
+            hint: "",
             choice: Choice::Filter(Scope::Local(local)),
         });
         for p in &self.chat_strip.peers {
-            let mut label = p.label.clone();
-            if work || p.work {
-                label.push_str(" · status only");
-            }
-            if !p.reachable {
-                label.push_str(" · offline");
-            }
             rows.push(ChatMenuRow {
-                label,
+                label: p.label.clone(),
+                hint: match (work || p.work, p.reachable) {
+                    (true, false) => "status only · offline",
+                    (true, true) => "status only",
+                    (false, false) => "offline",
+                    (false, true) => "",
+                },
                 choice: Choice::Filter(Scope::Peer(p.id.clone())),
             });
         }
@@ -324,7 +330,8 @@ impl App {
                 .chips
                 .iter()
                 .map(|c| ChatMenuRow {
-                    label: format!("{} · {}", c.label(), c.state),
+                    label: c.label().to_owned(),
+                    hint: c.state.as_str(),
                     choice: Choice::Chat(c.key.clone()),
                 })
                 .collect();
@@ -374,13 +381,22 @@ impl App {
             return Ok(false);
         };
         let list = menu.list.get();
-        let inside = list.contains((mouse.column, mouse.row).into());
+        let at = (mouse.column, mouse.row).into();
+        let inside = list.contains(at);
+        let actions = menu.actions.get();
         let key = match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 menu.selected = menu.first.get() + usize::from(mouse.row - list.y);
                 KeyCode::Enter
             }
-            MouseEventKind::Down(MouseButton::Left) => KeyCode::Esc,
+            MouseEventKind::Down(MouseButton::Left) if actions.accept.contains(at) => {
+                KeyCode::Enter
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if actions.back.contains(at) || !menu.bounds.get().contains(at) =>
+            {
+                KeyCode::Esc
+            }
             MouseEventKind::ScrollUp if inside => KeyCode::Up,
             MouseEventKind::ScrollDown if inside => KeyCode::Down,
             _ => return Ok(false),
@@ -443,7 +459,8 @@ mod tests {
         let Some(Modal::ChatMenu(menu)) = &app.modal else {
             panic!("missing device menu")
         };
-        assert_eq!(menu.rows[menu.selected].label, "Studio · offline");
+        let row = &menu.rows[menu.selected];
+        assert_eq!((row.label.as_str(), row.hint), ("Studio", "offline"));
 
         // A new pairing may reuse the same display name while the menu is open.
         peer.device = "2".repeat(32).parse().unwrap();

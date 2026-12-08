@@ -1,5 +1,5 @@
 use super::*;
-use unicode_width::UnicodeWidthStr;
+use crate::ui::picker::Actions;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CleanupStep {
@@ -15,8 +15,16 @@ pub(crate) struct Cleanup {
     pub selected: usize,
     pub step: CleanupStep,
     pub back: Option<crate::overview::Overview>,
-    pub bounds: Cell<Rect>,
+    hits: Cell<CleanupHits>,
     review_click: Option<(u16, u16, Instant)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CleanupHits {
+    scroll: Rect,
+    rows: Rect,
+    first: usize,
+    footer: Actions,
 }
 
 impl Cleanup {
@@ -38,7 +46,7 @@ impl Cleanup {
             selected,
             step: CleanupStep::Browse,
             back: None,
-            bounds: Cell::new(Rect::default()),
+            hits: Cell::default(),
             review_click: None,
         }
     }
@@ -54,74 +62,39 @@ impl Cleanup {
         (self.selected / rows * rows).min(self.trees.len().saturating_sub(rows))
     }
 
-    pub(crate) fn controls(&self, mut visit: impl FnMut(Rect, &str, Option<KeyCode>)) {
-        let area = self.bounds.get();
-        if area.is_empty() {
-            return;
-        }
-        let controls: &[(&str, Option<KeyCode>)] = match self.step {
-            CleanupStep::Browse if area.width < 35 => &[
-                ("↑↓", None),
-                ("Enter", Some(KeyCode::Enter)),
-                ("Esc back", Some(KeyCode::Esc)),
-            ],
-            CleanupStep::Browse => &[
-                ("↑↓ select", None),
-                ("Enter review", Some(KeyCode::Enter)),
-                ("Esc back", Some(KeyCode::Esc)),
-            ],
-            CleanupStep::Confirm => &[
-                ("y confirm", Some(KeyCode::Char('y'))),
-                ("Esc/n cancel", Some(KeyCode::Esc)),
-            ],
-            CleanupStep::Removing => &[
-                ("Esc back", Some(KeyCode::Esc)),
-                ("removal continues", None),
-            ],
-        };
-        let mut x = area.x;
-        for &(label, key) in controls {
-            let width = label.width() as u16;
-            if width > area.right().saturating_sub(x) {
-                break;
-            }
-            visit(Rect::new(x, area.bottom() - 1, width, 1), label, key);
-            x = x.saturating_add(width + 3);
-        }
+    pub(crate) fn set_hits(&self, scroll: Rect, rows: Rect, first: usize, footer: Actions) {
+        self.hits.set(CleanupHits {
+            scroll,
+            rows,
+            first,
+            footer,
+        });
+    }
+
+    fn set_step(&mut self, step: CleanupStep) {
+        self.step = step;
+        self.hits.set(CleanupHits::default());
     }
 
     /// The rendered dialog owns all pointer events, including its confirmation footer.
     pub(super) fn mouse(&mut self, event: crossterm::event::MouseEvent) -> Option<KeyCode> {
-        let area = self.bounds.get();
-        if !area.contains((event.column, event.row).into()) {
-            return None;
-        }
-        let footer = event.row + 1 == area.bottom();
-        let code = match (self.step, event.kind) {
-            (CleanupStep::Browse, MouseEventKind::ScrollUp) => Some(KeyCode::Up),
-            (CleanupStep::Browse, MouseEventKind::ScrollDown) => Some(KeyCode::Down),
-            (_, MouseEventKind::Down(MouseButton::Left)) if footer => {
-                let mut key = None;
-                self.controls(|hit, _, shortcut| {
-                    if hit.contains((event.column, event.row).into()) {
-                        key = shortcut;
-                    }
-                });
-                key
+        let hits = self.hits.get();
+        let point = (event.column, event.row).into();
+        let code = match event.kind {
+            MouseEventKind::ScrollUp if hits.scroll.contains(point) => Some(KeyCode::Up),
+            MouseEventKind::ScrollDown if hits.scroll.contains(point) => Some(KeyCode::Down),
+            MouseEventKind::Down(MouseButton::Left) if hits.footer.back.contains(point) => {
+                Some(KeyCode::Esc)
             }
-            (CleanupStep::Browse, MouseEventKind::Down(MouseButton::Left))
-                if event.row > area.y =>
-            {
-                let count = usize::from(area.height.saturating_sub(3));
-                let offset = usize::from(event.row - area.y - 1);
-                if count == 0 || offset >= count {
-                    return None;
+            MouseEventKind::Down(MouseButton::Left) if hits.footer.accept.contains(point) => {
+                match self.step {
+                    CleanupStep::Browse => Some(KeyCode::Enter),
+                    CleanupStep::Confirm => Some(KeyCode::Char('y')),
+                    CleanupStep::Removing => None,
                 }
-                let first = self.first_visible(count);
-                if first + offset >= self.trees.len() {
-                    return None;
-                }
-                self.selected = first + offset;
+            }
+            MouseEventKind::Down(MouseButton::Left) if hits.rows.contains(point) => {
+                self.selected = hits.first + usize::from(event.row - hits.rows.y);
                 Some(KeyCode::Enter)
             }
             _ => None,
@@ -155,6 +128,7 @@ impl Cleanup {
             .iter()
             .position(|tree| Some(&tree.id) == selected.as_ref())
             .unwrap_or_else(|| self.selected.min(self.trees.len().saturating_sub(1)));
+        self.hits.set(CleanupHits::default());
         true
     }
 
@@ -165,6 +139,7 @@ impl Cleanup {
                 .selected
                 .saturating_sub(usize::from(index < self.selected))
                 .min(self.trees.len().saturating_sub(1));
+            self.hits.set(CleanupHits::default());
         }
     }
 }
@@ -247,7 +222,7 @@ impl App {
         }
         if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
             if dialog.step == CleanupStep::Confirm {
-                dialog.step = CleanupStep::Browse;
+                dialog.set_step(CleanupStep::Browse);
                 return true;
             }
             return false;
@@ -272,7 +247,7 @@ impl App {
             CleanupStep::Confirm
                 if matches!(key.code, KeyCode::Char('n' | 'N') | KeyCode::Enter) =>
             {
-                dialog.step = CleanupStep::Browse;
+                dialog.set_step(CleanupStep::Browse);
                 return true;
             }
             CleanupStep::Confirm
@@ -290,24 +265,23 @@ impl App {
         match target {
             Err(error) => {
                 self.show_error(format!("{error:#}"));
-                dialog.step = CleanupStep::Browse;
+                dialog.set_step(CleanupStep::Browse);
             }
             Ok((_, target)) if review => {
                 dialog.trees[dialog.selected] = target;
-                dialog.bounds.set(Rect::default());
-                dialog.step = CleanupStep::Confirm;
+                dialog.set_step(CleanupStep::Confirm);
             }
             Ok((_, target)) if !target.matches_removal(picked) => {
                 dialog.trees[dialog.selected] = target;
-                dialog.step = CleanupStep::Browse;
+                dialog.set_step(CleanupStep::Browse);
                 self.show_error(
                     "The checkout changed. Review its current branch before removing it.",
                 );
             }
             Ok((repository, tree)) => match self.queue_removal(repository, tree) {
-                Ok(()) => dialog.step = CleanupStep::Removing,
+                Ok(()) => dialog.set_step(CleanupStep::Removing),
                 Err(error) => {
-                    dialog.step = CleanupStep::Browse;
+                    dialog.set_step(CleanupStep::Browse);
                     self.show_error(format!("{error:#}"));
                 }
             },
@@ -368,7 +342,7 @@ impl App {
         };
         let selected = dialog.tree().is_some_and(|picked| picked.id == tree);
         if selected {
-            dialog.step = CleanupStep::Browse;
+            dialog.set_step(CleanupStep::Browse);
         }
         if result.is_ok() {
             dialog.discard(tree);

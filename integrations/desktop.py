@@ -10,10 +10,11 @@ import sys
 
 try:
     import gi
+    gi.require_version("Atk", "1.0")
     gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     gi.require_version("Vte", "2.91")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
+    from gi.repository import Atk, Gdk, Gio, GLib, Gtk, Pango, Vte
 except (ImportError, ValueError) as error:
     sys.exit(f"crit desktop requires Python PyGObject, GTK 3 and VTE 2.91: {error}")
 
@@ -375,6 +376,17 @@ class WorkspaceTab(Gtk.Button):
             if self.reveal_tick:
                 self.set_reveal(False)
         self.get_accessible().set_description("Current tab" if tab["active"] else "")
+
+
+class PalettePanel(Gtk.Box):
+    """Prefer the dragged width; unlike a size request it must not force the overlay wider."""
+    def __init__(self, width):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.ideal_width = width
+
+    def do_get_preferred_width(self):
+        minimum, _ = Gtk.Box.do_get_preferred_width(self)
+        return minimum, max(minimum, self.ideal_width)
 
 
 class TerminalSurface(Gtk.Bin):
@@ -750,6 +762,7 @@ class Desktop:
         self.chat_filter.set_visible(scope is not None)
         self.chat_empty.set_visible(bool(scope and scope["empty"]))
         if scope:
+            self.chat_filter.set_margin_start(6 if compact else 12)
             self.filter_caption.set_text(scope["label"])
             text = f'Filter chats by device: {scope["label"]}'
             self.chat_filter.set_tooltip_text(text)
@@ -874,7 +887,8 @@ button.tab.selected .tab-mark {{ background-color: alpha({fg}, .8); }}
 button.commands:disabled, button.tab:disabled {{ color: alpha({fg}, .45); }}
 #crit-window decoration {{ border: 1px solid alpha({fg}, .16); }}
 """
-    provider.load_from_data(CSS + PALETTE_CSS + (PALETTE_LIGHT_CSS if LIGHT else b"") + terminal_css.encode())
+    provider.load_from_data(CSS + palette_css(bg, fg, os.environ.get("CRIT_DESKTOP_THEME"),
+                                              bool(os.environ.get("NO_COLOR"))) + terminal_css.encode())
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     app = Desktop()
     Gtk.main()

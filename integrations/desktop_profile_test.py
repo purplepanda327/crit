@@ -1,10 +1,13 @@
 import os
 from pathlib import Path
+import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import desktop
+from desktop import Gdk, Gtk, Pango
 
 
 class TerminalProfileTest(unittest.TestCase):
@@ -52,6 +55,64 @@ class TerminalProfileTest(unittest.TestCase):
         self.assertEqual(profile["background"], "#000000")
         self.assertEqual(profile["font"].get_size(), 11 * desktop.Pango.SCALE)
         self.assertEqual(profile["ansi"][11], desktop.color("#fffd00"))
+
+
+@unittest.skipUnless(Gtk.init_check()[0], "requires a GTK display")
+class NativePaletteTest(unittest.TestCase):
+    def open(self, no_color):
+        # The launcher embeds both Python files in the same namespace.
+        renderer = runpy.run_path(str(Path(desktop.__file__).with_name("desktop_palette.py")),
+                                  init_globals=vars(desktop))
+        provider = Gtk.CssProvider()
+        provider.load_from_data(renderer["palette_css"]("#faf4ea", "#231f20", None, no_color))
+        screen = Gdk.Screen.get_default()
+        Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.addCleanup(Gtk.StyleContext.remove_provider_for_screen, screen, provider)
+        window = Gtk.OffscreenWindow()
+        self.addCleanup(window.destroy)
+        self.overlay = Gtk.Overlay()
+        self.overlay.add(Gtk.DrawingArea())
+        window.add(self.overlay)
+        window.show_all()
+        names = [f"{i}: " + "An unusually long command " * 8 for i in range(24)]
+        return renderer["NativePalette"](SimpleNamespace(overlay=self.overlay), {
+            "request": 1, "revision": 0, "query": "", "selected": len(names) - 1, "matches": names,
+        })
+
+    def allocate(self, width, height):
+        rect = Gdk.Rectangle()
+        rect.width, rect.height = width, height
+        self.overlay.size_allocate(rect)
+
+    def test_resize_keeps_long_results_and_footer_inside_the_view(self):
+        palette = self.open(False)
+        self.allocate(650, 450)
+        wide = palette.panel.get_allocated_width()
+        self.allocate(284, 170)
+        self.assertLess(palette.panel.get_allocated_width(), wide)
+        for widget in (palette.panel, palette.entry, palette.scroll, palette.run):
+            x, y = widget.translate_coordinates(self.overlay, 0, 0)
+            self.assertGreaterEqual(x, 0)
+            self.assertGreaterEqual(y, 0)
+            self.assertLessEqual(x + widget.get_allocated_width(), 284)
+            self.assertLessEqual(y + widget.get_allocated_height(), 170)
+        self.assertGreater(palette.rows.get_allocated_height(), palette.scroll.get_allocated_height())
+        selected = palette.rows.get_selected_row().get_allocation()
+        scroll = palette.scroll.get_vadjustment()
+        self.assertLessEqual(scroll.get_value(), selected.y)
+        self.assertGreaterEqual(scroll.get_value() + scroll.get_page_size(), selected.y + selected.height)
+
+    def test_no_color_keeps_the_selected_marker_without_a_row_tint(self):
+        palette = self.open(True)
+        self.allocate(500, 320)
+        row = palette.rows.get_selected_row()
+        caption = row.get_child()
+        def style(widget, prop):
+            return widget.get_style_context().get_property(prop, widget.get_state_flags())
+        self.assertEqual(style(row, "background-color"), desktop.color("#faf4ea"))
+        self.assertEqual(style(row, "border-left-color"), desktop.color("#231f20"))
+        self.assertGreater(style(row, "border-left-width"), 0)
+        self.assertEqual(style(caption, "font-weight"), Pango.Weight.BOLD)
 
 
 class TabAnimationTest(unittest.TestCase):

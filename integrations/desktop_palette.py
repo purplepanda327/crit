@@ -1,29 +1,50 @@
 """Native view for Crit's command palette; the child owns filtering, selection and execution."""
 
 PALETTE_CSS = b"""
-#palette-shade { background-color: rgba(12,10,13,.28); }
-#palette-panel { background-color: #323034; border: 1px solid #615b63;
-  border-radius: 13px; padding: 8px; box-shadow: 0 12px 32px rgba(0,0,0,.35); }
-#palette-panel entry { background: transparent; border: 0; border-radius: 0;
-  color: #eee9ee; padding: 7px 9px; box-shadow: none; font-size: 15px; }
-#palette-list { background: transparent; color: #e3dfe5; }
-#palette-list row { min-height: 29px; padding: 0 10px; border-radius: 6px; }
-#palette-list row:selected { background: #58515b; color: #fff; }
-#palette-list row:hover { background: #49434c; }
-#palette-divider { background: #514b53; min-height: 1px; margin: 4px 1px; }
-#palette-empty { color: #bbb4bf; padding: 12px; }
-#palette-grip { color: #958b98; font-size: 10px; }
+#palette-shade { background-color: rgba(0,0,0,.18); }
+#palette-panel { color: @picker_fg; background: @picker_surface;
+  border: 1px solid @picker_rule; border-radius: 12px; padding: 12px 16px; }
+#palette-panel.compact { padding: 4px 8px; }
+#palette-heading { font-weight: bold; margin-bottom: 4px; }
+#palette-panel entry { background: transparent; border: 0; border-radius: 0; min-height: 24px;
+  color: @picker_fg; caret-color: @picker_fg; padding: 2px 0; box-shadow: none; }
+#palette-panel entry image { color: @picker_secondary; }
+#palette-list { background: transparent; color: @picker_fg; }
+#palette-list row { background: transparent; min-height: 28px; padding: 0 10px;
+  border-radius: 0; border: 0; border-left: 3px solid transparent; transition: none; }
+#palette-list row:hover { background: @picker_hover; }
+#palette-list row:selected { background: @picker_selected; border-left-color: @picker_fg; }
+#palette-list row label { color: @picker_fg; }
+#palette-list row:selected label { font-weight: bold; }
+#palette-divider { background: @picker_rule; min-height: 1px; margin: 4px 0; }
+#palette-empty { color: @picker_secondary; padding: 5px 0; }
+#palette-footer { color: @picker_secondary; margin-top: 5px; }
+#palette-footer button { color: @picker_secondary; min-height: 20px; min-width: 0; padding: 1px 3px;
+  background: transparent; border: 0; box-shadow: none; text-shadow: none; }
+#palette-footer button.accept { color: @picker_fg; }
+#palette-footer button:disabled { color: @picker_secondary; }
+#palette-footer button:hover { background: @picker_hover; }
+#palette-grip { color: @picker_secondary; font-size: 10px; }
 """
-PALETTE_LIGHT_CSS = b"""
-#palette-shade { background-color: rgba(60,57,63,.15); }
-#palette-panel { background-color: #faf9fa; border-color: #c5c1c7; }
-#palette-panel entry, #palette-list { color: #302d33; }
-#palette-list row:selected { background-color: #dedbe1; color: #241f27; }
-#palette-list row:hover { background-color: #e8e5ea; }
-#palette-divider { background-color: #dbd8dd; }
-#palette-empty { color: #65616a; }
-#palette-grip { color: #807684; }
-"""
+
+
+def palette_css(bg, fg, theme, no_color):
+    # Match the PTY's actual colors unless the user explicitly requests the opposite chrome.
+    if theme in ("light", "dark"):
+        def luminance(rgb):
+            return sum(weight * int(rgb[i:i + 2], 16) for i, weight in ((1, .213), (3, .715), (5, .072)))
+        if (luminance(bg) > luminance(fg)) != (theme == "light"):
+            bg, fg = fg, bg
+    def wash(weight):
+        return bg if no_color else f"mix({bg}, {fg}, {weight})"
+    return f"""
+@define-color picker_fg {fg};
+@define-color picker_surface {wash(.063)};
+@define-color picker_selected {wash(.18)};
+@define-color picker_hover {wash(.11)};
+@define-color picker_secondary mix({bg}, {fg}, .70);
+@define-color picker_rule mix({bg}, {fg}, .35);
+""".encode() + PALETTE_CSS
 
 
 class NativePalette:
@@ -43,11 +64,22 @@ class NativePalette:
         wrapper = Gtk.Overlay()
         wrapper.set_halign(Gtk.Align.CENTER)
         wrapper.set_valign(Gtk.Align.CENTER)
+        wrapper.set_margin_top(4)
+        wrapper.set_margin_bottom(4)
+        wrapper.set_margin_start(12)
+        wrapper.set_margin_end(12)
         self.shade.add(wrapper)
-        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.panel = PalettePanel(getattr(desktop, "palette_size", (500, 320))[0])
         self.panel.set_name("palette-panel")
+        self.panel.get_accessible().set_role(Atk.Role.DIALOG)
+        self.panel.get_accessible().set_name("Command palette")
         wrapper.add(self.panel)
+        heading = label("Command palette")
+        heading.set_name("palette-heading")
+        heading.get_accessible().set_role(Atk.Role.HEADING)
+        self.panel.pack_start(heading, False, False, 0)
         self.entry = Gtk.Entry()
+        self.entry.set_width_chars(1)
         self.entry.set_placeholder_text("Search commands…")
         self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         self.entry.get_accessible().set_name("Search commands")
@@ -60,17 +92,29 @@ class NativePalette:
         divider.set_name("palette-divider")
         self.panel.pack_start(divider, False, False, 0)
         self.scroll = Gtk.ScrolledWindow()
-        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_propagate_natural_height(True)
         self.panel.pack_start(self.scroll, True, True, 0)
         self.rows = Gtk.ListBox()
         self.rows.set_name("palette-list")
+        self.rows.get_accessible().set_name("Matching commands")
         self.rows.set_can_focus(False)
         self.rows.set_activate_on_single_click(True)
         self.rows.connect("row-activated", self.clicked)
         self.scroll.add(self.rows)
+        self.scroll.get_vadjustment().connect("changed", self.reveal)
         self.empty = label("No matching commands")
         self.empty.set_name("palette-empty")
         self.panel.pack_start(self.empty, False, False, 0)
+        footer = Gtk.Box(spacing=6)
+        footer.set_name("palette-footer")
+        footer.pack_start(label("↑↓ choose"), True, True, 0)
+        self.run = button(label("Enter run"), "Run selected command", self.activate, "accept")
+        back = button(label("Esc close"), "Close command palette", lambda: self.send("cancel"))
+        for action in (self.run, back):
+            action.set_focus_on_click(False)
+            footer.pack_start(action, False, False, 0)
+        self.panel.pack_end(footer, False, False, 0)
         grip = Gtk.EventBox()
         grip.set_visible_window(False)
         grip.set_above_child(True)
@@ -95,22 +139,29 @@ class NativePalette:
         self.shade.connect("destroy", lambda *_: desktop.overlay.disconnect(allocation_handler))
         self.shade.show_all()
         self.update(state)
+        self.resize(self.shade, desktop.overlay.get_allocation())
         self.entry.grab_focus()
 
     def resize(self, _widget, area):
         if area.width <= 1 or area.height <= 1:
             return
         wanted_width, wanted_height = getattr(self.desktop, "palette_size", (500, 320))
-        width = min(wanted_width, max(1, area.width - 36))
-        if self.panel.get_size_request().width != width:
-            self.panel.set_size_request(width, -1)
-        height = min(len(self.names or []) * 30 + 2, wanted_height, max(1, area.height - 100))
-        if self.scroll.get_min_content_height() != height:
-            self.scroll.set_min_content_height(height)
+        width = min(wanted_width, max(1, area.width - 24))
+        style = self.panel.get_style_context()
+        if area.height < 220 or width < 340:
+            style.add_class("compact")
+        else:
+            style.remove_class("compact")
+        if self.panel.ideal_width != wanted_width:
+            self.panel.ideal_width = wanted_width
+            self.panel.queue_resize()
+        if self.scroll.get_max_content_height() != wanted_height:
+            self.scroll.set_max_content_height(wanted_height)
 
     def adjust_size(self, width, height, original, dx, dy):
         area = self.desktop.overlay.get_allocation()
-        max_width, max_height = max(1, area.width - 36), max(1, area.height - 100)
+        chrome = self.panel.get_allocated_height() - self.scroll.get_allocated_height()
+        max_width, max_height = max(1, area.width - 24), max(1, area.height - chrome - 8)
         self.desktop.palette_size = (
             min(max_width, max(260, round(width + dx))) if dx else original[0],
             min(max_height, max(60, round(height + dy))) if dy else original[1],
@@ -228,16 +279,17 @@ class NativePalette:
             self.rows.show_all()
             self.scroll.set_visible(bool(self.names))
             self.empty.set_visible(not self.names)
-            self.resize(self.shade, self.desktop.overlay.get_allocation())
+            self.run.set_sensitive(bool(self.names))
         selected = self.rows.get_row_at_index(state["selected"])
-        if selected is not None:
+        if selected is not None and selected != self.rows.get_selected_row():
             self.rows.select_row(selected)
             # List layout is updated after this callback when the filter changed.
-            GLib.idle_add(self.reveal, selected)
+            GLib.idle_add(self.reveal)
         self.syncing = False
 
-    def reveal(self, row):
-        if row.get_parent() == self.rows and self.rows.get_selected_row() == row:
+    def reveal(self, *_):
+        row = self.rows.get_selected_row()
+        if row is not None:
             area = row.get_allocation()
             self.scroll.get_vadjustment().clamp_page(area.y, area.y + area.height)
         return False

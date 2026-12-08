@@ -235,9 +235,10 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             }
             writer.write_all(b"\r").unwrap();
         }
-        let expected = format!(
-            "runtime-ready:{}",
-            checkout.canonicalize().unwrap().display()
+        // Compare the directories in the shell; a full scratch path may wrap across PTY rows.
+        let check_cwd = format!(
+            "[ \"$PWD\" -ef \"$HOME/{}\" ] && printf 'runtime-%s\\n' ready\r",
+            checkout.strip_prefix(home.path()).unwrap().display()
         );
         // Every pane's temp folder is its workspace's directory in the sandbox.
         let scratch = format!(
@@ -246,10 +247,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
         );
         for (input, marker) in [
             ("", "CRIT_TEST>"),
-            (
-                "printf 'runtime-%s:%s\\n' ready \"$PWD\"\r",
-                expected.as_str(),
-            ),
+            (check_cwd.as_str(), "runtime-ready"),
             (scratch.as_str(), "scratch-sandboxed"),
         ] {
             writer.write_all(input.as_bytes()).unwrap();
@@ -363,16 +361,12 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 new_tab_launcher,
             );
             drive_screen_until(&mut writer, &rx, &mut screen, b"\r", in_home);
-            let home_marker = format!(
-                "home-ready:{}",
-                home.path().canonicalize().unwrap().display()
-            );
             drive_until(
                 &mut writer,
                 &rx,
                 &mut screen,
-                b"HOME_TAB_TOKEN=kept; printf 'home-%s:%s\\n' ready \"$PWD\"\r",
-                |contents| contents.contains(&home_marker),
+                b"HOME_TAB_TOKEN=kept; [ \"$PWD\" -ef \"$HOME\" ] && printf 'home-%s\\n' ready\r",
+                |contents| contents.contains("home-ready"),
             );
             assert!(!home.path().join(".git").exists());
 
@@ -407,13 +401,13 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &rx,
                 &mut screen,
                 b"\x1bOP\x1bOQ\x1b[H\x1b[B\x1b[B\x1b[B\rmain\r\x1b[F\r",
-                |contents| contents.contains("Enter / Esc dismiss"),
+                |contents| contents.contains("Enter dismiss"),
             );
             drive_until(&mut writer, &rx, &mut screen, b"\x1b", |contents| {
-                !contents.contains("Enter / Esc dismiss")
+                !contents.contains("Enter dismiss")
             });
             drive_until(&mut writer, &rx, &mut screen, b"\x1b", |contents| {
-                !contents.contains("new worktree tab")
+                !contents.contains("New worktree tab")
             });
             drive_until(
                 &mut writer,
@@ -463,7 +457,10 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &rx,
                 &mut screen,
                 b"\x1bOP\x1bOQ\x1b[H\x1b[B\r",
-                |contents| contents.contains("open existing worktree"),
+                |contents| {
+                    contents.contains("Open existing worktree")
+                        && contents.contains("feature/other")
+                },
             );
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", agent_picker);
             drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |screen| {
@@ -518,7 +515,10 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             }
             assert_eq!(
                 std::fs::read_to_string(&target_state).unwrap(),
-                format!("{}\nfeature/other\n{original_head}\n", linked.display()),
+                format!(
+                    "{}\nfeature/other\n{original_head}\n",
+                    linked.canonicalize().unwrap().display()
+                ),
             );
             assert_eq!(
                 git_output(&repo, &["worktree", "list", "--porcelain"]),
@@ -561,7 +561,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 contents.contains("Split terminal")
             });
             drive_until(&mut writer, &rx, &mut screen, b"\r", |contents| {
-                contents.contains("new worktree in split") && !agent_picker(contents)
+                contents.contains("New worktree in split") && !agent_picker(contents)
             });
             drive_until(
                 &mut writer,
@@ -1277,7 +1277,7 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
             && !folder_picker(screen)
             && !agent_picker(screen)
             && !screen.contains("New tab")
-            && !screen.contains("opening")
+            && !screen.contains("Opening")
     };
     crit.drive(b"", terminal);
     crit.drive(
@@ -1292,20 +1292,23 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
     crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
     crit.drive(format!("{}\r", absolute.display()).as_bytes(), agent_picker);
     crit.drive(b"\x1b", terminal);
-    let kept = format!("folder-kept:still-here:{}", original.display());
     crit.drive(
-        b"printf 'folder-kept:%s:%s\\n' \"$ORDER_KEEP\" \"$PWD\"\r",
-        |screen| screen.contains(&kept),
+        b"[ \"$PWD\" -ef \"$HOME/original-project\" ] && printf 'folder-kept:%s\\n' \"$ORDER_KEEP\"\r",
+        |screen| screen.contains("folder-kept:still-here"),
     );
 
     crit.drive(b"\x1b[116;6u", new_tab_launcher);
     crit.drive(b"\x1b[D\x1b[B\r", launcher_folder);
     crit.drive(format!("{}\r", absolute.display()).as_bytes(), terminal);
     let verify_folder = |crit: &mut Crit, destination: &std::path::Path| {
-        let expected = format!("folder-opened:{}", destination.display());
-        crit.drive(b"printf 'folder-opened:%s\\n' \"$PWD\"\r", |screen| {
-            screen.contains(&expected)
-        });
+        let expected = format!(
+            "folder-opened:{}",
+            destination.strip_prefix(&home).unwrap().display()
+        );
+        crit.drive(
+            b"printf 'folder-opened:%s\\n' \"${PWD#\"$HOME\"/}\"\r",
+            |screen| screen.contains(&expected),
+        );
     };
     verify_folder(&mut crit, &absolute);
     crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
@@ -1646,14 +1649,10 @@ exec /bin/sleep 30
             );
             assert!(!home_path.join("new-agent-started").exists());
             let wave_head = |screen: &str| {
-                let (before, after) = screen.split_once("Checking for updates...")?;
-                let wave: Vec<_> = before
-                    .chars()
-                    .chain(after.chars())
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                let head = wave.iter().position(|&c| c == '⣿')?;
+                let (_, progress) = screen.split_once("Checking for updates...")?;
                 let levels = ['⣿', '⣶', '⣤', '⣀', '·'];
+                let wave: Vec<_> = progress.chars().filter(|c| levels.contains(c)).collect();
+                let head = wave.iter().position(|&c| c == '⣿')?;
                 (wave.len() == 12
                     && wave.iter().enumerate().all(|(col, &glyph)| {
                         glyph == levels[col.abs_diff(head).min(levels.len() - 1)]
@@ -2023,13 +2022,8 @@ done
     crit.drive(b"", |s| s.contains("CLAUDE-READY-managed"));
     crit.settle();
     // The isolated PATH has no systemd CPU controller.
-    if crit
-        .screen
-        .screen()
-        .contents()
-        .contains("Enter / Esc dismiss")
-    {
-        crit.drive(b"\x1b", |s| !s.contains("Enter / Esc dismiss"));
+    if crit.screen.screen().contents().contains("Enter dismiss") {
+        crit.drive(b"\x1b", |s| !s.contains("Enter dismiss"));
     }
     crit.drive(b"message\r", |s| s.contains("CLAUDE-SAVED-managed"));
     let snapshot = path.join(".local/state/crit/workspace.json");

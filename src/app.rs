@@ -1,5 +1,7 @@
 mod chat_strip;
 mod cleanup;
+#[cfg(test)]
+mod dashboard_popup_tests;
 mod new_tab;
 mod new_tab_pointer;
 mod offload;
@@ -13222,11 +13224,11 @@ mod tests {
             let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
             let rows = screen(&picker);
             let page = rows.iter().filter(|row| row.contains("repo-")).count() + 1;
-            assert!(rows.iter().any(|row| row.contains("› New terminal")));
+            assert!(rows.iter().any(|row| row.contains("▎ New terminal")));
             assert!(page >= 3, "height {height}: {rows:?}");
             picker.key(key(KeyCode::PageDown)).unwrap();
             assert_eq!(picker.selected, page);
-            let selected = format!("› repo-{:02}", page - 1);
+            let selected = format!("▎ repo-{:02}", page - 1);
             let rows = screen(&picker);
             assert!(
                 rows.iter()
@@ -13239,18 +13241,18 @@ mod tests {
             assert!(
                 screen(&picker)
                     .iter()
-                    .any(|row| row.contains("› New terminal"))
+                    .any(|row| row.contains("▎ New terminal"))
             );
 
             picker.paste("repo-");
             picker.key(key(KeyCode::End)).unwrap();
             let rows = screen(&picker);
-            assert!(rows.iter().any(|row| row.contains("› repo-99")));
+            assert!(rows.iter().any(|row| row.contains("▎ repo-99")));
             assert!(rows.iter().any(|row| row.contains("100/100")));
             picker.key(key(KeyCode::PageDown)).unwrap();
             picker.key(key(KeyCode::Up)).unwrap();
             let rows = screen(&picker);
-            assert!(rows.iter().any(|row| row.contains("› repo-98")));
+            assert!(rows.iter().any(|row| row.contains("▎ repo-98")));
             assert!(rows.iter().any(|row| row.contains("repo-99")));
             assert!(matches!(
                 picker.key(key(KeyCode::Enter)).unwrap(),
@@ -13452,7 +13454,8 @@ mod tests {
                 "Which workspace?",
                 "› chosen folder",
                 "Finding projects",
-                "Enter send · Esc close",
+                "Enter send",
+                "Esc close",
             ] {
                 assert!(screen.contains(text), "30x{height}: {screen}");
             }
@@ -13501,23 +13504,25 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let shown = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
-        let controls = "Enter send · Esc cancel · Ctrl+U clear";
+        let controls = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.contains("Enter send") && row.contains("Esc close"))
+        };
         let long = format!(
             "OMP intent interpreter failed (1): {}FINAL-CAUSE",
             "stderr ".repeat(130)
         );
         let short = "OMP intent interpreter failed (1): model unavailable";
-        // 18 rows leave a one-row status area; 24 rows leave seven.
         for height in [18, 24] {
             let rows = screen(&mut app, height, &long);
             assert!(shown(&rows, "FINAL-CAUSE"), "80x{height}: {rows:#?}");
             assert!(shown(&rows, "↑"), "80x{height}: {rows:#?}");
-            assert!(shown(&rows, controls), "80x{height}: {rows:#?}");
+            assert!(controls(&rows), "80x{height}: {rows:#?}");
 
             let rows = screen(&mut app, height, short);
             assert!(shown(&rows, short), "80x{height}: {rows:#?}");
             assert!(!shown(&rows, "↑"), "80x{height}: {rows:#?}");
-            assert!(shown(&rows, controls), "80x{height}: {rows:#?}");
+            assert!(controls(&rows), "80x{height}: {rows:#?}");
         }
     }
 

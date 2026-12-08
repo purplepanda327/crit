@@ -2,7 +2,7 @@
 
 Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
-The top row starts on **All**: open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer is not listed twice. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**), then choose this device or a pairing label such as **Linux** or **Workbox**. Use the arrow keys and **Enter**, or click a device. The row now shows only that device’s live chats; your current pane still receives input until you choose another chat. Choose **All devices** to bring back the open-pane tabs.
+The top row starts on **All**: open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer is not listed twice. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**), then choose this device or a pairing label such as **Linux** or **Workbox**. Click a device, or use **↑/↓** and **Enter**. **Esc** closes the picker without changing the filter. The row shows only that device’s live chats; your current pane stays focused. Choose **All devices** to bring back the open-pane tabs.
 
 Click a personal remote chat to use it on its host. Remote Work chats open status only. **+N** opens the device’s chat list when filtered, or **All jobs** from **All**. **F4**, then **a**, always opens **All jobs**, including stopped and disconnected jobs.
 

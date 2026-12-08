@@ -2539,6 +2539,7 @@ fn alert_dialog(
     footer(frame, panel.footer, "", "Enter dismiss", "Esc", ink);
 }
 
+/// Startup progress is a borderless status line, not a picker.
 pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
     const LABEL: &str = "Checking for updates...";
     const WAVE: u16 = 12;
@@ -2548,38 +2549,13 @@ pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
         return;
     }
 
-    let ink = Ink::new(None);
-    // Startup has no resizable layer. Use a panel without a drag handle,
-    // falling back to the progress line when there isn't room for its frame.
-    let bounds = if bounds.width >= 30 && bounds.height >= 6 {
-        let width = bounds.width.saturating_sub(2).min(50);
-        let height = bounds.height.min(9);
-        let area = Rect::new(
-            bounds.x + (bounds.width - width) / 2,
-            bounds.y + (bounds.height - height) / 2,
-            width,
-            height,
-        );
-        let panel = ink.panel(frame, area, 2);
-        write(
-            frame,
-            panel.header,
-            "Starting Crit",
-            Style::default().bold(),
-        );
-        footer(frame, panel.footer, "", "", "Esc quit", &ink);
-        panel.content
-    } else {
-        bounds
-    };
     let label_width = LABEL.len() as u16;
-    let wave_width = if bounds.width >= label_width
-        && (bounds.height > 1 || bounds.width >= label_width + GAP + WAVE)
-    {
-        WAVE
-    } else {
-        1
-    };
+    let wave_width =
+        if bounds.width >= 30 && (bounds.height > 1 || bounds.width >= label_width + GAP + WAVE) {
+            WAVE
+        } else {
+            1
+        };
     let combined = label_width + GAP + wave_width;
     let (x, y) = if combined <= bounds.width {
         let x = bounds.x + (bounds.width - combined) / 2;
@@ -2601,21 +2577,19 @@ pub fn draw_startup_updates(frame: &mut Frame, tick: usize) {
     let buffer = frame.buffer_mut();
     if wave_width == 1 {
         const FRAMES: [&str; 4] = ["⣀", "⣤", "⣶", "⣿"];
-        buffer[(x, y)]
-            .set_symbol(FRAMES[tick % 4])
-            .set_style(ink.secondary);
+        buffer[(x, y)].set_symbol(FRAMES[tick % 4]).set_fg(ACCENT);
     } else {
         let step = tick % 24;
         let head = if step < 12 { step } else { 23 - step };
         for column in 0..WAVE {
-            let (glyph, style) = match usize::from(column).abs_diff(head) {
-                0 => ("⣿", Style::default().bold()),
-                1 => ("⣶", Style::default()),
-                2 => ("⣤", ink.secondary),
-                3 => ("⣀", ink.secondary),
-                _ => ("·", ink.rule),
+            let (glyph, fg) = match usize::from(column).abs_diff(head) {
+                0 => ("⣿", ACCENT),
+                1 => ("⣶", Color::Rgb(120, 162, 220)),
+                2 => ("⣤", Color::Rgb(85, 118, 164)),
+                3 => ("⣀", Color::Rgb(60, 80, 110)),
+                _ => ("·", BORDER),
             };
-            buffer[(x + column, y)].set_symbol(glyph).set_style(style);
+            buffer[(x + column, y)].set_symbol(glyph).set_fg(fg);
         }
     }
 }
@@ -4828,19 +4802,12 @@ mod tests {
                 .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
         };
-        assert!(
-            rows(80, 10, 0)
-                .iter()
-                .any(|row| row.contains("Checking for updates...  ⣿⣶⣤⣀········"))
-        );
-        assert!(
-            rows(80, 10, 11)
-                .iter()
-                .any(|row| row.contains("Checking for updates...  ········⣀⣤⣶⣿"))
-        );
+        assert_eq!(rows(80, 10, 0), ["Checking for updates...  ⣿⣶⣤⣀········"]);
+        assert_eq!(rows(80, 10, 11), ["Checking for updates...  ········⣀⣤⣶⣿"]);
         assert_eq!(rows(80, 10, 12), rows(80, 10, 11));
         assert_eq!(rows(80, 10, 23), rows(80, 10, 0));
         assert_eq!(rows(30, 4, 0), ["Checking for updates...", "⣿⣶⣤⣀········"]);
+        assert_eq!(rows(24, 2, 1), ["Checking for updates...", "⣤"]);
         assert_eq!(rows(28, 1, 1), ["Checking for updates...  ⣤"]);
         assert_eq!(rows(23, 1, 1), ["Checking for updates..."]);
     }

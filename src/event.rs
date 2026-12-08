@@ -141,6 +141,7 @@ pub enum Event {
     /// A viewer on another device, to which the pane is mirrored, has a terminal of this size.
     ViewResized {
         session: u64,
+        viewer: u64,
         rows: u16,
         cols: u16,
     },

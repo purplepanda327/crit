@@ -5351,17 +5351,18 @@ impl App {
             Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
             Event::ViewResized {
                 session,
+                viewer,
                 rows,
                 cols,
             } => {
                 if let Some((slot, workspace, index)) = self.find_session(session) {
                     self.project_mut(slot).workspaces[workspace].sessions[index]
-                        .fit_viewer(rows, cols)?;
+                        .fit_viewer(viewer, rows, cols)?;
                 }
             }
             Event::ViewClosed(session) => {
                 if let Some((slot, workspace, index)) = self.find_session(session) {
-                    self.project_mut(slot).workspaces[workspace].sessions[index].viewer_left();
+                    self.project_mut(slot).workspaces[workspace].sessions[index].viewer_left()?;
                 }
             }
             Event::Error(error) => self.show_error(error),

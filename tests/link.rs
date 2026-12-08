@@ -579,10 +579,14 @@ impl Window {
     }
 
     fn open(profile: &Profile) -> Self {
+        Self::open_at(profile, 25, 160)
+    }
+
+    fn open_at(profile: &Profile, rows: u16, cols: u16) -> Self {
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
-                rows: 25,
-                cols: 160,
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -629,7 +633,7 @@ impl Window {
             master: pty.master,
             writer,
             frames,
-            screen: vt100::Parser::new(25, 160, 0),
+            screen: vt100::Parser::new(rows, cols, 0),
         }
     }
 
@@ -694,7 +698,10 @@ impl Window {
     }
 
     fn resize(&mut self, cols: u16) {
-        let rows = self.screen.screen().size().0;
+        self.resize_to(self.screen.screen().size().0, cols);
+    }
+
+    fn resize_to(&mut self, rows: u16, cols: u16) {
         self.master
             .resize(PtySize {
                 rows,
@@ -1123,6 +1130,109 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     viewer.drive_within(b"", "linux reply #2: reselected", patience);
     viewer.drive(b"reopened\r", "linux reply #3: reopened");
     assert_eq!(hosts.map(launches), before);
+}
+
+#[test]
+fn linked_chat_fits_both_windows_and_grows_back_after_detaching() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    pair(&mac, &linux, "Linux", "Mac");
+    Window::seed(&mac, "project", "shell");
+    Window::seed(&linux, "project", "claude");
+    let workspace = linux.state.join("crit/workspace.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+    saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!("Grid Chat");
+    fs::write(workspace, saved.to_string()).unwrap();
+
+    // Draw like an interactive chat: the transcript starts at the top, and the
+    // input and its right-aligned help share the last row of the actual PTY.
+    fs::write(
+        linux.home.join("bin/claude"),
+        r#"#!/bin/sh
+case "$1" in --version) echo 2.0.0; exit 0;; esac
+/bin/stty -echo
+printf '\033]7501;state=idle\007grid chat ready'
+while read -r stage wanted_rows wanted_cols; do
+    previous=
+    while :; do
+        size=$(/bin/stty size) || exit
+        set -- $size
+        if [ "$size" != "$previous" ]; then
+            prompt="input: $stage"
+            printf '\033[H\033[2Jconversation %s (%sx%s)' "$stage" "$1" "$2"
+            printf '\033[%s;1H%s%*s' "$1" "$prompt" "$(($2 - ${#prompt}))" '[Enter]'
+            printf '\033[%s;%sH' "$1" "$((${#prompt} + 1))"
+            previous=$size
+        fi
+        [ "$1 $2" = "$wanted_rows $wanted_cols" ] && break
+        /bin/sleep 0.02
+    done
+done
+"#,
+    )
+    .unwrap();
+
+    let prompt = |window: &mut Window, input: &[u8], stage: &str, (rows, cols): (u16, u16)| {
+        let transcript = format!("conversation {stage} ({rows}x{cols})");
+        let text = format!("input: {stage}");
+        let footer = format!(
+            "{text}{:>width$}",
+            "[Enter]",
+            width = usize::from(cols) - text.len()
+        );
+        window.wait_for_frame(input, &footer, Duration::from_secs(5), |screen| {
+            let (y, x) = screen.cursor_position();
+            let top = y.checked_sub(rows - 1)?;
+            // Any scrollbar in the larger pane is outside the agent's grid.
+            let mut lines = screen.rows(0, cols).skip(usize::from(top));
+            (usize::from(x) == text.len()
+                && lines.next()?.trim_end() == transcript
+                && lines.nth(usize::from(rows - 2))? == footer)
+                .then_some(y)
+        })
+    };
+
+    let mut host = Window::open_at(&linux, 20, 76);
+    host.drive(b"", "grid chat ready");
+    let mut viewer = Window::open_at(&mac, 23, 110);
+    let title = "Linux: Grid Chat";
+    viewer.wait_for_frame(b"", title, Duration::from_secs(10), |screen| {
+        Window::top_row(screen).contains(title).then_some(())
+    });
+    viewer.click_top(title);
+    viewer.drive_within(b"", "grid chat ready", Duration::from_secs(10));
+
+    // The host is smaller in both dimensions. The same input and footer fit
+    // its local bottom row, and are visible in the larger mirrored pane.
+    assert_eq!(
+        prompt(&mut viewer, b"attached 19 76\r", "attached", (19, 76)),
+        20
+    );
+    assert_eq!(prompt(&mut host, b"", "attached", (19, 76)), 19);
+
+    // The viewer is now shorter but still wider: each side limits one dimension.
+    viewer.resize_to(16, 92);
+    assert_eq!(
+        prompt(&mut viewer, b"viewer 14 76\r", "viewer", (14, 76)),
+        15
+    );
+    assert_eq!(prompt(&mut host, b"", "viewer", (14, 76)), 14);
+
+    // Enlarging the host while both panes are watching makes the viewer the
+    // limit in both dimensions, without restarting or reopening the chat.
+    host.resize_to(23, 102);
+    assert_eq!(prompt(&mut host, b"host 14 92\r", "host", (14, 92)), 14);
+    assert_eq!(prompt(&mut viewer, b"", "host", (14, 92)), 15);
+
+    viewer.drive(b"\x1b[119;6u", "End the focused session?");
+    viewer.drive(b"y", "LOCAL_SHELL>");
+    assert_eq!(
+        prompt(&mut host, b"detached 22 102\r", "detached", (22, 102)),
+        22
+    );
 }
 
 #[test]

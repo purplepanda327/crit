@@ -102,6 +102,8 @@ Either personal device can host a linked project's jobs. Link the project on bot
 
 The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Closing the viewer or losing the link does not end the host's job. Reopen it with **F4 → Personal**, select the job and press **Enter**. Both devices can type into the same session. Viewing does not transfer a chat file.
 
+The shared terminal uses the smallest available row count and column count across the host pane and its viewers. A larger pane can have unused space; a smaller pane still shows the prompt and footer. Resizing a pane or closing a viewer updates the shared size.
+
 | Situation | What happens |
 | --- | --- |
 | Crit is not open on that device | `LABEL: Crit is not open there`. Start Crit there with `crit attach` to keep it open without a terminal. |

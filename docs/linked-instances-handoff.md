@@ -15,18 +15,25 @@ Use `[` and `]` or click the F4 view names to switch views. Only the window that
 
 ## Setup
 
-1. On each profile run `crit link init` once. In Workbox, use `crit link init --work` instead.
+1. On each profile run `crit link init` once. In Workbox, use `crit link init --work` instead. Crit starts publishing a profile’s jobs when it starts, so restart Crit once after this step.
 2. For each pairing, run `crit link invite LABEL` on the receiving profile. Use the name you want that profile to show for the connecting profile. The code works once and expires after ten minutes.
 3. Replace `CODE` with the new invite code and run the appropriate command on the connecting profile:
 
    | From → to | Pair command |
    | --- | --- |
-   | Desktop → Workbox | `crit link pair Workbox --code CODE -- workbox crit link serve` |
+   | Desktop → Workbox | `crit link pair Workbox --code CODE -- workbox run -- crit link serve` |
    | MacBook → desktop | `crit link pair Linux --code CODE --ssh desktop` |
    | MacBook → Workbox | `crit link pair Workbox --code CODE --ssh workbox` |
 
    Replace `desktop` with your SSH destination. SSH destinations need key-based, non-interactive access and `crit` on the destination’s `PATH`. Each side sees the other’s jobs; pairing does not share a peer’s jobs with other peers.
 4. Open F4 or run `crit link status`. To remove a pairing, run `crit link unpair LABEL`. Keep the desktop awake and reachable if you use it as the hub.
+
+### Workbox
+
+- Workbox needs this version of Crit. On the desktop, `workbox tools install --update` replaces Workbox’s copies of Crit, OMP, Bun, and uv with the desktop’s and updates OpenCode. Restart Crit in Workbox afterwards.
+- Run Workbox’s own link commands in a Workbox shell, or from the desktop as `workbox run -- crit link init --work` and `workbox run -- crit link invite Linux`. `workbox crit link …` opens a Crit window instead of running the command.
+- The desktop reaches Workbox only while Workbox is running. Otherwise its rows read `Waiting for Workbox`.
+- Every SSH session to Workbox starts it on the desktop when it is stopped. A MacBook paired with `--ssh workbox` connects whenever Crit is open there, so Workbox starts again shortly after `workbox stop`. Run `crit link unpair Workbox` on the MacBook to end that.
 
 ## What a peer learns
 

@@ -120,12 +120,14 @@ LINKED ENVIRONMENTS
   the saved workspace publishes; other windows can still see linked jobs.
   Jobs stay in their own environments. Copy files yourself with ssh/scp.
 
-  Run crit link init once per profile; use --work in Workbox. On the receiving
-  profile run crit link invite LABEL, then use its one-time CODE on the
-  connecting profile. For example:
-    Desktop → Workbox: crit link pair Workbox --code CODE -- workbox crit link serve
+  Run crit link init once per profile; use --work in Workbox. Crit starts
+  publishing a profile's jobs when it starts, so restart it once after init.
+  On the receiving profile run crit link invite LABEL, then use its one-time
+  CODE on the connecting profile. For example:
+    Desktop → Workbox: crit link pair Workbox --code CODE -- workbox run -- crit link serve
     MacBook → desktop: crit link pair Linux --code CODE --ssh desktop
     MacBook → Workbox: crit link pair Workbox --code CODE --ssh workbox
+  From the desktop, run Workbox's own link commands as workbox run -- crit link ...
   Labels are local to each profile. Run crit link status to see peer job status.
 
 ASK CRIT

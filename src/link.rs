@@ -226,7 +226,13 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                 (Some("--work"), 0) => true,
                 _ => bail!("usage: crit link init [--work]"),
             };
-            dirs()?.init(work, hostname)
+            dirs()?.init(work, hostname)?;
+            // A window that is already open decided at startup not to publish.
+            println!(
+                "Linked this {} profile. Crit publishes its jobs from its next start.",
+                class(work)
+            );
+            Ok(())
         }
         Some("invite") if args.len() == 1 => {
             let label = args.next().unwrap()?;

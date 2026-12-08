@@ -75,5 +75,7 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 - Only the window that owns the saved workspace publishes its jobs. A second window of the same profile displays linked jobs but its own panes are not listed elsewhere.
 - Saved workspaces now carry a `job` ID per pane. An older Crit refuses such a file and disables saving, so install this version in every profile that shares a state directory.
 - Pairing needs `crit` on the `PATH` of non-interactive SSH sessions. Otherwise pair with the full path: `crit link pair Linux --code CODE -- ssh -o BatchMode=yes desktop /full/path/to/crit link serve`.
-- The Workbox pairing (`-- workbox crit link serve`) assumes the `workbox` launcher passes standard input and output through. It has not been run.
+- The Workbox pairings have not been run. The desktop reaches Workbox with `workbox run -- crit link serve`, which passes standard input and output through and needs Workbox running. `workbox crit` passes only its listed subcommands to Crit, and `link` is not one of them. From the MacBook, `--ssh workbox` runs the same command through Workbox’s SSH server. That server starts Workbox when it is stopped, so a paired MacBook keeps Workbox running while Crit is open there.
+- Crit decides at startup whether to publish. After `crit link init`, a window that is already open publishes only after a restart.
+- A publishing window re-evaluates its panes once a second, also while unfocused.
 - The macOS cross-check used on the desktop (`rustup` toolchain plus `cargo-zigbuild check --target aarch64-apple-darwin --all-targets`) cannot link or run. On the Mac, build natively.

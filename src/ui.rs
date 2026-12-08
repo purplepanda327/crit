@@ -995,22 +995,21 @@ impl ChatStrip {
         }
         for (visible, &(area, index)) in self.hits.iter().enumerate() {
             let x = area.x;
-            if !filtered && visible == 0 {
-                buffer[(x, 0)].set_symbol("│").set_style(ink(MUTED));
-            }
             if let Some(index) = index {
                 let chip = &self.chips[index];
                 let selected = filtered && active.is_some() && chip.session == active;
                 if selected {
                     buffer[(x, 0)].set_symbol("▎").set_style(ink(ACCENT));
                 }
-                let (mark, color) = match chip.state {
-                    JobState::Running => ("●", ACCENT),
-                    JobState::Waiting => ("◆", AMBER),
-                    JobState::Idle => ("○", MUTED),
-                    JobState::Stopped => ("×", MUTED),
+                let indicator = match chip.state {
+                    JobState::Running => Some(("●", ACCENT)),
+                    JobState::Waiting => Some(("◆", AMBER)),
+                    JobState::Idle => None,
+                    JobState::Stopped => Some(("×", MUTED)),
                 };
-                buffer[(x + 1, 0)].set_symbol(mark).set_style(ink(color));
+                if let Some((mark, color)) = indicator {
+                    buffer[(x + 1, 0)].set_symbol(mark).set_style(ink(color));
+                }
                 let label = x + CHIP_CHROME;
                 put_clipped(
                     buffer,
@@ -1236,7 +1235,7 @@ fn workspace_titles(project: &Project, saved: &[Project]) -> HashMap<(u64, usize
             } else if first_project[label].is_none()
                 && let Some(parent) = workspace.tree.path.parent().and_then(Path::file_name)
             {
-                format!("{}/{label}", parent.to_string_lossy())
+                format!("{label} · {}", parent.to_string_lossy())
             } else {
                 label.to_owned()
             };
@@ -5071,8 +5070,8 @@ mod tests {
             app.chat_strip.hits.iter().zip(&app.remote_jobs).enumerate()
         {
             let qualifier = if job.work { " [Work]" } else { "" };
-            let mark = ["●", "◆", "○"][i % 3];
-            let expected = format!("{mark} {}{qualifier}: task {i}", job.owner);
+            let mark = ["● ", "◆ ", ""][i % 3];
+            let expected = format!("{mark}{}{qualifier}: task {i}", job.owner);
             assert!(row_text(&buffer, *area, 0).contains(&expected));
             assert_eq!(*target, Some(i));
             assert!(last <= area.x && area.right() <= controls);
@@ -5263,7 +5262,10 @@ mod tests {
             panic!("expected one studio chat");
         };
         assert_eq!(buffer[(chip.x, 0)].symbol(), "▎");
-        assert_eq!(row_text(&buffer, chip, 0), "▎○ task 5");
+        assert_eq!(
+            row_text(&buffer, chip, 0).trim_start_matches(['▎', ' ']),
+            "task 5"
+        );
         app.project.active = 0;
         let buffer = render_chat_strip(&mut app, 60, false);
         assert!(!row_text(&buffer, chip, 0).contains('▎'));
@@ -5302,6 +5304,63 @@ mod tests {
         assert!(text(1).contains("Workbox [Work]: task 1"));
         assert_eq!(text(2).trim(), "◆ follow-up");
         assert!(text(3).contains("laptop: task 2"));
+    }
+
+    #[test]
+    fn chat_strip_idle_projects_keep_details_off_the_bar() {
+        let mut app = chat_strip_app();
+        let mut job = app.remote_jobs[0].clone();
+        job.owner = "Linux".into();
+        job.state = crate::link::JobState::Idle;
+        app.remote_jobs = ["codex · workbox / main", "codex · crit / main"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| crate::overview::RemoteJob {
+                id: format!("{:032x}", i + 1),
+                description: Some(name.into()),
+                ..job.clone()
+            })
+            .collect();
+        let buffer = render_chat_strip(&mut app, 110, false);
+        let (first, second) = (app.chat_strip.hits[0].0, app.chat_strip.hits[1].0);
+        assert_eq!(row_text(&buffer, first, 0).trim(), "Linux: workbox");
+        assert_eq!(row_text(&buffer, second, 0).trim(), "crit");
+        assert_eq!(app.chat_strip.chips[1].title, "Linux: codex · crit / main");
+
+        for (i, name) in [
+            "claude · crit / master",
+            "codex · crit / main",
+            "omp · crit / fix/ui",
+            "Notes / API",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.remote_jobs.push(crate::overview::RemoteJob {
+                id: format!("{:032x}", i + 3),
+                description: Some(name.into()),
+                ..job.clone()
+            });
+        }
+        app.tab_views.clear();
+        render_chat_strip(&mut app, 160, false);
+        let captions: Vec<_> = app
+            .chat_strip
+            .chips
+            .iter()
+            .map(|chip| chip.label())
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                "Linux: workbox",
+                "crit · codex #1",
+                "crit · claude",
+                "crit · codex #2",
+                "crit (fix/ui)",
+                "Notes / API"
+            ]
+        );
     }
 
     #[test]

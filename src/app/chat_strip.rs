@@ -1,6 +1,7 @@
 use super::*;
 use crate::link::{DeviceId, JobId, JobState, PeerView};
 use crossterm::event::MouseEvent;
+use std::{borrow::Cow, fmt::Write as _};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub(crate) struct ChatChip {
     work: bool,
     pub session: Option<u64>,
     pub title: String,
+    compact: Option<String>,
+    name_start: usize,
     label_start: usize,
     pub title_width: usize,
     pub state: JobState,
@@ -48,13 +51,93 @@ pub(crate) struct ChatChip {
 
 impl ChatChip {
     pub fn label(&self) -> &str {
-        &self.title[self.label_start..]
+        &self.caption()[self.label_start..]
+    }
+
+    fn caption(&self) -> &str {
+        self.compact.as_deref().unwrap_or(&self.title)
+    }
+}
+
+/// Job summaries are also used verbatim in F4 and may come from an older
+/// publisher. Shorten only Crit's agent/checkout format, not arbitrary paths.
+fn job_caption(name: &str) -> (Cow<'_, str>, Option<&str>) {
+    let literal = (Cow::Borrowed(name), None);
+    let Some((agent, checkout)) = name.split_once(" · ") else {
+        return literal;
+    };
+    if AgentKind::from_kind(agent).is_none() || checkout.is_empty() {
+        return literal;
+    }
+    let caption = match checkout.split_once(" / ") {
+        Some(("", _) | (_, "")) => return literal,
+        Some((project, "main" | "master" | "terminal")) => Cow::Borrowed(project),
+        Some((project, branch)) => Cow::Owned(format!("{project} ({branch})")),
+        None => Cow::Borrowed(checkout),
+    };
+    (caption, Some(agent))
+}
+
+fn name_host_chats(chips: &mut [ChatChip], names: &[(Cow<'_, str>, Option<&str>)]) {
+    let mut totals = HashMap::new();
+    for (name, _) in names {
+        *totals.entry(name.as_ref()).or_insert(0) += 1;
+    }
+    // Only ambiguous captions need an agent qualifier or a sequence number.
+    let mut variants = HashMap::new();
+    for (name, agent) in names {
+        if totals[name.as_ref()] > 1 {
+            variants.entry((name.as_ref(), *agent)).or_insert((0, 0)).0 += 1;
+        }
+    }
+    for (chip, (name, agent)) in chips.iter_mut().zip(names) {
+        let collisions = variants.get_mut(&(name.as_ref(), *agent));
+        if agent.is_some() || collisions.is_some() {
+            let mut caption = format!("{}{name}", &chip.title[..chip.name_start]);
+            if let Some((count, seen)) = collisions {
+                if totals[name.as_ref()] > *count
+                    && let Some(agent) = agent
+                {
+                    caption.push_str(" · ");
+                    caption.push_str(agent);
+                }
+                if *count > 1 {
+                    *seen += 1;
+                    write!(caption, " #{seen}").unwrap();
+                }
+            }
+            chip.compact = Some(caption);
+        }
+        chip.title_width = chip.label().width();
     }
 }
 
 impl ChatStrip {
     pub fn is_filtered(&self) -> bool {
         self.scope != Scope::All
+    }
+
+    pub(super) fn viewer_label(
+        &self,
+        device: &DeviceId,
+        job: &JobId,
+        owner: &str,
+        description: &str,
+    ) -> String {
+        let name = self
+            .chips
+            .iter()
+            .find(|c| c.key.device.as_ref() == Some(device) && c.key.job == *job)
+            .map(|c| Cow::Borrowed(&c.caption()[c.name_start..]))
+            .unwrap_or_else(|| {
+                job_caption(if description.is_empty() {
+                    "Chat"
+                } else {
+                    description
+                })
+                .0
+            });
+        format!("{name} @ {owner}")
     }
 
     pub fn filter_label(&self) -> Option<&str> {
@@ -157,26 +240,26 @@ impl App {
     pub(crate) fn rebuild_chat_strip(&mut self) {
         let mut chips = std::mem::take(&mut self.chat_strip.chips);
         chips.clear();
+        let mut names = Vec::new();
         let scope = &self.chat_strip.scope;
-        let mut add = |key: ChatId, owner: &str, work, name: Option<&str>, state, session| {
+        let mut add = |key: ChatId, owner: &str, work, name: Option<_>, state, session| {
             let omit_host = *scope != Scope::All
                 || chips
                     .last()
                     .is_some_and(|prev| prev.key.device == key.device && prev.work == work);
-            let name = name.filter(|s| !s.is_empty()).unwrap_or("Chat");
+            let name = name.filter(|s: &&str| !s.is_empty()).unwrap_or("Chat");
+            names.push(job_caption(name));
             let class = if work { " [Work]" } else { "" };
             let title = format!("{owner}{class}: {name}");
-            let label_start = if omit_host {
-                title.len() - name.len()
-            } else {
-                0
-            };
+            let name_start = title.len() - name.len();
             chips.push(ChatChip {
                 key,
                 work,
                 session,
-                label_start,
-                title_width: title[label_start..].width(),
+                label_start: if omit_host { name_start } else { 0 },
+                name_start,
+                compact: None,
+                title_width: 0,
                 title,
                 state,
             });
@@ -233,6 +316,12 @@ impl App {
                     );
                 }
             }
+        }
+        let mut rest = names.as_slice();
+        for host in chips.chunk_by_mut(|a, b| a.key.device == b.key.device && a.work == b.work) {
+            let (names, tail) = rest.split_at(host.len());
+            name_host_chats(host, names);
+            rest = tail;
         }
         self.chat_strip.chips = chips;
     }

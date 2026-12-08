@@ -4,6 +4,8 @@ Link Crit profiles to see where your jobs are running without opening their chat
 
 The top row starts on **All**: open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer is not listed twice. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**), then choose this device or a pairing label such as **Linux** or **Workbox**. Click a device, or use **↑/↓** and **Enter**. **Esc** closes the picker without changing the filter. The row shows only that device’s live chats; your current pane stays focused. Choose **All devices** to bring back the open-pane tabs.
 
+On the top row, an unnamed agent chat shows its project, with a non-default branch in parentheses. Chats with the same caption on one device get an agent name or number when needed. Idle chats have no status mark; **F4** keeps the full job descriptions.
+
 Click a personal remote chat to use it on its host. Remote Work chats open status only. **+N** opens the device’s chat list when filtered, or **All jobs** from **All**. **F4**, then **a**, always opens **All jobs**, including stopped and disconnected jobs.
 
 | Situation | What you see in F4 |

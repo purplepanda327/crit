@@ -788,11 +788,6 @@ class Desktop:
                     caption = f"+{count}"
                     destination = "chats on this device" if scope and scope["filtered"] else "All jobs"
                     text = f"Open {destination} ({count} hidden)"
-                    style = edge.get_style_context()
-                    if chats:
-                        style.remove_class("chat-start")
-                    else:
-                        style.add_class("chat-start")
                 else:
                     caption = f"‹ {count}" if side == "before" else f"{count} ›"
                     direction = "previous" if side == "before" else "next"
@@ -819,10 +814,7 @@ class Desktop:
                 tab.show_all()
             tab = self.tab_buttons[index]
             self.tabs.set_child_packing(tab, spread, True, 0, Gtk.PackType.START)
-            tab.get_style_context().remove_class("chat-start")
             chat = index >= len(tabs)
-            if index == len(tabs) and tabs:
-                tab.get_style_context().add_class("chat-start")
             tab.update(state, compact, animate and state["active"], chat)
         if chats:
             self.tabs.reorder_child(after, len(tabs))
@@ -879,7 +871,6 @@ if __name__ == "__main__":
 #toolbar {{ box-shadow: inset 0 -1px alpha({fg}, .23); }}
 button.commands, button.tab {{ color: alpha({fg}, .80); }}
 .chat-empty {{ color: alpha({fg}, .65); }}
-button.chat-start {{ border-left: 1px solid alpha({fg}, .35); }}
 button.commands:hover, button.tab:hover {{ color: {fg}; background-color: alpha({fg}, .05); }}
 button.tab.selected {{ color: {fg}; background-color: transparent; }}
 button.tab .tab-mark {{ background-color: transparent; }}

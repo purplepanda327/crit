@@ -1263,11 +1263,7 @@ fn linked_chat_fits_both_windows_and_grows_back_after_detaching() {
     mac.ok(&["init"]);
     pair(&mac, &linux, "Linux", "Mac");
     Window::seed(&mac, "project", "shell");
-    Window::seed(&linux, "project", "claude");
-    let workspace = linux.state.join("crit/workspace.json");
-    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
-    saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!("Grid Chat");
-    fs::write(workspace, saved.to_string()).unwrap();
+    Window::seed(&linux, "workbox", "claude");
 
     // Draw like an interactive chat: the transcript starts at the top, and the
     // input and its right-aligned help share the last row of the actual PTY.
@@ -1320,12 +1316,17 @@ done
     let mut host = Window::open_at(&linux, 20, 76);
     host.drive(b"", "grid chat ready");
     let mut viewer = Window::open_at(&mac, 23, 110);
-    let title = "Linux: Grid Chat";
+    let title = "Linux: workbox";
     viewer.wait_for_frame(b"", title, Duration::from_secs(10), |screen| {
         Window::top_row(screen).contains(title).then_some(())
     });
     viewer.click_top(title);
     viewer.drive_within(b"", "grid chat ready", Duration::from_secs(10));
+    let top = Window::top_row(viewer.screen.screen());
+    assert!(
+        top.contains("workbox @ Linux") && !top.contains("claude ·"),
+        "{top}"
+    );
 
     // The host is smaller in both dimensions. The same input and footer fit
     // its local bottom row, and are visible in the larger mirrored pane.

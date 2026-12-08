@@ -694,7 +694,9 @@ impl App {
             ],
         );
         self.spawn_session(slot, index, "remote", Some(command), None, true)?;
-        let label = format!("{description} @ {owner}");
+        let label = self
+            .chat_strip
+            .viewer_label(device, job, owner, description);
         if let Some(pane) = self.project_mut(slot).workspaces[index].sessions.last_mut() {
             pane.remote_host = Some(crate::terminal::RemoteHost {
                 label: owner.to_owned(),

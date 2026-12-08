@@ -329,7 +329,7 @@ impl App {
                 return Ok(false);
             }
             Settings | ToggleAgentCpu | ToggleNative | Quit | Worktrees | NextAttention
-            | SwitchProject => {}
+            | SwitchProject | FilterChats => {}
             _ => self.focus_tool_target(target),
         }
         self.run_command(command)?;

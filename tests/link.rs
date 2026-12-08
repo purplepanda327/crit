@@ -697,6 +697,23 @@ impl Window {
         self.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
     }
 
+    #[track_caller]
+    fn choose_chat_device(&mut self, title: &str) {
+        let screen = self.screen.screen();
+        let (row, x) = screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .skip_while(|(_, line)| !line.contains("Filter chats by device"))
+            .skip(1)
+            .find_map(|(row, line)| {
+                let (left, _) = line.split_once(title)?;
+                // On Linux both the local choice and a paired device mention Linux.
+                (title != "Linux" || !left.ends_with("This ")).then(|| (row + 1, left.width() + 1))
+            })
+            .unwrap_or_else(|| panic!("{title:?} absent: {}", screen.contents()));
+        self.send(format!("\x1b[<0;{x};{row}M\x1b[<0;{x};{row}m").as_bytes());
+    }
+
     fn resize(&mut self, cols: u16) {
         self.resize_to(self.screen.screen().size().0, cols);
     }
@@ -760,6 +777,7 @@ fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
 
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
+    assert!(!Window::top_row(window.screen.screen()).contains("All ▾"));
     let dashboard = window.drive(b"\x1bOS", "All jobs");
     let (row, line) = dashboard
         .lines()
@@ -1070,6 +1088,18 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
         let workspace = profile.state.join("crit/workspace.json");
         let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
         saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!(name);
+        if profile.home == linux.home {
+            saved["projects"][0]["workspaces"][0]["sessions"][0]["job"] = json!(LINUX_JOB);
+            saved["projects"][0]["workspaces"][0]["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "kind": "claude",
+                    "resume": "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e12",
+                    "job": "10000000000000000000000000000001",
+                    "label": "Release notes",
+                }));
+        }
         fs::write(workspace, saved.to_string()).unwrap();
     }
 
@@ -1082,11 +1112,26 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     let patience = Duration::from_secs(10);
     let remote_title = "Linux: Build API";
     let work_title = "Workbox [Work]: Audit";
+    let unopened = "Release notes";
+    let this_device = if cfg!(target_os = "macos") {
+        "This Mac"
+    } else {
+        "This Linux"
+    };
+    let top_with = |viewer: &mut Window, marker: &str| {
+        viewer.wait_for_frame(b"", marker, patience, |screen| {
+            let top = Window::top_row(screen);
+            top.contains(marker).then_some(top)
+        })
+    };
     let top = viewer.wait_for_frame(b"", "named chats on the main row", patience, |screen| {
         let top = Window::top_row(screen);
-        (top.contains(remote_title) && top.contains(work_title)).then_some(top)
+        (top.contains(remote_title) && top.contains(work_title) && top.contains(unopened))
+            .then_some(top)
     });
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
+    assert_eq!(top.matches("Linux:").count(), 1, "{top}");
+    assert!(top.contains("All ▾"), "{top}");
     assert!(top.find("Local Build") < top.find(remote_title), "{top}");
 
     let hosts = [&mac, &linux, &work];
@@ -1101,6 +1146,80 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     viewer.drive(b"", "claude ready on mac");
     viewer.click_top("Build API @ Linux");
     viewer.drive(b"reselected\r", "linux reply #2: reselected");
+
+    viewer.click_top("All ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.choose_chat_device("Linux");
+    let top = top_with(&mut viewer, "Linux ▾");
+    assert_eq!(top.matches("Build API").count(), 1, "{top}");
+    assert_eq!(top.matches(unopened).count(), 1, "{top}");
+    for absent in ["Local Build", "Audit", "@ Linux"] {
+        assert!(!top.contains(absent), "{top}");
+    }
+    viewer.drive(b"linux-filter\r", "linux reply #3: linux-filter");
+
+    viewer.resize(30);
+    let overflow = viewer.wait_for_frame(b"", "only Linux chat overflow", patience, |screen| {
+        let top = Window::top_row(screen);
+        if !top.contains("Linux ▾") {
+            return None;
+        }
+        ["+1", "+2"].into_iter().find(|marker| top.contains(marker))
+    });
+    viewer.click_top(overflow);
+    let jobs = viewer.drive(b"", "Chats on this device");
+    assert!(jobs.contains("Build API"), "{jobs}");
+    assert!(jobs.contains(unopened), "{jobs}");
+    assert!(!jobs.contains("Audit"), "{jobs}");
+    viewer.send(b"\x1b");
+    viewer.resize(160);
+    top_with(&mut viewer, unopened);
+
+    viewer.click_top("Linux ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.choose_chat_device("Workbox");
+    let top = top_with(&mut viewer, "Workbox ▾");
+    assert_eq!(top.matches("Audit").count(), 1, "{top}");
+    assert!(!top.contains("Build"), "{top}");
+    viewer.click_top("Audit");
+    viewer.drive(
+        b"",
+        "Status only. Chat and terminal stay on the execution host.",
+    );
+    viewer.drive(b"\rqwork-filter\r", "linux reply #4: work-filter");
+
+    viewer.click_top("Workbox ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.choose_chat_device(this_device);
+    let top = top_with(&mut viewer, this_device);
+    assert_eq!(top.matches("Local Build").count(), 1, "{top}");
+    assert!(!top.contains("Build API"), "{top}");
+    assert!(!top.contains("Audit"), "{top}");
+    viewer.drive(b"local-filter\r", "linux reply #5: local-filter");
+
+    // Refresh the live Linux catalog while the filter is active, not just the layout.
+    viewer.drive(b"\x1b[112;6uFilter chats by device\r", "All devices");
+    viewer.choose_chat_device("Linux");
+    top_with(&mut viewer, "Linux ▾");
+    linux_host.wait_for_frame(b"", unopened, patience, |screen| {
+        Window::top_row(screen).contains(unopened).then_some(())
+    });
+    linux_host.click_top(unopened);
+    linux_host.drive(b"\x1b[119;6u", "End the focused session?");
+    linux_host.send(b"y");
+    viewer.wait_for_frame(b"", "refreshed Linux-only row", patience, |screen| {
+        let top = Window::top_row(screen);
+        (top.contains("Linux ▾") && top.contains("Build API") && !top.contains(unopened))
+            .then_some(())
+    });
+
+    viewer.click_top("Linux ▾");
+    viewer.drive(b"", "Filter chats by device");
+    viewer.choose_chat_device("All devices");
+    let top = top_with(&mut viewer, "All ▾");
+    assert_eq!(top.matches("Build API @ Linux").count(), 1, "{top}");
+    assert_eq!(top.matches("Local Build").count(), 1, "{top}");
+    assert!(top.contains(work_title), "{top}");
     viewer.drive(b"\x1b[119;6u", "End the focused session?");
     viewer.wait_for_frame(b"y", remote_title, patience, |screen| {
         Window::top_row(screen).contains(remote_title).then_some(())
@@ -1127,8 +1246,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
         Window::top_row(screen).contains(remote_title).then_some(())
     });
     viewer.click_top(remote_title);
-    viewer.drive_within(b"", "linux reply #2: reselected", patience);
-    viewer.drive(b"reopened\r", "linux reply #3: reopened");
+    viewer.drive_within(b"", "linux reply #5: local-filter", patience);
+    viewer.drive(b"reopened\r", "linux reply #6: reopened");
     assert_eq!(hosts.map(launches), before);
 }
 

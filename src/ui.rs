@@ -405,6 +405,10 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     app.interaction_visible = bounds.width >= 30 && bounds.height >= 10;
     app.tab_hits.clear();
     app.chat_strip.hits.clear();
+    app.chat_strip.filter_hit = None;
+    if let Some(Modal::ChatMenu(menu)) = &app.modal {
+        menu.list.set(Rect::default());
+    }
     app.chrome_hits.clear();
     app.worktree_hits.clear();
     app.worktree_area = None;
@@ -643,20 +647,68 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
     let cols = frame.area().width;
     let controls = draw_toolbar(frame, app.native_keys, Some(&mut app.chrome_hits));
     let width = cols - controls;
-    let focused = app.focused_index();
-    let focused_session = app.focused_session_index();
+    let layout = place_tabs(app, width);
+    if desktop {
+        return None;
+    }
+    // Crossterm's empty SGR color sequence under NO_COLOR would reset text weight.
+    let monochrome = crossterm::style::Colored::ansi_color_disabled_memoized();
+    let palette = app.window_colors.filter(|_| !monochrome);
+    let line = palette.map(|colors| tab_color(colors, 59));
+    let ink = |color| {
+        if monochrome {
+            Style::default()
+        } else {
+            Style::default().fg(color)
+        }
+    };
+    let active = app.focused_session().map(|s| s.id);
+    app.chat_strip.paint(frame.buffer_mut(), width, active, ink);
+    let tick = layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink));
+    let buffer = frame.buffer_mut();
+    if terminal_area(buffer.area.as_size(), 0).y > 1 {
+        let style = line.map_or_else(
+            || Style::default().dim(),
+            |color| Style::default().fg(color),
+        );
+        for x in 0..cols {
+            buffer[(x, 1)].set_symbol("─").set_style(style);
+        }
+    } else {
+        let mut style = Style::default().underlined();
+        if let Some(color) = line {
+            style = style.underline_color(color);
+        }
+        buffer.set_style(Rect::new(0, 0, cols, 1), style);
+    }
+    tick
+}
+
+fn place_tabs(app: &mut App, right: u16) -> Option<TabWindow> {
     if app.tab_views.is_empty() {
         app.tab_views = workspace_views(&app.project, &app.saved_projects);
         app.rebuild_chat_strip();
     }
+    let left = app.chat_strip.place_filter(right);
+    let layout = if app.chat_strip.is_filtered() {
+        None
+    } else {
+        place_workspace_tabs(app, left, right)
+    };
+    let x = app.tab_hits.last().map_or(left, |hit| hit.area.right());
+    app.chat_strip.place(x, right);
+    layout
+}
+
+fn place_workspace_tabs(app: &mut App, left: u16, right: u16) -> Option<TabWindow> {
+    let focused = app.focused_index();
+    let focused_session = app.focused_session_index();
     let App {
         project,
         saved_projects,
         tab_hits,
         tab_views,
         chat_strip,
-        tab_motion,
-        window_colors,
         ..
     } = app;
     let project = &*project;
@@ -668,10 +720,9 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         .take_while(|view| view.order == project.order && view.workspace == focused)
         .position(|view| view.contains(focused_session))?;
     let focus = first + offset;
-    let local_width = chat_strip.local_budget(width, tab_views, focus);
+    let local_width = chat_strip.local_budget(right - left, tab_views, focus);
     let layout = TabWindow::new(tab_views, focus, local_width);
-    let padding = if layout.spacious { 2 } else { 1 };
-    let mut x = 0;
+    let mut x = left;
     let mut add = |index: usize, span: u16, overflow| {
         let view = &tab_views[index];
         let open = view.project.map_or(project, |slot| &saved_projects[slot]);
@@ -715,25 +766,24 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
     if layout.edge(after) > 0 {
         add(layout.end, layout.edge(after), Some((false, after)));
     }
-    chat_strip.place(x, width);
-    if desktop {
-        return None;
-    }
-    // Crossterm's empty SGR color sequence under NO_COLOR would reset text weight.
-    let monochrome = crossterm::style::Colored::ansi_color_disabled_memoized();
-    let palette = window_colors.filter(|_| !monochrome);
-    let line = palette.map(|colors| tab_color(colors, 59));
-    let ink = |color| {
-        if monochrome {
-            Style::default()
-        } else {
-            Style::default().fg(color)
-        }
-    };
-    chat_strip.paint(frame.buffer_mut(), ink);
+    Some(layout)
+}
+
+fn paint_workspace_tabs(
+    frame: &mut Frame,
+    app: &mut App,
+    layout: TabWindow,
+    palette: Option<crate::kitty::WindowColors>,
+    ink: impl Fn(Color) -> Style,
+) -> Option<Duration> {
+    let project = &app.project;
+    let saved_projects = &app.saved_projects;
+    let tab_views = &app.tab_views;
+    let tab_motion = &mut app.tab_motion;
+    let padding = if layout.spacious { 2 } else { 1 };
     let clock = ANIMATION.elapsed();
     let mut tick = None;
-    for hit in tab_hits {
+    for hit in &app.tab_hits {
         if let Some((before, count)) = hit.overflow {
             let text = if layout.counts {
                 if before {
@@ -789,22 +839,6 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
             tick = [tick, focus_tick].into_iter().flatten().min();
         }
     }
-    let buffer = frame.buffer_mut();
-    if terminal_area(buffer.area.as_size(), 0).y > 1 {
-        let style = line.map_or_else(
-            || Style::default().dim(),
-            |color| Style::default().fg(color),
-        );
-        for x in 0..cols {
-            buffer[(x, 1)].set_symbol("─").set_style(style);
-        }
-    } else {
-        let mut style = Style::default().underlined();
-        if let Some(color) = line {
-            style = style.underline_color(color);
-        }
-        buffer.set_style(Rect::new(0, 0, cols, 1), style);
-    }
     tick
 }
 
@@ -820,7 +854,32 @@ fn more_width(count: usize) -> u16 {
     }
 }
 
+const NO_LIVE_CHATS: &str = "No live chats";
+
 impl ChatStrip {
+    // The five-cell form keeps the trailing click target, but omits the space
+    // before the chevron when the selector competes with both toolbar modes.
+    fn place_filter(&mut self, right: u16) -> u16 {
+        let Some(label) = self.filter_label() else {
+            return 0;
+        };
+        // Reserve content before sizing long host names. At the minimum window the All
+        // selector, a focused tab, overflow, and the mode/unsaved controls must coexist.
+        let reserve = if self.is_filtered() {
+            if let Some(first) = self.chips.first() {
+                Self::chip_min(first.title_width, right) + more_width(self.chips.len() - 1)
+            } else {
+                NO_LIVE_CHATS.len() as u16
+            }
+        } else {
+            more_width(self.chips.len()) + 3
+        };
+        let width =
+            (label.width().min(LABEL_WIDTH) as u16 + 3).min(right.saturating_sub(reserve).max(5));
+        self.filter_hit = Some(Rect::new(0, 0, width, 1));
+        width
+    }
+
     fn local_budget(&self, width: u16, views: &[WorkspaceView], focus: usize) -> u16 {
         let Some(first) = self.chips.first() else {
             return width;
@@ -854,12 +913,13 @@ impl ChatStrip {
 
     fn place(&mut self, mut x: u16, right: u16) {
         let width = right - x;
+        let strip_width = right - self.filter_hit.map_or(0, |area| area.width);
         let mut used = 0;
         let mut missing = 0u32;
         // Admit a readable prefix, always accounting for the *remaining* hidden jobs.
         // Stop at the first hidden chip, regardless of the size of the inventory.
         for (index, chip) in self.chips.iter().enumerate() {
-            let min = Self::chip_min(chip.title_width, right);
+            let min = Self::chip_min(chip.title_width, strip_width);
             let more = more_width(self.chips.len() - index - 1);
             if min + more > width - used {
                 break;
@@ -883,20 +943,43 @@ impl ChatStrip {
             area.width += extra as u16;
             x += area.width;
         }
-        if hidden > 0 {
+        if more > 0 {
             self.hits.push((Rect::new(x, 0, more, 1), None));
         }
     }
 
-    fn paint(&self, buffer: &mut Buffer, ink: impl Fn(Color) -> Style) {
+    fn paint(
+        &self,
+        buffer: &mut Buffer,
+        right: u16,
+        active: Option<u64>,
+        ink: impl Fn(Color) -> Style,
+    ) {
         use crate::link::JobState;
+        let filtered = self.is_filtered();
+        if let (Some(area), Some(label)) = (self.filter_hit, self.filter_label()) {
+            let style = ink(ACCENT).bold();
+            let label_width = area.width - 2 - u16::from(area.width > 5);
+            put_clipped(buffer, area.x, 0, label, label_width, style);
+            buffer[(area.right() - 2, 0)]
+                .set_symbol("▾")
+                .set_style(style);
+            if filtered && self.chips.is_empty() {
+                let width = right - area.right();
+                put_clipped(buffer, area.right(), 0, NO_LIVE_CHATS, width, ink(MUTED));
+            }
+        }
         for (visible, &(area, index)) in self.hits.iter().enumerate() {
             let x = area.x;
-            if visible == 0 {
+            if !filtered && visible == 0 {
                 buffer[(x, 0)].set_symbol("│").set_style(ink(MUTED));
             }
             if let Some(index) = index {
                 let chip = &self.chips[index];
+                let selected = filtered && active.is_some() && chip.session == active;
+                if selected {
+                    buffer[(x, 0)].set_symbol("▎").set_style(ink(ACCENT));
+                }
                 let (mark, color) = match chip.state {
                     JobState::Running => ("●", ACCENT),
                     JobState::Waiting => ("◆", AMBER),
@@ -909,9 +992,13 @@ impl ChatStrip {
                     buffer,
                     label,
                     0,
-                    &chip.title,
+                    chip.label(),
                     area.right() - label,
-                    Style::default(),
+                    if selected {
+                        Style::default().bold()
+                    } else {
+                        Style::default()
+                    },
                 );
             } else {
                 let hidden = self.chips.len() - visible;
@@ -2908,6 +2995,46 @@ pub fn draw_settings(frame: &mut Frame, dialogs: &DialogSizes, dialog: &Settings
     );
 }
 
+/// The native toolbar replaces the same top rows as the TUI strip. Start the
+/// popup at the pane origin, never in a row hidden by the desktop wrapper.
+fn draw_chat_menu(frame: &mut Frame, menu: &crate::app::ChatMenu) {
+    let body = terminal_area(frame.area().as_size(), 0);
+    let height = (menu.rows.len().min(12) as u16 + 3).min(body.height);
+    let area = Rect::new(body.x, body.y, body.width.min(44), height);
+    let block = Block::bordered()
+        .title(menu.title)
+        .style(Style::default().fg(FG).bg(SURFACE))
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let list = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let rows = usize::from(list.height);
+    let first = menu
+        .first
+        .get()
+        .min(menu.selected)
+        .max((menu.selected + 1).saturating_sub(rows))
+        .min(menu.rows.len().saturating_sub(rows));
+    menu.first.set(first);
+    menu.list.set(list);
+    draw_choice_rows(
+        frame,
+        list,
+        menu.rows[first..]
+            .iter()
+            .take(rows)
+            .map(|row| row.label.as_str()),
+        menu.selected - first,
+    );
+    draw_menu_controls(frame, list, menu.selected, menu.rows.len());
+}
+
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     let available = frame.area();
     let (title, desired_height) = match modal {
@@ -2918,6 +3045,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::CloseGroup { .. } => (" Close ", 7),
         Modal::Settings(dialog) => return draw_settings(frame, &app.dialogs, dialog),
         Modal::Find(_) => unreachable!("Find draws over the searched pane"),
+        Modal::ChatMenu(menu) => return draw_chat_menu(frame, menu),
         Modal::Intent(_) => (" ask Crit ", 22),
         Modal::Commands(_) => (" command palette · manual controls ", 24),
         Modal::NewTab(picker) => return new_tab::draw(frame, app, picker),
@@ -3067,7 +3195,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 },
             );
         }
-        Modal::Settings(_) | Modal::Find(_) => unreachable!("rendered above"),
+        Modal::Settings(_) | Modal::Find(_) | Modal::ChatMenu(_) => unreachable!("rendered above"),
         Modal::Intent(dialog) => intent_dialog(frame, inner, dialog),
         Modal::Removal { error, .. } => {
             let failed = error.is_some();
@@ -3539,14 +3667,18 @@ fn menu_list<'a, T, S: Into<Cow<'a, str>>>(
 ) {
     let list = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
     choice_list(frame, list, items, selected, label);
-    let controls = if items.len() > usize::from(list.height) {
-        Cow::Owned(format!("↑↓ Enter Esc · {}/{}", selected + 1, items.len()))
+    draw_menu_controls(frame, list, selected, items.len());
+}
+
+fn draw_menu_controls(frame: &mut Frame, list: Rect, selected: usize, count: usize) {
+    let controls = if count > usize::from(list.height) {
+        Cow::Owned(format!("↑↓ Enter Esc · {}/{}", selected + 1, count))
     } else {
         Cow::Borrowed("↑↓ choose · Enter · Esc")
     };
     frame.render_widget(
         Paragraph::new(controls).style(Style::default().fg(MUTED)),
-        Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+        Rect::new(list.x, list.bottom(), list.width, 1),
     );
 }
 
@@ -4843,6 +4975,18 @@ mod tests {
                 description: Some(format!("task {i}")),
             });
         }
+        let peers: Vec<_> = app
+            .remote_jobs
+            .iter()
+            .map(|job| crate::link::PeerView {
+                device: job.device.clone(),
+                label: job.owner.clone(),
+                work: job.work,
+                reachable: true,
+                jobs: Vec::new(),
+            })
+            .collect();
+        app.chat_strip.set_peers(&peers);
         app
     }
 
@@ -4860,6 +5004,9 @@ mod tests {
     fn chat_strip_reclaims_spare_columns_for_host_status_and_work_labels() {
         let mut app = chat_strip_app();
         let buffer = render_chat_strip(&mut app, 160, false);
+        let filter = app.chat_strip.filter_hit.unwrap();
+        assert_eq!(row_text(&buffer, filter, 0).trim_end(), "All ▾");
+        assert_eq!(filter.right(), app.tab_hits[0].area.x);
         let mut last = app.tab_hits.last().unwrap().area.right();
         let controls = app.chrome_hits.iter().map(|(a, _)| a.x).min().unwrap();
         for (i, ((area, target), job)) in
@@ -4876,9 +5023,11 @@ mod tests {
         assert_eq!(app.chat_strip.hits.len(), app.remote_jobs.len());
         let hits = app.chat_strip.hits.clone();
         render_chat_strip(&mut app, 160, true);
+        assert_eq!(app.chat_strip.filter_hit, Some(filter));
         assert_eq!(app.chat_strip.hits, hits);
         render_chat_strip(&mut app, 28, false);
         assert!(app.chat_strip.hits.is_empty());
+        assert!(app.chat_strip.filter_hit.is_none());
     }
 
     #[test]
@@ -4896,17 +5045,22 @@ mod tests {
         assert_eq!(focused.workspace, 4);
         assert!(row_text(&buffer, focused.area, 0).contains("view2"));
         let local_end = app.tab_hits.last().unwrap().area.right();
-        let [(first, Some(0)), (second, Some(1)), (more, None)] = app.chat_strip.hits[..] else {
-            panic!("unexpected chat hits: {:?}", app.chat_strip.hits);
+        let (more, visible) = app.chat_strip.hits.split_last().unwrap();
+        let &(first, Some(0)) = visible.first().unwrap() else {
+            panic!("expected a visible chat");
         };
         let label = row_text(&buffer, first, 0);
         assert!(
             label.contains("● e\u{301}東京") && label.trim_end().ends_with('…'),
             "{label:?}"
         );
-        assert!(local_end <= first.x && first.right() == second.x && second.right() == more.x);
-        assert_eq!(row_text(&buffer, more, 0).trim(), "+4");
-        let toolbar = Rect::new(more.right(), 0, 38 - more.right(), 1);
+        assert!(local_end <= first.x && visible.last().unwrap().0.right() == more.0.x);
+        assert_eq!(more.1, None);
+        assert_eq!(
+            row_text(&buffer, more.0, 0).trim(),
+            format!("+{}", app.remote_jobs.len() - visible.len())
+        );
+        let toolbar = Rect::new(more.0.right(), 0, 38 - more.0.right(), 1);
         assert!(row_text(&buffer, toolbar, 0).contains("⋯  +"));
         let hits = app.chat_strip.hits.clone();
         render_chat_strip(&mut app, 38, true);
@@ -4914,7 +5068,10 @@ mod tests {
         app.remote_jobs.clear();
         app.tab_views.clear();
         let buffer = render_chat_strip(&mut app, 38, false);
-        assert!(!row_text(&buffer, buffer.area, 0).contains("+4"));
+        assert_eq!(
+            row_text(&buffer, app.chat_strip.filter_hit.unwrap(), 0).trim_end(),
+            "All ▾"
+        );
         assert!(app.chat_strip.hits.is_empty());
     }
 
@@ -4928,7 +5085,7 @@ mod tests {
         let focused = app.tab_hits.iter().find(|h| h.active).unwrap();
         let title = row_text(&buffer, focused.area, 0);
         assert!(
-            title.contains("branch-") && title.contains("release"),
+            title.contains("br") && title.contains("se") && title.contains('…'),
             "{title:?}"
         );
         assert!(matches!(app.chat_strip.hits.as_slice(), [(_, None)]));
@@ -4951,7 +5108,146 @@ mod tests {
         assert!(focused.area.right() <= more.x);
         assert!(row_text(&buffer, more, 0).contains("+106"));
         let toolbar = Rect::new(more.right(), 0, 30 - more.right(), 1);
-        assert!(row_text(&buffer, toolbar, 0).contains("keys"));
+        assert!(
+            row_text(&buffer, toolbar, 0)
+                .to_ascii_lowercase()
+                .contains("keys")
+        );
+        assert_eq!(
+            row_text(&buffer, app.chat_strip.filter_hit.unwrap(), 0).trim_end(),
+            "All ▾"
+        );
+    }
+
+    #[test]
+    fn chat_strip_leaves_busy_toolbar_untouched_with_ten_cells_remaining() {
+        let mut app = chat_strip_app();
+        let right = 10;
+        place_tabs(&mut app, right);
+        let filter = app.chat_strip.filter_hit.unwrap();
+        let focus = app.tab_hits.iter().find(|hit| hit.active).unwrap().area;
+        let [(more, None)] = app.chat_strip.hits[..] else {
+            panic!("expected a narrow overflow control");
+        };
+        assert!(filter.right() <= focus.x && focus.right() <= more.x && more.right() <= right);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, right, 1));
+        app.chat_strip
+            .paint(&mut buffer, right, None, |_| Style::default());
+        assert_eq!(row_text(&buffer, filter, 0).trim_end(), "All▾");
+        assert_eq!(row_text(&buffer, more, 0), "+6");
+    }
+
+    #[test]
+    fn chat_strip_device_menu_scrolls_below_native_chrome_and_click_scopes_the_bar() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = chat_strip_app();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut viewer, _rx) = cat_workspace(dir.path(), Rect::new(0, 2, 28, 8));
+        let job = &app.remote_jobs[5];
+        viewer.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            label: job.owner.clone(),
+            device: job.device.clone(),
+            job: job.id.parse().unwrap(),
+        });
+        app.project.workspaces.push(viewer);
+        app.project.active = 2;
+        app.open_chat_filter();
+        let Some(Modal::ChatMenu(menu)) = &mut app.modal else {
+            panic!("no filter picker");
+        };
+        menu.selected = menu.rows.iter().position(|r| r.label == "studio").unwrap();
+        let selected = menu.selected;
+        for (width, height) in [(80, 24), (30, 10)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw_window(f, &mut app, true);
+                })
+                .unwrap();
+            let Some(Modal::ChatMenu(menu)) = &app.modal else {
+                unreachable!()
+            };
+            let list = menu.list.get();
+            let y = list.y + (selected - menu.first.get()) as u16;
+            let buffer = terminal.backend().buffer();
+            assert!(list.y > app.panes[0].area.y && y < list.bottom());
+            assert!(row_text(buffer, buffer.area, list.y - 1).contains("Filter chats by device"));
+            assert!(row_text(buffer, list, y).contains("› studio"));
+        }
+        let Some(Modal::ChatMenu(menu)) = &app.modal else {
+            unreachable!()
+        };
+        let list = menu.list.get();
+        assert!(menu.first.get() > 0);
+        app.chat_menu_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: list.right() - 1,
+            row: list.y + (selected - menu.first.get()) as u16,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+        assert!(app.modal.is_none());
+        let buffer = render_chat_strip(&mut app, 60, false);
+        assert!(app.tab_hits.is_empty());
+        assert_eq!(
+            row_text(&buffer, app.chat_strip.filter_hit.unwrap(), 0).trim_end(),
+            "studio ▾"
+        );
+        let [(chip, Some(_))] = app.chat_strip.hits[..] else {
+            panic!("expected one studio chat");
+        };
+        assert_eq!(buffer[(chip.x, 0)].symbol(), "▎");
+        assert_eq!(row_text(&buffer, chip, 0), "▎○ task 5");
+        app.project.active = 0;
+        let buffer = render_chat_strip(&mut app, 60, false);
+        assert!(!row_text(&buffer, chip, 0).contains('▎'));
+        render_chat_strip(&mut app, 60, true);
+        assert!(app.tab_hits.is_empty());
+        assert_eq!(app.chat_strip.hits[0].0, chip);
+
+        app.remote_jobs.pop();
+        app.project.workspaces.pop();
+        app.tab_views.clear();
+        let buffer = render_chat_strip(&mut app, 30, false);
+        assert!(row_text(&buffer, buffer.area, 0).contains("studio ▾ No live chats"));
+        assert!(app.chat_strip.hits.is_empty() && app.tab_hits.is_empty());
+        app.native_keys = true;
+        let buffer = render_chat_strip(&mut app, 30, false);
+        assert!(row_text(&buffer, buffer.area, 0).contains("▾ No live chats"));
+        render_chat_strip(&mut app, 30, true);
+        assert!(app.chat_strip.filter_hit.is_some());
+        assert!(app.chat_strip.hits.is_empty() && app.tab_hits.is_empty());
+    }
+
+    #[test]
+    fn chat_strip_adjacent_chats_spend_their_shared_host_label_only_once() {
+        let mut app = chat_strip_app();
+        app.remote_jobs.truncate(3);
+        let mut second = app.remote_jobs[1].clone();
+        second.id = format!("{:032x}", 200);
+        second.description = Some("follow-up".into());
+        app.remote_jobs.insert(2, second);
+        let buffer = render_chat_strip(&mut app, 120, false);
+        let text = |i: usize| {
+            let (area, target) = app.chat_strip.hits[i];
+            assert_eq!(target, Some(i));
+            row_text(&buffer, area, 0)
+        };
+        assert!(text(1).contains("Workbox [Work]: task 1"));
+        assert_eq!(text(2).trim(), "◆ follow-up");
+        assert!(text(3).contains("laptop: task 2"));
+    }
+
+    #[test]
+    fn chat_strip_unpaired_all_starts_with_the_focused_workspace() {
+        let mut app = crate::app::strip_test_app();
+        app.project.workspaces[0].custom_name = Some("review".into());
+        let buffer = render_chat_strip(&mut app, 30, false);
+        assert_eq!(app.chat_strip.filter_hit, None);
+        let focused = app.tab_hits.iter().find(|hit| hit.active).unwrap();
+        assert_eq!(focused.area.x, 0);
+        assert!(row_text(&buffer, focused.area, 0).contains("review"));
     }
 
     #[test]

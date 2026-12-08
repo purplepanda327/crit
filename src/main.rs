@@ -117,10 +117,10 @@ AGENT SETTINGS
   ~/.config/crit/settings.json. Workbox uses its own copy in its work home.
 
 LINKED ENVIRONMENTS
-  The top row includes active chats on directly paired devices, labeled by host.
-  Click a personal chat to open its terminal without moving the agent. Click the
-  overflow count or press F4, then a, for All jobs: this profile's windows and
-  its paired profiles in one list. Remote Work jobs show status only.
+  The top row starts on All devices. Click its device selector or run “Filter
+  chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
+  Click a personal chat to use it on its host. Remote Work chats show status
+  only. +N shows more chats; F4, then a, lists all jobs across paired profiles.
 
   Run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.

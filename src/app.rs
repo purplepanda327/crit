@@ -21,7 +21,7 @@ use crate::{
     worktree::{self, Worktree},
 };
 use anyhow::{Context, Result};
-pub(crate) use chat_strip::ChatStrip;
+pub(crate) use chat_strip::{ChatMenu, ChatStrip};
 pub(crate) use cleanup::{Cleanup, CleanupStep};
 use crossterm::{
     event::{
@@ -381,6 +381,7 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Zoom / restore focused pane", IntentCommand::Zoom),
     ("Tile open panes / restore layout", IntentCommand::Tile),
     ("Rename focused pane", IntentCommand::Rename),
+    ("Filter chats by device", IntentCommand::FilterChats),
     ("Move session to another device", IntentCommand::MoveSession),
     ("Toggle global resources", IntentCommand::Worktrees),
     ("Start project services (Compose)", IntentCommand::ComposeUp),
@@ -489,6 +490,7 @@ pub enum NavigationRetry {
 
 pub enum Modal {
     Overview(crate::overview::Overview),
+    ChatMenu(ChatMenu),
     Cleanup(Cleanup),
     StopService(StopService),
     Rename {
@@ -1492,7 +1494,13 @@ impl App {
             return false;
         };
         match link::view(config_dir, state_dir, SystemTime::now()) {
-            Ok(peers) => self.set_remote_jobs(remote_rows(peers)),
+            Ok(peers) => {
+                let changed = self.chat_strip.set_peers(&peers);
+                if changed {
+                    self.tab_views.clear();
+                }
+                self.set_remote_jobs(remote_rows(peers)) || changed
+            }
             Err(_) => false,
         }
     }
@@ -1723,6 +1731,7 @@ impl App {
         self.selection = None;
         self.tab_hits.clear();
         self.chat_strip.hits.clear();
+        self.chat_strip.filter_hit = None;
         self.tab_views.clear();
         self.chrome_hits.clear();
         self.worktree_hits.clear();
@@ -1937,8 +1946,14 @@ impl App {
         Ok(())
     }
 
+    // A pointer-opened picker has keyboard focus even in pane-key mode.
+    // Don't send its Enter, arrows or pasted text to the session behind it.
+    fn passthrough_keys(&self) -> bool {
+        self.native_keys && !matches!(self.modal, Some(Modal::ChatMenu(_)))
+    }
+
     fn clipboard_target(&self) -> Option<ClipboardTarget> {
-        if self.native_keys || self.modal.is_none() {
+        if self.passthrough_keys() || self.modal.is_none() {
             return self
                 .focused_session()
                 .map(|s| ClipboardTarget::Session(s.id));
@@ -3485,6 +3500,7 @@ impl App {
                 self.workspace_changed();
             }
             Rename => self.rename_focused(),
+            FilterChats => self.open_chat_filter(),
             MoveSession => {
                 let session = self.focused_session().context("No session to move")?.id;
                 self.begin_move(session)?;
@@ -3992,6 +4008,7 @@ impl App {
                     }
                     _ => find.edit(|query| edit_input(key, query, 256)),
                 },
+                Modal::ChatMenu(menu) => retain = self.chat_menu_key(menu, key)?,
                 Modal::Commands(palette) => {
                     navigate(key, &mut palette.selected, palette.matches.len());
                     match key.code {
@@ -4384,7 +4401,7 @@ impl App {
                     if key.kind == KeyEventKind::Press {
                         self.action(Action::ToggleNative)?;
                     }
-                } else if self.native_keys {
+                } else if self.passthrough_keys() {
                     let scrolled = match self.focused_session() {
                         Some(session) => session.key(key)?,
                         None => false,
@@ -4414,7 +4431,7 @@ impl App {
                 let split_drag = self.finish_split_drag();
                 // Routed like keys: the terminal gets it in native mode or with no dialog,
                 // even behind a progress dialog. Like a key, it draws through the program.
-                if self.native_keys || self.modal.is_none() {
+                if self.passthrough_keys() || self.modal.is_none() {
                     if let Some(session) = self.focused_session() {
                         let scrolled = session.paste(&text)?;
                         return Ok(selected || split_drag || scrolled);
@@ -4437,6 +4454,11 @@ impl App {
                         _ => {}
                     }
                 }
+            }
+            Event::Input(crossterm::event::Event::Mouse(mouse))
+                if matches!(self.modal, Some(Modal::ChatMenu(_))) =>
+            {
+                return self.chat_menu_mouse(mouse);
             }
             Event::Input(crossterm::event::Event::Mouse(mouse))
                 if matches!(self.modal, Some(Modal::NewTab(_))) && self.mouse_capture.is_none() =>
@@ -4612,6 +4634,15 @@ impl App {
                 {
                     return Ok(self.worktree_mouse(mouse)? || cleared_selection);
                 }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self
+                        .chat_strip
+                        .filter_hit
+                        .is_some_and(|rect| rect.contains((mouse.column, mouse.row).into()))
+                {
+                    self.open_chat_filter();
+                    return Ok(true);
+                }
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                     && let Some(&(_, chip)) = self
                         .chat_strip
@@ -4744,6 +4775,10 @@ impl App {
                 self.mouse_capture = None;
                 self.tab_hits.clear();
                 self.chat_strip.hits.clear();
+                self.chat_strip.filter_hit = None;
+                if let Some(Modal::ChatMenu(menu)) = &self.modal {
+                    menu.list.set(Rect::default());
+                }
                 self.chrome_hits.clear();
                 self.worktree_hits.clear();
             }

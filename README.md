@@ -24,7 +24,7 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 | --- | --- |
 | Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. To run the agent elsewhere, select the row named for the paired device: **MacBook · its checkout as it is**, for example. The agent runs there; its terminal opens here. |
 | See what’s running | Press **F4** for projects, workspaces, and live pane previews. Open **Tools** to manage Compose services and checks. |
-| See chats across Crit instances | The top row shows open panes plus active chats labeled by execution host. Click a paired personal chat to use it; closing its viewer leaves it running. Click the overflow count or press **F4**, then **a** for **All jobs**. Work jobs from other profiles show status only. See [Linked environments](docs/linked-instances-handoff.md). |
+| See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Filtering leaves your current pane focused. Click a personal chat to use it on its host; Work chats on other profiles are status-only. **F4**, then **a**, lists all jobs. See [Linked environments](docs/linked-instances-handoff.md). |
 | Move a job to another device | In **F4**, select a session and press **m** to send it, with its checkout and chat, to a paired device. On a **Personal** row, **m** brings that job here. |
 | Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |

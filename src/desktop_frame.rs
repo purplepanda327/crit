@@ -83,6 +83,14 @@ struct Overflow {
     x: u16,
 }
 
+#[derive(Hash, Serialize)]
+struct ChatFilter<'a> {
+    label: &'a str,
+    hit: [u16; 2],
+    filtered: bool,
+    empty: bool,
+}
+
 #[derive(Serialize)]
 struct Presentation<'a> {
     modal: bool,
@@ -92,6 +100,7 @@ struct Presentation<'a> {
     compact: bool,
     before: Option<Overflow>,
     after: Option<Overflow>,
+    chat_filter: Option<ChatFilter<'a>>,
     chat_overflow: Option<Overflow>,
     palette: Option<Palette<'a>>,
     tabs: Vec<Tab<'a>>,
@@ -156,20 +165,41 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
     use serde_json::{Value, json};
 
     let mut app = crate::app::strip_test_app();
-    for (i, owner) in ["Workbox", "Studio", "Server", "Office"]
-        .into_iter()
-        .enumerate()
+    for (i, (owner, description, work)) in [
+        ("Workbox", "Review", true),
+        ("Workbox", "Ship", true),
+        ("Studio", "Review", false),
+        ("Server", "Review", false),
+        ("Office", "Review", false),
+    ]
+    .into_iter()
+    .enumerate()
     {
+        let device = if i == 1 { 1 } else { i + 1 };
         app.remote_jobs.push(RemoteJob {
-            device: format!("{:032x}", i + 1).parse().unwrap(),
+            device: format!("{device:032x}").parse().unwrap(),
             id: format!("{:032x}", i + 100),
             owner: owner.into(),
             reachable: true,
             state: JobState::Waiting,
-            work: i == 0,
-            description: Some("Review".into()),
+            work,
+            description: Some(description.into()),
         });
     }
+    let peers: Vec<_> = app
+        .remote_jobs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(_, job)| crate::link::PeerView {
+            device: job.device.clone(),
+            label: job.owner.clone(),
+            work: job.work,
+            reachable: true,
+            jobs: Vec::new(),
+        })
+        .collect();
+    app.chat_strip.set_peers(&peers);
     let (socket, receiver) = UnixDatagram::pair().unwrap();
     receiver.set_nonblocking(true).unwrap();
     let mut publisher = Publisher {
@@ -188,10 +218,17 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
         assert!(publisher.draw(&app));
         let n = receiver.recv(&mut bytes).unwrap();
         let frame: Value = serde_json::from_slice(&bytes[..n]).unwrap();
+        let area = app.chat_strip.filter_hit.unwrap();
+        assert_eq!(
+            frame["chat_filter"],
+            json!({"label": "All", "hit": [area.x + area.width / 2, area.y], "filtered": false, "empty": false})
+        );
         let chats = frame["chats"].as_array().unwrap();
         if width == 160 {
-            assert_eq!(chats.len(), 4);
+            assert_eq!(chats.len(), 5);
             assert_eq!(chats[0]["title"], "Workbox [Work]: Review");
+            assert_eq!(chats[1]["title"], "Ship");
+            assert_eq!(chats[1]["full_title"], "Workbox [Work]: Ship");
             assert_eq!(chats[0]["indicator"]["state"], "blocked");
             assert!(frame["chat_overflow"].is_null());
         } else {
@@ -199,7 +236,7 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
             assert!(target.is_none());
             assert_eq!(
                 frame["chat_overflow"],
-                json!({"count": 4 - chats.len(), "x": area.x + area.width / 2})
+                json!({"count": 5 - chats.len(), "x": area.x + area.width / 2})
             );
         }
         for (tab, (area, _)) in chats.iter().zip(&app.chat_strip.hits) {
@@ -323,6 +360,23 @@ impl Publisher {
             })
         };
         let (before, after) = (overflow(true), overflow(false));
+        let filtered = app.chat_strip.is_filtered();
+        let chat_filter = app
+            .chat_strip
+            .filter_hit
+            .filter(|_| strip)
+            .zip(app.chat_strip.filter_label())
+            .map(|(area, label)| ChatFilter {
+                label,
+                hit: [area.x + area.width / 2, area.y],
+                filtered,
+                empty: filtered && app.chat_strip.chips.is_empty(),
+            });
+        let active_chat = if filtered {
+            app.focused_session().map(|session| session.id)
+        } else {
+            None
+        };
         let tabs = app.tab_hits.iter().filter_map(|hit| {
             if !strip || hit.area.width == 0 || hit.overflow.is_some() {
                 return None;
@@ -370,10 +424,10 @@ impl Publisher {
                 JobState::Stopped => ("Stopped", None),
             };
             Some(Tab {
-                title: &chip.title,
+                title: chip.label(),
                 full_title: &chip.title,
                 suffix: None,
-                active: false,
+                active: chip.session.is_some() && chip.session == active_chat,
                 detail,
                 indicator,
                 x: area.x,
@@ -402,6 +456,7 @@ impl Publisher {
             compact,
             before,
             after,
+            &chat_filter,
             chat_overflow,
             &actions,
         )
@@ -430,6 +485,7 @@ impl Publisher {
             compact,
             before,
             after,
+            chat_filter,
             chat_overflow,
             palette: palette.map(|p| Palette {
                 request: p.request,

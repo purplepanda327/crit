@@ -38,6 +38,8 @@ button.tab { padding: 0 15px 0 9px; font-size: 15px; }
 #toolbar.compact { min-height: 32px; padding: 0 5px; }
 #toolbar.compact button.tab { padding: 0 7px 0 3px; font-size: 14px; }
 #toolbar.compact button.commands { min-width: 26px; }
+button.chat-filter { padding: 0 5px; font-size: 12px; }
+.chat-empty { font-family: sans-serif; font-size: 12px; padding: 0 5px; }
 button.overflow { padding: 0 4px; font-size: 12px; }
 .tab-mark { min-width: 2px; min-height: 14px; margin: 0 7px 0 0; }
 #toolbar.compact .tab-mark { margin-right: 4px; min-height: 12px; }
@@ -409,7 +411,6 @@ class Desktop:
         self.active_tab_index = None
         self.palette = None
         self.pending_controls = []
-        self.last_tabs = []
         self.child_pid = None
         self.child_fd = None
         self.close_dialog = None
@@ -452,6 +453,22 @@ class Desktop:
         self.tab_scroll.set_propagate_natural_width(True)
         self.tab_scroll.add(self.tabs)
         self.tab_lane = Gtk.Box()
+        self.filter_caption = label("")
+        self.filter_caption.set_max_width_chars(18)
+        filter_content = Gtk.Box(spacing=4)
+        filter_content.pack_start(self.filter_caption, True, True, 0)
+        filter_content.pack_end(Gtk.Label(label="▾"), False, False, 0)
+        filter_content.show_all()
+        self.chat_filter = button(filter_content, "Filter chats by device",
+                                  lambda: self.click(self.model["chat_filter"]["hit"]),
+                                  "commands", "chat-filter")
+        self.chat_filter.set_no_show_all(True)
+        self.chat_empty = label("No live chats", "chat-empty")
+        self.chat_empty.set_no_show_all(True)
+        scope = Gtk.Box()
+        scope.pack_start(self.chat_filter, False, False, 0)
+        scope.pack_start(self.chat_empty, False, False, 0)
+        self.tab_lane.pack_start(scope, False, False, 0)
         self.edges = {}
         for side in ("before", "after", "chat_overflow"):
             edge = button("", "More tabs", lambda key=side: self.click((self.model[key]["x"], 0)),
@@ -711,27 +728,37 @@ class Desktop:
 
     def rebuild_bar(self):
         f = self.model
-        if f["strip_rows"]:
-            self.last_tabs = f["tabs"]
+        scope = f["chat_filter"]
         self.toolbar_mode.set_visible_child_name("native" if f["native_keys"] else "commands")
         self.tab_lane.set_sensitive(not f["modal"])
         self.commands.set_sensitive(not f["modal"] and "palette" in f["actions"])
         self.new_tab.set_sensitive(not f["modal"] and "new_tab" in f["actions"])
         if not f["strip_rows"]:
+            self.chat_filter.hide()
+            self.chat_empty.hide()
             self.tab_layout = None
             if self.indicator_timer:
                 self.sync_tab_indicators()
             return
         compact = self.bar.get_allocated_width() < 850
+        tabs = f["tabs"]
         chats = f.get("chats", [])
-        layout = (self.last_tabs, compact, f.get("before"), f.get("after"), chats, f.get("chat_overflow"))
+        layout = (tabs, compact, f.get("before"), f.get("after"), chats, f.get("chat_overflow"), scope)
         if layout == self.tab_layout:
             return
         self.tab_layout = layout
+        self.chat_filter.set_visible(scope is not None)
+        self.chat_empty.set_visible(bool(scope and scope["empty"]))
+        if scope:
+            self.filter_caption.set_text(scope["label"])
+            text = f'Filter chats by device: {scope["label"]}'
+            self.chat_filter.set_tooltip_text(text)
+            self.chat_filter.get_accessible().set_name(text)
         style = self.bar.get_style_context()
         # Include the hidden tabs so scrolling the strip preserves the identity of the selection.
         first = (f.get("before") or {}).get("count", 0)
-        active = next((first + i for i, tab in enumerate(self.last_tabs) if tab["active"]), None)
+        states = [*tabs, *chats]
+        active = next((first + i for i, tab in enumerate(states) if tab["active"]), None)
         animate = (self.active_tab_index is not None and active != self.active_tab_index
                    and self.window.get_settings().get_property("gtk-enable-animations"))
         self.active_tab_index = active
@@ -746,7 +773,8 @@ class Desktop:
                 count = hidden["count"]
                 if side == "chat_overflow":
                     caption = f"+{count}"
-                    text = f"Open All jobs ({count} hidden)"
+                    destination = "chats on this device" if scope and scope["filtered"] else "All jobs"
+                    text = f"Open {destination} ({count} hidden)"
                     style = edge.get_style_context()
                     if chats:
                         style.remove_class("chat-start")
@@ -766,8 +794,7 @@ class Desktop:
             after.get_parent().remove(after)
             after_parent.pack_start(after, False, False, 0)
             if not chats:
-                after_parent.reorder_child(after, 2)
-        states = [*self.last_tabs, *chats]
+                after_parent.reorder_child(after, 3)
         while len(self.tab_buttons) > len(states):
             self.tab_buttons.pop().destroy()
         spread = bool(f.get("before") or f.get("after"))
@@ -780,12 +807,12 @@ class Desktop:
             tab = self.tab_buttons[index]
             self.tabs.set_child_packing(tab, spread, True, 0, Gtk.PackType.START)
             tab.get_style_context().remove_class("chat-start")
-            chat = index >= len(self.last_tabs)
-            if index == len(self.last_tabs):
+            chat = index >= len(tabs)
+            if index == len(tabs) and tabs:
                 tab.get_style_context().add_class("chat-start")
             tab.update(state, compact, animate and state["active"], chat)
         if chats:
-            self.tabs.reorder_child(after, len(self.last_tabs))
+            self.tabs.reorder_child(after, len(tabs))
         self.sync_tab_indicators()
 
     def sync_tab_indicators(self, *_):
@@ -838,6 +865,7 @@ if __name__ == "__main__":
 #crit-window, #workspace, #toolbar, #crit-window decoration {{ background-color: {bg}; }}
 #toolbar {{ box-shadow: inset 0 -1px alpha({fg}, .23); }}
 button.commands, button.tab {{ color: alpha({fg}, .80); }}
+.chat-empty {{ color: alpha({fg}, .65); }}
 button.chat-start {{ border-left: 1px solid alpha({fg}, .35); }}
 button.commands:hover, button.tab:hover {{ color: {fg}; background-color: alpha({fg}, .05); }}
 button.tab.selected {{ color: {fg}; background-color: transparent; }}

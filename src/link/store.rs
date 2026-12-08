@@ -124,6 +124,9 @@ pub(super) struct Offer {
 #[derive(Clone)]
 pub(super) struct Dirs {
     pub config: PathBuf,
+    /// Link state belongs to the config profile even when two profiles use one XDG_STATE_HOME.
+    pub root: PathBuf,
+    #[cfg(test)]
     pub state: PathBuf,
 }
 
@@ -131,6 +134,11 @@ impl Dirs {
     pub fn new(config: &Path, state: &Path) -> Self {
         Self {
             config: config.to_owned(),
+            root: state.join("link").join(format!(
+                "{:x}",
+                Sha256::digest(config.as_os_str().as_encoded_bytes())
+            )),
+            #[cfg(test)]
             state: state.to_owned(),
         }
     }
@@ -139,8 +147,14 @@ impl Dirs {
         Watch::new(self.config_path())
     }
 
-    pub(super) fn watch_activity(&self) -> Watch {
-        Watch::new(self.activity_path())
+    pub(super) fn watch_activity(&self) -> ActivityWatch {
+        ActivityWatch {
+            saved: Watch::new(self.activity_path()),
+            saved_lease: self.publisher_path(),
+            windows: Watch::new(self.windows_path()),
+            saved_live: None,
+            leases: Vec::new(),
+        }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -148,29 +162,31 @@ impl Dirs {
     }
 
     fn publisher_path(&self) -> PathBuf {
-        self.state.join("link/publisher.lock")
+        self.root.join("publisher.lock")
     }
 
     pub(super) fn activity_path(&self) -> PathBuf {
-        self.state.join("link/activity.json")
+        self.root.join("activity.json")
+    }
+
+    fn windows_path(&self) -> PathBuf {
+        self.root.join("windows")
     }
 
     fn invites_path(&self) -> PathBuf {
-        self.state.join("link/invites.json")
+        self.root.join("invites.json")
     }
 
     fn peer_path(&self, device: &DeviceId) -> PathBuf {
-        self.state.join("link/peers").join(format!("{device}.json"))
+        self.root.join("peers").join(format!("{device}.json"))
     }
 
     fn peer_projects_path(&self, device: &DeviceId) -> PathBuf {
-        self.state
-            .join("link/projects")
-            .join(format!("{device}.json"))
+        self.root.join("projects").join(format!("{device}.json"))
     }
 
     fn offers_path(&self, device: &DeviceId) -> PathBuf {
-        self.state.join("link/offers").join(device.to_string())
+        self.root.join("offers").join(device.to_string())
     }
 
     fn offer_path(&self, device: &DeviceId, snapshot: &SnapshotId) -> PathBuf {
@@ -182,15 +198,13 @@ impl Dirs {
     }
 
     fn result_path(&self, snapshot: &SnapshotId) -> PathBuf {
-        self.state
-            .join("link/results")
-            .join(format!("{snapshot}.json"))
+        self.root.join("results").join(format!("{snapshot}.json"))
     }
 
     /// Notes that wait for the connection to `device` (`outbox`) or, having come from it,
     /// for this profile's window (`inbox`).
     fn spool_path(&self, spool: &str, device: &DeviceId) -> PathBuf {
-        self.state.join("link").join(spool).join(device.to_string())
+        self.root.join(spool).join(device.to_string())
     }
 
     pub fn config(&self) -> Result<Option<Config>> {
@@ -358,43 +372,69 @@ impl Dirs {
         Ok(())
     }
 
-    pub fn try_publish_lock(&self) -> Result<Option<File>> {
-        let path = self.publisher_path();
-        let file = open_lock(&path)?;
+    pub fn try_lead(&self) -> Result<Option<File>> {
+        let file = open_lock(&self.root.join("dialer.lock"))?;
         Ok(try_lock(&file, libc::LOCK_EX)?.then_some(file))
     }
 
     pub fn publisher_present(&self) -> Result<bool> {
-        let path = self.publisher_path();
-        match File::open(&path) {
-            Ok(file) => Ok(!try_lock(&file, libc::LOCK_SH)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+        if held(&self.publisher_path())? {
+            return Ok(true);
         }
+        for path in window_locks(&self.windows_path())? {
+            if held(&path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    pub fn write_activity(&self, jobs: &[Summary]) -> Result<()> {
-        #[derive(Serialize)]
-        struct BorrowedActivity<'a> {
-            jobs: &'a [Summary],
+    pub fn register(&self, saved: bool) -> Result<WindowActivity> {
+        if saved {
+            let lock = open_lock(&self.publisher_path())?;
+            // The caller already owns the exclusive workspace lock. A probe
+            // may briefly hold this file shared; don't fail enrollment on it.
+            flock(&lock, libc::LOCK_EX)?;
+            return Ok(WindowActivity {
+                path: self.activity_path(),
+                ephemeral: None,
+                _lease: lock,
+            });
         }
-        write_json(&self.activity_path(), &BorrowedActivity { jobs }, false)
+        let directory = self.windows_path();
+        fs::create_dir_all(&directory)?;
+        let temp = tempfile::NamedTempFile::new_in(&directory)?;
+        flock(temp.as_file(), libc::LOCK_EX)?;
+        // Make the lease discoverable only after locking it. A reaper can never
+        // mistake a window that is starting up for one that just crashed.
+        let lease = directory.join(format!("{}.lock", random_hex::<16>()?));
+        let lock = temp.persist_noclobber(&lease)?;
+        Ok(WindowActivity {
+            path: lease.with_extension("json"),
+            ephemeral: Some(lease),
+            _lease: lock,
+        })
     }
 
-    pub fn activity(&self, work: bool) -> Result<Vec<Summary>> {
-        let activity: Option<Activity> = read_json(&self.activity_path())?;
-        let mut jobs = activity.map_or_else(Vec::new, |a| a.jobs);
-        protocol::validate_jobs(&mut jobs, work)?;
-        Ok(jobs)
+    pub fn saved_activity(&self) -> Result<Vec<Summary>> {
+        read_activity(&self.activity_path())
     }
 
     pub fn outgoing(&self, work: bool, running: bool) -> Result<Vec<Summary>> {
-        let mut jobs = self.activity(work)?;
-        if !running {
+        let mut jobs = self.saved_activity()?;
+        if !running || !held(&self.publisher_path())? {
             for job in &mut jobs {
                 job.state = JobState::Stopped;
             }
         }
+        if running {
+            for lease in window_locks(&self.windows_path())? {
+                if held(&lease)? {
+                    jobs.extend(read_activity(&lease.with_extension("json"))?);
+                }
+            }
+        }
+        protocol::validate_inventory(&mut jobs, work)?;
         Ok(jobs)
     }
 
@@ -749,6 +789,93 @@ impl Dirs {
     }
 }
 
+/// A saved workspace leaves its last job IDs behind. An independent window's
+/// rows die with its lease, even if the process never runs its destructors.
+pub(super) struct WindowActivity {
+    path: PathBuf,
+    ephemeral: Option<PathBuf>,
+    _lease: File,
+}
+
+impl WindowActivity {
+    pub fn write(&self, jobs: &[Summary]) -> Result<()> {
+        #[derive(Serialize)]
+        struct Rows<'a> {
+            jobs: &'a [Summary],
+        }
+        write_json(&self.path, &Rows { jobs }, false)
+    }
+}
+
+impl Drop for WindowActivity {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.ephemeral {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(lease);
+        }
+    }
+}
+
+fn read_activity(path: &Path) -> Result<Vec<Summary>> {
+    Ok(read_json::<Activity>(path)?.map_or_else(Vec::new, |activity| activity.jobs))
+}
+
+fn held(path: &Path) -> Result<bool> {
+    match File::open(path) {
+        Ok(file) => Ok(!try_lock(&file, libc::LOCK_SH)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+    }
+}
+
+fn window_locks(directory: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", directory.display()));
+        }
+    };
+    let mut locks = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            locks.push(path);
+        }
+    }
+    Ok(locks)
+}
+
+pub(super) struct ActivityWatch {
+    saved: Watch,
+    saved_lease: PathBuf,
+    windows: Watch,
+    saved_live: Option<bool>,
+    leases: Vec<PathBuf>,
+}
+
+impl ActivityWatch {
+    pub fn changed(&mut self) -> Result<bool> {
+        let mut changed = self.saved.changed()?;
+        let live = held(&self.saved_lease)?;
+        changed |= self.saved_live.replace(live) != Some(live);
+        if self.windows.changed()? {
+            self.leases = window_locks(&self.windows.path)?;
+            changed = true;
+        }
+        // Atomic snapshot replacement changes the directory revision; a crash
+        // does not. The kernel releases that window's unique lease instead.
+        for path in &self.leases {
+            if !held(path)? {
+                let _ = fs::remove_file(path.with_extension("json"));
+                let _ = fs::remove_file(path);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+}
+
 /// Removes and returns the notes in `directory` that `wanted` accepts, oldest first. A note
 /// past its time, or one that cannot be read, is removed without being returned.
 fn drain(directory: &Path, now: SystemTime, wanted: impl Fn(&Note) -> bool) -> Result<Vec<Note>> {
@@ -773,7 +900,14 @@ fn drain(directory: &Path, now: SystemTime, wanted: impl Fn(&Note) -> bool) -> R
         });
         match spooled {
             Some(spooled) if fresh && !wanted(&spooled.note) => continue,
-            Some(spooled) if fresh => notes.push((spooled.ms, spooled.note)),
+            Some(spooled) if fresh => {
+                // Claim before returning: overlapping spool readers cannot both
+                // dispatch the same request at a leader handover.
+                if fs::remove_file(&path).is_ok() {
+                    notes.push((spooled.ms, spooled.note));
+                }
+                continue;
+            }
             _ => (),
         }
         let _ = fs::remove_file(&path);

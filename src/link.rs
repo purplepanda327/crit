@@ -3,6 +3,7 @@ mod protocol;
 mod requests;
 mod runtime;
 mod store;
+pub(crate) mod stream;
 mod sync;
 mod transport;
 
@@ -75,6 +76,10 @@ impl RequestId {
 }
 
 impl JobId {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn random() -> Result<Self> {
         Ok(Self(store::random_hex::<16>()?))
     }
@@ -237,6 +242,15 @@ pub enum Inbound {
         device: DeviceId,
         job: JobId,
     },
+    /// Show the job's terminal to a viewer of that size on the peer that asks. The stream that
+    /// carries it is named after the request.
+    View {
+        request: RequestId,
+        device: DeviceId,
+        job: JobId,
+        rows: u16,
+        cols: u16,
+    },
     Answer {
         request: RequestId,
         ok: bool,
@@ -344,11 +358,12 @@ impl Requests {
         self.dirs.retract(device, request);
     }
 
-    /// What personal peers sent this profile's windows: answers to the requests that `mine`
-    /// knows, and, for the window that publishes this profile's jobs, their requests.
+    /// Answers go to their requester, starts to the elected window, and view/move
+    /// requests only to the window that owns the named job.
     pub fn inbox(
         &self,
-        publisher: bool,
+        accepts_starts: bool,
+        owns_job: impl Fn(&JobId) -> bool,
         mine: impl Fn(&RequestId) -> bool,
     ) -> Result<Vec<Inbound>> {
         let Some(config) = self.dirs.config()? else {
@@ -363,7 +378,9 @@ impl Requests {
         {
             let wanted = |note: &Note| match note {
                 Note::Result(answer) => mine(&answer.request),
-                _ => publisher,
+                Note::Start(_) => accepts_starts,
+                Note::Move(moved) => owns_job(&moved.job),
+                Note::View(view) => owns_job(&view.job),
             };
             for note in self.dirs.take_inbox(&peer.device, now, wanted)? {
                 let device = peer.device.clone();
@@ -390,6 +407,13 @@ impl Requests {
                         request: moved.request,
                         device,
                         job: moved.job,
+                    },
+                    Note::View(view) => Inbound::View {
+                        request: view.request,
+                        device,
+                        job: view.job,
+                        rows: view.rows,
+                        cols: view.cols,
                     },
                     Note::Result(answer) => Inbound::Answer {
                         request: answer.request,
@@ -617,6 +641,16 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                 protocol::Timing::DEFAULT,
             )
         }
+        // Runs in a pane: shows the terminal of a paired device's job.
+        Some("view") if args.len() == 2 => {
+            let (device, job) = (args.next().unwrap()?, args.next().unwrap()?);
+            stream::view(&dirs()?, &device.parse()?, &job.parse()?)
+        }
+        // Started by a window: its end of the stream that shows one of its panes elsewhere.
+        Some("stream") if args.len() == 2 => {
+            let (device, stream) = (args.next().unwrap()?, args.next().unwrap()?);
+            stream::bridge(&dirs()?, &device.parse()?, &stream.parse()?)
+        }
         Some("project") => {
             let mut remove = false;
             let mut path = None;
@@ -663,4 +697,16 @@ fn hostname() -> Result<String> {
     Ok(CStr::from_bytes_until_nul(&host)?
         .to_string_lossy()
         .into_owned())
+}
+
+/// Local instance name for the UI. Pairing labels identify other hosts and may differ.
+pub(crate) fn local_host_name() -> &'static str {
+    static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        hostname()
+            .ok()
+            .map(|name| printable(name.trim_end_matches(".local"), 96))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| std::env::consts::OS.to_owned())
+    });
+    &NAME
 }

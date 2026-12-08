@@ -2,6 +2,8 @@
 
 Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
+The top row keeps your open panes together and shows active chats from other windows and paired devices by host, for example `MacBook: refactor parser`. A chat that already has an open viewer is not listed twice. Click a personal remote chat to use it; the agent stays on the named host. Work chips show status, not terminal contents. When the row fills, click the overflow count, or press **F4**, then **a** for **All jobs**.
+
 | Situation | What you see in F4 |
 | --- | --- |
 | A personal job is active on Linux | In **Personal**, `Linux · running` and the pane description. |
@@ -9,9 +11,9 @@ Link Crit profiles to see where your jobs are running without opening their chat
 | An agent is between turns | The row reads `LABEL · idle`. |
 | The owner is reachable but its publishing window has quit | The row reads `LABEL · stopped`. If the pane reopens from the saved workspace, it keeps its Crit ID. |
 | The owner is unreachable | The last known jobs read `Waiting for LABEL`. |
-| You select a linked job | You see the owner, state, whether it is work-linked, and its Crit ID. Press **m** to move a personal job to this device. You cannot preview, open, rename, or close the job from that row. |
+| You select a linked job | In **Personal**, **Enter** opens the agent's live terminal here; **m** moves the job itself here. **Work** shows status only. |
 
-Use `[` and `]` or click the F4 view names to switch views. Only the window that owns the profile’s saved workspace publishes; other windows can still display linked jobs. Silent shell panes are not listed. Closing a pane removes its job from the list.
+**All jobs** lists this profile’s jobs alongside jobs reported by its directly paired profiles, including the last known status of unreachable peers. Use **Local** for this window's project tree, or `[` and `]` for the linked-job filters. Ordinary shell prompts are not jobs. Closing a viewer leaves its host job running.
 
 ## Setup
 
@@ -89,23 +91,23 @@ A peer can fetch only a copy that was offered to it; the rest of the repository 
 
 Either personal device can host a linked project's jobs. Link the project on both devices first.
 
-1. Press **Ctrl+Shift+T** in the project. **Run on** appears under **Program** when a paired personal device has linked the project.
-2. Press **Tab** to change **Run on** from this device to that device.
-3. Choose where the program starts there, then press **Enter**.
+1. On the device you want to **type on**, press **Ctrl+Shift+T** in the linked project.
+2. Choose an agent with **←/→**. Use **↑/↓** to select a row named for the device you want to **run it on**.
+3. Press **Enter**. For example, select **MacBook · its checkout as it is** on Linux to use Linux as the UI and the MacBook as the host.
 
    | Choice | Where the agent starts |
    | --- | --- |
-   | `LABEL: its checkout as it is` | The project's main checkout on that device, untouched. |
-   | `LABEL: send this checkout first` | A copy of the focused checkout, which lands there as a sent checkout does. |
+   | `LABEL · its checkout as it is` | The project's main checkout on that device, untouched. |
+   | `LABEL · send this checkout first` | A copy of the focused checkout, which lands there as a sent checkout does. |
 
-The job is an ordinary pane of the Crit window on the device that runs it. It opens there in its project's tab without taking the focus, and its tab shows the mark of a pane that waits for you. On this device it appears in F4 under **Personal**. To use the job, go to that device's Crit window.
+The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Closing the viewer or losing the link does not end the host's job. Reopen it with **F4 → Personal**, select the job and press **Enter**. Both devices can type into the same session. Viewing does not transfer a chat file.
 
 | Situation | What happens |
 | --- | --- |
 | Crit is not open on that device | `LABEL: Crit is not open there`. Start Crit there with `crit attach` to keep it open without a terminal. |
-| That device runs an older Crit | After 30 seconds: `LABEL: did not answer`. |
+| That device runs an older Crit | It may not answer the request, or may start the agent without returning a terminal. Update Crit and restart its window on both devices. |
 | The agent is disabled in that device's settings | `LABEL: AGENT is disabled in Crit settings there`. |
-| You choose **Terminal** as the program | Crit asks for an agent. A terminal there could not be used from here. |
+| You choose **Terminal** as the program | Choose an agent instead. Only dedicated agent panes support remote terminals. |
 | You press **Esc** while the job starts | The launcher stops waiting. A request that has already left still starts the job. |
 
 ## Move a job
@@ -126,7 +128,7 @@ The checkout lands as a sent checkout does. The chat is installed for the folder
 | Crit does not know which chat the pane has open | Crit refuses. On macOS this includes Claude Code panes that did not reopen a saved chat. |
 | The chat is an OpenCode chat | `OpenCode chats cannot be moved yet`. |
 | The checkout lands but the chat cannot be opened there | The pane stays open on its device. The message names the checkout's path on the other device. |
-| The moved session was the window's last pane | The window closes, as it does when its last pane closes. |
+| You send your last pane to another device | A live view of the hosted agent replaces it. If the peer requested the move instead, the original pane closes normally. |
 | You press **Esc** while the job moves | The dialog closes and the move goes on. |
 
 The chat's files stay in the agent's store on the device the job left. Crit does not remove them.
@@ -139,15 +141,16 @@ A paired profile receives a job’s Crit ID, state, work classification, and sho
 
 For each linked project, a personal peer also receives the ID of its first commit and the path of its checkout.
 
-Chats, prompts, terminal output, and provider chat IDs stay on the owning profile until a job moves. A move gives the receiving personal peer the job's checkout and the agent's chat: its transcript and the files the agent keeps with it.
+A paired personal peer can open a dedicated agent's terminal: its visible screen and subsequent output cross the link, and keys typed on the peer go to the host. Viewing does not copy the agent's stored transcript. An explicit move gives the receiving personal peer the checkout and the agent's chat files.
 
-A paired personal peer can do two things on this device without a confirmation here:
+A paired personal peer can do the following without a confirmation on the host:
 
 - Start an agent in a linked project. Crit starts agents with their permission prompts off.
+- Read and type into a running agent pane, including agents outside a linked project.
 - Ask for one of this device's jobs, which then moves to that peer.
 
-Pair personal profiles only with devices you trust that far. Work profiles neither start nor move jobs, and no personal peer can start or take a job of theirs.
+Pair personal profiles only with devices you trust to control your agents. Work profiles neither open remote terminals nor start or move linked jobs.
 
 ## Later
 
-Not in this version: showing a job's terminal on another device, stopping a paired device's job, moving OpenCode chats, checkpoints, or takeover after shutdown.
+Not in this version: stopping a paired device's job from the dashboard, moving OpenCode chats, checkpoints, or takeover after shutdown.

@@ -1,3 +1,4 @@
+mod all_jobs;
 mod cleanup;
 mod service_stop;
 pub(crate) use service_stop::draw as draw_service_stop;
@@ -14,6 +15,7 @@ pub(crate) use cleanup::draw as draw_cleanup;
 
 use crate::{
     app::{App, Project, Workspace, project_slots},
+    link,
     terminal::Session,
     ui,
 };
@@ -73,8 +75,12 @@ pub enum Action {
     Service(Target, crate::app::ServiceAction),
     /// Move a session of this window to a paired device.
     Move(Target),
-    /// Ask a paired device to move its job, named by Crit ID, here.
-    Fetch(String),
+    /// Focus the pane hosting a local job in this window.
+    OpenJob(link::JobId),
+    /// Ask the named paired device to move its job here.
+    Fetch(link::DeviceId, String),
+    /// Show the named paired device's job terminal in a pane here.
+    View(link::DeviceId, String),
 }
 
 #[derive(Clone)]
@@ -85,6 +91,7 @@ pub struct Overview {
     session: Option<u64>,
     column: Column,
     remote: Option<remote::Selection>,
+    all_jobs: Option<all_jobs::Selection>,
     preview: bool,
     tools: tools::Tools,
     tools_focused: bool,
@@ -113,6 +120,7 @@ impl Overview {
             session: app.focused_session().map(|session| session.id),
             column: Column::Project,
             remote: None,
+            all_jobs: None,
             preview: true,
             tools: tools::Tools::default(),
             tools_focused: false,
@@ -124,6 +132,18 @@ impl Overview {
             resizing: None,
             dragging: None,
         }
+    }
+
+    pub(crate) fn open_all(
+        app: &App,
+        selected: Option<(Option<&link::DeviceId>, &link::JobId)>,
+    ) -> Self {
+        let mut overview = Self::open(app);
+        overview.all_jobs = Some(match selected {
+            Some((device, id)) => all_jobs::Selection::for_job(device, id),
+            None => all_jobs::Selection::first(app),
+        });
+        overview
     }
 
     fn selection<'a>(&self, app: &'a App) -> Selection<'a> {
@@ -255,6 +275,14 @@ impl Overview {
             } else {
                 Action::None
             };
+        }
+        if key.code == KeyCode::Char('a') && key.kind == KeyEventKind::Press {
+            self.toggle_all_jobs(app);
+            return Action::None;
+        }
+        if let Some(selection) = &self.all_jobs {
+            let rows = all_jobs::Rows::new(app, selection);
+            return self.all_jobs_key(app, &rows, key);
         }
         if let Some(rows) = self.linked_rows(app) {
             return self.linked_key(app, &rows, key);
@@ -397,15 +425,20 @@ impl Overview {
             }
             return Action::None;
         }
-        if !app.remote_jobs.is_empty() && !dashboard_fits(bounds) {
+        if !dashboard_fits(bounds) {
             return Action::None;
         }
         let point = Position::new(event.column, event.row);
+        if let Some(selection) = &self.all_jobs {
+            let rows = all_jobs::Rows::new(app, selection);
+            return self.all_jobs_mouse(app, &rows, point, event);
+        }
         if let Some(rows) = self.linked_rows(app) {
             let layout = rows.layout(app, bounds, self.preview);
-            if !self.click_view(app, &layout, point, event) {
-                self.linked_mouse(&rows, layout.linked_rows, point, event);
+            if self.click_view(app, &layout, point, event) {
+                return Action::None;
             }
+            self.linked_mouse(&rows, layout.linked_rows, point, event);
             return Action::None;
         }
         let selected = self.selection(app);
@@ -566,7 +599,8 @@ impl Overview {
     }
 
     pub fn preview_pane<'a>(&self, app: &'a App) -> Option<&'a Session> {
-        if !self.preview || self.help.is_some() || self.remote.is_some() {
+        if !self.preview || self.help.is_some() || self.remote.is_some() || self.all_jobs.is_some()
+        {
             return None;
         }
         let selected = self.selection(app);
@@ -818,23 +852,26 @@ fn shortcuts(
     if layout.rails.iter().flatten().any(|r| r.movable()) {
         add("z", "resize");
     }
+    add("a", "All jobs");
     visit(Rect::new(end, area.y, 6, 1), "?", "keys");
     visit(Rect::new(end + 8, area.y, 8, 1), "Esc", "back");
 }
 
-fn linked_shortcuts(layout: &Layout, mut visit: impl FnMut(Rect, &str, &str)) {
+fn linked_shortcuts(layout: &Layout, interactive: bool, mut visit: impl FnMut(Rect, &str, &str)) {
     let area = layout.footer;
     let mut x = area.x;
     for (key, label) in [
         ("]", "view"),
         ("↑↓", "browse"),
+        ("Enter", "open"),
         ("m", "move here"),
         ("p", "preview"),
         ("v", "layout"),
+        ("a", "All jobs"),
         ("?", "keys"),
         ("Esc", "back"),
     ] {
-        if key == "v" && !layout.can_split {
+        if (key == "v" && !layout.can_split) || (!interactive && matches!(key, "Enter" | "m")) {
             continue;
         }
         let width = (key.width() + 1 + label.width()) as u16;
@@ -1027,12 +1064,18 @@ pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duratio
         preview::help(frame, bounds, offset, theme, help_entries(app));
         return None;
     }
+    if let Some(selection) = &overview.all_jobs {
+        overview.motion.stop();
+        let rows = all_jobs::Rows::new(app, selection);
+        rows.draw(frame, app, overview, bounds, theme);
+        return None;
+    }
     if let Some(rows) = overview.linked_rows(app) {
         overview.motion.stop();
         let layout = rows.layout(app, bounds, overview.preview);
         header(frame, app, &layout, theme);
-        rows.draw(frame, &layout, theme);
-        linked_shortcuts(&layout, |area, key, action| {
+        rows.draw(frame, app, &layout, theme);
+        linked_shortcuts(&layout, rows.interactive(app), |area, key, action| {
             draw_shortcut(frame, area, key, action, theme)
         });
         return None;
@@ -1047,7 +1090,13 @@ pub fn draw(frame: &mut Frame, app: &App, overview: &Overview) -> Option<Duratio
         app.window_focused && app.alert.is_none(),
     );
     header(frame, app, &layout, theme);
-    remote::draw_tabs(frame, &app.remote_jobs, layout.separator, None, theme);
+    remote::draw_tabs(
+        frame,
+        &app.remote_jobs,
+        layout.separator,
+        remote::Tab::Cycle(None),
+        theme,
+    );
     let selection_tick = navigation(
         frame,
         app,
@@ -1169,6 +1218,7 @@ const HELP: &[(&str, &str)] = &[
     ("Click", "Select entry"),
     ("Double-click", "Enter or open"),
     ("Scroll", "Move selection"),
+    ("a", "Toggle All jobs"),
     ("[ / ]", "Switch linked-job views"),
 ];
 

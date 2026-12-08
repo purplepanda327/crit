@@ -117,11 +117,10 @@ AGENT SETTINGS
   ~/.config/crit/settings.json. Workbox uses its own copy in its work home.
 
 LINKED ENVIRONMENTS
-  In F4, Personal and Work show linked jobs from those profiles. A row shows
-  the owner's label and job state (or Waiting for LABEL if unreachable), plus
-  a short pane description. A row cannot be opened, renamed or closed. Only
-  the window that owns the saved workspace publishes; other windows can
-  still see linked jobs. A job stays in its environment until it is moved.
+  The top row includes active chats on directly paired devices, labeled by host.
+  Click a personal chat to open its terminal without moving the agent. Click the
+  overflow count or press F4, then a, for All jobs: this profile's windows and
+  its paired profiles in one list. Remote Work jobs show status only.
 
   Run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.
@@ -149,15 +148,13 @@ LINKED ENVIRONMENTS
   beside it. Ignored files are not sent. The device that paired with --ssh
   or a command opens every connection, so sending to it needs Crit open there.
 
-  A linked project's jobs can run on either device. In New tab, Tab changes
-  Run on from this device to a personal peer that linked the project: the
-  program starts there, in that device's checkout as it is or in a copy of
-  this checkout sent first. Move session to another device (m in F4) sends a
-  session's checkout and chat to the peer, reopens the chat there, and closes
-  it here. On a Personal row in F4, m asks that device to move its job here.
-  Either way the job is an ordinary pane of the Crit window on the device
-  that runs it, so Crit must be open there. An agent in the middle of a
-  turn, a terminal, and a work job do not move.
+  In New tab, select the row named for a paired device and press Enter. The
+  agent runs in that device's linked checkout (or a copy of this checkout)
+  and its live terminal opens here. Closing the viewer does not stop the agent;
+  reopen it with F4 → Personal → Enter. Keep the host Crit window running.
+  To move the job itself instead, press m in F4. Its checkout and chat go to
+  the other device, where the chat resumes. On a Personal row, m asks that
+  device to move its job here. A busy agent, terminal or work job cannot move.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,

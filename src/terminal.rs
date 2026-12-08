@@ -19,7 +19,9 @@ pub(crate) mod posix;
 use std::{
     ffi::OsString,
     io::{Read, Write},
+    net::Shutdown,
     os::fd::{AsRawFd, OwnedFd},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
@@ -206,6 +208,9 @@ pub(crate) fn output_within_input(
 /// is one chunk and a scripted burst can outrun the writer thread, so this
 /// matches the 4 KiB of typed-ahead input a PTY itself buffers.
 const INPUT_QUEUE: usize = 4096;
+/// Chunks of output that may wait for a viewer on another device, at most 8 KiB each. A viewer
+/// that falls further behind is dropped rather than held in memory.
+const MIRROR_QUEUE: usize = 1024;
 
 /// How long an app's synchronized update (DEC mode 2026) holds its pane's frame. An app that
 /// never ends its update must not freeze the pane; terminals bound the mode the same way.
@@ -241,8 +246,16 @@ enum ColorQuery {
 
 pub type Parser = vt100::Parser<Responses>;
 
+pub(crate) struct RemoteHost {
+    pub label: String,
+    pub device: crate::link::DeviceId,
+    pub job: crate::link::JobId,
+}
+
 pub struct Session {
     pub label: Option<String>,
+    /// Execution host of a mirrored pane. Kept separate from its user-editable title.
+    pub(crate) remote_host: Option<RemoteHost>,
     pub id: u64,
     pub kind: String,
     pub launch_cwd: PathBuf,
@@ -440,6 +453,8 @@ impl Session {
         let (input, queue) = std::sync::mpsc::sync_channel(INPUT_QUEUE);
         let mut responses = Responses::new(input.clone());
         responses.track_codex = kind == "codex";
+        // Terminal queries and clipboard writes belong to the device running the program.
+        responses.muted = kind == "remote";
         if kind == "shell"
             && let Some(fd) = pair.master.as_raw_fd()
         {
@@ -461,6 +476,7 @@ impl Session {
         let reader_output = output.clone();
         let reader_quiet = quiet_since.clone();
         let wait_alive = alive.clone();
+        let wait_parser = parser.clone();
         let wait_tx = tx.clone();
         #[cfg(target_os = "linux")]
         let limit_tx = tx.clone();
@@ -487,6 +503,15 @@ impl Session {
                             let (copy, title, status, wake) = {
                                 let mut parser = reader_parser.lock();
                                 parser.process(&buffer[..count]);
+                                let mirrors = &mut parser.callbacks_mut().mirrors;
+                                if !mirrors.is_empty() {
+                                    let bytes: Arc<[u8]> = buffer[..count].into();
+                                    // Dropping a slow viewer shuts down both workers without
+                                    // waiting for them on the PTY reader.
+                                    mirrors.retain(|mirror| {
+                                        mirror.output.try_send(bytes.clone()).is_ok()
+                                    });
+                                }
                                 // A resized pane is drawn once its app's output has gone quiet.
                                 reader_quiet.store(clock(), Ordering::Release);
                                 // Terminal setup (alternate screen, mouse modes, queries) and
@@ -554,6 +579,7 @@ impl Session {
                         }
                     }
                 }
+                reader_parser.lock().callbacks_mut().mirrors.clear();
             })
             .map_err(abandon)?;
         // A background job can hold the PTY open after the child has exited, so
@@ -572,6 +598,7 @@ impl Session {
                     Err(error) => (error.to_string(), false),
                 };
                 wait_alive.store(false, Ordering::Release);
+                wait_parser.lock().callbacks_mut().mirrors.clear();
                 let _ = wait_tx.send(Event::Exited {
                     session: id,
                     code,
@@ -586,6 +613,7 @@ impl Session {
         }
         Ok(Self {
             label: None,
+            remote_host: None,
             id,
             kind: kind.into(),
             launch_cwd: cwd.to_owned(),
@@ -629,7 +657,114 @@ impl Session {
         }
     }
 
+    /// Mirrors this pane to a viewer on another device, whose terminal has `size` rows and
+    /// columns. The socket carries the screen as it is and then what the program prints, and
+    /// brings back input to the program, each as the frames of
+    /// `link::stream`. `Event::ViewResized` and `Event::ViewClosed` report what the viewer does.
+    pub fn mirror(
+        &mut self,
+        size: (u16, u16),
+        socket: UnixStream,
+        tx: SyncSender<Event>,
+    ) -> Result<()> {
+        use crate::link::stream::{DATA, RESIZE, frame_size, read_frame, valid_size, write_frame};
+        ensure!(valid_size(size.0, size.1), "invalid viewer size");
+        ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
+        self.set_size(size.0, size.1)?;
+        let id = self.id;
+        let (output, printed) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(MIRROR_QUEUE);
+        let connection = Arc::new(MirrorConnection {
+            socket,
+            closed: AtomicBool::new(false),
+        });
+        let write_connection = connection.clone();
+        let write_tx = tx.clone();
+        std::thread::Builder::new()
+            .name(format!("pty-mirror-{id}"))
+            .spawn(move || {
+                for bytes in printed {
+                    if write_frame(&write_connection.socket, DATA, &bytes).is_err() {
+                        break;
+                    }
+                }
+                write_connection.end(id, &write_tx);
+            })?;
+        let input = self.input.clone();
+        let read_connection = connection.clone();
+        std::thread::Builder::new()
+            .name(format!("pty-viewer-{id}"))
+            .spawn(move || {
+                let mut payload = Vec::new();
+                while let Ok(Some(kind)) = read_frame(&read_connection.socket, &mut payload) {
+                    let sent = match kind {
+                        DATA if payload.is_empty() => true,
+                        DATA => input
+                            .try_send(Input::Bytes(std::mem::take(&mut payload)))
+                            .is_ok(),
+                        RESIZE => {
+                            let (rows, cols) = frame_size(&payload).unwrap();
+                            tx.send(Event::ViewResized {
+                                session: id,
+                                rows,
+                                cols,
+                            })
+                            .is_ok()
+                        }
+                        _ => unreachable!("read_frame validated the frame kind"),
+                    };
+                    if !sent {
+                        break;
+                    }
+                }
+                read_connection.end(id, &tx);
+            })?;
+        let mut parser = self.parser.lock();
+        ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
+        let screen = parser.screen();
+        let alternate = screen.alternate_screen();
+        let mut shown = Vec::new();
+        if alternate {
+            shown.extend_from_slice(b"\x1b[?1049h");
+        }
+        shown.extend_from_slice(&screen.state_formatted());
+        let keyboard = parser.callbacks().keyboard_flags(alternate);
+        if keyboard != 0 {
+            write!(shown, "\x1b[>{keyboard}u")?;
+        }
+        // Under the lock of the reader, so that the viewer misses no byte and gets none twice.
+        let _ = output.try_send(shown.into());
+        parser
+            .callbacks_mut()
+            .mirrors
+            .push(Mirror { output, connection });
+        Ok(())
+    }
+
+    /// Sizes the pane for its viewer on another device.
+    pub fn fit_viewer(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if !self.parser.lock().callbacks().has_viewer() {
+            return Ok(());
+        }
+        self.set_size(rows, cols)
+    }
+
+    /// A viewer left. Without any, this window's layout sizes the pane again.
+    pub fn viewer_left(&mut self) {
+        self.parser
+            .lock()
+            .callbacks_mut()
+            .mirrors
+            .retain(|mirror| !mirror.connection.closed.load(Ordering::Acquire));
+    }
+
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if self.size == (rows.max(2), cols.max(2)) || self.parser.lock().callbacks().has_viewer() {
+            return Ok(());
+        }
+        self.set_size(rows, cols)
+    }
+
+    fn set_size(&mut self, rows: u16, cols: u16) -> Result<()> {
         let size = (rows.max(2), cols.max(2));
         if self.size != size {
             // SIGWINCH can trigger an immediate repaint. Do not let the reader
@@ -1325,6 +1460,7 @@ fn pane_arguments(args: &[OsString]) -> Result<(u32, Option<u64>, &[OsString])> 
 #[cfg(target_os = "linux")]
 impl Drop for Session {
     fn drop(&mut self) {
+        self.parser.lock().callbacks_mut().mirrors.clear();
         // A pidfd can never signal an unrelated process after PID reuse. The supervisor,
         // not the window, owns all descendant cleanup, including after its leader exits.
         signal_fd(&self.supervisor, libc::SIGTERM);
@@ -1345,6 +1481,7 @@ impl Drop for Session {
 #[cfg(not(target_os = "linux"))]
 impl Drop for Session {
     fn drop(&mut self) {
+        self.parser.lock().callbacks_mut().mirrors.clear();
         if self.supervisor.terminate() {
             let mut reapers = REAPERS.lock();
             reapers.retain(|child| !child.is_reaped());
@@ -1463,6 +1600,10 @@ pub struct Responses {
     sync: Arc<AtomicU64>,
     /// An open update has actually delayed a frame. Wake it once when the update ends.
     wake_on_sync_end: bool,
+    /// Suppress replies and clipboard writes in a viewer: see `Session::spawn`.
+    muted: bool,
+    /// Where the program's output goes besides the screen: see `Session::mirror`.
+    mirrors: Vec<Mirror>,
 }
 
 impl Responses {
@@ -1478,10 +1619,44 @@ impl Responses {
             clipboard: None,
             sync: Arc::new(AtomicU64::new(0)),
             wake_on_sync_end: false,
+            muted: false,
+            mirrors: Vec::new(),
         }
     }
+
+    fn has_viewer(&self) -> bool {
+        self.mirrors
+            .iter()
+            .any(|mirror| !mirror.connection.closed.load(Ordering::Acquire))
+    }
+
     fn keyboard_flags(&self, alternate_screen: bool) -> u16 {
         self.keyboard[usize::from(alternate_screen)].flags
+    }
+}
+
+struct MirrorConnection {
+    socket: UnixStream,
+    closed: AtomicBool,
+}
+
+impl MirrorConnection {
+    fn end(&self, session: u64, tx: &SyncSender<Event>) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.socket.shutdown(Shutdown::Both);
+            let _ = tx.send(Event::ViewClosed(session));
+        }
+    }
+}
+
+struct Mirror {
+    output: SyncSender<Arc<[u8]>>,
+    connection: Arc<MirrorConnection>,
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        let _ = self.connection.socket.shutdown(Shutdown::Both);
     }
 }
 
@@ -1543,6 +1718,10 @@ impl vt100::Callbacks for Responses {
     }
 
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        // A linked program owns the host clipboard, not the viewer's.
+        if self.muted {
+            return;
+        }
         // Clipboard queries intentionally keep the trait's no-op implementation.
         // Parsing must not write to stdout; the reader loop forwards the latest
         // copy once it has released the parser lock.
@@ -1636,7 +1815,9 @@ impl vt100::Callbacks for Responses {
             }
             _ => return,
         };
-        let _ = self.input.try_send(Input::Bytes(reply));
+        if !self.muted {
+            let _ = self.input.try_send(Input::Bytes(reply));
+        }
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
@@ -1655,7 +1836,9 @@ impl vt100::Callbacks for Responses {
             [b"10", b"?", b"?"] => Input::DefaultColor(ColorQuery::Both),
             _ => return,
         };
-        let _ = self.input.try_send(input);
+        if !self.muted {
+            let _ = self.input.try_send(input);
+        }
     }
 }
 
@@ -2313,6 +2496,14 @@ mod tests {
             parser.callbacks().clipboard,
             Some((b"c".to_vec(), b"Zm9v".to_vec()))
         );
+    }
+
+    #[test]
+    fn linked_output_does_not_copy_to_the_viewer_clipboard() {
+        let (mut parser, _) = response_parser();
+        parser.callbacks_mut().muted = true;
+        parser.process(b"\x1b]52;c;Zm9v\x07");
+        assert!(parser.callbacks().clipboard.is_none());
     }
 
     #[test]

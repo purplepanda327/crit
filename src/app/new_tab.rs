@@ -6,10 +6,10 @@ pub enum NewTabDestination {
     Folder,
     NewWorktree,
     ExistingWorktree,
-    /// On a paired device: the project's main checkout there, as it is.
-    HostCheckout,
-    /// On a paired device: a copy of the focused checkout, sent there first.
-    SendCheckout,
+    /// On the paired device `hosts[i]`: the project's main checkout there, as it is.
+    HostCheckout(usize),
+    /// On the paired device `hosts[i]`: a copy of the focused checkout, sent there first.
+    SendCheckout(usize),
 }
 
 const DESTINATIONS: &[NewTabDestination] = &[
@@ -17,11 +17,6 @@ const DESTINATIONS: &[NewTabDestination] = &[
     NewTabDestination::Folder,
     NewTabDestination::NewWorktree,
     NewTabDestination::ExistingWorktree,
-];
-
-const REMOTE: &[NewTabDestination] = &[
-    NewTabDestination::HostCheckout,
-    NewTabDestination::SendCheckout,
 ];
 
 pub enum NewTabStep {
@@ -40,7 +35,8 @@ pub enum NewTabStep {
 
 pub struct NewTabPicker {
     pub step: NewTabStep,
-    pub destinations: &'static [NewTabDestination],
+    /// Where the tab can open: on this device, then two rows for each of `hosts`.
+    pub destinations: Vec<NewTabDestination>,
     pub selected: usize,
     pub programs: Vec<AgentKind>,
     pub program: usize,
@@ -49,15 +45,11 @@ pub struct NewTabPicker {
     pub error: Option<String>,
     /// The paired devices that can host this project.
     pub hosts: Vec<link::Host>,
-    /// Where the tab's program runs: one of `hosts`, or this device.
-    pub host: Option<usize>,
     pub(crate) pointer: NewTabPointer,
     explicit_program: bool,
     base: PathBuf,
     repository: Option<worktree::Repository>,
     origin: String,
-    /// The destinations on this device.
-    local: &'static [NewTabDestination],
     /// The project's main checkout, by which paired devices know the project.
     checkout: PathBuf,
 }
@@ -85,14 +77,18 @@ impl NewTabPicker {
         } else {
             &DESTINATIONS[..2]
         };
-        // A project that no paired device holds simply has no choice of device.
+        // A project that no paired device holds simply has no rows for one.
         let (checkout, hosts) = app.link_hosts(None).unwrap_or_default();
+        let remote = (0..hosts.len()).flat_map(|host| {
+            [
+                NewTabDestination::HostCheckout(host),
+                NewTabDestination::SendCheckout(host),
+            ]
+        });
         Ok(Self {
             step: NewTabStep::Destinations,
-            destinations: local,
+            destinations: local.iter().copied().chain(remote).collect(),
             hosts,
-            host: None,
-            local,
             checkout,
             selected: 0,
             programs,
@@ -167,23 +163,6 @@ impl NewTabPicker {
             self.select_program((self.program + offset) % count);
             return Ok(Outcome::Stay);
         }
-        if key.code == KeyCode::Tab
-            && matches!(self.step, NewTabStep::Destinations)
-            && !self.hosts.is_empty()
-        {
-            self.host = match self.host {
-                None => Some(0),
-                Some(host) => Some(host + 1).filter(|next| *next < self.hosts.len()),
-            };
-            self.destinations = if self.host.is_some() {
-                REMOTE
-            } else {
-                self.local
-            };
-            self.selected = 0;
-            self.pointer.invalidate();
-            return Ok(Outcome::Stay);
-        }
         match &mut self.step {
             NewTabStep::Destinations => {
                 navigate(key, &mut self.selected, self.destinations.len());
@@ -226,15 +205,12 @@ impl NewTabPicker {
                                 selected: 0,
                             };
                         }
-                        destination @ (NewTabDestination::HostCheckout
-                        | NewTabDestination::SendCheckout) => {
-                            let host = self
-                                .host
-                                .and_then(|host| self.hosts.get(host))
-                                .context("Choose a device")?;
-                            let send = (destination == NewTabDestination::SendCheckout)
+                        destination @ (NewTabDestination::HostCheckout(host)
+                        | NewTabDestination::SendCheckout(host)) => {
+                            let send = matches!(destination, NewTabDestination::SendCheckout(_))
                                 .then_some(self.base.as_path());
                             let program = self.programs[self.program];
+                            let host = &self.hosts[host];
                             self.opening =
                                 Some(app.launch_on(host, &self.checkout, send, program)?);
                         }

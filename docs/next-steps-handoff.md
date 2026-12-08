@@ -7,11 +7,11 @@ Read this first when continuing on another machine. It records what is built, wh
 | Area | State | Details |
 | --- | --- | --- |
 | Linked environments | Built and tested on Linux | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| Project links, `crit link send` | Built and tested on the Mac. The desktop still runs the older Crit. | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| Offloading jobs | Starting a job on a peer and moving a job with its chat are built, and tested on the Mac between two local profiles. Not yet run between the MacBook and the desktop. | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| macOS build | Type-checks for `aarch64-apple-darwin` from Linux. Never linked or run on a Mac. | [macos-port-handoff.md](macos-port-handoff.md) |
+| Project links, `crit link send` | Available on Linux and macOS. | [linked-instances-handoff.md](linked-instances-handoff.md) |
+| Offloading jobs | Start a job elsewhere, attach a viewer without transferring its chat, or explicitly move it. | [linked-instances-handoff.md](linked-instances-handoff.md) |
+| macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Not built. Design below. | `src/attached.rs` is today's manual `crit attach` |
-| Usage, jobs table, stop | Not built. Design below. | |
+| Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Hardware usage and remote stop remain unimplemented. | |
 
 Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-targets`, and `TMPDIR=/tmp cargo test` (482 unit tests, 3 link, 8 CLI, 5 checks, 26 terminal). The short `TMPDIR` keeps test sockets within the Unix pathname limit.
 
@@ -19,7 +19,7 @@ Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-t
 
 1. Crit is the one place to see every job on every paired device. Either personal device can host a job for the other: a job can be started on the other device, and a running job can be moved there with its code and chat. This replaces the earlier decision that a job never moves.
 2. Crit moves code between personal devices itself. Projects are linked, so a transfer lands in the checkout the receiver already has. Crit never clones. Everything travels over SSH connections that the MacBook opens; the MacBook runs no SSH server.
-3. Company jobs appear only in the **Work** view and are never offloaded. Work chats and prompts never leave their environment. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
+3. Company job **status** can appear in the global row, **All jobs**, and **Work**, never in **Personal**. Work chats and prompts never leave their environment and Work jobs are never offloaded. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
 4. Crit runs natively on Linux and macOS.
 5. Keeping chats running must be automatic. The owner never types a tmux command or key.
 6. There is one place to see all jobs with each machine's hardware use, and to stop any job from any device.
@@ -98,7 +98,7 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 
 ### 6. Offloading
 
-Built: project links, `crit link send` in both directions, starting a job on a peer (**Run on** in New tab), and moving a job with its chat in both directions (`m` in F4, **Move session to another device**). See [linked-instances-handoff.md](linked-instances-handoff.md).
+Built: project links, `crit link send` in both directions, starting a job from a paired-device row in New tab, opening its live terminal (**Enter** in F4 → Personal), and moving a job with its chat (`m` in F4). See [linked-instances-handoff.md](linked-instances-handoff.md).
 
 How a transfer works, for whoever continues:
 
@@ -106,18 +106,18 @@ How a transfer works, for whoever continues:
 - The side that holds the snapshot runs `git upload-pack` with every other ref hidden. The receiver runs `git fetch` over the connection's own descriptors (`fd::IN,OUT`) and then lands the snapshot (`src/link/sync.rs`). No side runs `receive-pack`.
 - The MacBook opens every connection. To send toward the MacBook, the desktop writes an offer in its state directory, its status session sends `{"type":"offer"}`, and the MacBook's session starts `crit link pull`, which fetches, lands, and reports the outcome on a third connection.
 - A chat never enters Git. `src/chat_transfer.rs` packs an agent's chat into named files and installs such a pack for another folder. After the checkout has landed, the files cross on a connection of their own (`{"type":"chat"}`): the MacBook sends them for the landed path, or fetches the pack that the desktop keeps beside its offer (`offers/DEVICE/SNAPSHOT.chat`, with `"chat":true` in the offer).
-- A window asks a peer's window for something through spool files: `link/outbox/DEVICE/REQUEST.json` waits for the endpoint that holds the connection, crosses as one status-session message (`start`, `move`, `result`), and waits in `link/inbox/DEVICE/` for the window that publishes that profile's jobs, which reads it about once a second. A request older than 30 seconds is dropped. `src/app/offload.rs` holds the window's side.
+- Requests use profile-local outboxes and inboxes. One window receives remote launches; job-specific requests go to the window hosting that job. A terminal viewer opens a separate authenticated stream, not a chat transfer.
 - A window sends a checkout by running `crit link offload DEVICE PATH [AGENT CHAT]` as a child process, which prints the outcome as one JSON line.
 
 Remaining, in order:
 
-1. **Show a hosted job's terminal on the other device.** Open decision: the MacBook can run `ssh -t desktop …`, but the desktop cannot reach a MacBook that runs no SSH server. Either turn on Remote Login on the Mac or relay the terminal over a connection the Mac opens. Hosted jobs also need to outlive the window that started them, which is item 2 above (automatic persistence).
+1. **Host persistence.** The initiating window can disconnect; the host's Crit window must stay open. See item 2 above.
 2. **Know every pane's chat on macOS.** Claude Code panes that did not reopen a saved chat cannot move from the Mac, because the Mac port has no live chat tracking for them (see [macos-port-handoff.md](macos-port-handoff.md)).
 3. **Move OpenCode chats.**
 
 ## Things to know
 
-- Only the window that owns the saved workspace publishes its jobs. A second window of the same profile displays linked jobs but its own panes are not listed elsewhere.
+- The profile shares job status across its open windows. A second window keeps a separate workspace, not a separate list of linked chats.
 - Saved workspaces now carry a `job` ID per pane. An older Crit refuses such a file and disables saving, so install this version in every profile that shares a state directory.
 - Pairing needs `crit` on the `PATH` of non-interactive SSH sessions. Otherwise pair with the full path: `crit link pair Linux --code CODE -- ssh -o BatchMode=yes desktop /full/path/to/crit link serve`.
 - The Workbox pairings have not been run. The desktop reaches Workbox with `workbox run -- crit link serve`, which passes standard input and output through and needs Workbox running. `workbox crit` passes only its listed subcommands to Crit, and `link` is not one of them. From the MacBook, `--ssh workbox` runs the same command through Workbox’s SSH server. That server starts Workbox when it is stopped, so a paired MacBook keeps Workbox running while Crit is open there.

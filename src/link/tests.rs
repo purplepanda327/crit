@@ -127,10 +127,10 @@ fn await_condition(mut condition: impl FnMut() -> bool) {
 }
 
 #[test]
-fn workbox_enrollment_is_explicit_and_publisher_is_exclusive() {
+fn workbox_enrollment_is_explicit_and_saved_activity_is_canonical() {
     let (_temp, dirs) = dirs();
     assert!(
-        Runtime::start(&dirs.config, &dirs.state, || {})
+        Runtime::start(&dirs.config, &dirs.state, true, || {})
             .unwrap()
             .is_none()
     );
@@ -144,22 +144,19 @@ fn workbox_enrollment_is_explicit_and_publisher_is_exclusive() {
     dirs.init(true, || Ok("workbox".into())).unwrap();
     assert!(dirs.config().unwrap().unwrap().work);
     assert!(dirs.init(true, || Ok("workbox".into())).is_err());
-    let runtime = Runtime::start(&dirs.config, &dirs.state, || {})
+    let mut runtime = Runtime::start(&dirs.config, &dirs.state, true, || {})
         .unwrap()
         .unwrap();
-    assert!(
-        Runtime::start(&dirs.config, &dirs.state, || {})
-            .unwrap()
-            .is_none()
-    );
 
     let first = published(CALLER, true);
     let second = published(OTHER, true);
-    runtime.publish(&[first.clone(), second.clone()]).unwrap();
-    let path = dirs.state.join("link/activity.json");
+    runtime
+        .publish(vec![first.clone(), second.clone()])
+        .unwrap();
+    let path = dirs.activity_path();
     let inode = fs::metadata(&path).unwrap().ino();
-    runtime.publish(&[second, first]).unwrap();
-    assert!(runtime.publish(&[published(OTHER, false)]).is_err());
+    runtime.publish(vec![second, first]).unwrap();
+    assert!(runtime.publish(vec![published(OTHER, false)]).is_err());
     assert_eq!(
         fs::metadata(path).unwrap().ino(),
         inode,
@@ -167,10 +164,169 @@ fn workbox_enrollment_is_explicit_and_publisher_is_exclusive() {
     );
     drop(runtime);
     assert!(
-        Runtime::start(&dirs.config, &dirs.state, || {})
+        Runtime::start(&dirs.config, &dirs.state, true, || {})
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn windows_share_only_their_profiles_inventory_and_route_requests_to_the_owner() {
+    let (temp, dirs) = dirs();
+    init(&dirs, false);
+    // A command-paired peer records every status on the outbound connection.
+    // Only one window should dial it at a time, including after the first quits.
+    let log = temp.path().join("outgoing");
+    let welcome = json!({"type":"welcome","device":CALLER,"work":false});
+    let command = vec![
+        "sh".into(),
+        "-c".into(),
+        r#"read -r hello || exit 1; printf '%s\n' "$1"; while IFS= read -r frame; do printf '%s\n' "$frame" >> "$2"; done"#.into(),
+        "link-fixture".into(),
+        welcome.to_string(),
+        log.to_str().unwrap().into(),
+    ];
+    install_peer(&dirs, "Mac", CALLER, false, Some(command));
+    let received = |jobs: Value| {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|frame| frame["jobs"] == jobs)
+            })
+    };
+    dirs.link_project(project(PROJECT, "/linux/crit")).unwrap();
+    let timing = Timing {
+        tick: Duration::from_millis(5),
+        ..Timing::DEFAULT
+    };
+    let open = |saved| {
+        Runtime::with_timing(dirs.clone(), saved, || {}, timing, || NOW)
+            .unwrap()
+            .unwrap()
+    };
+    let mut owner = open(true);
+    let mut other = open(false);
+    let a = published(CALLER, false);
+    let b = published(OTHER, false);
+    owner.publish(vec![a.clone()]).unwrap();
+    other.publish(vec![b.clone()]).unwrap();
+    assert_eq!(
+        other.refresh_inventory().unwrap().unwrap(),
+        [a.clone(), b.clone()]
+    );
+
+    // Different XDG_CONFIG_HOMEs can share an XDG_STATE_HOME, even on the same host.
+    let work = Dirs::new(&temp.path().join("work-config"), &dirs.state);
+    init(&work, true);
+    let mut isolated = Runtime::with_timing(work, false, || {}, timing, || NOW)
+        .unwrap()
+        .unwrap();
+    assert!(isolated.refresh_inventory().unwrap().unwrap().is_empty());
+    assert!(isolated.accepts_starts());
+    let (mut peer, serve) = server(&dirs, timing, SystemTime::now());
+    send(&mut peer, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut peer)["type"], "welcome");
+    assert_eq!(recv_type(&mut peer, "jobs")["jobs"], json!([a, b]));
+    await_condition(|| received(json!([a, b])));
+    let requests = Requests::new(&dirs.config, &dirs.state);
+    let start = RequestId::random().unwrap();
+    send(
+        &mut peer,
+        &json!({"type":"start","request":start,"project":PROJECT,"program":"codex"}),
+    );
+    for kind in ["move", "view"] {
+        let request = RequestId::random().unwrap();
+        send(
+            &mut peer,
+            &json!({"type":kind,"request":request,"job":b.id,"rows":12,"cols":40}),
+        );
+    }
+    // Make sure all three requests have reached the profile before the wrong
+    // window polls first, so the assertion actually exercises spool routing.
+    send(&mut peer, &json!({"type":"jobs","jobs":[]}));
+    await_condition(|| peer_view(&dirs, SystemTime::now())[0].reachable);
+    let starts = requests
+        .inbox(owner.accepts_starts(), |id| *id == a.id, |_| false)
+        .unwrap();
+    assert!(matches!(&starts[..], [Inbound::Start { request, .. }] if *request == start));
+    let targeted = requests
+        .inbox(other.accepts_starts(), |id| *id == b.id, |_| false)
+        .unwrap();
+    assert_eq!(targeted.len(), 2);
+    assert!(
+        targeted
+            .iter()
+            .any(|note| matches!(note, Inbound::Move { job, .. } if *job == b.id))
+    );
+    assert!(
+        targeted
+            .iter()
+            .any(|note| matches!(note, Inbound::View { job, .. } if *job == b.id))
+    );
+
+    drop(owner);
+    await_condition(|| other.accepts_starts());
+    let mut stopped = a.clone();
+    stopped.state = JobState::Stopped;
+    assert_eq!(
+        other.refresh_inventory().unwrap().unwrap(),
+        [stopped.clone(), b.clone()]
+    );
+    assert_eq!(recv_type(&mut peer, "jobs")["jobs"], json!([stopped, b]));
+    await_condition(|| received(json!([stopped, b])));
+    let mut reopened = open(true);
+    reopened.publish(vec![a.clone()]).unwrap();
+    drop(other);
+    await_condition(|| reopened.accepts_starts());
+    assert_eq!(dirs.outgoing(false, true).unwrap(), [a]);
+    peer.get_mut().shutdown(Shutdown::Write).unwrap();
+    serve.join().unwrap().unwrap();
+}
+
+#[test]
+fn crashed_independent_windows_leave_no_stopped_or_running_rows() {
+    const CHILD: &str = "CRIT_INVENTORY_CRASH_TEST_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let mut window = Runtime::start(&root.join("config"), &root.join("state"), false, || {})
+            .unwrap()
+            .unwrap();
+        window.publish(vec![published(OTHER, false)]).unwrap();
+        // The parent kills this process after its rows have reached a sibling;
+        // EOF lets the fixture exit if the parent fails an assertion first.
+        io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+    let (temp, dirs) = dirs();
+    init(&dirs, false);
+    let mut survivor = Runtime::start(&dirs.config, &dirs.state, false, || {})
+        .unwrap()
+        .unwrap();
+    let job = published(CALLER, false);
+    survivor.publish(vec![job.clone()]).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "link::tests::crashed_independent_windows_leave_no_stopped_or_running_rows",
+        ])
+        .env(CHILD, temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let both = [job.clone(), published(OTHER, false)];
+    await_condition(|| {
+        survivor
+            .refresh_inventory()
+            .unwrap()
+            .is_some_and(|jobs| jobs == both)
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(survivor.refresh_inventory().unwrap().unwrap(), [job]);
+    drop(survivor);
+    assert!(dirs.outgoing(false, false).unwrap().is_empty());
 }
 
 #[test]
@@ -188,7 +344,7 @@ fn authentication_failures_are_indistinguishable_and_do_not_enroll_callers() {
     let later = NOW + Duration::from_secs(600);
     refusal(&dirs, Some(pair(OTHER, &expired)), later);
     let code = dirs.invite("Fresh", later).unwrap();
-    let invite_text = fs::read_to_string(dirs.state.join("link/invites.json")).unwrap();
+    let invite_text = fs::read_to_string(dirs.root.join("invites.json")).unwrap();
     assert!(!invite_text.contains(&code));
     assert!(dirs.invite("Fresh", later).is_err());
     let (mut client, serve) = server(&dirs, Timing::DEFAULT, later);
@@ -198,7 +354,7 @@ fn authentication_failures_are_indistinguishable_and_do_not_enroll_callers() {
     let distinct_device = "33333333333333333333333333333333";
     refusal(&dirs, Some(pair(distinct_device, &code)), later);
     assert_eq!(dirs.config().unwrap().unwrap().peers.len(), 2);
-    assert!(!dirs.state.join("link/peers").exists());
+    assert!(!dirs.root.join("peers").exists());
 }
 
 #[test]
@@ -222,7 +378,7 @@ fn invalid_status_preserves_allowlisted_rows_and_a_silent_peer_goes_stale() {
     let stale = peer_view(&dirs, NOW + Timing::DEFAULT.stale);
     assert!(!stale[0].reachable);
     assert_eq!(stale[0].row_text(&stale[0].jobs[0]), "Waiting for Workbox");
-    let path = dirs.state.join(format!("link/peers/{CALLER}.json"));
+    let path = dirs.root.join(format!("peers/{CALLER}.json"));
     let cached = fs::read_to_string(&path).unwrap();
     assert!(!cached.contains("ignore me"));
 
@@ -301,6 +457,7 @@ fn a_dropped_transport_redials_without_duplicate_rows_and_dies_with_the_runtime(
     let wake_now = now.clone();
     let runtime = Runtime::with_timing(
         dirs.clone(),
+        true,
         move || {
             let status = wake_dirs
                 .view(
@@ -364,6 +521,7 @@ fn dropping_or_unpairing_interrupts_a_blocked_dialer_and_reaps_the_child() {
         let (wake, event) = mpsc::channel();
         let runtime = Runtime::with_timing(
             dirs.clone(),
+            true,
             move || {
                 let _ = wake.send(());
             },
@@ -551,7 +709,7 @@ fn linked_projects_match_a_peers_by_first_commit_and_each_session_starts_without
         linked(None, Some("/linux/other")),
     ];
     await_condition(|| project_view(&dirs) == both);
-    let cached = dirs.state.join(format!("link/projects/{CALLER}.json"));
+    let cached = dirs.root.join(format!("projects/{CALLER}.json"));
     assert!(!fs::read_to_string(&cached).unwrap().contains("ignore me"));
 
     let many: Vec<_> = (0..65)
@@ -629,7 +787,7 @@ fn work_profiles_neither_link_projects_nor_learn_a_peers() {
             peers: Vec::new(),
         }]
     );
-    assert!(!dirs.state.join("link/projects").exists());
+    assert!(!dirs.root.join("projects").exists());
 }
 
 fn recv_type(socket: &mut BufReader<UnixStream>, wanted: &str) -> Value {
@@ -688,9 +846,14 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
         recv_type(&mut client, "result"),
         json!({"type":"result", "request":ASKED, "ok":false, "text":"Crit is not open there"})
     );
-    assert!(requests.inbox(true, |_| false).unwrap().is_empty());
+    assert!(
+        requests
+            .inbox(true, |_| true, |_| false)
+            .unwrap()
+            .is_empty()
+    );
 
-    let _publisher = dirs.try_publish_lock().unwrap().unwrap();
+    let _publisher = dirs.register(true).unwrap();
     for invalid in [
         json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"codex", "path":"relative"}),
         json!({"type":"start", "request":ASKED, "project":PROJECT, "program":"rm -rf"}),
@@ -708,10 +871,17 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
     // A window that does not publish leaves a peer's requests to the one that does.
     let mut inbound = Vec::new();
     await_condition(|| {
-        assert!(requests.inbox(false, |_| false).unwrap().is_empty());
-        inbound.extend(requests.inbox(true, |_| false).unwrap());
+        assert!(
+            requests
+                .inbox(false, |_| false, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        inbound.extend(requests.inbox(true, |_| true, |_| false).unwrap());
         inbound.len() == 2
     });
+    // Independent inbox files have no delivery order.
+    inbound.sort_unstable_by_key(|note| !matches!(note, Inbound::Start { .. }));
     let [
         Inbound::Start {
             request: started,
@@ -751,7 +921,12 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
         let (requests, closed) = (requests.clone(), Arc::clone(&closed));
         thread::spawn(move || {
             while !closed.load(Ordering::Acquire) {
-                assert!(requests.inbox(true, |_| false).unwrap().is_empty());
+                assert!(
+                    requests
+                        .inbox(true, |_| true, |_| false)
+                        .unwrap()
+                        .is_empty()
+                );
                 thread::sleep(Duration::from_millis(2));
             }
         })
@@ -777,8 +952,17 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
     );
     let mut answers = Vec::new();
     await_condition(|| {
-        assert!(requests.inbox(true, |_| false).unwrap().is_empty());
-        answers.extend(requests.inbox(false, |known| *known == request).unwrap());
+        assert!(
+            requests
+                .inbox(true, |_| true, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        answers.extend(
+            requests
+                .inbox(false, |_| false, |known| *known == request)
+                .unwrap(),
+        );
         !answers.is_empty()
     });
     assert!(
@@ -788,7 +972,7 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
     client.get_mut().shutdown(Shutdown::Write).unwrap();
     session.join().unwrap().unwrap();
     dirs.unpair("Linux").unwrap();
-    assert!(!dirs.state.join(format!("link/inbox/{CALLER}")).exists());
+    assert!(!dirs.root.join(format!("inbox/{CALLER}")).exists());
 }
 
 #[test]
@@ -797,7 +981,7 @@ fn a_work_peer_can_neither_start_nor_move_a_job() {
     init(&dirs, false);
     install_peer(&dirs, "Workbox", CALLER, true, None);
     dirs.link_project(project(PROJECT, "/mac/crit")).unwrap();
-    let _publisher = dirs.try_publish_lock().unwrap().unwrap();
+    let _publisher = dirs.register(true).unwrap();
     let requests = Requests::new(&dirs.config, &dirs.state);
     let device: DeviceId = CALLER.parse().unwrap();
     requests
@@ -832,6 +1016,6 @@ fn a_work_peer_can_neither_start_nor_move_a_job() {
         assert!(line.starts_with("{\"type\":\"jobs\""), "{line}");
         line.clear();
     }
-    assert!(!dirs.state.join("link/inbox").exists());
-    assert!(requests.inbox(true, |_| true).unwrap().is_empty());
+    assert!(!dirs.root.join("inbox").exists());
+    assert!(requests.inbox(true, |_| true, |_| true).unwrap().is_empty());
 }

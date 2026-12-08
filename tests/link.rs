@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
 
 const CRIT: &str = env!("CARGO_BIN_EXE_crit");
 const LINUX_JOB: &str = "10000000000000000000000000000000";
@@ -71,7 +72,12 @@ impl Profile {
     }
 
     fn state_dir(&self) -> PathBuf {
-        self.state.join("crit/link")
+        use sha2::{Digest, Sha256};
+        let config = self.config.join("crit");
+        self.state.join("crit/link").join(format!(
+            "{:x}",
+            Sha256::digest(config.as_os_str().as_encoded_bytes())
+        ))
     }
 
     fn publisher(&self, job: Value) -> File {
@@ -518,15 +524,15 @@ fn a_sent_checkout_lands_in_the_peers_linked_project_with_its_uncommitted_change
 
 struct Window {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     frames: mpsc::Receiver<Vec<u8>>,
     screen: vt100::Parser,
 }
 
 impl Window {
-    fn seed(profile: &Profile, project_name: &str, agent: &str) {
-        let project = profile.home.join(project_name);
+    fn seed(profile: &Profile, project: impl AsRef<Path>, agent: &str) {
+        let project = profile.home.join(project);
         fs::create_dir_all(&project).unwrap();
         let config = profile.config.join("crit/settings.json");
         let enabled = if agent == "shell" {
@@ -598,7 +604,7 @@ impl Window {
         for (key, value) in [
             ("TERM", "xterm-256color"),
             ("SHELL", "/bin/sh"),
-            ("PS1", "MAC_SHELL> "),
+            ("PS1", "LOCAL_SHELL> "),
             ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
             ("DISABLE_AUTOUPDATER", "1"),
         ] {
@@ -620,7 +626,7 @@ impl Window {
         });
         Self {
             child: Some(child),
-            _master: pty.master,
+            master: pty.master,
             writer,
             frames,
             screen: vt100::Parser::new(25, 160, 0),
@@ -640,19 +646,64 @@ impl Window {
     /// `drive` for what another device has to answer first.
     #[track_caller]
     fn drive_within(&mut self, input: &[u8], expected: &str, patience: Duration) -> String {
+        self.wait_for_frame(input, expected, patience, |screen| {
+            let contents = screen.contents();
+            contents.contains(expected).then_some(contents)
+        })
+    }
+
+    #[track_caller]
+    fn wait_for_frame<T>(
+        &mut self,
+        input: &[u8],
+        expected: &str,
+        patience: Duration,
+        ready: impl Fn(&vt100::Screen) -> Option<T>,
+    ) -> T {
         self.send(input);
         let deadline = Instant::now() + patience;
         loop {
-            let screen = self.screen.screen().contents();
-            if screen.contains(expected) {
-                return screen;
+            if let Some(result) = ready(self.screen.screen()) {
+                return result;
             }
             let bytes = self
                 .frames
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|error| panic!("{expected:?} not visible ({error}):\n{screen}"));
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{expected} not visible ({error}):\n{}",
+                        self.screen.screen().contents()
+                    )
+                });
             self.screen.process(&bytes);
         }
+    }
+
+    fn top_row(screen: &vt100::Screen) -> String {
+        screen.rows(0, screen.size().1).next().unwrap()
+    }
+
+    #[track_caller]
+    fn click_top(&mut self, title: &str) {
+        let row = Self::top_row(self.screen.screen());
+        let (left, _) = row
+            .split_once(title)
+            .unwrap_or_else(|| panic!("{title:?} absent: {row}"));
+        let x = left.width() + 1;
+        self.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
+    }
+
+    fn resize(&mut self, cols: u16) {
+        let rows = self.screen.screen().size().0;
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        self.screen.screen_mut().set_size(rows, cols);
     }
 
     fn confirm_exit(mut self, input: &[u8], prompt: &str) {
@@ -681,8 +732,67 @@ impl Drop for Window {
     }
 }
 
+fn seed_dashboard_agent(profile: &Profile, project: &str) {
+    fs::create_dir_all(profile.config.join("crit")).unwrap();
+    seed_idle_claude(
+        profile,
+        &profile.home.join(project),
+        Some("0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11"),
+    );
+    let workspace = profile.state.join("crit/workspace.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+    saved["projects"][0]["workspaces"][0]["selected"] = json!(1);
+    fs::write(&workspace, saved.to_string()).unwrap();
+}
+
 #[test]
-fn linked_windows_show_read_only_jobs_and_restore_the_same_crit_id() {
+fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = Profile::new(temp.path(), "local");
+    seed_dashboard_agent(&local, "local-project");
+
+    let mut window = Window::open(&local);
+    window.drive(b"", "LOCAL_SHELL>");
+    let dashboard = window.drive(b"\x1bOS", "All jobs");
+    let (row, line) = dashboard
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("Local") && line.contains("All jobs"))
+        .expect("the All jobs tab should be visible with no pairing");
+    let column = line.split_once("All jobs").unwrap().0.chars().count() + 1;
+    let click = format!("\x1b[<0;{column};{}M\x1b[<0;{column};{}m", row + 1, row + 1);
+    window.drive(click.as_bytes(), " · personal · idle");
+    let all = window.drive(b"\x1b[H", "Enter focus");
+    let host = all
+        .lines()
+        .find_map(|line| line.split_once("Crit UI on ").map(|(_, host)| host.trim()))
+        .expect("the All jobs dashboard should name the UI host");
+    let row = format!("{host} · personal · idle");
+    let all = if all.contains(&row) {
+        all
+    } else {
+        // The narrow job column may shorten long hostnames; hiding details expands it.
+        window.drive(b"p", &row)
+    };
+    assert_eq!(all.matches(&row).count(), 1);
+    assert!(all.contains("claude · local-project"), "{all}");
+    window.drive(b"\rprobe\r", "local reply #1: probe");
+}
+
+#[test]
+fn all_jobs_explains_an_empty_dashboard() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = Profile::new(temp.path(), "local");
+    fs::create_dir_all(local.config.join("crit")).unwrap();
+    Window::seed(&local, "local-project", "shell");
+    let mut window = Window::open(&local);
+    window.drive(b"", "LOCAL_SHELL>");
+    window.drive(b"\x1bOSa", "No agent jobs.");
+    window.drive(b"\ra", "Workspace overview");
+}
+
+#[test]
+fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");
     let workbox = Profile::new(temp.path(), "workbox");
@@ -694,24 +804,48 @@ fn linked_windows_show_read_only_jobs_and_restore_the_same_crit_id() {
     pair(&mac, &workbox, "Workbox", "Mac");
     Window::seed(&linux, "linux-project", "claude");
     Window::seed(&workbox, "work-project", "opencode");
-    Window::seed(&mac, "mac-project", "shell");
+    seed_dashboard_agent(&mac, "mac-project");
 
     let mut linux_window = Window::open(&linux);
     linux_window.drive(b"", "claude pane ready");
     let mut work_window = Window::open(&workbox);
     work_window.drive(b"", "opencode pane ready");
     let mut mac_window = Window::open(&mac);
-    mac_window.drive(b"", "MAC_SHELL>");
+    mac_window.drive(b"", "LOCAL_SHELL>");
     await_status(&mac, "Linux · running");
     await_status(&mac, "Workbox · running");
     mac_window.drive(b"\x1bOS", "Workspace overview");
     mac_window.drive(b"", "Personal");
+    let work = mac_window.drive(b"[", "Workbox · running · opencode · work-project");
+    assert!(!work.contains("Linux · running"));
+    mac_window.drive(b"]", "Projects");
     let personal = mac_window.drive(b"]", "Linux · running · claude · linux-project");
     assert!(!personal.contains("Workbox · running"));
     let work = mac_window.drive(b"]", "Workbox · running · opencode · work-project");
     assert!(!work.contains("Linux · running"));
     let personal = mac_window.drive(b"[", "Linux · running · claude · linux-project");
     assert!(!personal.contains("Workbox · running"));
+
+    let all = mac_window.drive(b"a", "claude · mac-project");
+    assert!(all.contains("Crit UI on "), "{all}");
+    assert!(all.contains("Linux · personal · running"), "{all}");
+    assert!(all.contains("Workbox · work · running"), "{all}");
+    let work = mac_window.drive(
+        b"\x1b[F",
+        "Status only. Chat and terminal stay on the execution host.",
+    );
+    assert!(!work.contains("Enter open"), "{work}");
+    mac_window.drive(b"\rma", "Linux · running · claude · linux-project");
+
+    // A Work UI may see personal activity from its peer, but it must not attach a terminal.
+    await_status(&workbox, "Mac · idle");
+    work_window.drive(b"\x1bOSa", "Mac · personal · idle");
+    let personal = work_window.drive(
+        b"\x1b[F",
+        "Status only. Chat and terminal stay on the execution host.",
+    );
+    assert!(!personal.contains("Enter open"), "{personal}");
+    work_window.drive(b"\rma", "Workspace overview");
 
     let read_linux_id = |state: &str| {
         let row = format!("Linux · {state}");
@@ -735,8 +869,10 @@ fn linked_windows_show_read_only_jobs_and_restore_the_same_crit_id() {
     assert_eq!(read_linux_id("running"), id);
 
     mac_window.drive(b"j", &format!("Crit ID: {id}"));
-    mac_window.drive(b"\rx]", "Workbox · running · opencode · work-project");
-    mac_window.drive(b"\x1b", "MAC_SHELL>");
+    mac_window.drive(b"]j", "▎ Workbox · running");
+    // Work rows neither open terminals nor move jobs; the overview still takes navigation.
+    mac_window.drive(b"\rm[", "Linux · running · claude · linux-project");
+    mac_window.drive(b"\x1b", "LOCAL_SHELL>");
     mac_window.drive(b"printf 'same local pane\\n'\r", "\n  same local pane");
 
     linux_window.confirm_exit(b"\x1b[119;6u", "End the focused session?");
@@ -809,30 +945,51 @@ fn claude_chats(profile: &Profile, cwd: &Path) -> PathBuf {
     profile.home.join(".claude/projects").join(folder)
 }
 
-/// A window with a terminal and a stand-in for Claude Code, which waits for its user and
-/// records how it was launched. The agent's pane reopens the saved chat `chat`: that is how
-/// Crit knows a pane's chat on every platform.
-fn seed_idle_claude(profile: &Profile, project: &str, checkout: &Path, chat: &str) {
+/// The stand-in answers input using its own host and a process-local turn counter.
+/// An optional restored chat lets the move test exercise a real on-disk transcript.
+fn seed_idle_claude(profile: &Profile, project: &Path, chat: Option<&str>) {
     Window::seed(profile, project, "claude");
     let path = profile.home.join("bin/claude");
     fs::write(
         &path,
-        "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.0; exit 0;; esac\n\
-         printf '%s\\n' \"$*\" >> \"$HOME/claude-launches\"\n\
-         printf '\\033]7501;state=idle\\007claude pane ready\\n'\nexec /bin/sleep 120\n",
+        r#"#!/bin/sh
+case "$1" in --version) echo 2.0.0; exit 0;; esac
+# Record the chat identity, not platform-specific integration hooks.
+identity=fresh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --resume ]; then identity="resume $2"; break; fi
+    shift
+done
+printf '%s\n' "$identity" >> "$HOME/claude-launches"
+host=${HOME##*/}
+turn=0
+printf '\033]7501;state=idle\007claude ready on %s\n' "$host"
+if [ -f note.txt ]; then
+    IFS= read -r note < note.txt
+    printf 'checkout note: %s\n' "$note"
+fi
+while IFS= read -r input; do
+    turn=$((turn + 1))
+    printf '%s reply #%d: %s\n' "$host" "$turn" "$input"
+done
+"#,
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = profile.state.join("crit/workspace.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
-    saved["projects"][0]["workspaces"][0]["sessions"] =
-        json!([{"kind":"claude", "resume":chat}, {"kind":"shell"}]);
+    let sessions = &mut saved["projects"][0]["workspaces"][0]["sessions"];
+    *sessions = match chat {
+        Some(chat) => json!([{"kind":"claude", "resume":chat}, {"kind":"shell"}]),
+        None => json!([{"kind":"shell"}]),
+    };
     fs::write(&workspace, saved.to_string()).unwrap();
-    let chats = claude_chats(profile, checkout);
+    let Some(chat) = chat else { return };
+    let chats = claude_chats(profile, project);
     fs::create_dir_all(&chats).unwrap();
     let turn = json!({
-        "type":"user", "sessionId":chat, "cwd":checkout, "uuid":chat,
-        "message":{"role":"user", "content":format!("read {}/note.txt", checkout.display())},
+        "type":"user", "sessionId":chat, "cwd":project, "uuid":chat,
+        "message":{"role":"user", "content":format!("read {}/note.txt", project.display())},
     });
     fs::write(chats.join(format!("{chat}.jsonl")), format!("{turn}\n")).unwrap();
 }
@@ -853,17 +1010,10 @@ fn eventually(description: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn jobs_move_between_paired_windows_with_their_chats_and_start_on_either() {
-    const LINUX_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11";
-    const MAC_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e22";
-    let patience = Duration::from_secs(30);
-    let temp = tempfile::tempdir().unwrap();
-    let linux = Profile::new(temp.path(), "linux");
-    let mac = Profile::new(temp.path(), "mac");
+fn linked_checkouts(linux: &Profile, mac: &Profile) -> (PathBuf, PathBuf) {
     linux.ok(&["init"]);
     mac.ok(&["init"]);
-    pair(&mac, &linux, "Linux", "Mac");
+    pair(mac, linux, "Linux", "Mac");
 
     let linux_checkout = linux.home.join("development/crit");
     fs::create_dir_all(&linux_checkout).unwrap();
@@ -881,24 +1031,177 @@ fn jobs_move_between_paired_windows_with_their_chats_and_start_on_either() {
     let mac_checkout = mac.home.join("code/crit").canonicalize().unwrap();
     linux.ok(&["project", linux_checkout.to_str().unwrap()]);
     mac.ok(&["project", mac_checkout.to_str().unwrap()]);
-    seed_idle_claude(&linux, "development/crit", &linux_checkout, LINUX_CHAT);
-    seed_idle_claude(&mac, "code/crit", &mac_checkout, MAC_CHAT);
-    let launches = |profile: &Profile| -> Vec<String> {
-        let text = fs::read_to_string(profile.home.join("claude-launches")).unwrap_or_default();
-        text.lines().map(str::to_owned).collect()
-    };
+    (linux_checkout, mac_checkout)
+}
+
+fn launches(profile: &Profile) -> Vec<String> {
+    let text = fs::read_to_string(profile.home.join("claude-launches")).unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
+    let temp = tempfile::tempdir().unwrap();
+    let mac = Profile::new(temp.path(), "mac");
+    let linux = Profile::new(temp.path(), "linux");
+    let work = Profile::new(temp.path(), "workbox");
+    mac.ok(&["init"]);
+    linux.ok(&["init"]);
+    work.ok(&["init", "--work"]);
+    pair(&mac, &linux, "Linux", "Mac");
+    pair(&mac, &work, "Workbox", "Mac");
+    for (profile, name) in [
+        (&mac, "Local Build"),
+        (&linux, "Build API"),
+        (&work, "Audit"),
+    ] {
+        seed_idle_claude(
+            profile,
+            &profile.home.join("project"),
+            Some("0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11"),
+        );
+        let workspace = profile.state.join("crit/workspace.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+        saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!(name);
+        fs::write(workspace, saved.to_string()).unwrap();
+    }
+
+    let mut linux_host = Window::open(&linux);
+    linux_host.drive(b"", "claude ready on linux");
+    let mut work_host = Window::open(&work);
+    work_host.drive(b"", "claude ready on workbox");
+    let mut viewer = Window::open(&mac);
+    viewer.drive(b"", "claude ready on mac");
+    let patience = Duration::from_secs(10);
+    let remote_title = "Linux: Build API";
+    let work_title = "Workbox [Work]: Audit";
+    let top = viewer.wait_for_frame(b"", "named chats on the main row", patience, |screen| {
+        let top = Window::top_row(screen);
+        (top.contains(remote_title) && top.contains(work_title)).then_some(top)
+    });
+    assert_eq!(top.matches("Local Build").count(), 1, "{top}");
+    assert!(top.find("Local Build") < top.find(remote_title), "{top}");
+
+    let hosts = [&mac, &linux, &work];
+    let before = hosts.map(launches);
+    viewer.click_top(remote_title);
+    viewer.drive_within(b"", "claude ready on linux", patience);
+    viewer.drive(b"first\r", "linux reply #1: first");
+    let top = Window::top_row(viewer.screen.screen());
+    assert!(!top.contains(remote_title), "{top}");
+    assert_eq!(top.matches("Build API @ Linux").count(), 1, "{top}");
+    viewer.click_top("Local Build");
+    viewer.drive(b"", "claude ready on mac");
+    viewer.click_top("Build API @ Linux");
+    viewer.drive(b"reselected\r", "linux reply #2: reselected");
+    viewer.drive(b"\x1b[119;6u", "End the focused session?");
+    viewer.wait_for_frame(b"y", remote_title, patience, |screen| {
+        Window::top_row(screen).contains(remote_title).then_some(())
+    });
+    viewer.click_top("Local Build");
+    viewer.drive(b"", "claude ready on mac");
+
+    viewer.click_top(work_title);
+    viewer.drive(b"", "All jobs");
+    viewer.drive(b"\rmqprotected\r", "mac reply #1: protected");
+    work_host.drive(b"still-running\r", "workbox reply #1: still-running");
+
+    viewer.resize(36);
+    let overflow =
+        viewer.wait_for_frame(b"", "chat overflow on the main row", patience, |screen| {
+            let top = Window::top_row(screen);
+            ["+1", "+2"].into_iter().find(|marker| top.contains(marker))
+        });
+    viewer.click_top(overflow);
+    viewer.drive(b"", "All jobs");
+    viewer.drive(b"qunchanged\r", "mac reply #2: unchanged");
+    viewer.resize(160);
+    viewer.wait_for_frame(b"", remote_title, patience, |screen| {
+        Window::top_row(screen).contains(remote_title).then_some(())
+    });
+    viewer.click_top(remote_title);
+    viewer.drive_within(b"", "linux reply #2: reselected", patience);
+    viewer.drive(b"reopened\r", "linux reply #3: reopened");
+    assert_eq!(hosts.map(launches), before);
+}
+
+#[test]
+fn paired_windows_start_interactive_jobs_on_either_host_and_reopen_without_restarting() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    let (linux_checkout, mac_checkout) = linked_checkouts(&linux, &mac);
+    seed_idle_claude(&linux, &linux_checkout, None);
+    seed_idle_claude(&mac, &mac_checkout, None);
+    fs::write(mac_checkout.join("note.txt"), "only on the Mac\n").unwrap();
+
+    let mut linux_window = Window::open(&linux);
+    linux_window.drive(b"", "LOCAL_SHELL>");
+    let mut mac_window = Window::open(&mac);
+    mac_window.drive(b"", "LOCAL_SHELL>");
+    await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
+    await_status(&mac, &format!("  Linux: {}", linux_checkout.display()));
+
+    let patience = Duration::from_secs(30);
+    linux_window.drive(b"\x1b[116;6u", "Mac · its checkout as it is");
+    linux_window.drive(b"\x1b[A\x1b[A", "▎ Mac · its checkout as it is");
+    linux_window.drive_within(b"\r", "claude ready on mac", patience);
+    linux_window.drive(b"", "checkout note: only on the Mac");
+    linux_window.drive(b"from-linux\r", "mac reply #1: from-linux");
+    assert!(!linux_checkout.join("note.txt").exists());
+    let first_launch = launches(&mac);
+    assert_eq!(first_launch, ["fresh"]);
+    assert!(launches(&linux).is_empty());
+
+    // Closing the viewer leaves the Mac's background process and the local shells alone.
+    linux_window.drive(b"\x1b[119;6u", "End the focused session?");
+    linux_window.drive(b"y", "LOCAL_SHELL>");
+    mac_window.drive(
+        b"printf 'still the host shell\\n'\r",
+        "\n  still the host shell",
+    );
+    await_status(&linux, "Mac · idle");
+    linux_window.drive(b"\x1bOS", "Workspace overview");
+    linux_window.drive(b"a", "Mac · personal · idle");
+    linux_window.drive(b"\x1b[F", "Enter opens its terminal here");
+    linux_window.drive_within(b"\r", "mac reply #1: from-linux", patience);
+    linux_window.drive(b"after-reopen\r", "mac reply #2: after-reopen");
+    assert_eq!(launches(&mac), first_launch);
+    assert!(launches(&linux).is_empty());
+
+    // The reverse direction exercises the other device row, including the uncommitted file.
+    mac_window.drive(b"\x1b[116;6u", "Linux · send this checkout first");
+    mac_window.drive(b"\x1b[A", "▎ Linux · send this checkout first");
+    mac_window.drive_within(b"\r", "claude ready on linux", patience);
+    mac_window.drive(b"", "checkout note: only on the Mac");
+    mac_window.drive(b"from-mac\r", "linux reply #1: from-mac");
+    assert_eq!(launches(&linux), ["fresh"]);
+    assert_eq!(launches(&mac), first_launch);
+}
+
+#[test]
+fn jobs_move_between_paired_windows_with_their_chats() {
+    const LINUX_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11";
+    const MAC_CHAT: &str = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e22";
+    let patience = Duration::from_secs(30);
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    let (linux_checkout, mac_checkout) = linked_checkouts(&linux, &mac);
+    seed_idle_claude(&linux, &linux_checkout, Some(LINUX_CHAT));
+    seed_idle_claude(&mac, &mac_checkout, Some(MAC_CHAT));
     let resumes = |profile: &Profile, chat: &str| {
-        let resumed = format!("--resume {chat}");
+        let resumed = format!("resume {chat}");
         launches(profile)
             .iter()
-            .filter(|line| line.ends_with(&resumed))
+            .filter(|line| **line == resumed)
             .count()
     };
 
     let mut linux_window = Window::open(&linux);
-    linux_window.drive(b"", "claude pane ready");
+    linux_window.drive(b"", "claude ready on linux");
     let mut mac_window = Window::open(&mac);
-    mac_window.drive(b"", "claude pane ready");
+    mac_window.drive(b"", "claude ready on mac");
     await_status(&mac, &format!("  Linux: {}", linux_checkout.display()));
     await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
     await_status(&mac, "Linux · idle");
@@ -922,28 +1225,15 @@ fn jobs_move_between_paired_windows_with_their_chats_and_start_on_either() {
     eventually("the job is still listed on Linux", || {
         !mac.ok(&["status"]).contains("Linux · ")
     });
-    linux_window.drive(b"", "MAC_SHELL>");
-
-    // Ctrl+Shift+T, then Tab: the program runs on Linux, in its checkout as it is.
-    mac_window.drive(b"\r\x1b[116;6u", "Run on");
-    mac_window.drive(b"\t", "Linux: its checkout as it is");
-    mac_window.drive_within(b"\r", "is starting on Linux", patience);
-    eventually("the job started from the Mac is not listed", || {
-        mac.ok(&["status"]).matches("Linux · idle").count() == 1
-    });
-    assert_eq!(
-        launches(&linux).last().map(String::as_str),
-        Some("--dangerously-skip-permissions")
-    );
-    // It opened behind what the Linux window shows.
-    linux_window.drive(b"", "MAC_SHELL>");
+    linux_window.drive(b"", "LOCAL_SHELL>");
 
     // F4, then m: the Mac's focused session goes to Linux with the checkout's uncommitted
     // change. That session holds the chat that came from Linux, which so returns there.
     fs::write(mac_checkout.join("note.txt"), "uncommitted\n").unwrap();
     mac_window.drive(b"\r\x1bOS", "Workspace overview");
     mac_window.drive(b"m", "to which device?");
-    mac_window.drive_within(b"\r", "The session now runs on Linux", patience);
+    mac_window.drive_within(b"\r", "claude ready on linux", patience);
+    mac_window.drive(b"moved-chat\r", "linux reply #1: moved-chat");
     assert_eq!(resumes(&linux, LINUX_CHAT), 2, "{:?}", launches(&linux));
     assert_eq!(
         fs::read_to_string(linux_checkout.join("note.txt")).unwrap(),
@@ -956,7 +1246,7 @@ fn jobs_move_between_paired_windows_with_their_chats_and_start_on_either() {
         json!(format!("read {}/note.txt", linux_checkout.display()))
     );
     eventually("the moved session is not a job of Linux", || {
-        mac.ok(&["status"]).matches("Linux · idle").count() == 2
+        mac.ok(&["status"]).matches("Linux · idle").count() == 1
     });
     for repository in [&mac_checkout, &linux_checkout] {
         assert_eq!(git_output(repository, &["for-each-ref", "refs/crit"]), "");

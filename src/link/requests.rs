@@ -32,6 +32,16 @@ pub(super) struct Move {
     pub job: JobId,
 }
 
+/// Show the job's terminal to a viewer on the device that asks, which is this large.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct View {
+    /// Also names the stream that carries the terminal.
+    pub request: RequestId,
+    pub job: JobId,
+    pub rows: u16,
+    pub cols: u16,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Answer {
     pub request: RequestId,
@@ -54,6 +64,7 @@ impl Answer {
 pub(super) enum Note {
     Start(Start),
     Move(Move),
+    View(View),
     Result(Answer),
 }
 
@@ -66,6 +77,7 @@ impl Note {
         match self {
             Self::Start(start) => &start.request,
             Self::Move(moved) => &moved.request,
+            Self::View(view) => &view.request,
             Self::Result(answer) => &answer.request,
         }
     }
@@ -86,6 +98,7 @@ impl Note {
                         .is_none_or(|resume| !resume.is_empty() && text(resume, MAX_RESUME))
             }
             Self::Move(_) => true,
+            Self::View(view) => (2..=1000).contains(&view.rows) && (2..=1000).contains(&view.cols),
             Self::Result(answer) => text(&answer.text, MAX_TEXT),
         }
     }

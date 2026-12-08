@@ -92,8 +92,10 @@ struct Presentation<'a> {
     compact: bool,
     before: Option<Overflow>,
     after: Option<Overflow>,
+    chat_overflow: Option<Overflow>,
     palette: Option<Palette<'a>>,
     tabs: Vec<Tab<'a>>,
+    chats: Vec<Tab<'a>>,
     actions: Actions,
 }
 
@@ -145,6 +147,66 @@ fn portable_socket_domain_distinguishes_unix_from_inet() {
     let inet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     assert!(socket_name_is_unix(unix.as_raw_fd()));
     assert!(!socket_name_is_unix(inet.as_raw_fd()));
+}
+
+#[test]
+fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
+    use crate::{link::JobState, overview::remote::RemoteJob};
+    use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::{Value, json};
+
+    let mut app = crate::app::strip_test_app();
+    for (i, owner) in ["Workbox", "Studio", "Server", "Office"]
+        .into_iter()
+        .enumerate()
+    {
+        app.remote_jobs.push(RemoteJob {
+            device: format!("{:032x}", i + 1).parse().unwrap(),
+            id: format!("{:032x}", i + 100),
+            owner: owner.into(),
+            reachable: true,
+            state: JobState::Waiting,
+            work: i == 0,
+            description: Some("Review".into()),
+        });
+    }
+    let (socket, receiver) = UnixDatagram::pair().unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let mut publisher = Publisher {
+        socket,
+        last_sent: None,
+        buffer: Vec::new(),
+    };
+    let mut bytes = [0; 8192];
+    for width in [160, 36] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 15)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw_window(frame, &mut app, true);
+            })
+            .unwrap();
+        assert!(publisher.draw(&app));
+        let n = receiver.recv(&mut bytes).unwrap();
+        let frame: Value = serde_json::from_slice(&bytes[..n]).unwrap();
+        let chats = frame["chats"].as_array().unwrap();
+        if width == 160 {
+            assert_eq!(chats.len(), 4);
+            assert_eq!(chats[0]["title"], "Workbox [Work]: Review");
+            assert_eq!(chats[0]["indicator"]["state"], "blocked");
+            assert!(frame["chat_overflow"].is_null());
+        } else {
+            let (area, target) = app.chat_strip.hits.last().unwrap();
+            assert!(target.is_none());
+            assert_eq!(
+                frame["chat_overflow"],
+                json!({"count": 4 - chats.len(), "x": area.x + area.width / 2})
+            );
+        }
+        for (tab, (area, _)) in chats.iter().zip(&app.chat_strip.hits) {
+            assert_eq!(tab["x"], area.x);
+            assert_eq!(tab["width"], area.width);
+        }
+    }
 }
 
 impl Publisher {
@@ -293,6 +355,37 @@ impl Publisher {
                 width: hit.area.width,
             })
         });
+        let mut chat_hits = app
+            .chat_strip
+            .hits
+            .iter()
+            .filter(|(area, _)| strip && area.width > 0);
+        let chats = chat_hits.clone().filter_map(|(area, index)| {
+            use crate::{link::JobState, ui::TabIndicator};
+            let chip = &app.chat_strip.chips[(*index)?];
+            let (detail, indicator) = match chip.state {
+                JobState::Running => ("Running", Some(TabIndicator::Working)),
+                JobState::Waiting => ("Waiting", Some(TabIndicator::Blocked)),
+                JobState::Idle => ("Idle", None),
+                JobState::Stopped => ("Stopped", None),
+            };
+            Some(Tab {
+                title: &chip.title,
+                full_title: &chip.title,
+                suffix: None,
+                active: false,
+                detail,
+                indicator,
+                x: area.x,
+                width: area.width,
+            })
+        });
+        let chat_overflow = chat_hits
+            .find_map(|(area, index)| index.is_none().then_some(area))
+            .map(|area| Overflow {
+                count: app.chat_strip.chips.len() - chats.clone().count(),
+                x: area.x + area.width / 2,
+            });
         let actions = if !strip {
             Actions::default()
         } else {
@@ -309,6 +402,7 @@ impl Publisher {
             compact,
             before,
             after,
+            chat_overflow,
             &actions,
         )
             .hash(&mut hash);
@@ -316,7 +410,12 @@ impl Publisher {
         palette
             .map(|p| (p.request, p.revision, &p.query, p.selected))
             .hash(&mut hash);
-        for tab in tabs.clone() {
+        for (section, tab) in tabs
+            .clone()
+            .map(|tab| (false, tab))
+            .chain(chats.clone().map(|tab| (true, tab)))
+        {
+            section.hash(&mut hash);
             tab.hash(&mut hash);
         }
         let key = hash.finish();
@@ -331,6 +430,7 @@ impl Publisher {
             compact,
             before,
             after,
+            chat_overflow,
             palette: palette.map(|p| Palette {
                 request: p.request,
                 revision: p.revision,
@@ -339,6 +439,7 @@ impl Publisher {
                 matches: p.matches.iter().map(|(label, _)| *label).collect(),
             }),
             tabs: tabs.collect(),
+            chats: chats.collect(),
             actions,
         };
         self.buffer.clear();

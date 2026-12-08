@@ -386,13 +386,26 @@ impl App {
                 let session = pane.id;
                 self.begin_move(session)?;
             }
-            A::Fetch(id) => {
+            A::OpenJob(id) => {
+                let Some((slot, workspace, session)) = self
+                    .local_job_session(&id)
+                    .and_then(|session| self.find_session(session))
+                else {
+                    return Ok(true);
+                };
+                self.focus_tab(slot, workspace, Some(session))?;
+            }
+            A::View(device, id) => self.view_job(&device, &id)?,
+            A::Fetch(device, id) => {
                 let job = self
                     .remote_jobs
                     .iter()
-                    .find(|job| job.id == id)
+                    .find(|job| job.device == device && job.id == id)
                     .context("That job is no longer listed.")?;
-                anyhow::ensure!(!job.work, "Work jobs stay in their environment.");
+                anyhow::ensure!(
+                    !self.link_is_work() && !job.work,
+                    "Work profiles cannot move linked jobs between devices."
+                );
                 anyhow::ensure!(job.reachable, "{} is not connected.", job.owner);
                 self.modal = Some(Modal::Confirm(Confirm::Fetch {
                     device: job.device.clone(),
@@ -543,23 +556,12 @@ mod tests {
         app.window_focused = false;
         let mut browser = Overview::open(&app);
         let baseline = render(&app, &browser, 32, 10);
-        assert_eq!(
-            lines(&baseline)
-                .map(|line| line.trim_end().to_owned())
-                .collect::<Vec<_>>(),
-            [
-                " ▎ Workspace overview",
-                " ──────────────────────────────",
-                " Projects Workspaces",
-                " ▎ fixture",
-                "",
-                " Live preview",
-                " No open session",
-                " /interaction-fixture/main",
-                "",
-                " t tools       ? keys  Esc back",
-            ]
-        );
+        locate(&baseline, "Workspace overview");
+        locate(&baseline, "Local─All jobs");
+        locate(&baseline, "Projects Workspaces");
+        locate(&baseline, "Live preview");
+        locate(&baseline, "? keys");
+        assert!(!lines(&baseline).any(|line| line.contains("Personal") || line.contains("Work─")));
         app.set_remote_jobs(linked_jobs());
         assert_eq!(key(&mut browser, &app, KeyCode::Char(']')), Action::None);
         app.modal = Some(Modal::Overview(browser));
@@ -583,6 +585,7 @@ mod tests {
             locate(&local, "Projects");
             let (personal_x, tabs_y) = locate(&local, "Personal");
             let (work_x, _) = locate(&local, "Work─");
+            let (all_x, _) = locate(&local, "All jobs");
             assert_eq!(click(&mut browser, &app, personal_x, tabs_y), Action::None);
             let personal = render(&app, &browser, width, height);
             locate(&personal, "Linux · running · Personal task");
@@ -601,6 +604,15 @@ mod tests {
                 &render(&app, &browser, width, height),
                 "Linux · running · Personal task",
             );
+            assert_eq!(click(&mut browser, &app, all_x, tabs_y), Action::None);
+            let all = render(&app, &browser, width, height);
+            locate(&all, "Crit UI on");
+            locate(&all, "Linux · personal · running");
+            locate(&all, "Mac · work · running");
+            let (x, y) = locate(&all, "Workbox · work · waiting (stale)");
+            assert_eq!(click(&mut browser, &app, x, y), Action::None);
+            assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
+            assert_eq!(key(&mut browser, &app, KeyCode::Char('m')), Action::None);
         }
     }
 

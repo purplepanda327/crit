@@ -1,39 +1,43 @@
 use super::{
     DeviceId, JobState, Published,
     protocol::{self, Timing},
-    store::{Dirs, Peer, PeerWatch, Subscription},
+    store::{ActivityWatch, Dirs, Peer, PeerWatch, Subscription, WindowActivity},
     transport::{Stop, wait},
 };
 use anyhow::{Context, Result};
-use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    fs::File,
     os::unix::net::UnixStream,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Instant, SystemTime},
 };
 
 pub struct Runtime {
-    // Drop the monitor (and its dialers) before releasing the publisher lock.
     _monitor: Worker,
-    _publisher: File,
+    leader: Arc<AtomicBool>,
+    window: WindowActivity,
+    inventory: ActivityWatch,
     dirs: Dirs,
     work: bool,
-    published: Mutex<Vec<Published>>,
+    published: Vec<Published>,
 }
 
 impl super::Runtime {
-    /// None: this environment is not initialized, or another window already publishes.
+    /// None when this profile hasn't enrolled. Only the saved workspace retains stopped rows.
     pub fn start(
         config_dir: &Path,
         state_dir: &Path,
+        saved: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Option<Self>> {
         Self::with_timing(
             Dirs::new(config_dir, state_dir),
+            saved,
             wake,
             Timing::DEFAULT,
             SystemTime::now,
@@ -42,6 +46,7 @@ impl super::Runtime {
 
     pub(super) fn with_timing(
         dirs: Dirs,
+        saved: bool,
         wake: impl Fn() + Send + Sync + 'static,
         timing: Timing,
         now: impl Fn() -> SystemTime + Send + Sync + 'static,
@@ -49,29 +54,48 @@ impl super::Runtime {
         let Some(config) = dirs.config()? else {
             return Ok(None);
         };
-        let Some(publisher) = dirs.try_publish_lock()? else {
-            return Ok(None);
+        let window = dirs.register(saved)?;
+        let mut jobs = if saved {
+            dirs.saved_activity()?
+        } else {
+            Vec::new()
         };
-        let mut jobs = dirs.activity(config.work)?;
         if jobs.iter().any(|job| job.state != JobState::Stopped) {
-            // A new window hasn't yet reported which jobs it restored.
             for job in &mut jobs {
                 job.state = JobState::Stopped;
             }
-            dirs.write_activity(&jobs)?;
+            window.write(&jobs)?;
         }
         let monitor_dirs = dirs.clone();
         let watch = dirs.subscribe_unpair()?;
         let now = Arc::new(now);
+        // Every window contributes jobs and receives requests for them. Exactly
+        // one runs the dialers and accepts starts; any survivor can take over.
+        let mut lock = dirs.try_lead()?;
+        let leader = Arc::new(AtomicBool::new(lock.is_some()));
+        let leading = Arc::clone(&leader);
         let monitor = Worker::start("crit-link", move |stop| {
-            monitor(&monitor_dirs, &wake, timing, now, stop, watch)
+            while !stop.is_stopped() {
+                if let Some(_lock) = lock.take() {
+                    leading.store(true, Ordering::Release);
+                    monitor(&monitor_dirs, &wake, timing, now, stop, watch);
+                    leading.store(false, Ordering::Release);
+                    break;
+                }
+                if wait(stop, Some(&watch), Instant::now() + timing.tick).is_err() {
+                    break;
+                }
+                lock = monitor_dirs.try_lead().ok().flatten();
+            }
         })?;
         Ok(Some(Self {
             _monitor: monitor,
-            _publisher: publisher,
+            leader,
+            window,
+            inventory: dirs.watch_activity(),
             dirs,
             work: config.work,
-            published: Mutex::new(jobs),
+            published: jobs,
         }))
     }
 
@@ -79,15 +103,44 @@ impl super::Runtime {
         self.work
     }
 
-    /// Writes activity.json only when the canonical set changed.
-    pub fn publish(&self, jobs: &[Published]) -> Result<()> {
-        let mut jobs = jobs.to_vec();
-        protocol::validate_jobs(&mut jobs, self.work)?;
-        let mut published = self.published.lock();
-        if *published != jobs {
-            protocol::jobs_frame(&jobs)?;
-            self.dirs.write_activity(&jobs)?;
-            *published = jobs;
+    pub fn accepts_starts(&self) -> bool {
+        self.leader.load(Ordering::Acquire)
+    }
+
+    pub fn refresh_inventory(&mut self) -> Result<Option<Vec<Published>>> {
+        if self.inventory.changed()? {
+            Ok(Some(self.dirs.outgoing(self.work, true)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A failed workspace checkpoint releases its lock. Don't keep publishing
+    /// on behalf of the next window that restores that workspace.
+    pub fn detach_workspace(&mut self) -> Result<()> {
+        self.window = self.dirs.register(false)?;
+        self.published.clear();
+        Ok(())
+    }
+
+    /// Writes this window's own activity only when its canonical set changed.
+    pub fn publish(&mut self, mut jobs: Vec<Published>) -> Result<()> {
+        if self.published == jobs {
+            return Ok(());
+        }
+        protocol::validate_inventory(&mut jobs, self.work)?;
+        if self.published != jobs {
+            self.window.write(&jobs)?;
+            self.published = jobs;
+        }
+        Ok(())
+    }
+
+    pub fn retain_published(&mut self, keep: impl FnMut(&Published) -> bool) -> Result<()> {
+        let before = self.published.len();
+        self.published.retain(keep);
+        if self.published.len() != before {
+            self.window.write(&self.published)?;
         }
         Ok(())
     }

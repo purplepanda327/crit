@@ -1,3 +1,4 @@
+mod chat_strip;
 mod cleanup;
 mod new_tab;
 mod new_tab_pointer;
@@ -20,6 +21,7 @@ use crate::{
     worktree::{self, Worktree},
 };
 use anyhow::{Context, Result};
+pub(crate) use chat_strip::ChatStrip;
 pub(crate) use cleanup::{Cleanup, CleanupStep};
 use crossterm::{
     event::{
@@ -1126,6 +1128,7 @@ pub struct App {
     pub split_drag: Option<SplitDrag>,
     pub selection: Option<Selection>,
     pub tab_hits: Vec<TabHit>,
+    pub(crate) chat_strip: ChatStrip,
     pub tab_motion: ui::TabMotion,
     pub window_colors: Option<kitty::WindowColors>,
     colors_pending: bool,
@@ -1184,9 +1187,10 @@ struct PaneJob {
 }
 
 struct WindowLink {
-    state_dir: PathBuf,
+    state_dir: Option<PathBuf>,
+    /// Every enrolled window publishes, whether or not it owns the saved workspace.
     publisher: Option<link::Runtime>,
-    published: Option<Vec<link::Published>>,
+    inventory: Vec<link::Published>,
     next_publish: Instant,
     next_refresh: Instant,
     next_inbox: Instant,
@@ -1199,17 +1203,14 @@ impl WindowLink {
 
     fn open(
         config_dir: &Path,
+        state_dir: Option<PathBuf>,
         owns_workspace: bool,
         tx: &SyncSender<Event>,
         warnings: &mut Vec<String>,
-    ) -> Option<Self> {
-        let state_dir = match restore::state_directory() {
-            Ok(directory) => directory,
-            Err(_) => return None, // Workspace startup reports this error.
-        };
-        let publisher = if owns_workspace {
+    ) -> Self {
+        let publisher = state_dir.as_deref().and_then(|state| {
             let tx = tx.clone();
-            match link::Runtime::start(config_dir, &state_dir, move || {
+            match link::Runtime::start(config_dir, state, owns_workspace, move || {
                 let _ = tx.try_send(Event::LinkedJobsChanged);
             }) {
                 Ok(publisher) => publisher,
@@ -1218,18 +1219,16 @@ impl WindowLink {
                     None
                 }
             }
-        } else {
-            None
-        };
+        });
         let now = Instant::now();
-        Some(Self {
+        Self {
             state_dir,
             publisher,
-            published: None,
+            inventory: Vec::new(),
             next_publish: now,
             next_refresh: now,
             next_inbox: now,
-        })
+        }
     }
 }
 
@@ -1468,14 +1467,19 @@ impl App {
             return false;
         }
         self.remote_jobs = jobs;
+        self.tab_views.clear();
         self.reconcile_overview_jobs();
         true
     }
 
-    fn overview_visible(&self) -> bool {
-        self.modal.as_ref().is_some_and(|modal| {
-            matches!(modal, Modal::Overview(_)) || modal.dashboard_background().is_some()
-        })
+    pub(crate) fn local_link_jobs(&self) -> &[link::Published] {
+        self.link.as_ref().map_or(&[], |window| &window.inventory)
+    }
+
+    pub(crate) fn local_job_session(&self, id: &link::JobId) -> Option<u64> {
+        self.link_ids
+            .iter()
+            .find_map(|(&session, pane)| (pane.id.as_ref() == Some(id)).then_some(session))
     }
 
     fn refresh_link_jobs(&mut self) -> bool {
@@ -1484,48 +1488,55 @@ impl App {
         };
         window.next_refresh = Instant::now() + WindowLink::REFRESH_INTERVAL;
         let config_dir = self.settings_path.parent().unwrap();
-        match link::view(config_dir, &window.state_dir, SystemTime::now()) {
+        let Some(state_dir) = &window.state_dir else {
+            return false;
+        };
+        match link::view(config_dir, state_dir, SystemTime::now()) {
             Ok(peers) => self.set_remote_jobs(remote_rows(peers)),
             Err(_) => false,
         }
     }
 
-    fn publish_link_jobs(&mut self) -> Result<()> {
+    fn publish_link_jobs(&mut self) -> Result<bool> {
         let Some(window) = &mut self.link else {
-            return Ok(());
-        };
-        let Some(publisher) = &window.publisher else {
-            return Ok(());
+            return Ok(false);
         };
         let now = Instant::now();
         if now < window.next_publish {
-            return Ok(());
+            return Ok(false);
         }
         window.next_publish = now + WindowLink::PUBLISH_INTERVAL;
-        let work = publisher.work();
+        let work = window.publisher.as_ref().is_some_and(link::Runtime::work);
         let mut jobs = Vec::new();
         for project in std::iter::once(&self.project).chain(&self.saved_projects) {
             self.state_dirty |= collect_link_jobs(project, &mut self.link_ids, work, &mut jobs)?;
         }
         self.link_ids.retain(|_, job| std::mem::take(&mut job.seen));
-        jobs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-        if window.published.as_ref() != Some(&jobs) {
-            publisher.publish(&jobs)?;
-            window.published = Some(jobs);
+        if let Some(publisher) = &mut window.publisher {
+            publisher.publish(jobs)?;
+            let Some(inventory) = publisher.refresh_inventory()? else {
+                return Ok(false);
+            };
+            jobs = inventory;
+        } else {
+            jobs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         }
-        Ok(())
+        let changed = window.inventory != jobs;
+        if changed {
+            window.inventory = jobs;
+            self.tab_views.clear();
+            self.reconcile_overview_jobs();
+        }
+        Ok(changed)
     }
 
     fn finish_link(&mut self) -> Result<()> {
         let Some(window) = &mut self.link else {
             return Ok(());
         };
-        let (Some(runtime), Some(jobs)) = (&window.publisher, &mut window.published) else {
+        let Some(runtime) = &mut window.publisher else {
             return Ok(());
         };
-        if jobs.is_empty() {
-            return Ok(());
-        }
         // Closing the last pane can quit before the next scheduled publication.
         // Remove departures without regenerating jobs still open at shutdown.
         let remaining: HashSet<_> = std::iter::once(&self.project)
@@ -1535,27 +1546,22 @@ impl App {
             .filter(|pane| live_link_pane(pane))
             .filter_map(|pane| self.link_ids.get(&pane.id)?.id.as_ref())
             .collect();
-        let before = jobs.len();
-        jobs.retain(|job| remaining.contains(&job.id));
-        if jobs.len() != before {
-            runtime.publish(jobs)?;
-        }
-        Ok(())
+        runtime.retain_published(|job| remaining.contains(&job.id))
     }
 
     fn maintain_link(&mut self) -> bool {
-        if let Err(error) = self.publish_link_jobs() {
-            self.link.as_mut().unwrap().publisher = None;
-            self.show_error(format!("Could not publish linked jobs: {error:#}"));
-            return true;
-        }
-        let mut changed = self.poll_link_requests();
-        if self.overview_visible()
-            && self
-                .link
-                .as_ref()
-                .is_some_and(|window| Instant::now() >= window.next_refresh)
-        {
+        let mut changed = match self.publish_link_jobs() {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.link.as_mut().unwrap().publisher = None;
+                self.show_error(format!("Could not publish linked jobs: {error:#}"));
+                true
+            }
+        };
+        changed |= self.poll_link_requests();
+        if self.link.as_ref().is_some_and(|window| {
+            window.publisher.is_some() && Instant::now() >= window.next_refresh
+        }) {
             changed |= self.refresh_link_jobs();
         }
         changed
@@ -1599,14 +1605,11 @@ impl App {
                     .any(|project| project.repository.is_some())))
         .then(|| self.metadata_checked + self.metadata_interval());
         let clean = (self.sandbox.is_some() && !self.sandbox_cleaning).then_some(self.sandbox_due);
-        let publish = self
-            .link
-            .as_ref()
-            .and_then(|window| window.publisher.as_ref().map(|_| window.next_publish));
+        let publish = self.link.as_ref().map(|window| window.next_publish);
         let refresh = self
             .link
             .as_ref()
-            .filter(|_| self.overview_visible())
+            .filter(|window| window.publisher.is_some())
             .map(|window| window.next_refresh);
         let inbox = self
             .link
@@ -1719,6 +1722,7 @@ impl App {
         self.split_drag = None;
         self.selection = None;
         self.tab_hits.clear();
+        self.chat_strip.hits.clear();
         self.tab_views.clear();
         self.chrome_hits.clear();
         self.worktree_hits.clear();
@@ -2217,6 +2221,19 @@ impl App {
             self.show_error(format!(
                 "Workspace could not be saved: {error:#}. Saving disabled for this window."
             ));
+            if let Some(window) = &mut self.link
+                && let Some(runtime) = &mut window.publisher
+            {
+                if let Err(error) = runtime.detach_workspace() {
+                    window.publisher = None;
+                    self.show_error(format!("Could not detach linked jobs: {error:#}"));
+                } else {
+                    // A later owner may restore these IDs from the last successful
+                    // checkpoint. The now-independent window needs its own IDs.
+                    self.link_ids.clear();
+                    window.next_publish = Instant::now();
+                }
+            }
             *store = None;
             return true;
         }
@@ -3218,6 +3235,10 @@ impl App {
         session.state = AgentState::Exited;
         session.completed = false;
         session.message = Some(code);
+        if session.remote_host.is_some() {
+            // A disconnected viewer is no longer the live tab for its host job.
+            self.tab_views.clear();
+        }
         #[cfg(target_os = "linux")]
         self.end_check(id, None);
         Ok(())
@@ -4591,6 +4612,16 @@ impl App {
                 {
                     return Ok(self.worktree_mouse(mouse)? || cleared_selection);
                 }
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                    && let Some(&(_, chip)) = self
+                        .chat_strip
+                        .hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+                {
+                    self.open_chat_chip(chip)?;
+                    return Ok(true);
+                }
                 if let Some(hit) = self
                     .tab_hits
                     .iter()
@@ -4712,6 +4743,7 @@ impl App {
                 self.selection = None;
                 self.mouse_capture = None;
                 self.tab_hits.clear();
+                self.chat_strip.hits.clear();
                 self.chrome_hits.clear();
                 self.worktree_hits.clear();
             }
@@ -5317,6 +5349,21 @@ impl App {
             }
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
             Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
+            Event::ViewResized {
+                session,
+                rows,
+                cols,
+            } => {
+                if let Some((slot, workspace, index)) = self.find_session(session) {
+                    self.project_mut(slot).workspaces[workspace].sessions[index]
+                        .fit_viewer(rows, cols)?;
+                }
+            }
+            Event::ViewClosed(session) => {
+                if let Some((slot, workspace, index)) = self.find_session(session) {
+                    self.project_mut(slot).workspaces[workspace].sessions[index].viewer_left();
+                }
+            }
             Event::Error(error) => self.show_error(error),
             Event::Shutdown => self.should_quit = true,
         }
@@ -6670,12 +6717,13 @@ pub fn run(
     warnings.push("macOS does not track agents started in a shell or live Claude/Gemini chat changes. Crit-managed Codex panes use Codex's native backend without Crit's shared-daemon integration.".into());
     let active = project.active;
     let settings_path = Settings::path()?;
-    let link = WindowLink::open(
+    let link = Some(WindowLink::open(
         settings_path.parent().unwrap(),
+        restore::state_directory().ok(),
         store.is_some(),
         &tx,
         &mut warnings,
-    );
+    ));
     let mut app = App {
         split_dividers: Vec::new(),
         split_drag: None,
@@ -6706,6 +6754,7 @@ pub fn run(
         mouse_capture: None,
         selection: None,
         tab_hits: Vec::new(),
+        chat_strip: ChatStrip::default(),
         tab_views: Vec::new(),
         tab_motion: Default::default(),
         window_colors: None,
@@ -6838,11 +6887,6 @@ pub fn run(
             }
         }
         redraw |= app.checkpoint(&mut store);
-        if store.is_none()
-            && let Some(window) = &mut app.link
-        {
-            window.publisher = None;
-        }
         let deadline = if let Some(retry) = retry_at {
             // The reader wakes us early when a synchronized update ends or a resized pane
             // first repaints. A silent pane needs only its deadline.
@@ -6915,6 +6959,11 @@ pub fn run(
 }
 
 #[cfg(test)]
+pub(crate) fn strip_test_app() -> App {
+    tests::interaction_app().0
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6937,6 +6986,43 @@ mod tests {
             assert_eq!(published_state(false, true, name), reported_shell, "{name}");
             assert_eq!(published_state(false, false, name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn local_inventory_keeps_real_agents_but_not_viewers_without_link_storage() {
+        let (mut app, _, _events) = interaction_app();
+        let temp = tempfile::tempdir().unwrap();
+        app.link = Some(WindowLink::open(
+            temp.path(),
+            None,
+            false,
+            &app.tx,
+            &mut Vec::new(),
+        ));
+        for (id, kind) in [(1, "claude"), (2, "remote")] {
+            app.project.workspaces[0].sessions.push(
+                Session::spawn(
+                    id,
+                    kind,
+                    None,
+                    temp.path(),
+                    &app.socket,
+                    app.tx.clone(),
+                    10,
+                    40,
+                    Some(("/bin/cat".into(), Vec::new())),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        assert!(app.maintain_link());
+        let [job] = app.local_link_jobs() else {
+            panic!("expected only the hosted agent")
+        };
+        assert_eq!(app.local_job_session(&job.id), Some(1));
+        assert!(job.description.as_deref().unwrap().contains("claude"));
     }
 
     #[test]
@@ -7610,7 +7696,8 @@ mod tests {
             let line: String = (0..width).map(|x| buffer[(x, row)].symbol()).collect();
             let rule = line.trim();
             assert!(rule.chars().count() >= usize::from(width - 6));
-            assert!(rule.chars().all(|c| c == '─'), "{line}");
+            let tail = rule.strip_prefix("Local─All jobs").expect("job view tabs");
+            assert!(tail.chars().all(|c| c == '─'), "{line}");
         }
     }
 
@@ -11056,6 +11143,7 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            chat_strip: ChatStrip::default(),
             tab_views: Vec::new(),
             tab_motion: Default::default(),
             window_colors: None,
@@ -11896,6 +11984,7 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            chat_strip: ChatStrip::default(),
             tab_views: Vec::new(),
             tab_motion: Default::default(),
             window_colors: None,
@@ -11971,6 +12060,7 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            chat_strip: ChatStrip::default(),
             tab_views: Vec::new(),
             tab_motion: Default::default(),
             window_colors: None,
@@ -12675,6 +12765,7 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            chat_strip: ChatStrip::default(),
             tab_views: Vec::new(),
             tab_motion: Default::default(),
             window_colors: None,
@@ -12889,6 +12980,7 @@ mod tests {
             mouse_capture: None,
             selection: None,
             tab_hits: Vec::new(),
+            chat_strip: ChatStrip::default(),
             tab_views: Vec::new(),
             tab_motion: Default::default(),
             window_colors: None,

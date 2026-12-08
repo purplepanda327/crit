@@ -9,8 +9,6 @@ pub(crate) enum NewTabHit {
     Row(usize),
     PreviousProgram,
     NextProgram,
-    /// The device that the tab's program runs on.
-    RunOn,
     Back,
     Accept,
 }
@@ -87,7 +85,6 @@ impl NewTabPicker {
                     }
                     NewTabHit::PreviousProgram => Some(KeyCode::Left),
                     NewTabHit::NextProgram => Some(KeyCode::Right),
-                    NewTabHit::RunOn => Some(KeyCode::Tab),
                     NewTabHit::Back => Some(KeyCode::Esc),
                     NewTabHit::Accept => Some(KeyCode::Enter),
                 }

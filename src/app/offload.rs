@@ -99,7 +99,10 @@ impl App {
             .context("Linked devices are unavailable in this window")?;
         Ok(Requests::new(
             self.settings_path.parent().unwrap(),
-            &window.state_dir,
+            window
+                .state_dir
+                .as_deref()
+                .context("Link state is unavailable")?,
         ))
     }
 
@@ -253,8 +256,7 @@ impl App {
     ) -> Result<u64> {
         anyhow::ensure!(
             program != AgentKind::Shell,
-            "Choose an agent: a terminal on {} could not be used from here",
-            host.label
+            "Choose an agent: remote jobs run agents, not standalone terminals"
         );
         anyhow::ensure!(host.reachable, "{} is not connected", host.label);
         let token = self.new_request();
@@ -427,14 +429,20 @@ impl App {
             return false;
         }
         window.next_inbox = now + WindowLink::INBOX_INTERVAL;
+        let accepts_starts = window
+            .publisher
+            .as_ref()
+            .is_some_and(link::Runtime::accepts_starts);
         let Ok(requests) = self.requests() else {
             return false;
         };
         // A link whose files cannot be read is reported where it is set up and published.
         let inbound = requests
-            .inbox(publisher, |request| {
-                self.link_requests.contains_key(request)
-            })
+            .inbox(
+                accepts_starts,
+                |id| publisher && self.local_job_session(id).is_some(),
+                |request| self.link_requests.contains_key(request),
+            )
             .unwrap_or_default();
         let mut changed = !inbound.is_empty();
         for message in inbound {
@@ -478,6 +486,17 @@ impl App {
                         .unwrap_or_default();
                     let _ = requests.answer(&device, &request, moved.is_ok(), &text);
                 }
+                Inbound::View {
+                    request,
+                    device,
+                    job,
+                    rows,
+                    cols,
+                } => {
+                    if let Err(error) = self.view_for_peer(&request, &device, &job, (rows, cols)) {
+                        let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
+                    }
+                }
                 Inbound::Answer { request, ok, text } => self.link_answered(&request, ok, &text),
             }
         }
@@ -508,17 +527,17 @@ impl App {
         Ok(program)
     }
 
-    /// The project a paired device asked for has been read: opens the pane and answers.
+    /// The project a paired device asked for has been read: opens the pane, and answers with
+    /// the new job's Crit ID, by which that device can watch it.
     pub(super) fn open_for_peer(&mut self, opening: Opening, result: Result<Project, String>) {
         let opened = result
             .map_err(anyhow::Error::msg)
             .and_then(|project| self.spawn_for_peer(&opening, project));
         if let Ok(requests) = self.requests() {
-            let text = opened
-                .as_ref()
-                .err()
-                .map(|error| format!("{error:#}"))
-                .unwrap_or_default();
+            let text = match &opened {
+                Ok(job) => job.to_string(),
+                Err(error) => format!("{error:#}"),
+            };
             let _ = requests.answer(&opening.device, &opening.request, opened.is_ok(), &text);
         }
     }
@@ -526,7 +545,7 @@ impl App {
     /// Opens the pane a paired device asked for in the project it named, in the background:
     /// whoever works at this window keeps the focus. Only a device that waits for a job it
     /// asked to have moved here gets that job in front.
-    fn spawn_for_peer(&mut self, opening: &Opening, mut project: Project) -> Result<()> {
+    fn spawn_for_peer(&mut self, opening: &Opening, mut project: Project) -> Result<JobId> {
         let tree = project.workspaces[project.active].tree.clone();
         anyhow::ensure!(
             tree.path == opening.path
@@ -584,8 +603,14 @@ impl App {
             return Err(error);
         }
         let pane = self.project_mut(slot).workspaces[index].sessions.len() - 1;
+        let session = &mut self.project_mut(slot).workspaces[index].sessions[pane];
         // The tab shows that something waits in it, as after a finished turn.
-        self.project_mut(slot).workspaces[index].sessions[pane].completed = true;
+        session.completed = true;
+        let session = session.id;
+        // The device that asked can name the job at once, before it is first published.
+        let job = JobId::random()?;
+        self.link_ids.entry(session).or_default().id = Some(job.clone());
+        self.state_dirty = true;
         let awaited = self
             .link_requests
             .iter()
@@ -598,17 +623,123 @@ impl App {
             self.link_requests.remove(&request);
             self.focus_tab(slot, index, Some(pane))?;
         }
+        Ok(job)
+    }
+
+    /// A paired device wants to watch the job `job` of this window, in a terminal of `size`
+    /// rows and columns. This window's end of the stream is a child process: see
+    /// `link::stream`.
+    fn view_for_peer(
+        &mut self,
+        request: &RequestId,
+        device: &DeviceId,
+        job: &JobId,
+        size: (u16, u16),
+    ) -> Result<()> {
+        let (slot, workspace, index) = self
+            .local_job_session(job)
+            .and_then(|id| self.find_session(id))
+            .context("that job has ended")?;
+        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+        let pane = &project.workspaces[workspace].sessions[index];
+        anyhow::ensure!(live_link_pane(pane), "that job has ended");
+        // A shell can retain a published job ID after its foreground agent exits.
+        // Do not hand over an interactive shell, even through an old job listing.
+        anyhow::ensure!(
+            AgentKind::from_kind(&pane.kind).is_some_and(|agent| agent != AgentKind::Shell),
+            "only dedicated agent panes can be opened remotely"
+        );
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
+
+        let (socket, bridge) = UnixStream::pair()?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(["link", "stream"])
+            .arg(device.to_string())
+            .arg(request.to_string())
+            .stdin(OwnedFd::from(bridge.try_clone()?))
+            .stdout(OwnedFd::from(bridge))
+            .stderr(Stdio::null());
+        let requests = self.requests()?;
+        let (device, request) = (device.clone(), request.clone());
+        // Spawn inside the worker: if the thread cannot start there is no child to reap.
+        std::thread::Builder::new()
+            .name("crit-stream".into())
+            .spawn(move || {
+                if let Err(error) = cmd.status() {
+                    let _ = requests.answer(&device, &request, false, &error.to_string());
+                }
+            })?;
+        let tx = self.tx.clone();
+        self.project_mut(slot).workspaces[workspace].sessions[index].mirror(size, socket, tx)
+    }
+
+    /// Opens a pane in workspace `index` of the project in `slot` that shows the terminal of
+    /// the job `job` on `device` and types into it. The job runs there; this is its window.
+    pub(super) fn open_view(
+        &mut self,
+        (slot, index): (Option<usize>, usize),
+        device: &DeviceId,
+        owner: &str,
+        job: &JobId,
+        description: &str,
+    ) -> Result<()> {
+        let command = (
+            crate::platform::executable_argument()?,
+            vec![
+                "link".to_owned(),
+                "view".to_owned(),
+                device.to_string(),
+                job.to_string(),
+            ],
+        );
+        self.spawn_session(slot, index, "remote", Some(command), None, true)?;
+        let label = format!("{description} @ {owner}");
+        if let Some(pane) = self.project_mut(slot).workspaces[index].sessions.last_mut() {
+            pane.remote_host = Some(crate::terminal::RemoteHost {
+                label: owner.to_owned(),
+                device: device.clone(),
+                job: job.clone(),
+            });
+            pane.label = Some(label.chars().filter(|c| !c.is_control()).take(96).collect());
+        }
+        self.tab_views.clear();
         Ok(())
+    }
+
+    /// Opens the terminal of a linked job, which F4 lists by its Crit ID, in the focused tab.
+    pub(super) fn view_job(&mut self, device: &DeviceId, id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.link_is_work(),
+            "Work profiles cannot open remote terminals."
+        );
+        let identity = id.parse()?;
+        if let Some(session) = self.viewer_session(device, &identity)
+            && let Some((slot, workspace, index)) = self.find_session(session)
+        {
+            return self.focus_tab(slot, workspace, Some(index));
+        }
+        let job = self
+            .remote_jobs
+            .iter()
+            .find(|job| &job.device == device && job.id == id)
+            .context("That job is no longer listed.")?;
+        anyhow::ensure!(!job.work, "Work jobs stay in their environment.");
+        anyhow::ensure!(job.reachable, "{} is not connected.", job.owner);
+        anyhow::ensure!(
+            job.state != link::JobState::Stopped,
+            "This job is stopped. Reopen it on {} first.",
+            job.owner
+        );
+        let (device, owner) = (job.device.clone(), job.owner.clone());
+        let description = job.description.clone().unwrap_or_default();
+        let target = (None, self.focused_index());
+        self.open_view(target, &device, &owner, &identity, &description)
     }
 
     /// A paired device asks for the job `job` of this window.
     fn move_for_peer(&mut self, request: &RequestId, device: &DeviceId, job: &JobId) -> Result<()> {
-        let session = self
-            .link_ids
-            .iter()
-            .find(|(_, pane)| pane.id.as_ref() == Some(job))
-            .map(|(session, _)| *session)
-            .context("that job has ended")?;
+        let session = self.local_job_session(job).context("that job has ended")?;
         let (slot, ..) = self.movable(session)?;
         let (checkout, hosts) = self.link_hosts(slot)?;
         let host = hosts
@@ -660,10 +791,18 @@ impl App {
                 {
                     self.modal = None;
                     self.tool_dialog = None;
+                }
+                // The job runs there and is used from here. An older Crit names no job.
+                let description = format!("{} · {}", program.as_str(), self.project.name);
+                let target = (None, self.focused_index());
+                let shown = text.parse().map_err(anyhow::Error::from).and_then(|job| {
+                    self.open_view(target, &host.device, &host.label, &job, &description)
+                });
+                if let Err(error) = shown {
                     self.show_alert(
                         TITLE,
                         format!(
-                            "{} is starting on {}. F4 → Personal lists it.",
+                            "{} is starting on {}, but its terminal could not be shown here: {error:#}",
                             program.label(),
                             host.label
                         ),
@@ -675,7 +814,7 @@ impl App {
                 session,
                 asked,
                 ..
-            } if ok => self.finish_move(token, session, &host, asked.is_some()),
+            } if ok => self.finish_move(token, session, &host, asked.is_some(), text),
             Purpose::Moved {
                 token, path, asked, ..
             } => self.move_failed(
@@ -690,21 +829,45 @@ impl App {
         }
     }
 
-    /// The chat is open on `host`: the pane that held it here closes, as any closed pane does.
-    fn finish_move(&mut self, token: u64, session: u64, host: &Host, asked: bool) {
+    /// The chat is open on `host` as the job `job`: the pane that held it here gives way to a
+    /// view of that job, unless `host` asked for the job itself.
+    fn finish_move(&mut self, token: u64, session: u64, host: &Host, asked: bool, job: &str) {
         if matches!(&self.modal, Some(Modal::MoveJob(dialog)) if dialog.moving == Some(token))
             || matches!(&self.modal, Some(Modal::Find(find)) if find.session == session)
         {
             self.modal = None;
             self.tool_dialog = None;
         }
-        if let Some((slot, workspace, index)) = self.find_session(session)
-            && let Err(error) = self.close_session(slot, workspace, index)
-        {
+        let Some((slot, workspace, index)) = self.find_session(session) else {
+            return;
+        };
+        // Opened before the pane closes, so that the tab and the window stay.
+        let shown = !asked && {
+            let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+            let open = &project.workspaces[workspace];
+            let pane = &open.sessions[index];
+            let description = job_description(
+                pane.label.as_deref(),
+                &pane.kind,
+                &project.name,
+                open.label(),
+            );
+            let shown = job.parse().map_err(anyhow::Error::from).and_then(|job| {
+                self.open_view(
+                    (slot, workspace),
+                    &host.device,
+                    &host.label,
+                    &job,
+                    &description,
+                )
+            });
+            shown.is_ok()
+        };
+        if let Err(error) = self.close_session(slot, workspace, index) {
             self.show_error(format!("{error:#}"));
         }
         // Nobody reads a dialog on the device that gave the job away on request.
-        if !asked && !self.should_quit {
+        if !asked && !shown && !self.should_quit {
             self.show_alert(
                 TITLE,
                 format!(

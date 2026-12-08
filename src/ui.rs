@@ -4,8 +4,8 @@ use crate::dialog_size::{DialogSizes, Layer as DialogLayer};
 use crate::tiles::{Axis, Cut};
 use crate::{
     app::{
-        App, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker, Scrollbar,
-        SettingsDialog, SplitDivider, TabHit, Workspace, WorkspaceView, WorktreeHit,
+        App, ChatStrip, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker,
+        Scrollbar, SettingsDialog, SplitDivider, TabHit, Workspace, WorkspaceView, WorktreeHit,
         WorktreeHitAction, project_slots,
     },
     checks::{Phase, View},
@@ -178,8 +178,8 @@ fn pane_body(area: Rect, count: usize, session: Option<&crate::terminal::Session
         return area;
     };
     let mut body = single_pane_body(area, &session.kind);
-    if session.state == AgentState::Exited {
-        // Reserve a status row only after exit, keeping the last transcript visible below it.
+    if session.state == AgentState::Exited || session.remote_host.is_some() {
+        // Keep execution provenance outside the mirrored screen, even for one full-width pane.
         body.y += body.height.min(1);
         body.height = body.height.saturating_sub(1);
     }
@@ -404,6 +404,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     let bounds = frame.area();
     app.interaction_visible = bounds.width >= 30 && bounds.height >= 10;
     app.tab_hits.clear();
+    app.chat_strip.hits.clear();
     app.chrome_hits.clear();
     app.worktree_hits.clear();
     app.worktree_area = None;
@@ -644,20 +645,22 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
     let width = cols - controls;
     let focused = app.focused_index();
     let focused_session = app.focused_session_index();
+    if app.tab_views.is_empty() {
+        app.tab_views = workspace_views(&app.project, &app.saved_projects);
+        app.rebuild_chat_strip();
+    }
     let App {
         project,
         saved_projects,
         tab_hits,
         tab_views,
+        chat_strip,
         tab_motion,
         window_colors,
         ..
     } = app;
     let project = &*project;
     let saved_projects = saved_projects.as_slice();
-    if tab_views.is_empty() {
-        *tab_views = workspace_views(project, saved_projects);
-    }
     let first =
         tab_views.partition_point(|view| (view.order, view.workspace) < (project.order, focused));
     let offset = tab_views[first..]
@@ -665,7 +668,8 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         .take_while(|view| view.order == project.order && view.workspace == focused)
         .position(|view| view.contains(focused_session))?;
     let focus = first + offset;
-    let layout = TabWindow::new(tab_views, focus, width);
+    let local_width = chat_strip.local_budget(width, tab_views, focus);
+    let layout = TabWindow::new(tab_views, focus, local_width);
     let padding = if layout.spacious { 2 } else { 1 };
     let mut x = 0;
     let mut add = |index: usize, span: u16, overflow| {
@@ -696,7 +700,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         });
         x += span;
     };
-    if layout.start > 0 {
+    if layout.edge(layout.start) > 0 {
         add(
             layout.start - 1,
             layout.edge(layout.start),
@@ -708,9 +712,10 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         add(index, layout.tab_width(view, index == focus), None);
     }
     let after = tab_views.len() - layout.end;
-    if after > 0 {
+    if layout.edge(after) > 0 {
         add(layout.end, layout.edge(after), Some((false, after)));
     }
+    chat_strip.place(x, width);
     if desktop {
         return None;
     }
@@ -725,6 +730,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
             Style::default().fg(color)
         }
     };
+    chat_strip.paint(frame.buffer_mut(), ink);
     let clock = ANIMATION.elapsed();
     let mut tick = None;
     for hit in tab_hits {
@@ -735,6 +741,8 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
                 } else {
                     format!(" {count}›")
                 }
+            } else if hit.area.width == 1 {
+                (if before { "‹" } else { "›" }).into()
             } else if before {
                 "‹ ".into()
             } else {
@@ -798,6 +806,126 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         buffer.set_style(Rect::new(0, 0, cols, 1), style);
     }
     tick
+}
+
+// The local window gets at least half the strip under contention; either side can
+// reclaim the other's unused cells. The status mark and its spacing take three cells.
+const CHIP_CHROME: u16 = 3;
+
+fn more_width(count: usize) -> u16 {
+    if count == 0 {
+        0
+    } else {
+        3 + count.ilog10() as u16
+    }
+}
+
+impl ChatStrip {
+    fn local_budget(&self, width: u16, views: &[WorkspaceView], focus: usize) -> u16 {
+        let Some(first) = self.chips.first() else {
+            return width;
+        };
+        let more = more_width(self.chips.len());
+        // Don't trade the focused name for another small chip. When there isn't
+        // enough room for both, disclose the jobs with their count instead.
+        let edges = 2 * (u16::from(focus > 0) + u16::from(focus + 1 < views.len()));
+        let focus_cells = views[focus].title_width.min(LABEL_WIDTH) as u16 + 2 + edges;
+        let share = (width / 2)
+            .min(width.saturating_sub(focus_cells))
+            .max(more)
+            .min(width.saturating_sub(3));
+        if Self::chip_min(first.title_width, width) + more_width(self.chips.len() - 1) > share {
+            // Only the counter fits. Return the rest to the local tabs.
+            return width - more.min(share);
+        }
+        let mut wanted = 0;
+        for chip in &self.chips {
+            wanted += (chip.title_width + usize::from(CHIP_CHROME)).min(usize::from(share));
+            if wanted >= usize::from(share) {
+                return width - share;
+            }
+        }
+        width - wanted as u16
+    }
+
+    fn chip_min(title_width: usize, strip_width: u16) -> u16 {
+        title_width.min(if strip_width < 40 { 6 } else { 12 }) as u16 + CHIP_CHROME
+    }
+
+    fn place(&mut self, mut x: u16, right: u16) {
+        let width = right - x;
+        let mut used = 0;
+        let mut missing = 0u32;
+        // Admit a readable prefix, always accounting for the *remaining* hidden jobs.
+        // Stop at the first hidden chip, regardless of the size of the inventory.
+        for (index, chip) in self.chips.iter().enumerate() {
+            let min = Self::chip_min(chip.title_width, right);
+            let more = more_width(self.chips.len() - index - 1);
+            if min + more > width - used {
+                break;
+            }
+            self.hits.push((Rect::new(0, 0, min, 1), Some(index)));
+            used += min;
+            missing +=
+                chip.title_width.min(u16::MAX as usize) as u32 - u32::from(min - CHIP_CHROME);
+        }
+        let hidden = self.chips.len() - self.hits.len();
+        let more = more_width(hidden).min(width - used);
+        let mut spare = u32::from(width - used - more).min(missing);
+        // Share room for descriptions in proportion to the text each chip still lacks.
+        for ((area, _), chip) in self.hits.iter_mut().zip(&self.chips) {
+            let need = chip.title_width.min(u16::MAX as usize) as u32
+                - u32::from(area.width - CHIP_CHROME);
+            let extra = (spare * need).checked_div(missing).unwrap_or(0);
+            spare -= extra;
+            missing -= need;
+            area.x = x;
+            area.width += extra as u16;
+            x += area.width;
+        }
+        if hidden > 0 {
+            self.hits.push((Rect::new(x, 0, more, 1), None));
+        }
+    }
+
+    fn paint(&self, buffer: &mut Buffer, ink: impl Fn(Color) -> Style) {
+        use crate::link::JobState;
+        for (visible, &(area, index)) in self.hits.iter().enumerate() {
+            let x = area.x;
+            if visible == 0 {
+                buffer[(x, 0)].set_symbol("│").set_style(ink(MUTED));
+            }
+            if let Some(index) = index {
+                let chip = &self.chips[index];
+                let (mark, color) = match chip.state {
+                    JobState::Running => ("●", ACCENT),
+                    JobState::Waiting => ("◆", AMBER),
+                    JobState::Idle => ("○", MUTED),
+                    JobState::Stopped => ("×", MUTED),
+                };
+                buffer[(x + 1, 0)].set_symbol(mark).set_style(ink(color));
+                let label = x + CHIP_CHROME;
+                put_clipped(
+                    buffer,
+                    label,
+                    0,
+                    &chip.title,
+                    area.right() - label,
+                    Style::default(),
+                );
+            } else {
+                let hidden = self.chips.len() - visible;
+                let label = format!("+{hidden}");
+                let offset = u16::from(usize::from(area.width) > label.len());
+                let text = if label.len() <= usize::from(area.width) {
+                    &label
+                } else {
+                    "+"
+                };
+                buffer.set_string(x + offset, 0, text, ink(MUTED));
+            }
+        }
+    }
 }
 
 /// Center a contiguous range on the active view. Locally bounded scans keep a
@@ -922,6 +1050,11 @@ impl TabWindow {
         if count == 0 {
             return 0;
         }
+        // Only reached with a counter, unsaved label and pane-key control competing
+        // in a minimum-size frame. Keep the focused tab even here.
+        if self.width < 7 {
+            return u16::from(self.width >= 5);
+        }
         if self.counts {
             3 + count.ilog10() as u16
         } else {
@@ -1009,6 +1142,23 @@ fn workspace_titles(project: &Project, saved: &[Project]) -> HashMap<(u64, usize
     titles
 }
 
+/// Single-view worktrees have no session labels in their tabs. Keep their actual
+/// viewer hosts visible even after a pane is renamed or tiled with another viewer.
+fn viewer_hosts(work: &Workspace) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = String::new();
+    for host in work.sessions.iter().filter_map(|s| s.remote_host.as_ref()) {
+        if seen.insert(host.label.as_str()) {
+            if !hosts.is_empty() {
+                hosts.push_str(" + ");
+            }
+            hosts.push('@');
+            hosts.push_str(&host.label);
+        }
+    }
+    (!hosts.is_empty()).then_some(hosts)
+}
+
 /// A paired split is a single view even when it is parked behind another session.
 fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
     let names = workspace_titles(project, saved);
@@ -1037,7 +1187,7 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                 });
             };
             if open.tiled || work.sessions.len() < 2 {
-                add(None, None, None);
+                add(None, None, viewer_hosts(work));
                 continue;
             }
             let positions: HashMap<_, _> = work
@@ -1065,7 +1215,7 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                 }
             }
             if work.sessions.len() - pairs == 1 {
-                add(None, None, None);
+                add(None, None, viewer_hosts(work));
                 continue;
             }
             let name = |at: usize| {
@@ -1859,7 +2009,7 @@ fn draw_workspace(
         return (body, None);
     }
     if area.y < body.y {
-        if pane_count > 1 {
+        if pane_count > 1 || session.is_some_and(|pane| pane.remote_host.is_some()) {
             draw_pane_header(frame, session, area, focused);
         } else if let Some(session) = session {
             frame.render_widget(
@@ -1956,6 +2106,15 @@ fn draw_pane_header(
         Style::default().fg(color),
     ));
     if let Some(session) = session {
+        if let Some(host) = &session.remote_host {
+            title.extend([
+                Span::styled("Host: ", Style::default().fg(MUTED)),
+                Span::styled(host.label.as_str(), Style::default().bold()),
+                Span::styled("  ·  UI: ", Style::default().fg(MUTED)),
+                Span::raw(crate::link::local_host_name()),
+                Span::raw("  ·  "),
+            ]);
+        }
         let label = session.label.as_deref().unwrap_or(&session.kind);
         title.push(Span::styled(label, Style::default().fg(color)));
         if session.label.is_none() {
@@ -4658,6 +4817,163 @@ mod tests {
         );
         assert!(buffer[(tab.x, 0)].modifier.contains(Modifier::DIM));
         assert_eq!(buffer[(tab.x, 0)].bg, Color::Reset);
+    }
+
+    fn chat_strip_app() -> App {
+        use crate::link::JobState;
+        let mut app = crate::app::strip_test_app();
+        for (i, host) in [
+            "e\u{301}東京",
+            "Workbox",
+            "laptop",
+            "desktop",
+            "server",
+            "studio",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.remote_jobs.push(crate::overview::remote::RemoteJob {
+                device: format!("{:032x}", i + 1).parse().unwrap(),
+                id: format!("{:032x}", i + 100),
+                owner: host.into(),
+                reachable: true,
+                state: [JobState::Running, JobState::Waiting, JobState::Idle][i % 3],
+                work: i == 1,
+                description: Some(format!("task {i}")),
+            });
+        }
+        app
+    }
+
+    fn render_chat_strip(app: &mut App, width: u16, desktop: bool) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, 15)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_window(frame, app, desktop);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn chat_strip_reclaims_spare_columns_for_host_status_and_work_labels() {
+        let mut app = chat_strip_app();
+        let buffer = render_chat_strip(&mut app, 160, false);
+        let mut last = app.tab_hits.last().unwrap().area.right();
+        let controls = app.chrome_hits.iter().map(|(a, _)| a.x).min().unwrap();
+        for (i, ((area, target), job)) in
+            app.chat_strip.hits.iter().zip(&app.remote_jobs).enumerate()
+        {
+            let qualifier = if job.work { " [Work]" } else { "" };
+            let mark = ["●", "◆", "○"][i % 3];
+            let expected = format!("{mark} {}{qualifier}: task {i}", job.owner);
+            assert!(row_text(&buffer, *area, 0).contains(&expected));
+            assert_eq!(*target, Some(i));
+            assert!(last <= area.x && area.right() <= controls);
+            last = area.right();
+        }
+        assert_eq!(app.chat_strip.hits.len(), app.remote_jobs.len());
+        let hits = app.chat_strip.hits.clone();
+        render_chat_strip(&mut app, 160, true);
+        assert_eq!(app.chat_strip.hits, hits);
+        render_chat_strip(&mut app, 28, false);
+        assert!(app.chat_strip.hits.is_empty());
+    }
+
+    #[test]
+    fn chat_strip_narrow_keeps_focus_clips_graphemes_and_counts_only_hidden_jobs() {
+        let mut app = chat_strip_app();
+        app.remote_jobs[0].description = Some("日本語で相談している長いチャット".into());
+        for i in 0..7 {
+            let mut workspace = test_workspace();
+            workspace.custom_name = Some(format!("view{i}"));
+            app.project.workspaces.push(workspace);
+        }
+        app.project.active = 4;
+        let buffer = render_chat_strip(&mut app, 38, false);
+        let focused = app.tab_hits.iter().find(|hit| hit.active).unwrap();
+        assert_eq!(focused.workspace, 4);
+        assert!(row_text(&buffer, focused.area, 0).contains("view2"));
+        let local_end = app.tab_hits.last().unwrap().area.right();
+        let [(first, Some(0)), (second, Some(1)), (more, None)] = app.chat_strip.hits[..] else {
+            panic!("unexpected chat hits: {:?}", app.chat_strip.hits);
+        };
+        let label = row_text(&buffer, first, 0);
+        assert!(
+            label.contains("● e\u{301}東京") && label.trim_end().ends_with('…'),
+            "{label:?}"
+        );
+        assert!(local_end <= first.x && first.right() == second.x && second.right() == more.x);
+        assert_eq!(row_text(&buffer, more, 0).trim(), "+4");
+        let toolbar = Rect::new(more.right(), 0, 38 - more.right(), 1);
+        assert!(row_text(&buffer, toolbar, 0).contains("⋯  +"));
+        let hits = app.chat_strip.hits.clone();
+        render_chat_strip(&mut app, 38, true);
+        assert_eq!(app.chat_strip.hits, hits);
+        app.remote_jobs.clear();
+        app.tab_views.clear();
+        let buffer = render_chat_strip(&mut app, 38, false);
+        assert!(!row_text(&buffer, buffer.area, 0).contains("+4"));
+        assert!(app.chat_strip.hits.is_empty());
+    }
+
+    #[test]
+    fn chat_strip_minimum_window_preserves_counter_focus_and_controls() {
+        let mut app = chat_strip_app();
+        app.project.workspaces[1].custom_name = Some("branch-for-release".into());
+        app.project.workspaces.push(test_workspace());
+        app.project.active = 1;
+        let buffer = render_chat_strip(&mut app, 30, false);
+        let focused = app.tab_hits.iter().find(|h| h.active).unwrap();
+        let title = row_text(&buffer, focused.area, 0);
+        assert!(
+            title.contains("branch-") && title.contains("release"),
+            "{title:?}"
+        );
+        assert!(matches!(app.chat_strip.hits.as_slice(), [(_, None)]));
+
+        app.native_keys = true;
+        let job = app.remote_jobs[0].clone();
+        for id in 200..300 {
+            app.remote_jobs.push(crate::overview::remote::RemoteJob {
+                id: format!("{id:032x}"),
+                ..job.clone()
+            });
+        }
+        app.tab_views.clear();
+        let buffer = render_chat_strip(&mut app, 30, false);
+        let [(more, None)] = app.chat_strip.hits[..] else {
+            panic!("expected only the counter");
+        };
+        let focused = app.tab_hits.iter().find(|h| h.active).unwrap();
+        assert_eq!(focused.workspace, 1);
+        assert!(focused.area.right() <= more.x);
+        assert!(row_text(&buffer, more, 0).contains("+106"));
+        let toolbar = Rect::new(more.right(), 0, 30 - more.right(), 1);
+        assert!(row_text(&buffer, toolbar, 0).contains("keys"));
+    }
+
+    #[test]
+    fn chat_strip_single_and_tiled_viewer_tabs_keep_the_execution_host_when_renamed() {
+        let mut app = crate::app::strip_test_app();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut workspace, _rx) = cat_workspace(dir.path(), Rect::new(0, 2, 60, 12));
+        workspace.custom_name = Some("review".into());
+        workspace.sessions[0].label = Some("renamed".into());
+        workspace.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            label: "京都".into(),
+            device: "1".repeat(32).parse().unwrap(),
+            job: "2".repeat(32).parse().unwrap(),
+        });
+        app.project.workspaces = vec![workspace];
+        for tiled in [false, true] {
+            app.project.tiled = tiled;
+            app.tab_views.clear();
+            let buffer = render_chat_strip(&mut app, 80, false);
+            let hit = app.tab_hits.iter().find(|h| h.active).unwrap();
+            assert!(row_text(&buffer, hit.area, 0).contains("review · @京都"));
+        }
     }
 
     #[test]

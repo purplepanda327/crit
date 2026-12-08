@@ -66,10 +66,11 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         " New tab ",
         Size::new(
             56,
-            if picker.project_name.is_some() {
-                14
-            } else {
-                11
+            match (&picker.project_name, picker.hosts.len().min(4) as u16) {
+                (None, _) => 11,
+                (Some(_), 0) => 14,
+                // A label and a blank line for the paired devices, and two rows for each.
+                (Some(_), hosts) => 16 + 2 * hosts,
             },
         ),
     );
@@ -118,34 +119,32 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
     header(frame, line(body, header_y), picker, &ink);
 
     let root = matches!(picker.step, NewTabStep::Destinations);
-    let host = picker
-        .host
-        .and_then(|host| picker.hosts.get(host))
-        .map(|host| host.label.as_str());
-    // The spacer under the header names the device, where a paired one can host the project.
-    if roomy && root && !picker.hosts.is_empty() {
-        run_on(
-            frame,
-            line(body, header_y + 1),
-            host.unwrap_or("This device"),
-            picker,
-            &ink,
-        );
-    }
+    // The paired device that the selected row starts the program on.
+    let host = match picker.destinations.get(picker.selected) {
+        Some(NewTabDestination::HostCheckout(host) | NewTabDestination::SendCheckout(host)) => {
+            picker.hosts.get(*host)
+        }
+        _ => None,
+    };
     let accept = match &picker.step {
         _ if picker.opening.is_some() => {
             let waiting = host.map_or_else(
                 || "Opening tab…".to_owned(),
-                |host| format!("Starting on {host}…"),
+                |host| format!("Starting on {}…", host.label),
             );
             write(frame, line(content, content.y), &waiting, ink.secondary);
             ""
         }
         NewTabStep::Destinations => {
+            let rows = picker.destinations.len() as u16;
+            let hosted = u16::from(!picker.hosts.is_empty());
+            // Each group has a label where all of them fit, and a blank line above it where
+            // those fit too.
             let group = picker
                 .project_name
                 .as_deref()
-                .filter(|_| content.height > picker.destinations.len() as u16);
+                .filter(|_| content.height > rows + hosted);
+            let spaced = content.height >= rows + 2 * (1 + hosted);
             let mut y = content.y;
             let first = (picker.selected + 1).saturating_sub(usize::from(content.height));
             for (idx, &destination) in picker
@@ -155,14 +154,22 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 .skip(first)
                 .take(usize::from(content.height))
             {
-                if idx == 2
-                    && let Some(name) = group
-                {
-                    if content.height >= 6 {
-                        y += 1;
+                let heading = match destination {
+                    NewTabDestination::NewWorktree => group
+                        .map(|name| format!("Worktrees · {}", name.replace(char::is_control, "�"))),
+                    NewTabDestination::HostCheckout(0) => {
+                        group.map(|_| "Run on a paired device".to_owned())
                     }
-                    let label = format!("Worktrees · {}", name.replace(char::is_control, "�"));
-                    write(frame, line(indented(content, 2), y), &label, ink.secondary);
+                    _ => None,
+                };
+                if let Some(heading) = heading {
+                    y += u16::from(spaced);
+                    write(
+                        frame,
+                        line(indented(content, 2), y),
+                        &heading,
+                        ink.secondary,
+                    );
                     y += 1;
                 }
                 let remote;
@@ -171,12 +178,23 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                     NewTabDestination::Folder => ("Open folder", "›"),
                     NewTabDestination::NewWorktree => ("New branch", "›"),
                     NewTabDestination::ExistingWorktree => ("Open worktree", "›"),
-                    NewTabDestination::HostCheckout => {
-                        remote = format!("{}: its checkout as it is", host.unwrap_or_default());
-                        (remote.as_str(), "")
-                    }
-                    NewTabDestination::SendCheckout => {
-                        remote = format!("{}: send this checkout first", host.unwrap_or_default());
+                    NewTabDestination::HostCheckout(host)
+                    | NewTabDestination::SendCheckout(host) => {
+                        let host = &picker.hosts[host];
+                        remote = format!(
+                            "{} · {}{}",
+                            host.label,
+                            if matches!(destination, NewTabDestination::HostCheckout(_)) {
+                                "its checkout as it is"
+                            } else {
+                                "send this checkout first"
+                            },
+                            if host.reachable {
+                                ""
+                            } else {
+                                " (not connected)"
+                            },
+                        );
                         (remote.as_str(), "")
                     }
                 };
@@ -288,42 +306,6 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         });
     }
     footer_controls(frame, footer, picker, root, accept, &ink);
-}
-
-/// The device that runs the tab's program, under the program: Tab or a click changes it.
-fn run_on(frame: &mut Frame, area: Rect, name: &str, picker: &NewTabPicker, ink: &Ink) {
-    if area.width < 16 {
-        return;
-    }
-    let editable = picker.opening.is_none();
-    let arrows = if editable { 4 } else { 0 };
-    let shown = (name.width() as u16).min(area.width.saturating_sub(arrows + 8));
-    let width = shown + arrows;
-    let x = area.right() - width;
-    write(
-        frame,
-        Rect::new(x - 7, area.y, 7, 1),
-        "Run on",
-        ink.secondary,
-    );
-    if editable {
-        write(frame, Rect::new(x, area.y, 1, 1), "‹", ink.secondary);
-        write(
-            frame,
-            Rect::new(area.right() - 1, area.y, 1, 1),
-            "›",
-            ink.secondary,
-        );
-        picker
-            .pointer
-            .add(Rect::new(x, area.y, width, 1), NewTabHit::RunOn);
-    }
-    write(
-        frame,
-        Rect::new(x + arrows / 2, area.y, shown, 1),
-        name,
-        Style::default().bold(),
-    );
 }
 
 fn header(frame: &mut Frame, area: Rect, picker: &NewTabPicker, ink: &Ink) {
@@ -515,16 +497,10 @@ fn footer_controls(
             (false, true) => "←→ program",
             (false, false) => "",
         };
-        let devices = root && !picker.hosts.is_empty() && usize::from(room) >= hint.width() + 12;
-        let hint = if devices {
-            format!("{hint}  Tab device")
-        } else {
-            hint.to_owned()
-        };
         write(
             frame,
             Rect::new(area.x, area.y, room, 1),
-            &hint,
+            hint,
             ink.secondary,
         );
     }

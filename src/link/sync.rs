@@ -6,7 +6,7 @@
 //! session and the first one pulls it.
 
 use super::{
-    DeviceId, SnapshotId, printable,
+    DeviceId, RequestId, SnapshotId, printable,
     projects::{self, Project, ProjectKey},
     protocol::{Timing, VERSION},
     store::{Config, Dirs, Offer, Peer},
@@ -127,6 +127,13 @@ enum Request<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<&'a str>,
         send: bool,
+    },
+    /// The connection becomes one end of a terminal stream, whose other end waits on the peer.
+    Terminal {
+        version: u64,
+        device: &'a DeviceId,
+        key: &'a str,
+        stream: &'a RequestId,
     },
 }
 
@@ -470,7 +477,7 @@ fn fetch(
     Ok(())
 }
 
-fn duplicate(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
+pub(super) fn duplicate(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
     unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) }.try_clone_to_owned()
 }
 
@@ -583,13 +590,53 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
     }
 }
 
-struct Dialed {
+/// A connection that this device opened, and the transport that carries it.
+pub(super) struct Dialed {
     _child: DialChild,
-    input: File,
-    output: File,
+    pub input: File,
+    pub output: File,
+}
+
+impl Dialed {
+    pub fn into_parts(self) -> (File, File, DialChild) {
+        (self.input, self.output, self._child)
+    }
+}
+
+/// Opens this device's connection for a terminal stream. `timing.handshake` is how long the
+/// peer has to find its end.
+pub(super) fn dial_terminal(
+    config: &Config,
+    peer: &Peer,
+    stream: &RequestId,
+    timing: Timing,
+    refused: &mut impl FnMut() -> Option<String>,
+) -> Result<Dialed> {
+    let request = Request::Terminal {
+        version: VERSION,
+        device: &config.device,
+        key: &peer.key,
+        stream,
+    };
+    match dial_with(peer, &request, timing, |input, deadline| {
+        read_reply_until(input, deadline, Some(refused))
+    })? {
+        (dialed, Reply::Ready) => Ok(dialed),
+        (_, Reply::Failed { reason }) => bail!("{}", printable(&reason, MAX_TEXT)),
+        _ => bail!("link refused; the peer may run an older Crit"),
+    }
 }
 
 fn dial(peer: &Peer, request: &Request<'_>, timing: Timing) -> Result<(Dialed, Reply)> {
+    dial_with(peer, request, timing, read_reply)
+}
+
+fn dial_with(
+    peer: &Peer,
+    request: &Request<'_>,
+    timing: Timing,
+    reply: impl FnOnce(&File, Instant) -> Result<Reply>,
+) -> Result<(Dialed, Reply)> {
     let command = peer.command.as_deref().context("link refused")?;
     let (child, input, output) = DialChild::spawn(command)?;
     let mut dialed = Dialed {
@@ -600,20 +647,40 @@ fn dial(peer: &Peer, request: &Request<'_>, timing: Timing) -> Result<(Dialed, R
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     dialed.output.write_all(&line).context("link refused")?;
-    let reply = read_reply(&dialed.input, Instant::now() + timing.handshake)?;
+    let reply = reply(&dialed.input, Instant::now() + timing.handshake)?;
     Ok((dialed, reply))
 }
 
-/// Reads one line and nothing after it: what follows belongs to Git.
-fn read_reply(mut input: &File, deadline: Instant) -> Result<Reply> {
+/// Reads one line and nothing after it: what follows belongs to the transfer.
+fn read_reply(input: &File, deadline: Instant) -> Result<Reply> {
+    read_reply_until(input, deadline, None)
+}
+
+fn read_reply_until(
+    mut input: &File,
+    deadline: Instant,
+    mut refused: Option<&mut dyn FnMut() -> Option<String>>,
+) -> Result<Reply> {
     let mut line = Vec::new();
+    let mut fds = [libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
     loop {
-        let mut fds = [libc::pollfd {
-            fd: input.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        ensure!(ready(&mut fds, deadline)?, "the peer did not answer");
+        let now = Instant::now();
+        ensure!(now < deadline, "the peer did not answer");
+        let check = if refused.is_some() {
+            (now + Duration::from_millis(200)).min(deadline)
+        } else {
+            deadline
+        };
+        if !ready(&mut fds, check)? {
+            if let Some(reason) = refused.as_mut().and_then(|refused| refused()) {
+                bail!("{reason}");
+            }
+            continue;
+        }
         let mut byte = [0];
         ensure!(input.read(&mut byte)? == 1, "link refused");
         if byte[0] == b'\n' {

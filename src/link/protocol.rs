@@ -1,8 +1,9 @@
 use super::{
-    DeviceId, SnapshotId, Summary, WireSummary,
+    DeviceId, RequestId, SnapshotId, Summary, WireSummary,
     projects::{self, Project, ProjectKey, WireProject},
-    requests::{Answer, Move, Note, Start},
+    requests::{Answer, Move, Note, Start, View},
     store::{Config, Dirs, Peer, secret_eq},
+    stream,
     sync::{self, Outcome},
     transport::{DialChild, Frame, MAX_LINE, Stop, Stream, stopped},
     valid_hex,
@@ -101,8 +102,15 @@ enum Incoming {
         path: Option<String>,
         send: bool,
     },
+    Terminal {
+        version: u64,
+        device: DeviceId,
+        key: String,
+        stream: RequestId,
+    },
     Start(Start),
     Move(Move),
+    View(View),
     Result(Answer),
     #[serde(other)]
     Unknown,
@@ -148,6 +156,12 @@ enum Outgoing<'a> {
 
 pub(super) fn validate_jobs(jobs: &mut [Summary], work: bool) -> Result<()> {
     ensure!(jobs.len() <= MAX_JOBS, "too many linked jobs");
+    validate_inventory(jobs, work)
+}
+
+/// Local windows are not a wire frame. Validate all their rows even when their
+/// combined inventory exceeds what this protocol version can send in one frame.
+pub(super) fn validate_inventory(jobs: &mut [Summary], work: bool) -> Result<()> {
     ensure!(
         jobs.iter().all(|job| {
             (!work || job.work)
@@ -187,6 +201,7 @@ fn line(message: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 pub(super) fn jobs_frame(jobs: &[Summary]) -> Result<Vec<u8>> {
+    ensure!(jobs.len() <= MAX_JOBS, "too many linked jobs");
     encode(Outgoing::Jobs { jobs })
 }
 
@@ -236,6 +251,7 @@ enum Accepted<'a> {
     Session(Vec<u8>, Session<'a>),
     Paired(Vec<u8>),
     Transfer(sync::Accepted<'a>),
+    Terminal(&'a Dirs, Peer, RequestId),
 }
 
 fn authenticate(dirs: &Dirs, device: &DeviceId, key: &str) -> Option<(Config, Peer)> {
@@ -338,6 +354,15 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             };
             transfer(dirs, device, key, snapshot, action)
         }
+        Incoming::Terminal {
+            version: VERSION,
+            device,
+            key,
+            stream,
+        } => {
+            let (config, peer) = authenticate(dirs, &device, &key)?;
+            (!config.work && !peer.work).then_some(Accepted::Terminal(dirs, peer, stream))
+        }
         _ => None,
     });
     let handshake = Instant::now() + timing.handshake;
@@ -349,6 +374,25 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
         }
         Some(Accepted::Paired(reply)) => Ok(stream.send(&reply, handshake, None)?),
         Some(Accepted::Transfer(request)) => sync::accept(request, stream, timing),
+        Some(Accepted::Terminal(dirs, peer, id)) => {
+            // This device's end may take longer to arrive than a handshake lasts.
+            let found = stream::Pairing::new(dirs, &peer)
+                .and_then(|pairing| Ok((stream::find(&pairing, &id)?, pairing)));
+            let deadline = Instant::now() + timing.handshake;
+            match found {
+                Ok((local, pairing)) => {
+                    stream.send(b"{\"type\":\"ready\"}\n", deadline, None)?;
+                    let (input, output) = stream
+                        .into_inner()
+                        .context("the peer sent data before the terminal")?;
+                    stream::pipe(local, &input, &output, &pairing)
+                }
+                Err(error) => {
+                    let refusal = Outcome::of(Err(error)).line()?;
+                    Ok(stream.send(&refusal, deadline, None)?)
+                }
+            }
+        }
         None => {
             let _ = stream.send(b"{\"type\":\"refused\"}\n", handshake, None);
             bail!("link refused");
@@ -569,6 +613,9 @@ impl<'a> Session<'a> {
             }
             Some(Incoming::Move(moved)) if self.shares_projects() => {
                 self.receive_note(Note::Move(moved))
+            }
+            Some(Incoming::View(view)) if self.shares_projects() => {
+                self.receive_note(Note::View(view))
             }
             Some(Incoming::Result(answer)) if self.shares_projects() => {
                 self.receive_note(Note::Result(answer))

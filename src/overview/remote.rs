@@ -15,7 +15,35 @@ pub(crate) struct RemoteJob {
     pub description: Option<String>,
 }
 
+#[derive(Clone)]
+pub(super) struct JobKey {
+    device: link::DeviceId,
+    id: String,
+}
+
+impl JobKey {
+    pub(super) fn new(device: link::DeviceId, id: String) -> Self {
+        Self { device, id }
+    }
+
+    pub(super) fn matches(&self, job: &RemoteJob) -> bool {
+        self.device == job.device && self.id == job.id
+    }
+}
+
 impl RemoteJob {
+    pub(super) fn key(&self) -> JobKey {
+        JobKey::new(self.device.clone(), self.id.clone())
+    }
+
+    pub(super) fn view(&self) -> Action {
+        Action::View(self.device.clone(), self.id.clone())
+    }
+
+    pub(super) fn fetch(&self) -> Action {
+        Action::Fetch(self.device.clone(), self.id.clone())
+    }
+
     pub(crate) fn status(&self) -> String {
         if self.reachable {
             format!("{} · {}", self.owner, self.state)
@@ -40,7 +68,13 @@ impl View {
 #[derive(Clone)]
 pub(super) enum Selection {
     View(View),
-    Job(String),
+    Job(JobKey),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Cycle(Option<View>),
+    All,
 }
 
 fn tabs(jobs: &[RemoteJob]) -> impl DoubleEndedIterator<Item = Option<View>> + Clone {
@@ -58,31 +92,46 @@ fn tabs(jobs: &[RemoteJob]) -> impl DoubleEndedIterator<Item = Option<View>> + C
 fn tab_areas(
     jobs: &[RemoteJob],
     separator: Rect,
-) -> impl Iterator<Item = (Option<View>, Rect, &'static str)> {
+) -> impl Iterator<Item = (Tab, Rect, &'static str)> {
+    let views = tabs(jobs);
+    let needed = views
+        .clone()
+        .map(|view| match view {
+            None => 6,
+            Some(View::Personal) => 9,
+            Some(View::Work) => 5,
+        })
+        .sum::<u16>()
+        + 8;
+    let compact = separator.width < needed;
     let mut x = separator.x;
-    tabs(jobs).map(move |view| {
-        let label = match view {
-            None if separator.width < 19 => "L",
-            None => "Local",
-            Some(View::Personal) => "Personal",
-            Some(View::Work) => "Work",
-        };
-        let area = Rect::new(x, separator.y, label.len() as u16, 1);
-        x = area.right() + 1;
-        (view, area, label)
-    })
+    views
+        .map(Tab::Cycle)
+        .chain(std::iter::once(Tab::All))
+        .map(move |tab| {
+            let label = match tab {
+                Tab::Cycle(None) if compact && separator.width < 18 => "L",
+                Tab::Cycle(None) => "Local",
+                Tab::Cycle(Some(View::Personal)) if compact => "P",
+                Tab::Cycle(Some(View::Personal)) => "Personal",
+                Tab::Cycle(Some(View::Work)) if compact => "W",
+                Tab::Cycle(Some(View::Work)) => "Work",
+                Tab::All => "All jobs",
+            };
+            let width = (label.len() as u16).min(separator.right().saturating_sub(x));
+            let area = Rect::new(x, separator.y, width, separator.height);
+            x = area.right().saturating_add(1).min(separator.right());
+            (tab, area, label)
+        })
 }
 
 pub(super) fn draw_tabs(
     frame: &mut Frame,
     jobs: &[RemoteJob],
     area: Rect,
-    active: Option<View>,
+    active: Tab,
     theme: Theme,
 ) {
-    if jobs.is_empty() {
-        return;
-    }
     for (view, area, label) in tab_areas(jobs, area) {
         let style = if view == active {
             theme.accent.bold().underlined()
@@ -93,24 +142,31 @@ pub(super) fn draw_tabs(
     }
 }
 
-/// Resolve by ID on every frame, so a reordered job or a job newly linked to work follows its own row.
+/// Resolve by device and job so reordering or a change of work classification keeps its row.
 pub(super) struct Rows<'a> {
     jobs: &'a [RemoteJob],
-    view: View,
+    pub(super) view: View,
     index: Option<usize>,
     count: usize,
 }
 
 impl<'a> Rows<'a> {
+    pub(super) fn interactive(&self, app: &App) -> bool {
+        self.view == View::Personal && !app.link_is_work()
+    }
+
     fn new(jobs: &'a [RemoteJob], selection: &Selection) -> Option<Self> {
         let (view, selected) = match selection {
             Selection::View(view) => (*view, None),
-            Selection::Job(id) => (View::of(jobs.iter().find(|job| job.id == *id)?), Some(id)),
+            Selection::Job(key) => (
+                View::of(jobs.iter().find(|job| key.matches(job))?),
+                Some(key),
+            ),
         };
         let mut count = 0;
         let mut index = None;
         for job in jobs.iter().filter(|job| View::of(job) == view) {
-            if selected == Some(&job.id) {
+            if selected.is_some_and(|key| key.matches(job)) {
                 index = Some(count);
             }
             count += 1;
@@ -135,8 +191,14 @@ impl<'a> Rows<'a> {
         Layout::linked(bounds, preview, app.overview_sidebar, self.count)
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame, layout: &Layout, theme: Theme) {
-        draw_tabs(frame, self.jobs, layout.separator, Some(self.view), theme);
+    pub(super) fn draw(&self, frame: &mut Frame, app: &App, layout: &Layout, theme: Theme) {
+        draw_tabs(
+            frame,
+            self.jobs,
+            layout.separator,
+            Tab::Cycle(Some(self.view)),
+            theme,
+        );
         let area = layout.linked_rows;
         let start = self.start(area);
         for ((index, job), y) in self
@@ -178,12 +240,12 @@ impl<'a> Rows<'a> {
         if !layout.preview.is_empty()
             && let Some(job) = self.jobs().nth(self.index.unwrap_or(0))
         {
-            details(frame, layout.preview, job, theme);
+            details(frame, layout.preview, job, self.interactive(app), theme);
         }
     }
 }
 
-fn details(frame: &mut Frame, area: Rect, job: &RemoteJob, theme: Theme) {
+fn details(frame: &mut Frame, area: Rect, job: &RemoteJob, interactive: bool, theme: Theme) {
     let mut lines = Vec::with_capacity(5);
     lines.push(Line::styled(
         format!("Owner: {}", job.owner),
@@ -203,10 +265,10 @@ fn details(frame: &mut Frame, area: Rect, job: &RemoteJob, theme: Theme) {
         }),
         Line::from(format!("Crit ID: {}", job.id)),
         Line::styled(
-            if job.work {
-                "Chat and terminal stay on the owner."
+            if !interactive {
+                "Status only. Chat and terminal stay on the owner."
             } else {
-                "Chat and terminal are on the owner. m moves the job here."
+                "Runs on the owner. Enter opens its terminal here; m moves the job here."
             },
             theme.muted,
         ),
@@ -230,7 +292,7 @@ impl Overview {
             .as_ref()
             .is_some_and(|selection| match selection {
                 Selection::View(view) => !jobs.iter().any(|job| View::of(job) == *view),
-                Selection::Job(id) => !jobs.iter().any(|job| job.id == *id),
+                Selection::Job(key) => !jobs.iter().any(|job| key.matches(job)),
             })
         {
             self.remote = None;
@@ -241,6 +303,19 @@ impl Overview {
 
     fn switch_view(&mut self, app: &App, view: Option<View>) {
         self.remote = view.map(Selection::View);
+        self.all_jobs = None;
+        self.view_changed(app);
+    }
+
+    pub(super) fn toggle_all_jobs(&mut self, app: &App) {
+        self.all_jobs = self
+            .all_jobs
+            .is_none()
+            .then(|| all_jobs::Selection::first(app));
+        self.view_changed(app);
+    }
+
+    fn view_changed(&mut self, app: &App) {
         self.tools_focused = false;
         self.last_click = None;
         self.resizing = None;
@@ -272,7 +347,7 @@ impl Overview {
         if rows.index != Some(index)
             && let Some(job) = rows.jobs().nth(index)
         {
-            self.remote = Some(Selection::Job(job.id.clone()));
+            self.remote = Some(Selection::Job(job.key()));
         }
     }
 
@@ -301,9 +376,14 @@ impl Overview {
             KeyCode::Char('[' | ']') => {
                 self.cycle_view(app, Some(rows.view), key.code == KeyCode::Char('['))
             }
-            KeyCode::Char('m') => {
+            KeyCode::Enter if rows.interactive(app) && key.kind == KeyEventKind::Press => {
                 if let Some(job) = rows.index.and_then(|index| rows.jobs().nth(index)) {
-                    return Action::Fetch(job.id.clone());
+                    return job.view();
+                }
+            }
+            KeyCode::Char('m') if rows.interactive(app) => {
+                if let Some(job) = rows.index.and_then(|index| rows.jobs().nth(index)) {
+                    return job.fetch();
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_job(rows, -1),
@@ -324,13 +404,17 @@ impl Overview {
         point: Position,
         event: MouseEvent,
     ) -> bool {
-        if app.remote_jobs.is_empty() || event.kind != MouseEventKind::Down(MouseButton::Left) {
+        if event.kind != MouseEventKind::Down(MouseButton::Left) {
             return false;
         }
         if let Some((view, _, _)) =
             tab_areas(&app.remote_jobs, layout.separator).find(|(_, area, _)| area.contains(point))
         {
-            self.switch_view(app, view);
+            match view {
+                Tab::Cycle(view) => self.switch_view(app, view),
+                Tab::All if self.all_jobs.is_none() => self.toggle_all_jobs(app),
+                Tab::All => {}
+            }
             return true;
         }
         false
@@ -353,6 +437,48 @@ impl Overview {
             MouseEventKind::ScrollUp => self.move_job(rows, -1),
             MouseEventKind::ScrollDown => self.move_job(rows, 1),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_jobs_keeps_a_full_click_target_in_compact_tab_bars() {
+        let personal = RemoteJob {
+            device: "2".repeat(32).parse().unwrap(),
+            id: "1".repeat(32),
+            owner: "Linux".into(),
+            reachable: true,
+            state: link::JobState::Running,
+            work: false,
+            description: None,
+        };
+        let jobs = [
+            RemoteJob {
+                work: true,
+                ..personal.clone()
+            },
+            personal,
+        ];
+        for width in [16, 18, 26, 28] {
+            let bar = Rect::new(3, 2, width, 1);
+            let tabs: Vec<_> = tab_areas(&jobs, bar).collect();
+            assert!(matches!(
+                tabs.as_slice(),
+                [
+                    (Tab::Cycle(None), ..),
+                    (Tab::Cycle(Some(View::Personal)), ..),
+                    (Tab::Cycle(Some(View::Work)), ..),
+                    (Tab::All, ..),
+                ]
+            ));
+            let (_, all, label) = tabs[3];
+            assert_eq!(all.width, label.len() as u16);
+            assert_eq!(all.intersection(bar), all);
+            assert!(tabs[2].1.right() < all.x);
         }
     }
 }

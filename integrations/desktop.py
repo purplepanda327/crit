@@ -263,7 +263,6 @@ class WorkspaceTab(Gtk.Button):
         self.regular = label("")
         self.selected = styled(label(""), "selected-caption")
         for caption in (self.regular, self.selected):
-            caption.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
             self.captions.add(caption)
         contents.pack_start(self.mark, False, False, 0)
         contents.pack_start(self.captions, True, True, 0)
@@ -329,9 +328,14 @@ class WorkspaceTab(Gtk.Button):
         self.reveal_tick = 0
         return GLib.SOURCE_REMOVE
 
-    def update(self, tab, compact, animate):
+    def update(self, tab, compact, animate, chat=False):
+        limit = 16 if compact else 28
+        if chat:
+            limit = min(limit, max(1, tab["width"] - 3))
+        mode = Pango.EllipsizeMode.END if chat else Pango.EllipsizeMode.MIDDLE
         for caption in (self.regular, self.selected):
-            caption.set_max_width_chars(16 if compact else 28)
+            caption.set_ellipsize(mode)
+            caption.set_max_width_chars(limit)
         if tab == self.state and not animate:
             return
         before = (self.state or {}).get("indicator")
@@ -449,7 +453,7 @@ class Desktop:
         self.tab_scroll.add(self.tabs)
         self.tab_lane = Gtk.Box()
         self.edges = {}
-        for side in ("before", "after"):
+        for side in ("before", "after", "chat_overflow"):
             edge = button("", "More tabs", lambda key=side: self.click((self.model[key]["x"], 0)),
                           "commands", "overflow")
             edge.get_child().show()
@@ -458,6 +462,7 @@ class Desktop:
         self.tab_lane.pack_start(self.edges["before"], False, False, 0)
         self.tab_lane.pack_start(self.tab_scroll, True, True, 0)
         self.tab_lane.pack_start(self.edges["after"], False, False, 0)
+        self.tab_lane.pack_start(self.edges["chat_overflow"], False, False, 0)
         self.bar.pack_start(self.tab_lane, True, True, 0)
         menu = Gtk.Image.new_from_icon_name("view-more-horizontal-symbolic", Gtk.IconSize.MENU)
         self.commands = button(menu, "Command palette (Ctrl+Shift+P)",
@@ -718,7 +723,8 @@ class Desktop:
                 self.sync_tab_indicators()
             return
         compact = self.bar.get_allocated_width() < 850
-        layout = (self.last_tabs, compact, f.get("before"), f.get("after"))
+        chats = f.get("chats", [])
+        layout = (self.last_tabs, compact, f.get("before"), f.get("after"), chats, f.get("chat_overflow"))
         if layout == self.tab_layout:
             return
         self.tab_layout = layout
@@ -738,15 +744,34 @@ class Desktop:
             edge.set_visible(bool(hidden))
             if hidden:
                 count = hidden["count"]
-                edge.get_child().set_text(f"‹ {count}" if side == "before" else f"{count} ›")
-                direction = "previous" if side == "before" else "next"
-                text = f"Open {direction} tab ({count} hidden)"
+                if side == "chat_overflow":
+                    caption = f"+{count}"
+                    text = f"Open All jobs ({count} hidden)"
+                    style = edge.get_style_context()
+                    if chats:
+                        style.remove_class("chat-start")
+                    else:
+                        style.add_class("chat-start")
+                else:
+                    caption = f"‹ {count}" if side == "before" else f"{count} ›"
+                    direction = "previous" if side == "before" else "next"
+                    text = f"Open {direction} tab ({count} hidden)"
+                edge.get_child().set_text(caption)
                 edge.set_tooltip_text(text)
                 edge.get_accessible().set_name(text)
-        while len(self.tab_buttons) > len(self.last_tabs):
+        # Keep the local overflow between local tabs and chats, even when scrolling.
+        after = self.edges["after"]
+        after_parent = self.tabs if chats else self.tab_lane
+        if after.get_parent() != after_parent:
+            after.get_parent().remove(after)
+            after_parent.pack_start(after, False, False, 0)
+            if not chats:
+                after_parent.reorder_child(after, 2)
+        states = [*self.last_tabs, *chats]
+        while len(self.tab_buttons) > len(states):
             self.tab_buttons.pop().destroy()
         spread = bool(f.get("before") or f.get("after"))
-        for index, state in enumerate(self.last_tabs):
+        for index, state in enumerate(states):
             if index == len(self.tab_buttons):
                 tab = WorkspaceTab(self)
                 self.tabs.pack_start(tab, spread, True, 0)
@@ -754,7 +779,13 @@ class Desktop:
                 tab.show_all()
             tab = self.tab_buttons[index]
             self.tabs.set_child_packing(tab, spread, True, 0, Gtk.PackType.START)
-            tab.update(state, compact, animate and state["active"])
+            tab.get_style_context().remove_class("chat-start")
+            chat = index >= len(self.last_tabs)
+            if index == len(self.last_tabs):
+                tab.get_style_context().add_class("chat-start")
+            tab.update(state, compact, animate and state["active"], chat)
+        if chats:
+            self.tabs.reorder_child(after, len(self.last_tabs))
         self.sync_tab_indicators()
 
     def sync_tab_indicators(self, *_):
@@ -807,6 +838,7 @@ if __name__ == "__main__":
 #crit-window, #workspace, #toolbar, #crit-window decoration {{ background-color: {bg}; }}
 #toolbar {{ box-shadow: inset 0 -1px alpha({fg}, .23); }}
 button.commands, button.tab {{ color: alpha({fg}, .80); }}
+button.chat-start {{ border-left: 1px solid alpha({fg}, .35); }}
 button.commands:hover, button.tab:hover {{ color: {fg}; background-color: alpha({fg}, .05); }}
 button.tab.selected {{ color: {fg}; background-color: transparent; }}
 button.tab .tab-mark {{ background-color: transparent; }}

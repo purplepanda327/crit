@@ -54,6 +54,12 @@ impl Row {
         self.cells.iter()
     }
 
+    /// Returns the cells in display order, including wide-character continuations.
+    #[must_use]
+    pub fn as_slice(&self) -> &[crate::Cell] {
+        &self.cells
+    }
+
     pub(crate) fn get(&self, col: u16) -> Option<&crate::Cell> {
         self.cells.get(usize::from(col))
     }

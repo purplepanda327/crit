@@ -164,6 +164,8 @@ LINKED ENVIRONMENTS
   host. Crit compares running jobs per available CPU on ready devices, keeps
   a tie local, and sends the focused checkout if the agent will run elsewhere.
   You can also choose a device by name. Its live terminal opens here.
+  Open a personal chat in each device's own Crit window to fit its text,
+  prompt and footer to that window as it resizes.
   Confirm Ctrl+Shift+W or Ctrl+Shift+Q on a live linked tab to end the chat
   on its host. Quitting the viewing window or losing SSH leaves the chat
   running there. Reopen its terminal with F4 → Personal → Enter.

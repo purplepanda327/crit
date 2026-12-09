@@ -704,14 +704,14 @@ impl Scrollbar {
         screen: &vt100::Screen,
         body: Rect,
         row: u16,
-        origin: ratatui::layout::Position,
+        session: &Session,
     ) -> bool {
-        self.track.x >= body.right()
-            || screen
-                .cell(
-                    origin.y.saturating_add(row - body.y),
-                    origin.x.saturating_add(self.track.x - body.x),
-                )
+        if self.track.x >= body.right() {
+            return true;
+        }
+        session.with_view_screen(screen, |shown| {
+            shown
+                .cell(row - body.y, self.track.x - body.x)
                 .is_none_or(|cell| {
                     !cell.has_contents()
                         && !cell.is_wide_continuation()
@@ -720,6 +720,7 @@ impl Scrollbar {
                         && !cell.underline()
                         && cell.hyperlink().is_none()
                 })
+        })
     }
 
     fn offset_at(self, row: u16, grab: u16) -> usize {
@@ -4956,7 +4957,7 @@ impl App {
                                         session.parser.lock().screen(),
                                         body,
                                         mouse.row,
-                                        session.view_origin.get(),
+                                        session,
                                     ))
                         }) {
                             match mouse.kind {
@@ -4982,14 +4983,8 @@ impl App {
                                 .paste(ClipboardTarget::Session(session.id), &self.tx)?;
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                             let parser = session.parser.lock();
-                            let selection = Selection::from_view(
-                                session.id,
-                                body,
-                                parser.screen(),
-                                session.view_origin.get(),
-                                mouse.column,
-                                mouse.row,
-                            );
+                            let selection =
+                                session.selection(body, parser.screen(), mouse.column, mouse.row);
                             let select = parser.screen().mouse_protocol_mode()
                                 == vt100::MouseProtocolMode::None
                                 || mouse.modifiers.contains(KeyModifiers::CONTROL)
@@ -5658,12 +5653,11 @@ impl App {
             Event::ViewResized {
                 session,
                 viewer,
-                rows,
-                cols,
+                size,
             } => {
                 if let Some((slot, workspace, index)) = self.find_session(session) {
                     self.project_mut(slot).workspaces[workspace].sessions[index]
-                        .fit_viewer(viewer, rows, cols)?;
+                        .fit_viewer(viewer, size)?;
                 }
             }
             Event::ViewClosed(session) => {

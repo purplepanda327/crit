@@ -11,7 +11,7 @@ Run these steps on the Mac from its existing personal Crit checkout. Keep the cu
    TMPDIR=/tmp cargo test --locked --test link
    ```
 
-3. Check `command -v crit` and install into the prefix Ghostty uses. For a standard Cargo installation, run the command below. If the existing executable is in `~/.local/bin`, append `--root "$HOME/.local"`.
+3. Check `command -v crit` and install into the prefix Ghostty uses. For a standard Cargo installation, run the command below. If the existing executable is in `~/.local/bin`, append `--root "$HOME/.local"`. Verify the result with `command -v crit` and `shasum -a 256 "$(command -v crit)"`. Record the source commit alongside the installed path and checksum.
 
    ```sh
    cargo install --locked --path . --force
@@ -24,7 +24,7 @@ Run these steps on the Mac from its existing personal Crit checkout. Keep the cu
    crit link status
    ```
 
-5. With updated Crit windows on both devices, open a disposable linked chat and keep the Linux window larger than Ghostty. Watch the desktop prompt while the Air joins, types, resizes and disconnects. It should stay at the desktop edge. Reverse the window sizes and verify that the larger viewer fills its pane and the smaller window keeps the cursor visible. Repeat with two clients of the same persistent `crit attach` workspace.
+5. Open the same disposable personal chat in each device’s own Crit window. With Linux wider than Ghostty, check the start and end of a long paragraph, the prompt, and the right-hand footer on the Air. Resize Ghostty while the chat is idle, then make Linux the smaller window. Verify that text rewraps, the prompt stays usable, and each footer fits its own pane. Switch the larger window to a different tab and back. Type on both devices and verify the chat continues. The native regression for this sequence is `cargo test --locked --test link linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs`.
 6. In a disposable personal chat, close the linked tab on the viewing device. Cancel once and verify that the host can still send input. Close it again and confirm the named host. Verify that the same chat closes on the host. Use a fresh disposable chat with the host and viewer reversed for the return direction.
 
 ## Build and run verification on a Mac

@@ -555,6 +555,62 @@ impl Screen {
         self.grid().visible_rows()
     }
 
+    /// Copies a viewport of the active buffer into an independent display snapshot.
+    /// Source coordinates index history and then the live rows, as in `all_rows`.
+    /// Unmapped cells and clipped halves of wide characters are left blank.
+    #[must_use]
+    pub fn project(
+        &self,
+        rows: u16,
+        cols: u16,
+        cursor: Option<(u16, u16)>,
+        mut source: impl FnMut(u16, u16) -> Option<(usize, u16)>,
+        mut wrapped: impl FnMut(u16) -> bool,
+    ) -> Self {
+        let size = crate::grid::Size {
+            rows: rows.max(1),
+            cols: cols.max(1),
+        };
+        let mut result = Self::new(size, 0);
+        // Only the displayed buffer needs storage. Keep the application input modes.
+        result.modes = self.modes;
+        if self.alternate_screen() {
+            std::mem::swap(&mut result.grid, &mut result.alternate_grid);
+        }
+        result.mouse_protocol_mode = self.mouse_protocol_mode;
+        result.mouse_protocol_encoding = self.mouse_protocol_encoding;
+        result.attrs.clone_from(&self.attrs);
+        let source_rows: Vec<_> = self.all_rows().collect();
+        let grid = result.grid_mut();
+        for (y, dest) in (0..size.rows).zip(grid.drawing_rows_mut()) {
+            for x in 0..size.cols {
+                let Some((row, col)) = source(y, x) else {
+                    continue;
+                };
+                let Some(cell) = source_rows.get(row).and_then(|line| line.get(col)) else {
+                    continue;
+                };
+                let intact = if cell.is_wide() {
+                    x + 1 < size.cols && source(y, x + 1) == Some((row, col + 1))
+                } else if cell.is_wide_continuation() {
+                    x > 0 && col > 0 && source(y, x - 1) == Some((row, col - 1))
+                } else {
+                    true
+                };
+                if intact {
+                    dest.get_mut(x).unwrap().clone_from(cell);
+                }
+            }
+            dest.wrap(wrapped(y));
+        }
+        if let Some((row, col)) = cursor {
+            grid.set_pos(crate::grid::Pos { row, col });
+        } else {
+            result.set_mode(MODE_HIDE_CURSOR);
+        }
+        result
+    }
+
     /// Returns whether any cell of the terminal shows a character other than
     /// whitespace, after taking the scrollback offset into account.
     ///

@@ -20,7 +20,7 @@ use anyhow::Result;
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::{Position, Rect, Size},
+    layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph, Wrap},
@@ -2156,29 +2156,6 @@ fn draw_resource_row(
     }
 }
 
-/// A smaller window onto a shared PTY follows the cursor. While reading history, keep
-/// the bottom in view until the oldest lines would otherwise become unreachable.
-fn viewport_origin(screen: &vt100::Screen, body: Rect) -> Position {
-    let (rows, cols) = screen.size();
-    if rows <= body.height && cols <= body.width {
-        return Position::ORIGIN;
-    }
-    if screen.scrollback() != 0 {
-        let remaining = screen.history_rows().saturating_sub(screen.scrollback());
-        return Position::new(
-            0,
-            usize::from(rows.saturating_sub(body.height)).min(remaining) as u16,
-        );
-    }
-    let (row, col) = screen.cursor_position();
-    Position::new(
-        col.min(cols.saturating_sub(1))
-            .saturating_add(1)
-            .saturating_sub(body.width),
-        row.saturating_add(1).saturating_sub(body.height),
-    )
-}
-
 // One pane's frame, header and body: each parameter is one thing the frame decided about it.
 #[expect(clippy::too_many_arguments)]
 fn draw_workspace(
@@ -2215,51 +2192,40 @@ fn draw_workspace(
         let selection =
             selection.filter(|selection| selection.session == session.id && selection.body == body);
         let scrollbar = {
-            let parser = session.parser.lock();
+            let mut parser = session.parser.lock();
             // Clear under the lock so output parsed after this snapshot wakes us again.
             session.dirty.store(false, Ordering::Release);
-            let screen = parser.screen();
-            let origin = selection.map_or_else(|| viewport_origin(screen, body), |s| s.origin);
-            session.view_origin.set(origin);
-            if selection.is_none() && !body.is_empty() {
-                for (row, y) in screen
-                    .visible_rows()
-                    .skip(usize::from(origin.y))
-                    .zip(body.y..body.bottom())
-                {
-                    copy_row(
-                        frame.buffer_mut(),
-                        body,
-                        y,
-                        row.cells().skip(usize::from(origin.x)),
-                        0..0,
-                    );
-                }
+            if selection.is_none() {
+                session.fit_screen(&mut parser, body);
             }
-            if focused
-                && show_cursor
-                && session.state != AgentState::Exited
-                && selection.is_none()
-                && !screen.hide_cursor()
-                && screen.scrollback() == 0
-            {
-                let (row, col) = screen.cursor_position();
-                // Pending wrap parks the cursor at `cols`; show it on the last column.
-                let col = col.min(screen.size().1.saturating_sub(1));
-                if let (Some(y), Some(x)) = (row.checked_sub(origin.y), col.checked_sub(origin.x))
-                    && y < body.height
-                    && x < body.width
-                {
-                    frame.set_cursor_position((body.x + x, body.y + y));
-                }
+            let screen = parser.screen();
+            if selection.is_none() && !body.is_empty() {
+                session.with_view_screen(screen, |displayed| {
+                    for (row, y) in displayed.visible_rows().zip(body.y..body.bottom()) {
+                        copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
+                    }
+                    if focused
+                        && show_cursor
+                        && session.state != AgentState::Exited
+                        && !displayed.hide_cursor()
+                        && displayed.scrollback() == 0
+                    {
+                        let (row, col) = displayed.cursor_position();
+                        // Pending wrap parks the cursor one past the last column.
+                        let col = col.min(displayed.size().1.saturating_sub(1));
+                        if row < body.height && col < body.width {
+                            frame.set_cursor_position((body.x + col, body.y + row));
+                        }
+                    }
+                });
             }
             let track_x = body.right().min(area.right() - 1);
-            let bar = scrollbar(screen, body, track_x);
+            let bar = scrollbar(screen, body, track_x, session.scroll_range(screen));
             if let Some(bar) = bar
                 && (track_x >= body.right() || selection.is_none())
             {
                 for y in bar.thumb.y..bar.thumb.bottom() {
-                    if bar.has_space(screen, body, y, origin) {
+                    if bar.has_space(screen, body, y, session) {
                         frame.buffer_mut()[(track_x, y)]
                             .set_symbol("┃")
                             .set_fg(chrome.color(MUTED));
@@ -2474,16 +2440,18 @@ fn set_symbol_without_vs16(target: &mut ratatui::buffer::Cell, symbol: &str) {
     target.set_symbol(std::str::from_utf8(&text[..len]).unwrap_or(" "));
 }
 
-fn scrollbar(screen: &vt100::Screen, body: Rect, track_x: u16) -> Option<Scrollbar> {
+fn scrollbar(
+    screen: &vt100::Screen,
+    body: Rect,
+    track_x: u16,
+    (offset, max_offset): (usize, usize),
+) -> Option<Scrollbar> {
     if body.is_empty()
-        || screen.alternate_screen()
         || (track_x < body.right()
             && screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
     {
         return None;
     }
-    let offset = screen.scrollback();
-    let max_offset = screen.history_rows();
     if max_offset == 0 {
         return None;
     }
@@ -4560,16 +4528,20 @@ mod tests {
     }
 
     #[test]
-    fn cropped_linked_view_selects_the_cells_shown_at_the_cursor() {
-        let mut parser = vt100::Parser::new(6, 20, 0);
-        parser.process(b"\x1b[6;1Habcde\x1b]8;;https://example.org\x07link\x1b]8;;\x07\x1b[6;11H");
-        let body = Rect::new(2, 1, 6, 3);
-        let origin = viewport_origin(parser.screen(), body);
-        assert_eq!(origin, Position::new(5, 3));
+    fn fitted_linked_view_selects_the_link_painted_at_its_right_margin() {
+        let directory = tempfile::tempdir().unwrap();
+        let (workspace, _rx) = cat_workspace(directory.path(), Rect::new(0, 0, 32, 12));
+        let session = &workspace.sessions[0];
+        let mut parser = session.parser.lock();
+        parser.process(
+            b"\x1b[12;1Hinput\x1b[12;29H\x1b]8;;https://example.org\x07link\x1b]8;;\x07\x1b[12;6H",
+        );
+        let body = Rect::new(2, 1, 16, 4);
+        session.fit_screen(&mut parser, body);
         let mut selection =
-            crate::selection::Selection::from_view(1, body, parser.screen(), origin, 2, 3);
+            session.selection(body, parser.screen(), body.right() - 4, body.bottom() - 1);
         assert_eq!(selection.link().as_deref(), Some("https://example.org"));
-        selection.update(5, 3);
+        selection.update(body.right() - 1, body.bottom() - 1);
         assert_eq!(selection.text(), "link");
     }
 
@@ -4887,20 +4859,28 @@ mod tests {
     fn scrollbar_measurement_preserves_history_view_and_hides_on_alternate_screen() {
         let mut parser = vt100::Parser::new(8, 30, 32);
         let body = Rect::new(1, 2, 30, 8);
-        assert!(scrollbar(parser.screen(), body, body.right()).is_none());
+        let measure = |screen: &vt100::Screen| {
+            scrollbar(
+                screen,
+                body,
+                body.right(),
+                (screen.scrollback(), screen.history_rows()),
+            )
+        };
+        assert!(measure(parser.screen()).is_none());
         for row in 0..70 {
             parser.process(format!("line-{row}\r\n").as_bytes());
         }
         parser.screen_mut().set_scrollback(15);
         let contents = parser.screen().contents();
-        let bar = scrollbar(parser.screen(), body, body.right()).unwrap();
+        let bar = measure(parser.screen()).unwrap();
         assert_eq!(bar.max_offset, 32);
         assert_eq!(parser.screen().scrollback(), 15);
         assert_eq!(parser.screen().contents(), contents);
         assert!(bar.thumb.y > bar.track.y);
         assert!(bar.thumb.bottom() < bar.track.bottom());
         parser.process(b"\x1b[?1049h");
-        assert!(scrollbar(parser.screen(), body, body.right()).is_none());
+        assert!(measure(parser.screen()).is_none());
     }
 
     #[test]

@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
   Open a persistent Crit workspace or reconnect to the running one.
   Startup options apply when creating the workspace. Requires tmux.
-  The workspace uses the largest connected width and height. Smaller terminals follow the cursor.
+  tmux gives this workspace one screen sized to the widest and tallest attached terminals.
+  Smaller terminals show the area around the cursor. For a chat that fits each device,
+  open Crit on each paired personal device and select the chat in its top row.
   Ctrl+B then d disconnects this terminal. F10 exits Crit and saves its workspace.
 crit detach
   Disconnect clients from this profile's persistent workspace and keep its panes running.";

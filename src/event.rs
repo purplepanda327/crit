@@ -145,12 +145,11 @@ pub enum Event {
         token: u64,
         result: Result<crate::link::Landed, String>,
     },
-    /// A viewer on another device, to which the pane is mirrored, has a terminal of this size.
+    /// A viewer's visible rows and columns, or None while its tab is hidden.
     ViewResized {
         session: u64,
         viewer: u64,
-        rows: u16,
-        cols: u16,
+        size: Option<(u16, u16)>,
     },
     /// A viewer on another device stopped watching the pane.
     ViewClosed(u64),

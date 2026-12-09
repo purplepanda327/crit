@@ -1401,7 +1401,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 }
 
 #[test]
-fn linked_chat_keeps_the_larger_display_full_when_a_smaller_device_attaches() {
+fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");
     let mac = Profile::new(temp.path(), "mac");
@@ -1421,6 +1421,10 @@ fn linked_chat_keeps_the_larger_display_full_when_a_smaller_device_attaches() {
 
     // Draw like an interactive chat: the transcript starts at the top, and the
     // input and its right-aligned help share the last row of the actual PTY.
+    let paragraph = concat!(
+        "A long answer should wrap to the available columns on each display. ",
+        "Both readers can follow the same sentence all the way to the last word."
+    );
     fs::write(
         linux.home.join("bin/claude"),
         r#"#!/bin/sh
@@ -1435,6 +1439,7 @@ while read -r stage wanted_rows wanted_cols; do
         if [ "$size" != "$previous" ]; then
             prompt="input: $stage"
             printf '\033[H\033[2Jconversation %s (%sx%s)' "$stage" "$1" "$2"
+            printf '\r\n%s' '__PARAGRAPH__'
             printf '\033[%s;1H%s%*s' "$1" "$prompt" "$(($2 - ${#prompt}))" '[Enter]'
             printf '\033[%s;%sH' "$1" "$((${#prompt} + 1))"
             previous=$size
@@ -1443,7 +1448,8 @@ while read -r stage wanted_rows wanted_cols; do
         /bin/sleep 0.02
     done
 done
-"#,
+"#
+        .replace("__PARAGRAPH__", paragraph),
     )
     .unwrap();
 
@@ -1467,12 +1473,24 @@ done
         })
     };
 
-    let cropped_prompt = |window: &mut Window, stage: &str| {
+    let paragraph_letters: String = paragraph.split_whitespace().collect();
+    let fitted_prompt = |window: &mut Window, stage: &str| {
         let prompt = format!("input: {stage}");
+        let title = format!("conversation {stage} (");
         window.wait_for_frame(b"", &prompt, Duration::from_secs(5), |screen| {
             let (rows, cols) = screen.size();
-            let last = screen.rows(0, cols).last()?;
+            let lines: Vec<_> = screen.rows(0, cols).collect();
+            let last = lines.last()?;
+            // Every word is reachable in reading order, regardless of where it wrapped.
+            let text: String = lines
+                .iter()
+                .flat_map(|line| line.split_whitespace())
+                .collect();
             (last.starts_with(&prompt)
+                && last.ends_with("[Enter]")
+                && last.len() == usize::from(cols)
+                && lines.iter().any(|row| row.starts_with(&title))
+                && text.contains(&paragraph_letters)
                 && screen.cursor_position() == (rows - 1, prompt.len() as u16))
                 .then_some(())
         })
@@ -1491,12 +1509,18 @@ done
         Window::top_row(screen).contains(title).then_some(())
     });
     viewer.click_top(title);
-    cropped_prompt(&mut viewer, "initial");
+    fitted_prompt(&mut viewer, "initial");
+    // Changing only the small window must reflow the existing screen even though
+    // the host PTY gets no SIGWINCH or new agent output.
+    viewer.resize_to(17, 76);
+    fitted_prompt(&mut viewer, "initial");
+    viewer.resize_to(23, 110);
+    fitted_prompt(&mut viewer, "initial");
 
     // Even typing from the small Mac must leave the full Linux footer at the desktop edge.
     viewer.send(b"attached 34 184\r");
     assert_eq!(prompt(&mut host, b"", "attached", (34, 184)), 35);
-    cropped_prompt(&mut viewer, "attached");
+    fitted_prompt(&mut viewer, "attached");
 
     // A host that isn't showing the chat no longer needs its large grid. Returning
     // to its tab restores the desktop layout while the Mac remains connected.
@@ -1519,9 +1543,19 @@ done
         prompt(&mut viewer, b"larger 27 152\r", "larger", (27, 152)),
         29
     );
-    cropped_prompt(&mut host, "larger");
+    fitted_prompt(&mut host, "larger");
     host.send(b"fromhost 27 152\r");
     assert_eq!(prompt(&mut viewer, b"", "fromhost", (27, 152)), 29);
+
+    // A background viewer releases its dimensions while keeping the same live chat.
+    viewer.drive(b"\x1b[9;5u", "LOCAL_SHELL>");
+    assert_eq!(prompt(&mut host, b"hidden 17 70\r", "hidden", (17, 70)), 17);
+    viewer.send(b"\x1b[9;5u");
+    assert_eq!(
+        prompt(&mut viewer, b"visible 27 152\r", "visible", (27, 152)),
+        29
+    );
+    fitted_prompt(&mut host, "visible");
 
     // A broken transport just removes that viewer's dimensions.
     drop(viewer);

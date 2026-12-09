@@ -34,6 +34,7 @@ pub struct Parser<CB: crate::callbacks::Callbacks = ()> {
     parser: vte::Parser,
     osc: OscState,
     screen: crate::perform::WrappedScreen<CB>,
+    revision: u64,
 }
 
 impl Parser {
@@ -43,12 +44,9 @@ impl Parser {
     pub fn new(rows: u16, cols: u16, scrollback_len: usize) -> Self {
         Self {
             parser: vte::Parser::new(),
+            revision: 0,
             osc: OscState::Ground,
-            screen: crate::perform::WrappedScreen::new(
-                rows,
-                cols,
-                scrollback_len,
-            ),
+            screen: crate::perform::WrappedScreen::new(rows, cols, scrollback_len),
         }
     }
 }
@@ -58,14 +56,10 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
     /// amount of scrollback. Terminal events will be reported via method
     /// calls on the provided [`Callbacks`](crate::callbacks::Callbacks)
     /// implementation.
-    pub fn new_with_callbacks(
-        rows: u16,
-        cols: u16,
-        scrollback_len: usize,
-        callbacks: CB,
-    ) -> Self {
+    pub fn new_with_callbacks(rows: u16, cols: u16, scrollback_len: usize, callbacks: CB) -> Self {
         Self {
             parser: vte::Parser::new(),
+            revision: 0,
             osc: OscState::Ground,
             screen: crate::perform::WrappedScreen::new_with_callbacks(
                 rows,
@@ -81,6 +75,7 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
     ///
     /// An OSC string longer than 8 MiB is dropped without being dispatched.
     pub fn process(&mut self, bytes: &[u8]) {
+        self.revision = self.revision.wrapping_add(1);
         // bytes[fed..] has not been passed to vte yet: everything goes
         // through vte unchanged except for the tail of an oversized OSC string
         let mut fed = 0;
@@ -97,7 +92,10 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                 }
                 OscState::Escape => {
                     self.osc = match rest[0] {
-                        b']' => OscState::Osc { len: 0, possible_status: true },
+                        b']' => OscState::Osc {
+                            len: 0,
+                            possible_status: true,
+                        },
                         // CAN and SUB abort the sequence
                         0x18 | 0x1a => OscState::Ground,
                         // vte keeps waiting for the final byte through other
@@ -107,11 +105,11 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                     };
                     i += 1;
                 }
-                OscState::Osc { len, possible_status } => {
-                    let body = rest
-                        .iter()
-                        .position(|&b| ends_osc(b))
-                        .unwrap_or(rest.len());
+                OscState::Osc {
+                    len,
+                    possible_status,
+                } => {
+                    let body = rest.iter().position(|&b| ends_osc(b)).unwrap_or(rest.len());
                     // Check the short identifier across read boundaries. OSC 7501
                     // has a tighter 4 KiB wire limit than clipboard transfers.
                     const STATUS: &[u8] = b"7501;";
@@ -125,14 +123,16 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
                         // vte has buffered the body up to the cap by now:
                         // drop that without dispatching it, and skip the rest
                         // of the string
-                        self.parser
-                            .advance(&mut self.screen, &bytes[fed..i + room]);
+                        self.parser.advance(&mut self.screen, &bytes[fed..i + room]);
                         self.parser = vte::Parser::new();
                         self.osc = OscState::Discard;
                         i += room;
                         fed = i;
                     } else if body == rest.len() {
-                        self.osc = OscState::Osc { len: len + body, possible_status };
+                        self.osc = OscState::Osc {
+                            len: len + body,
+                            possible_status,
+                        };
                         i = bytes.len();
                     } else {
                         self.osc = if rest[body] == ESC {
@@ -178,7 +178,15 @@ impl<CB: crate::callbacks::Callbacks> Parser<CB> {
     /// containing the terminal state.
     #[must_use]
     pub fn screen_mut(&mut self) -> &mut crate::Screen {
+        self.revision = self.revision.wrapping_add(1);
         &mut self.screen.screen
+    }
+
+    /// A counter advanced by processing output or taking mutable access to the screen.
+    /// Independent views can use it to invalidate their own display snapshots.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Returns a reference to the [`Callbacks`](crate::callbacks::Callbacks)

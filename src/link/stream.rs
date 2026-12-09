@@ -31,7 +31,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// What the program printed, or what the viewer typed.
+/// What the program printed, or what the viewer typed. An empty frame from
+/// the viewer releases its size while hidden. Older hosts ignore that frame.
 pub(crate) const DATA: u8 = 0;
 /// The viewer's size: rows, then columns, each as two bytes.
 pub(crate) const RESIZE: u8 = 1;
@@ -523,13 +524,29 @@ fn relay(
     })
 }
 
-/// The terminal's size, as the kernel knows it for standard output.
-fn terminal_size() -> io::Result<(u16, u16)> {
+/// A Crit pane sets its private viewer PTY to 0×0 while its tab is hidden.
+fn terminal_size() -> io::Result<Option<(u16, u16)>> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(bounded_size(size.ws_row, size.ws_col))
+    Ok(((size.ws_row, size.ws_col) != (0, 0)).then(|| bounded_size(size.ws_row, size.ws_col)))
+}
+
+/// A user can switch tabs before the helper even starts. Open the mirror at
+/// the first visible size so the host never lays out the job for a hidden tab.
+fn first_visible_size() -> io::Result<(u16, u16)> {
+    if let Some(size) = terminal_size()? {
+        return Ok(size);
+    }
+    let mut changes = signal_hook::iterator::Signals::new([libc::SIGWINCH])?;
+    loop {
+        // Check after registering too, so a rapid tab switch cannot lose the wakeup.
+        if let Some(size) = terminal_size()? {
+            return Ok(size);
+        }
+        changes.wait().for_each(drop);
+    }
 }
 
 /// Passes every byte through while it lives, and gives the terminal back as it was.
@@ -562,7 +579,7 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
     let (config, peer) = personal_peer(dirs, device)?;
     let pairing = Pairing::new(dirs, &peer)?;
     let stream = RequestId::random()?;
-    let (rows, cols) = terminal_size().context("this is not a terminal")?;
+    let (rows, cols) = first_visible_size().context("this is not a terminal")?;
     println!("Connecting to {}…", peer.label);
     dirs.post(
         device,
@@ -668,8 +685,10 @@ fn type_in(
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
-            let (rows, cols) = terminal_size()?;
-            write_frame(&mut *writer, RESIZE, &resize_frame(rows, cols))?;
+            match terminal_size()? {
+                Some((rows, cols)) => write_frame(&mut *writer, RESIZE, &resize_frame(rows, cols))?,
+                None => write_frame(&mut *writer, DATA, &[])?,
+            }
             continue;
         }
         match input.file.read(&mut bytes) {

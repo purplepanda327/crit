@@ -769,7 +769,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
 /// given can act as agents or updaters; normal paths never inject update failures.
 struct Crit {
     _child: ChildGuard,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     rx: mpsc::Receiver<Vec<u8>>,
     screen: vt100::Parser,
@@ -877,7 +877,7 @@ impl Crit {
         });
         Self {
             _child: child,
-            _master: pair.master,
+            master: pair.master,
             writer,
             rx,
             screen: vt100::Parser::new(rows, cols, 0),
@@ -887,6 +887,18 @@ impl Crit {
     #[track_caller]
     fn drive(&mut self, input: &[u8], ready: impl Fn(&str) -> bool) {
         drive_until(&mut self.writer, &self.rx, &mut self.screen, input, ready);
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        self.screen.screen_mut().set_size(rows, cols);
     }
 
     fn settle(&mut self) {
@@ -1006,7 +1018,20 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
     let display = |format| tmux_output(&["display-message", "-p", "-t", "=crit:", format]);
-    let geometry = "#{session_attached} #{pane_width}x#{pane_height}";
+    let wait_geometry = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let actual = display("#{session_attached} #{pane_width}x#{pane_height}");
+            if actual == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected}, got {actual}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let env = [("TMUX_TMPDIR", home.to_str().unwrap())];
     let title = home.file_name().unwrap().to_str().unwrap();
     let mut first = Crit::start_with_env(
@@ -1027,8 +1052,8 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     // Leave a foreground job waiting for input beyond both edges of the smaller terminal.
     let job = concat!(
         "export CRIT_ATTACH_TEST=LIVE-SHELL; ",
-        "/bin/sh -c 'printf \"\\033[999;120Hpan-%s\" ready; read -r reply; ",
-        "printf \"\\n%s-%s\\n\" \"$reply\" \"$CRIT_ATTACH_TEST\"'\r",
+        "/bin/sh -c 'printf \"\\033[999;120Hpan-%s\" ready; while read -r reply; do ",
+        "printf \"\\n%s-%s\\n\" \"$reply\" \"$CRIT_ATTACH_TEST\"; done'\r",
     );
     first.drive(job.as_bytes(), |screen| {
         screen
@@ -1044,21 +1069,19 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     smaller.drive(b"", |screen| screen.contains("pan-ready"));
     smaller.drive(b"SMALL\r", |screen| screen.contains("SMALL-LIVE-SHELL"));
     first.drive(b"", |screen| screen.contains("SMALL-LIVE-SHELL"));
-    assert_eq!(
-        display(geometry),
-        "2 160x24",
-        "the smaller client's input resized Crit"
-    );
+    wait_geometry("2 160x24");
+    // Width and height may come from different clients. Both retain input to the same job.
+    smaller.resize(30, 90);
+    wait_geometry("2 160x30");
+    smaller.drive(b"TALL\r", |screen| screen.contains("TALL-LIVE-SHELL"));
+    smaller.resize(16, 172);
+    wait_geometry("2 172x24");
+    first.drive(b"WIDE\r", |screen| screen.contains("WIDE-LIVE-SHELL"));
+    smaller.resize(16, 90);
+    wait_geometry("2 160x24");
     first.drive(b"\x02d", |screen| screen.contains("[detached"));
-    smaller.drive(
-        b"printf '\\nALONE-%s\\n' \"$CRIT_ATTACH_TEST\"\r",
-        |screen| screen.contains("ALONE-LIVE-SHELL"),
-    );
-    assert_eq!(
-        display(geometry),
-        "1 90x16",
-        "the remaining client must be able to use its full window"
-    );
+    smaller.drive(b"ALONE\r", |screen| screen.contains("ALONE-LIVE-SHELL"));
+    wait_geometry("1 90x16");
     let state_alias = home.join("state-alias");
     std::os::unix::fs::symlink(home.join(".local/state"), &state_alias).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_crit"))
@@ -1073,11 +1096,8 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     drop(smaller);
     let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
     second.drive(b"", |screen| screen.contains(title));
-    second.drive(
-        b"printf '\\nAGAIN-%s\\n' \"$CRIT_ATTACH_TEST\"\r",
-        |screen| screen.contains("AGAIN-LIVE-SHELL"),
-    );
-    assert_eq!(display(geometry), "1 160x24");
+    second.drive(b"AGAIN\r", |screen| screen.contains("AGAIN-LIVE-SHELL"));
+    wait_geometry("1 160x24");
 }
 
 #[cfg(target_os = "macos")]
@@ -2935,24 +2955,13 @@ fn tiled_terminals_keep_their_processes_through_focus_zoom_resize_and_close() {
     });
 
     // A narrower window leaves every PTY alive and shows the currently selected terminal.
-    let resize = |crit: &mut Crit, cols| {
-        crit._master
-            .resize(PtySize {
-                rows: 24,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        crit.screen.screen_mut().set_size(24, cols);
-    };
-    resize(&mut crit, 50);
+    crit.resize(24, 50);
     crit.drive(b"", |screen| {
         screen.contains("keyboard:third")
             && !screen.contains("tile:first")
             && !screen.contains("tile:second")
     });
-    resize(&mut crit, 160);
+    crit.resize(24, 160);
     crit.drive(b"", |screen| {
         markers.iter().all(|mark| screen.contains(mark))
     });

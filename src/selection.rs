@@ -1,4 +1,4 @@
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use std::ops::Range;
 
 /// A frozen visible pane, not a copy of the session's scrollback. Output keeps
@@ -6,7 +6,6 @@ use std::ops::Range;
 pub struct Selection {
     pub session: u64,
     pub body: Rect,
-    pub origin: Position,
     pub dragging: bool,
     pub moved: bool,
     start: (u16, u16),
@@ -29,31 +28,15 @@ fn link_separator(ch: char) -> bool {
 }
 
 impl Selection {
-    #[cfg(test)]
     pub fn new(session: u64, body: Rect, screen: &vt100::Screen, x: u16, y: u16) -> Self {
-        Self::from_view(session, body, screen, Position::ORIGIN, x, y)
-    }
-
-    pub fn from_view(
-        session: u64,
-        body: Rect,
-        screen: &vt100::Screen,
-        origin: Position,
-        x: u16,
-        y: u16,
-    ) -> Self {
         let (rows, cols) = screen.size();
-        let rows = rows.saturating_sub(origin.y).min(body.height);
-        let cols = cols.saturating_sub(origin.x).min(body.width);
+        let rows = rows.min(body.height);
+        let cols = cols.min(body.width);
         let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
         let mut ends = Vec::with_capacity(usize::from(rows));
         // vt100 gives every visible row at least the screen's width in cells.
-        for row in screen
-            .visible_rows()
-            .skip(usize::from(origin.y))
-            .take(usize::from(rows))
-        {
-            let mut source = row.cells().skip(usize::from(origin.x));
+        for row in screen.visible_rows().take(usize::from(rows)) {
+            let mut source = row.cells();
             cells.extend(source.by_ref().take(usize::from(cols)).cloned());
             // Narrowed history retains its original width. The next visible
             // row cannot continue this one across a section that was hidden.
@@ -68,7 +51,7 @@ impl Selection {
                 {
                     RowEnd::ClippedToken
                 }
-                None if origin.x == 0 && row.wrapped() => RowEnd::Wrapped,
+                None if row.wrapped() => RowEnd::Wrapped,
                 _ => RowEnd::Line,
             });
         }
@@ -79,7 +62,6 @@ impl Selection {
         Self {
             session,
             body,
-            origin,
             dragging: true,
             moved: false,
             start: point,
@@ -117,6 +99,15 @@ impl Selection {
         match self.cell(row, col) {
             Some(cell) if cell.is_wide_continuation() => "",
             Some(cell) if cell.has_contents() => cell.contents(),
+            // A wide glyph wraps one cell early when it cannot fit across the edge.
+            // That unused cell is not part of the text or a link carried to the next row.
+            Some(_)
+                if col + 1 == self.cols
+                    && self.ends[usize::from(row)] == RowEnd::Wrapped
+                    && self.cell(row + 1, 0).is_some_and(vt100::Cell::is_wide) =>
+            {
+                ""
+            }
             _ => " ",
         }
     }

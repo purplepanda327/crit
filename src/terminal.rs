@@ -18,6 +18,7 @@ use std::os::{fd::FromRawFd, unix::process::CommandExt};
 #[cfg(any(not(target_os = "linux"), test))]
 #[path = "terminal/posix.rs"]
 pub(crate) mod posix;
+pub(crate) mod view;
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -286,8 +287,12 @@ pub struct Session {
     local_size: (u16, u16),
     /// A host tab running in the background does not need space on the shared grid.
     local_visible: bool,
-    /// Top-left grid cell in the last painted viewport, used for pointer input.
-    pub(crate) view_origin: std::cell::Cell<Position>,
+    /// The last fitted view is also the coordinate map for pointer input.
+    fitted: std::cell::RefCell<Option<view::FittedView>>,
+    fitted_revision: std::cell::Cell<u64>,
+    view_scroll: std::cell::Cell<Option<usize>>,
+    /// While reading rewrapped history, keep its rows stable through incoming repaints.
+    reading: std::cell::RefCell<Option<Box<vt100::Screen>>>,
     /// The size actually applied to the PTY.
     size: (u16, u16),
     /// The app's open synchronized update, shared with the parser's callbacks.
@@ -374,9 +379,16 @@ impl Session {
         };
         let rows = rows.max(2);
         let cols = cols.max(2);
+        // The link helper waits for the first layout before advertising a size.
+        // Opening or restoring a background viewer must not resize the hosted app.
+        let initial_pty_size = if kind == "remote" {
+            (0, 0)
+        } else {
+            (rows, cols)
+        };
         let pair = portable_pty::native_pty_system().openpty(PtySize {
-            rows,
-            cols,
+            rows: initial_pty_size.0,
+            cols: initial_pty_size.1,
             pixel_width: 0,
             pixel_height: 0,
         })?;
@@ -648,8 +660,11 @@ impl Session {
             pid,
             local_size: (rows, cols),
             local_visible: false,
-            view_origin: std::cell::Cell::new(Position::ORIGIN),
-            size: (rows, cols),
+            fitted: std::cell::RefCell::new(None),
+            fitted_revision: std::cell::Cell::new(0),
+            view_scroll: std::cell::Cell::new(None),
+            reading: std::cell::RefCell::new(None),
+            size: initial_pty_size,
             sync,
             resized: AtomicU64::new(0),
             quiet_since,
@@ -715,20 +730,16 @@ impl Session {
                 let mut payload = Vec::new();
                 while let Ok(Some(kind)) = read_frame(&read_connection.socket, &mut payload) {
                     let sent = match kind {
-                        DATA if payload.is_empty() => true,
-                        DATA => input
+                        DATA if !payload.is_empty() => input
                             .try_send(Input::Bytes(std::mem::take(&mut payload)))
                             .is_ok(),
-                        RESIZE => {
-                            let (rows, cols) = frame_size(&payload).unwrap();
-                            tx.send(Event::ViewResized {
+                        DATA | RESIZE => tx
+                            .send(Event::ViewResized {
                                 session: id,
                                 viewer,
-                                rows,
-                                cols,
+                                size: frame_size(&payload),
                             })
-                            .is_ok()
-                        }
+                            .is_ok(),
                         _ => unreachable!("read_frame validated the frame kind"),
                     };
                     if !sent {
@@ -745,7 +756,10 @@ impl Session {
             "viewer disconnected"
         );
         self.set_size(&mut parser, Some(size))?;
-        let screen = parser.screen();
+        let screen = parser.screen_mut();
+        // The host may be reading earlier output. New viewers start on the live
+        // grid, where the application's next cursor-addressed update belongs.
+        let scrollback = screen.scrollback();
         let alternate = screen.alternate_screen();
         let mut shown = grid_marker(self.size);
         // Only this authenticated attachment receives its token, before any agent output.
@@ -754,7 +768,9 @@ impl Session {
         if alternate {
             shown.extend_from_slice(b"\x1b[?1049h");
         }
+        screen.set_scrollback(0);
         shown.extend_from_slice(&screen.state_formatted());
+        screen.set_scrollback(scrollback);
         let keyboard = parser.callbacks().keyboard_flags(alternate);
         if keyboard != 0 {
             write!(shown, "\x1b[>{keyboard}u")?;
@@ -765,7 +781,7 @@ impl Session {
             viewer,
             device: device.clone(),
             close_token,
-            size,
+            size: Some(size),
             output,
             connection,
         });
@@ -794,7 +810,7 @@ impl Session {
 
     /// Only the stream that reported this size may change its constraint. Its resize event
     /// can outlive it in the UI queue, even while another viewer is already attached.
-    pub fn fit_viewer(&mut self, viewer: u64, rows: u16, cols: u16) -> Result<()> {
+    pub fn fit_viewer(&mut self, viewer: u64, size: Option<(u16, u16)>) -> Result<()> {
         let parser = self.parser.clone();
         let mut parser = parser.lock();
         let Some(mirror) = parser
@@ -805,7 +821,7 @@ impl Session {
         else {
             return Ok(());
         };
-        mirror.size = (rows, cols);
+        mirror.size = size;
         self.set_size(&mut parser, None)
     }
 
@@ -826,6 +842,20 @@ impl Session {
 
     pub fn hide(&mut self) -> Result<()> {
         self.local_visible = false;
+        if self.kind == "remote" {
+            if self.size == (0, 0) || !self.alive.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Signal the link helper without changing the parser holding the host's grid.
+            self.master.resize(PtySize {
+                rows: 0,
+                cols: 0,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+            self.size = (0, 0);
+            return Ok(());
+        }
         self.set_size(&mut self.parser.clone().lock(), None)
     }
 
@@ -836,7 +866,7 @@ impl Session {
         mirrors.retain(|mirror| !mirror.connection.closed.load(Ordering::Acquire));
         let viewer_size = mirrors
             .iter()
-            .map(|m| m.size)
+            .filter_map(|m| m.size)
             .chain(joining)
             .reduce(larger_grid);
         let size = match viewer_size {
@@ -845,6 +875,7 @@ impl Session {
                 larger_grid(host, view)
             }
             Some(view) => view,
+            None if !self.local_visible && !mirrors.is_empty() => self.size,
             None => self.local_size,
         };
         if self.size != size {
@@ -887,7 +918,8 @@ impl Session {
         }
         let (scrolled, application_cursor, keyboard) = {
             let mut parser = self.parser.lock();
-            let scrolled = parser.screen().scrollback() != 0;
+            let scrolled = self.view_scroll.take().is_some_and(|offset| offset > 0)
+                || parser.screen().scrollback() != 0;
             parser.screen_mut().set_scrollback(0);
             (
                 scrolled,
@@ -912,7 +944,8 @@ impl Session {
         }
         let (scrolled, bracketed) = {
             let mut parser = self.parser.lock();
-            let scrolled = parser.screen().scrollback() != 0;
+            let scrolled = self.view_scroll.take().is_some_and(|offset| offset > 0)
+                || parser.screen().scrollback() != 0;
             parser.screen_mut().set_scrollback(0);
             (scrolled, parser.screen().bracketed_paste())
         };
@@ -920,8 +953,120 @@ impl Session {
         Ok(scrolled)
     }
 
+    pub(crate) fn fit_screen(&self, parser: &mut Parser, body: ratatui::layout::Rect) {
+        let mut fitted = self.fitted.borrow_mut();
+        let (rows, cols) = parser.screen().size();
+        if body.is_empty() || (rows <= body.height && cols <= body.width) {
+            let previous = fitted.take();
+            self.reading.borrow_mut().take();
+            if self.view_scroll.take().is_some_and(|offset| offset > 0)
+                && let Some(view) = previous
+            {
+                parser.screen_mut().set_scrollback(view.native_offset);
+            }
+            return;
+        }
+        let offset = self.view_scroll.get();
+        let mut reading = self.reading.borrow_mut();
+        let live = parser.screen();
+        let mut new_snapshot = false;
+        if offset.is_some_and(|n| n > 0) {
+            if reading.as_ref().is_none_or(|old| {
+                old.size() != live.size() || old.alternate_screen() != live.alternate_screen()
+            }) {
+                *reading = Some(Box::new(live.clone()));
+                new_snapshot = true;
+            }
+        } else {
+            reading.take();
+        }
+        if !new_snapshot
+            && (reading.is_some() || self.fitted_revision.get() == parser.revision())
+            && fitted
+                .as_ref()
+                .is_some_and(|view| view.matches(body.height, body.width, offset))
+        {
+            return;
+        }
+        *fitted = view::FittedView::new(
+            reading.as_deref().unwrap_or(live),
+            body.height,
+            body.width,
+            offset,
+        );
+        self.fitted_revision.set(parser.revision());
+    }
+
+    pub(crate) fn with_view_screen<T>(
+        &self,
+        screen: &vt100::Screen,
+        read: impl FnOnce(&vt100::Screen) -> T,
+    ) -> T {
+        read(
+            self.fitted
+                .borrow()
+                .as_ref()
+                .map_or(screen, |view| &view.screen),
+        )
+    }
+
+    fn view_position(&self, column: u16, row: u16) -> Option<Position> {
+        if self.reading.borrow().is_some() {
+            return None;
+        }
+        self.fitted
+            .borrow()
+            .as_ref()
+            .map_or(Some(Position::new(column, row)), |view| {
+                view.source(column, row)
+            })
+    }
+
+    pub(crate) fn selection(
+        &self,
+        body: ratatui::layout::Rect,
+        screen: &vt100::Screen,
+        x: u16,
+        y: u16,
+    ) -> crate::selection::Selection {
+        self.with_view_screen(screen, |displayed| {
+            crate::selection::Selection::new(self.id, body, displayed, x, y)
+        })
+    }
+
+    pub(crate) fn scroll_range(&self, screen: &vt100::Screen) -> (usize, usize) {
+        self.fitted.borrow().as_ref().map_or_else(
+            || (screen.scrollback(), screen.history_rows()),
+            |view| {
+                (
+                    self.view_scroll
+                        .get()
+                        .unwrap_or(view.offset)
+                        .min(view.max_offset),
+                    view.max_offset,
+                )
+            },
+        )
+    }
+
+    fn set_scroll(&self, parser: &mut Parser, offset: usize) {
+        if let Some(view) = self.fitted.borrow().as_ref() {
+            // The live scrollbar estimates the length of unvisited history. A drag
+            // to the top still opens its very first row at this viewer's width.
+            let at = if offset >= view.max_offset && view.max_offset > 0 {
+                usize::MAX
+            } else {
+                offset.min(view.max_offset)
+            };
+            self.view_scroll.set(Some(at));
+            parser.screen_mut().set_scrollback(0);
+        } else {
+            parser.screen_mut().set_scrollback(offset);
+        }
+    }
+
     pub fn scroll_to(&self, offset: usize) {
-        self.parser.lock().screen_mut().set_scrollback(offset);
+        self.set_scroll(&mut self.parser.lock(), offset);
     }
 
     pub fn mouse(&self, event: MouseEvent, column: u16, row: u16) -> Result<()> {
@@ -933,14 +1078,12 @@ impl Session {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 ))
         {
-            let current = parser.screen().scrollback();
+            let (current, _) = self.scroll_range(parser.screen());
             match event.kind {
-                MouseEventKind::ScrollUp => parser
-                    .screen_mut()
-                    .set_scrollback(current.saturating_add(3)),
-                MouseEventKind::ScrollDown => parser
-                    .screen_mut()
-                    .set_scrollback(current.saturating_sub(3)),
+                MouseEventKind::ScrollUp => self.set_scroll(&mut parser, current.saturating_add(3)),
+                MouseEventKind::ScrollDown => {
+                    self.set_scroll(&mut parser, current.saturating_sub(3))
+                }
                 _ => {}
             }
             return Ok(());
@@ -952,15 +1095,10 @@ impl Session {
             return Ok(());
         }
         let mut bytes = Vec::new();
-        let origin = self.view_origin.get();
-        write_mouse(
-            &mut bytes,
-            event,
-            origin.x.saturating_add(column),
-            origin.y.saturating_add(row),
-            mode,
-            encoding,
-        )?;
+        let Some(source) = self.view_position(column, row) else {
+            return Ok(());
+        };
+        write_mouse(&mut bytes, event, source.x, source.y, mode, encoding)?;
         self.send(bytes)
     }
 
@@ -1816,7 +1954,7 @@ struct Mirror {
     viewer: u64,
     device: DeviceId,
     close_token: RequestId,
-    size: (u16, u16),
+    size: Option<(u16, u16)>,
     output: SyncSender<Arc<[u8]>>,
     connection: Arc<MirrorConnection>,
 }
@@ -2521,7 +2659,12 @@ mod tests {
             tx.clone(),
         );
         session.resize(24, 80).unwrap();
-        session.parser.lock().process(b"before");
+        {
+            let mut parser = session.parser.lock();
+            parser.process(&b"older line\r\n".repeat(40));
+            parser.process(b"\x1b[2J\x1b[Hbefore");
+            parser.screen_mut().set_scrollback(5);
+        }
         let timeout = Duration::from_secs(5);
         let attach = |session: &mut Session, size| {
             let (socket, peer) = UnixStream::pair().unwrap();
@@ -2550,6 +2693,7 @@ mod tests {
         let mut screen = vt100::Parser::new(30, 80, 0);
         screen.process(snapshot.strip_prefix(b"\x1b]7502;grid;30;80\x07").unwrap());
         assert_eq!(screen.screen().contents(), "before");
+        assert_eq!(session.parser.lock().screen().scrollback(), 5);
 
         let short = attach(&mut session, (14, 90));
         assert_eq!(data(&narrow), b"\x1b]7502;grid;30;90\x07");
@@ -2560,13 +2704,16 @@ mod tests {
         }
 
         write_frame(&narrow, RESIZE, &resize_frame(20, 70)).unwrap();
-        let Event::ViewResized {
-            viewer, rows, cols, ..
-        } = events.recv_timeout(timeout).unwrap()
-        else {
-            panic!("missing viewer resize")
+        let resize = |session: &mut Session, expected| {
+            let Event::ViewResized { viewer, size, .. } = events.recv_timeout(timeout).unwrap()
+            else {
+                panic!("missing viewer resize")
+            };
+            assert_eq!(size, expected);
+            session.fit_viewer(viewer, size).unwrap();
+            viewer
         };
-        session.fit_viewer(viewer, rows, cols).unwrap();
+        let viewer = resize(&mut session, Some((20, 70)));
         for peer in [&short, &narrow] {
             assert_eq!(data(peer), b"\x1b]7502;grid;20;100\x07");
         }
@@ -2579,10 +2726,23 @@ mod tests {
         for peer in [&short, &narrow] {
             assert_eq!(data(peer), b"\x1b]7502;grid;20;90\x07");
         }
+        // A viewer switching to another tab keeps its connection and input identity.
+        write_frame(&short, DATA, &[]).unwrap();
+        resize(&mut session, None);
+        for peer in [&short, &narrow] {
+            assert_eq!(data(peer), b"\x1b]7502;grid;20;70\x07");
+        }
+        write_frame(&narrow, DATA, &[]).unwrap();
+        resize(&mut session, None);
+        assert_eq!(session.size, (20, 70));
+        write_frame(&short, RESIZE, &resize_frame(14, 90)).unwrap();
+        resize(&mut session, Some((14, 90)));
+        for peer in [&short, &narrow] {
+            assert_eq!(data(peer), b"\x1b]7502;grid;14;90\x07");
+        }
         detached(&mut session, narrow);
-        session.fit_viewer(viewer, 2, 2).unwrap(); // queued by the departed stream
+        session.fit_viewer(viewer, Some((2, 2))).unwrap(); // queued by the departed stream
         write_frame(&short, DATA, b"\n").unwrap();
-        assert_eq!(data(&short), b"\x1b]7502;grid;14;90\x07");
         let mut answer = Vec::new();
         while !answer.windows(5).any(|s| s == b"14 90") {
             answer.extend(data(&short));
@@ -2615,26 +2775,72 @@ mod tests {
     }
 
     #[test]
-    fn mouse_in_a_cropped_view_reaches_the_visible_cell() {
+    fn mouse_over_a_fitted_right_aligned_control_reaches_its_pty_cell() {
         let (tx, _events) = std::sync::mpsc::sync_channel(32);
         let mut session = spawn_program("/bin/sleep", &["30"], tx);
         let (input, bytes) = std::sync::mpsc::sync_channel(2);
         session.input = input;
-        session.parser.lock().process(b"\x1b[?1000h\x1b[?1006h");
-        session.view_origin.set(Position::new(16, 6));
+        {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(9, 20);
+            parser.process(b"\x1b[?1000h\x1b[?1006h\x1b[9;1HP> \x1b[9;17H[OK]\x1b[9;4H");
+            session.fit_screen(&mut parser, ratatui::layout::Rect::new(0, 0, 10, 3));
+        }
         session
             .mouse(
                 MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),
-                    column: 1,
+                    column: 7,
                     row: 2,
                     modifiers: KeyModifiers::NONE,
                 },
-                1,
+                7,
                 2,
             )
             .unwrap();
         assert!(matches!(bytes.try_recv(), Ok(Input::Bytes(report)) if report == b"\x1b[<0;18;9M"));
+    }
+
+    #[test]
+    fn a_fitted_alternate_screen_scrolls_rewrapped_rows_and_holds_them_while_reading() {
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let session = spawn_program("/bin/sleep", &["30"], tx);
+        let body = ratatui::layout::Rect::new(0, 0, 10, 3);
+        let draw = || {
+            let mut parser = session.parser.lock();
+            session.fit_screen(&mut parser, body);
+            session.with_view_screen(parser.screen(), vt100::Screen::contents)
+        };
+        {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(8, 20);
+            parser.process(b"\x1b[?1049h\x1b[?25l\x1b[?1000h");
+            for y in 1..=8 {
+                parser.process(format!("\x1b[{y};1Hline-{y} abcdefghijkl").as_bytes());
+            }
+            assert_eq!(parser.screen().history_rows(), 0);
+        }
+        assert!(draw().contains("line-8 abcdefghijkl"));
+        let up = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        session.mouse(up, 0, 0).unwrap();
+        session.mouse(up, 0, 0).unwrap();
+        let reading = draw();
+        assert!(reading.contains("line-5 abcdefghijkl"), "{reading}");
+        assert_eq!(session.view_position(1, 1), None);
+        assert_eq!(session.scroll_range(session.parser.lock().screen()).0, 6);
+        session.parser.lock().process(b"\x1b[H\x1b[2Jnew output");
+        assert_eq!(draw(), reading);
+        assert!(session.paste("x").unwrap());
+        assert!(draw().contains("new output"));
+        // A preview or frozen selection can acknowledge the UI wake while the pane is hidden.
+        session.parser.lock().process(b"\x1b[H\x1b[2Jnext output");
+        session.dirty.store(false, Ordering::Release);
+        assert!(draw().contains("next output"));
     }
 
     #[test]

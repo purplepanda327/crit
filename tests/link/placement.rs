@@ -73,9 +73,13 @@ fn orderly_shutdown_hands_off_once_and_a_reboot_can_view_the_survivor() {
     );
     let mut back = Window::open(&desktop);
     back.drive(b"", "LOCAL_SHELL>");
-    let status = await_status(&desktop, "Mac · idle");
-    assert!(status.contains(&format!("{id} Mac · idle")), "{status}");
-    assert!(status.contains("(inherited)"), "{status}");
+    // A reconnect can see the pending receipt before the next heartbeat confirms installation.
+    let inherited = format!("{id} Mac · idle: claude (inherited)");
+    let missing = format!("the returning source did not see {inherited}");
+    eventually(&missing, || {
+        let status = desktop.ok(&["status"]);
+        status.lines().any(|line| line == inherited)
+    });
     assert_eq!(
         inherit_count(&desktop),
         1,

@@ -1062,18 +1062,49 @@ fn hostname() -> Result<String> {
 /// Local instance name for the UI. Pairing labels identify other hosts and may differ.
 pub(crate) fn local_host_name() -> &'static str {
     static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        hostname()
+        let configured = crate::settings::Settings::path()
             .ok()
-            .map(|name| printable(name.trim_end_matches(".local"), 96))
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| std::env::consts::OS.to_owned())
+            .and_then(|path| std::fs::read_to_string(path.with_file_name("device-name")).ok());
+        display_name(configured.as_deref(), hostname().ok().as_deref())
     });
     &NAME
+}
+
+fn display_name(configured: Option<&str>, hostname: Option<&str>) -> String {
+    if let Some(name) = configured.map(str::trim)
+        && store::label_valid(name).is_ok()
+    {
+        return name.to_owned();
+    }
+    let host = hostname.unwrap_or_default().trim();
+    let short = if host.parse::<std::net::IpAddr>().is_ok() {
+        host
+    } else {
+        host.split('.').next().unwrap_or_default()
+    };
+    let short = printable(short, 96);
+    if short.trim().is_empty() {
+        std::env::consts::OS.to_owned()
+    } else {
+        short
+    }
 }
 
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn local_label_uses_the_profile_name_or_short_hostname() {
+        for domain in ["Mac.attlocal.net", "Mac.local", "Mac"] {
+            assert_eq!(display_name(Some("MacBook\n"), Some(domain)), "MacBook");
+            assert_eq!(display_name(None, Some(domain)), "Mac");
+            assert_eq!(display_name(Some("broken\nlabel"), Some(domain)), "Mac");
+        }
+        assert_eq!(display_name(Some(" "), Some("10.1.2.3")), "10.1.2.3");
+        assert_eq!(display_name(None, None), std::env::consts::OS);
+    }
+
     fn host(id: u8, cpus: Option<u16>, busy: usize, reachable: bool) -> Host {
         Host {
             label: format!("Device {id}"),

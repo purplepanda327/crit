@@ -647,12 +647,12 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
         &pairing,
         reader.file.as_raw_fd(),
     )?;
-    let raw = Raw::enter()?;
+    let _raw = Raw::enter()?;
     let (resized, mut wake_resize) = UnixStream::pair()?;
     // The size may have changed since we originally asked to view this job.
     wake_resize.write_all(b"x")?;
     let signal = signal_hook::low_level::pipe::register(libc::SIGWINCH, wake_resize)?;
-    let viewed = thread::scope(|scope| -> Result<bool> {
+    let viewed = thread::scope(|scope| -> io::Result<()> {
         let displayed = thread::Builder::new().spawn_scoped(scope, || {
             let result = display(&mut reader, &mut output);
             let _ = cancel.shutdown(Shutdown::Write);
@@ -665,20 +665,15 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionAborted)
         {
-            displayed?;
-            return Ok(true);
+            displayed
+        } else {
+            typed
         }
-        typed?;
-        Ok(false)
     });
     signal_hook::low_level::unregister(signal);
-    drop(raw);
-    drop(input);
-    drop(output);
-    if viewed? {
-        print!("\r\n[{} closed this terminal]\r\n", peer.label);
-    }
-    Ok(())
+    // An EOF can also be a dropped transport. The host's inventory tells the UI
+    // whether to remove the tab. Keep transport messages out of the mirrored screen.
+    viewed.context("view linked terminal")
 }
 
 fn display(mut reader: impl Read, mut output: impl Write) -> io::Result<()> {

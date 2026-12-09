@@ -251,6 +251,8 @@ pub type Parser = vt100::Parser<Responses>;
 
 pub(crate) struct RemoteHost {
     pub reconnect_error: Option<String>,
+    /// A start acknowledgement can arrive before the host first publishes the job.
+    pub listed_once: bool,
     pub label: String,
     pub device: crate::link::DeviceId,
     pub job: crate::link::JobId,

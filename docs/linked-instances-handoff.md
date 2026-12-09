@@ -2,9 +2,11 @@
 
 Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
-The top row starts on **All** with open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer appears once. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**). The picker shows the local hostname with **this device**, followed by the labels of all directly paired profiles, including offline devices and devices with no jobs. Choose a device with a click or **↑/↓** and **Enter**. **Esc** closes the picker. The selected device’s live chats appear above your current pane. Choose **All devices** to bring back the open-pane tabs.
+The top row starts on **All** with open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer appears once. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**). The picker shows the local device name with **this device**, followed by the labels of all directly paired profiles, including offline devices and devices with no jobs. Choose a device with a click or **↑/↓** and **Enter**. **Esc** closes the picker. The selected device’s live chats appear above your current pane. Choose **All devices** to bring back the open-pane tabs.
 
-A device’s chat tabs disappear from the top row while it is offline. When it comes back online, its open viewers return with their scrollback. If you switched to another chat, it keeps focus.
+A device’s chat tabs disappear from the top row while it is offline. When it comes back online, viewers for its live chats return with their scrollback. A chat that closes on the host disappears from the viewing window automatically. If it had focus, focus moves to a neighboring tab.
+
+The local device uses its short hostname by default. To give it a display name such as `MacBook`, put the name on one line in `~/.config/crit/device-name` (or `$XDG_CONFIG_HOME/crit/device-name`). Crit reads it when the window starts.
 
 On the top row, an unnamed agent chat shows its project, with a non-default branch in parentheses. Chats with the same caption on one device get an agent name or number when needed. Idle chats have no status mark; **F4** keeps the full job descriptions.
 

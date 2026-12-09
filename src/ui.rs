@@ -5638,6 +5638,7 @@ mod tests {
         let (mut viewer, _rx) = cat_workspace(dir.path(), Rect::new(0, 2, 28, 8));
         let job = &app.remote_jobs[5];
         viewer.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            listed_once: true,
             reconnect_error: None,
             label: job.owner.clone(),
             device: job.device.clone(),
@@ -5838,6 +5839,7 @@ mod tests {
         workspace.custom_name = Some("review".into());
         workspace.sessions[0].label = Some("renamed".into());
         workspace.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            listed_once: true,
             reconnect_error: None,
             label: "京都".into(),
             device: "1".repeat(32).parse().unwrap(),

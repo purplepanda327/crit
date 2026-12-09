@@ -783,6 +783,7 @@ fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
     seed_dashboard_agent(&local, "local-project");
+    fs::write(local.config.join("crit/device-name"), "MacBook\n").unwrap();
 
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
@@ -795,18 +796,8 @@ fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
     assert_eq!(tabs.trim().trim_end_matches('─'), "Local");
     window.drive(b"a", " · personal · idle");
     let all = window.drive(b"\x1b[H", "Enter focus");
-    let host = all
-        .lines()
-        .find_map(|line| line.split_once("Crit UI on ").map(|(_, host)| host.trim()))
-        .expect("the All jobs dashboard should name the UI host");
-    let row = format!("{host} · personal · idle");
-    let all = if all.contains(&row) {
-        all
-    } else {
-        // The narrow job column may shorten long hostnames; hiding details expands it.
-        window.drive(b"p", &row)
-    };
-    assert_eq!(all.matches(&row).count(), 1);
+    assert!(all.contains("Crit UI on MacBook"), "{all}");
+    assert_eq!(all.matches("MacBook · personal · idle").count(), 1);
     assert!(all.contains("claude · local-project"), "{all}");
     window.drive(b"\rprobe\r", "local reply #1: probe");
 }
@@ -1215,6 +1206,59 @@ exec /usr/bin/env "$@"
     });
     host.drive(b"still on host\r", "linux reply #3: still on host");
     assert_eq!(launches(&linux).len(), 1);
+}
+
+#[test]
+fn a_chat_closed_on_its_host_disappears_from_the_viewing_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let mac = Profile::new(temp.path(), "mac");
+    let workbox = Profile::new(temp.path(), "workbox");
+    mac.ok(&["init"]);
+    workbox.ok(&["init"]);
+    pair(&mac, &workbox, "Workbox", "MacBook");
+    Window::seed(&mac, "local", "shell");
+    Window::seed(&workbox, "writers", "claude");
+    fs::write(mac.config.join("crit/device-name"), "MacBook\n").unwrap();
+    let mut host = Window::open(&workbox);
+    let mut viewer = Window::open(&mac);
+    let patience = Duration::from_secs(12);
+    let attach = |viewer: &mut Window| {
+        viewer.drive_within(b"", "Workbox: writers", patience);
+        viewer.click_top("Workbox: writers");
+        let text = viewer.drive_within(b"", "claude pane ready", patience);
+        assert!(
+            text.contains("UI: MacBook") && text.contains("writers @ Workbox"),
+            "{text}"
+        );
+    };
+    let gone = |viewer: &mut Window| {
+        viewer.wait_for_frame(b"", "only the local tab and prompt", patience, |screen| {
+            let text = screen.contents();
+            let row = Window::top_row(screen);
+            (text.contains("LOCAL_SHELL>")
+                && !row.contains("writers")
+                && !text.contains("Close view")
+                && !text.contains("Enter dismiss"))
+            .then_some(())
+        });
+    };
+    host.drive(b"", "claude pane ready");
+    attach(&mut viewer);
+    // A whole host window closing publishes a stopped row. The selected view gives way.
+    host.confirm_exit(b"\x1b[21~", "Exit Crit");
+    gone(&mut viewer);
+    viewer.drive(b"printf 'focus stayed here\\n'\r", "\n  focus stayed here");
+
+    // Restoring the job advertises it again. Closing that pane explicitly removes its row
+    // entirely, including an open viewer that was left in the background.
+    let mut host = Window::open(&workbox);
+    host.drive(b"", "claude pane ready");
+    attach(&mut viewer);
+    viewer.click_top("local");
+    viewer.drive(b"", "focus stayed here");
+    host.confirm_exit(b"\x1b[119;6u", "End the focused session?");
+    gone(&mut viewer);
+    viewer.drive(b"printf 'same session\\n'\r", "\n  same session");
 }
 
 #[test]

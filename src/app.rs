@@ -1664,6 +1664,7 @@ impl App {
             return false;
         }
         self.remote_jobs = jobs;
+        self.track_viewer_inventory();
         self.refresh_chat_menu(devices_changed);
         self.tab_views.clear();
         self.tab_hits.clear();
@@ -1778,6 +1779,10 @@ impl App {
             window.publisher.is_some() && Instant::now() >= window.next_refresh
         }) {
             changed |= self.refresh_link_jobs();
+        }
+        for session in std::mem::take(&mut self.chat_strip.closed_viewers) {
+            self.finish_viewer_close(session, Ok(()));
+            changed = true;
         }
         changed |= self.focus_available_tab();
         changed
@@ -13582,6 +13587,7 @@ mod tests {
         viewer.state = AgentState::Exited;
         viewer.label = Some("workbox @ Linux".into());
         viewer.remote_host = Some(crate::terminal::RemoteHost {
+            listed_once: false,
             label: "Linux".into(),
             device: peer(true).device,
             job: "2".repeat(32).parse().unwrap(),

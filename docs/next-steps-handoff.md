@@ -30,7 +30,7 @@ Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp 
 
 ### 1. Verify the paired Air
 
-Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show the Air’s local hostname, **Linux**, and **Workbox** after the direct work link is paired. **F4 → All jobs** includes a row for a paired profile even when it reports no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
+Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show **MacBook** for the Air, **Linux**, and **Workbox** after the direct work link is paired. **F4 → All jobs** includes a row for a paired profile even when it reports no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
 
 ### 2. Automatic persistence
 

@@ -27,6 +27,8 @@ pub(crate) struct PairedDevice {
 pub(crate) struct ChatStrip {
     scope: Scope,
     pub(crate) peers: Vec<PairedDevice>,
+    /// Closed by the host. Remove these panes between input handling and drawing.
+    pub(super) closed_viewers: Vec<u64>,
     pub chips: Vec<ChatChip>,
     /// Frame-owned hit regions: `None` is the overflow button.
     pub hits: Vec<(Rect, Option<usize>)>,
@@ -464,13 +466,14 @@ impl App {
         if let Some(device) = &key.device {
             return self.view_job(device, key.job.as_str());
         } else {
-            let job = self
+            let Some(job) = self
                 .local_link_jobs()
                 .iter()
-                .find(|j| j.id == key.job)
-                .context("That chat is no longer listed.")?;
-            if job.state != JobState::Stopped
-                && let Some(session) = self.local_job_session(&key.job)
+                .find(|j| j.id == key.job && j.state != JobState::Stopped)
+            else {
+                return Ok(());
+            };
+            if let Some(session) = self.local_job_session(&job.id)
                 && let Some((slot, workspace, index)) = self.find_session(session)
             {
                 return self.focus_tab(slot, workspace, Some(index));
@@ -590,6 +593,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicking_a_tab_after_its_job_disappeared_is_silent() {
+        let mut app = crate::app::strip_test_app();
+        let device: DeviceId = "1".repeat(32).parse().unwrap();
+        app.set_link_peers(vec![PeerView {
+            device: device.clone(),
+            label: "Workbox".into(),
+            work: false,
+            work_trusted: false,
+            reachable: true,
+            jobs: Vec::new(),
+        }]);
+        let next = app.next_session;
+        for device in [Some(device), None] {
+            app.open_chat(&ChatId {
+                device,
+                job: "2".repeat(32).parse().unwrap(),
+            })
+            .unwrap();
+            assert_eq!(app.next_session, next);
+            assert!(app.modal.is_none() && app.alert.is_none());
+        }
+    }
 
     #[test]
     fn pointer_opened_filter_captures_keys_without_changing_pane_routing_mode() {

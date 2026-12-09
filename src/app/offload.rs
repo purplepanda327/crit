@@ -1175,16 +1175,67 @@ impl App {
         Ok(())
     }
 
-    fn finish_viewer_close(&mut self, session: u64, result: Result<()>) {
+    /// Only a reachable host's inventory can retire a viewer. A broken mirror can still
+    /// reconnect, and a newly started job may not have appeared in any inventory yet.
+    pub(super) fn track_viewer_inventory(&mut self) {
+        let strip = &mut self.chat_strip;
+        strip.closed_viewers.clear();
+        let panes = std::iter::once(&mut self.project)
+            .chain(&mut self.saved_projects)
+            .flat_map(|project| &mut project.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions);
+        for pane in panes {
+            let Some(host) = &mut pane.remote_host else {
+                continue;
+            };
+            if !strip
+                .peers
+                .iter()
+                .any(|peer| peer.id == host.device && peer.reachable)
+            {
+                continue;
+            }
+            let job = self
+                .remote_jobs
+                .iter()
+                .find(|row| row.device == host.device && row.id == host.job.as_str());
+            match job.map(|row| row.state) {
+                Some(link::JobState::Stopped) => strip.closed_viewers.push(pane.id),
+                Some(_) => host.listed_once = true,
+                None if host.listed_once => strip.closed_viewers.push(pane.id),
+                None => {}
+            }
+        }
+    }
+
+    pub(super) fn finish_viewer_close(&mut self, session: u64, result: Result<()>) {
         if matches!(self.modal, Some(Modal::ClosingView { session: waiting, .. }) if waiting == session)
         {
             self.modal = None;
         }
+        // The host's inventory can reach us before its reply to an explicit close.
+        let Some((slot, workspace, index)) = self.find_session(session) else {
+            return;
+        };
         let result = result.and_then(|()| {
-            if let Some((slot, workspace, index)) = self.find_session(session) {
-                self.close_session(slot, workspace, index)?;
+            match &mut self.modal {
+                Some(Modal::Find(find)) if find.session == session => self.modal = None,
+                Some(Modal::CloseGroup {
+                    sessions,
+                    viewers,
+                    empty_tabs,
+                    back,
+                    ..
+                }) if sessions.contains(&session) => {
+                    sessions.retain(|&id| id != session);
+                    viewers.retain(|viewer| viewer.session != session);
+                    if sessions.is_empty() && empty_tabs.is_empty() {
+                        self.modal = back.take().map(Modal::Overview);
+                    }
+                }
+                _ => {}
             }
-            Ok(())
+            self.close_session(slot, workspace, index)
         });
         if let Err(error) = result {
             self.show_alert(TITLE, format!("{error:#}"));
@@ -1246,7 +1297,10 @@ impl App {
         if started.is_none()
             && matches!(
                 available,
-                Err(ViewerUnavailable::Offline | ViewerUnavailable::Unpaired)
+                Err(ViewerUnavailable::Offline
+                    | ViewerUnavailable::Unpaired
+                    | ViewerUnavailable::Stopped
+                    | ViewerUnavailable::Unlisted)
             )
         {
             return Ok(());
@@ -1266,7 +1320,7 @@ impl App {
             Some(details) => details,
             None => {
                 let Ok(listed) = available else {
-                    // The inventory may have changed since the chat strip or overview was drawn.
+                    // Status-only rows open the device's information.
                     self.modal = Some(Modal::Overview(crate::overview::Overview::open_all(
                         self,
                         Some((Some(device), job)),
@@ -1322,6 +1376,7 @@ impl App {
         }
         let host = crate::terminal::RemoteHost {
             reconnect_error: None,
+            listed_once: available.is_ok(),
             label: owner.to_owned(),
             device: device.clone(),
             job: job.clone(),

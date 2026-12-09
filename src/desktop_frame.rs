@@ -298,6 +298,7 @@ fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
             device: job.device.clone(),
             label: job.owner.clone(),
             work: job.work,
+            work_trusted: false,
             reachable: true,
             jobs: Vec::new(),
         })

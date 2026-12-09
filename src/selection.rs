@@ -14,6 +14,7 @@ pub struct Selection {
     rows: u16,
     cells: Vec<vt100::Cell>,
     ends: Vec<RowEnd>,
+    text_ranges: Vec<(u16, u16, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,16 @@ impl Selection {
             rows,
             cells,
             ends,
+            text_ranges: vec![(0, cols, false); usize::from(rows)],
+        }
+    }
+
+    /// A fitted transcript paints its gutter and background at the viewer's
+    /// width. Copy and link detection operate on the words inside those cells.
+    pub(crate) fn set_text_range(&mut self, row: usize, start: u16, end: Option<(u16, bool)>) {
+        if let Some(range) = self.text_ranges.get_mut(row) {
+            let (end, space) = end.unwrap_or((self.cols, false));
+            *range = (start, end, space);
         }
     }
 
@@ -96,6 +107,10 @@ impl Selection {
     }
 
     fn displayed_text(&self, row: u16, col: u16) -> &str {
+        let (start, end, space) = self.text_ranges[usize::from(row)];
+        if col < start || col >= end {
+            return if space && col == end { " " } else { "" };
+        }
         match self.cell(row, col) {
             Some(cell) if cell.is_wide_continuation() => "",
             Some(cell) if cell.has_contents() => cell.contents(),

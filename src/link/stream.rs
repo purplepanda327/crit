@@ -119,6 +119,7 @@ pub(super) struct Pairing<'a> {
     dirs: &'a Dirs,
     peer: &'a Peer,
     watch: Subscription,
+    hosted: Option<(&'a JobId, Option<&'a Path>)>,
 }
 
 impl<'a> Pairing<'a> {
@@ -127,23 +128,32 @@ impl<'a> Pairing<'a> {
             dirs,
             peer,
             watch: dirs.subscribe_unpair()?,
+            hosted: None,
         };
         pairing.check()?;
         Ok(pairing)
     }
 
     fn check(&self) -> Result<()> {
+        let config = self
+            .dirs
+            .config()?
+            .context("that device is no longer paired")?;
+        let peer = config
+            .peers
+            .iter()
+            .find(|p| p.device == self.peer.device && secret_eq(&p.key, &self.peer.key))
+            .context("that device is no longer paired")?;
         ensure!(
-            self.dirs.config()?.is_some_and(|config| {
-                !config.work
-                    && config.peers.iter().any(|peer| {
-                        !peer.work
-                            && peer.device == self.peer.device
-                            && secret_eq(&peer.key, &self.peer.key)
-                    })
-            }),
-            "that device is no longer paired"
+            (!config.work && !peer.work) || self.dirs.work_ready(peer)?,
+            "work access is no longer enabled for this device"
         );
+        if let Some((job, checkout)) = self.hosted {
+            super::Requests {
+                dirs: self.dirs.clone(),
+            }
+            .authorize_local_job(&self.peer.device, job, checkout)?;
+        }
         Ok(())
     }
 
@@ -205,7 +215,7 @@ fn halves(socket: UnixStream) -> Result<(File, File)> {
     ))
 }
 
-fn personal_peer(dirs: &Dirs, device: &DeviceId) -> Result<(Config, Peer)> {
+fn control_peer(dirs: &Dirs, device: &DeviceId) -> Result<(Config, Peer)> {
     let mut config = dirs.config()?.context("run crit link init first")?;
     let index = config
         .peers
@@ -214,8 +224,8 @@ fn personal_peer(dirs: &Dirs, device: &DeviceId) -> Result<(Config, Peer)> {
         .context("that device is no longer paired")?;
     let peer = config.peers.swap_remove(index);
     ensure!(
-        !config.work && !peer.work,
-        "work profiles keep their terminals"
+        (!config.work && !peer.work) || dirs.work_ready(&peer)?,
+        "work terminals require a trusted work pairing"
     );
     Ok((config, peer))
 }
@@ -370,9 +380,20 @@ pub(super) fn pipe(
 
 /// The window's end of a stream, as the child process `crit link stream`: joins `device` and
 /// passes bytes between that connection and its own standard input and output.
-pub(super) fn bridge(dirs: &Dirs, device: &DeviceId, stream: &RequestId) -> Result<()> {
-    let (config, peer) = personal_peer(dirs, device)?;
-    let pairing = Pairing::new(dirs, &peer)?;
+pub(super) fn bridge(
+    dirs: &Dirs,
+    device: &DeviceId,
+    stream: &RequestId,
+    job: Option<(&JobId, Option<&Path>)>,
+) -> Result<()> {
+    let (config, peer) = control_peer(dirs, device)?;
+    ensure!(
+        job.is_some() || (!config.work && config.work_projects.is_empty()),
+        "reopen this workspace with the updated Crit to share work terminals"
+    );
+    let mut pairing = Pairing::new(dirs, &peer)?;
+    pairing.hosted = job;
+    pairing.check()?;
     let input = File::from(sync::duplicate(&io::stdin())?);
     let output = File::from(sync::duplicate(&io::stdout())?);
     let Joined {
@@ -576,7 +597,8 @@ impl Drop for Raw {
 /// `crit link view`: shows the terminal of `job` on `device` in this terminal, and sends that
 /// job what is typed here, until the job's pane or the connection closes.
 pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
-    let (config, peer) = personal_peer(dirs, device)?;
+    let (config, peer) = control_peer(dirs, device)?;
+    super::Requests { dirs: dirs.clone() }.authorize_remote_job(device, job)?;
     let pairing = Pairing::new(dirs, &peer)?;
     let stream = RequestId::random()?;
     let (rows, cols) = first_visible_size().context("this is not a terminal")?;
@@ -821,6 +843,7 @@ mod tests {
             device: digit.repeat(32).parse().unwrap(),
             label: label.into(),
             work: false,
+            work_trusted: false,
             key: digit.repeat(64),
             command: None,
         };

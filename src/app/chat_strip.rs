@@ -16,6 +16,7 @@ pub(crate) struct PairedDevice {
     pub id: DeviceId,
     pub label: String,
     pub work: bool,
+    pub work_trusted: bool,
     pub reachable: bool,
     pub has_jobs: bool,
 }
@@ -170,10 +171,26 @@ impl ChatStrip {
         if self
             .peers
             .iter()
-            .map(|p| (&p.id, &p.label, p.work, p.reachable, p.has_jobs))
-            .eq(peers
-                .iter()
-                .map(|p| (&p.device, &p.label, p.work, p.reachable, !p.jobs.is_empty())))
+            .map(|p| {
+                (
+                    &p.id,
+                    &p.label,
+                    p.work,
+                    p.work_trusted,
+                    p.reachable,
+                    p.has_jobs,
+                )
+            })
+            .eq(peers.iter().map(|p| {
+                (
+                    &p.device,
+                    &p.label,
+                    p.work,
+                    p.work_trusted,
+                    p.reachable,
+                    !p.jobs.is_empty(),
+                )
+            }))
         {
             return false;
         }
@@ -187,10 +204,17 @@ impl ChatStrip {
             id: p.device.clone(),
             label: p.label.clone(),
             work: p.work,
+            work_trusted: p.work_trusted,
             reachable: p.reachable,
             has_jobs: !p.jobs.is_empty(),
         }));
         true
+    }
+}
+
+impl PairedDevice {
+    pub(crate) fn allows_job(&self, local_work: bool, job_work: bool) -> bool {
+        link::allows_job(local_work, self.work, self.work_trusted, job_work)
     }
 }
 
@@ -235,6 +259,14 @@ impl App {
             .as_ref()
             .and_then(|link| link.publisher.as_ref())
             .is_some_and(link::Runtime::work)
+    }
+
+    pub(crate) fn allows_remote_job(&self, device: &DeviceId, job_work: bool) -> bool {
+        self.chat_strip
+            .peers
+            .iter()
+            .find(|p| p.id == *device)
+            .is_some_and(|p| p.allows_job(self.link_is_work(), job_work))
     }
 
     fn viewers(&self) -> impl Iterator<Item = (&crate::terminal::RemoteHost, u64)> {
@@ -359,11 +391,11 @@ impl App {
         for p in &self.chat_strip.peers {
             rows.push(ChatMenuRow {
                 label: p.label.clone(),
-                hint: match (work || p.work, p.reachable) {
-                    (true, false) => "status only · offline",
-                    (true, true) => "status only",
-                    (false, false) => "offline",
-                    (false, true) => "",
+                hint: match (p.allows_job(work, p.work), p.reachable) {
+                    (false, false) => "status only · offline",
+                    (false, true) => "status only",
+                    (true, false) => "offline",
+                    (true, true) => "",
                 },
                 choice: Choice::Filter(Scope::Peer(p.id.clone())),
             });
@@ -386,7 +418,7 @@ impl App {
                 .iter()
                 .find(|j| j.device == *device && j.id == key.job.as_str())
                 .context("That chat is no longer listed.")?;
-            if !job.work && !self.link_is_work() {
+            if self.allows_remote_job(device, job.work) {
                 return self.view_job(device, key.job.as_str());
             }
         } else {
@@ -560,6 +592,7 @@ mod tests {
             device: "1".repeat(32).parse().unwrap(),
             label: "Linux".into(),
             work: false,
+            work_trusted: false,
             reachable: true,
             jobs: Vec::new(),
         };

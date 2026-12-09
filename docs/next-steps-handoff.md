@@ -2,7 +2,7 @@
 
 Read this first when continuing on another machine. It records what is built, what the owner decided, and what remains, in order.
 
-The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (personal) and to the separate `Workbox` profile (work). The Air agent can update Crit, connect its own work status link and verify all three devices using the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
+The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (personal) and to the separate `Workbox` profile (work). The Air agent can update Crit, configure work access on its direct Workbox pairing, and verify all three devices using the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
 
 ## Where things stand
 
@@ -21,7 +21,7 @@ Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp 
 
 1. Crit is the one place to see every job on every paired device. Either personal device can host a job for the other: a job can be started on the other device, and a running job can be moved there with its code and chat. This replaces the earlier decision that a job never moves.
 2. Crit moves code between personal devices itself. Projects are linked, so a transfer lands in the checkout the receiver already has. Crit never clones. Everything travels over SSH connections that the MacBook opens; the MacBook runs no SSH server.
-3. Company job **status** can appear in the global row, **All jobs**, and **Work**, never in **Personal**. Work chats and prompts never leave their environment and Work jobs are never offloaded. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
+3. Company job **status** can appear in the global row, **All jobs**, and the job host’s device tab. Only the explicitly trusted Workbox–Air pairing can share a live work terminal or hand off a work job. Personal Linux receives status. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
 4. Crit runs natively on Linux and macOS.
 5. Keeping chats running must be automatic. The owner never types a tmux command or key.
 6. There is one place to see all jobs with each machine's hardware use, and to stop any job from any device.
@@ -63,13 +63,13 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 
 ### 4. Jobs table
 
-- The F4 **Personal** and **Work** views become complete job tables: this environment's own jobs (owner label `This device`) and every peer's, grouped by machine. A machine header shows busy cores of total and memory used of total. Under it come the job rows (state, CPU, memory, process count, description) and one line with the machine's top other processes.
+- The F4 device tabs and **All jobs** gain machine usage. A machine header shows busy cores of total and memory used of total. Under it come the job rows (state, CPU, memory, process count, description) and one line with the machine's top other processes.
 - Job summaries gain optional `usage {cpu, memory, processes}`. The `jobs` message gains optional `machine {cpus, cpu, memory_total, memory_used, top[{name, cpu, memory}]}`. Validate them like every other peer field: bounded numbers, short names, drop the whole message when a known field is invalid.
 - Sample every 5 s, only while there is a consumer: the jobs views are open locally, or the window publishes to at least one paired peer.
 
 ### 5. Stop from a dashboard row
 
-- A personal job can already be ended by opening its live tab and confirming **Ctrl+Shift+W**. A future direct `x` action on a personal dashboard row would need its own confirmation and a way to identify the current hosted pane. Work rows stay status-only.
+- A device with terminal access can already end a job by opening its live tab and confirming **Ctrl+Shift+W**. A future direct `x` action on a dashboard row would need its own confirmation and a way to identify the current hosted pane. Work rows stay status-only on an ordinary personal peer.
 - A window and the endpoint that holds the connection (dialer thread or `crit link serve` process) exchange requests through spool files in the state directory, picked up within about a second. A request not sent within 30 s is discarded, never executed late. An unknown ID is dropped.
 - The requesting row reads `stopping` until the owner's summaries omit the job, and returns to its state after 15 s if they still list it.
 - On a local row, Enter opens the pane and `x` is the existing close flow. Preview, focus, and rename still cannot target a remote row.

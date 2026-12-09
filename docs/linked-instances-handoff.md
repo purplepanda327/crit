@@ -6,19 +6,21 @@ The top row starts on **All** with open panes first, then active chats from othe
 
 On the top row, an unnamed agent chat shows its project, with a non-default branch in parentheses. Chats with the same caption on one device get an agent name or number when needed. Idle chats have no status mark; **F4** keeps the full job descriptions.
 
-Click a personal remote chat to use it on its host. Remote Work chats open status only. **+N** opens the device’s chat list when filtered, or **All jobs** from **All**. **F4**, then **a**, always opens **All jobs**, including stopped and disconnected jobs.
+Click a personal remote chat to use it on its host. Work chats offer status by default. Two directly paired profiles can grant each other work access to open live terminals and hand off jobs. **+N** opens the device’s chat list when filtered, or **All jobs** from **All**. **F4**, then **a**, always opens **All jobs**, including stopped and disconnected jobs.
+
+In **F4**, **Local** opens this window’s project tree. Each directly paired profile has a tab named with its pairing label, even when it is offline or has no jobs. Work profiles come first, then personal profiles, alphabetically within each group. Click a tab or press `[` and `]` to switch devices. On narrow screens, the chevrons reveal more names.
 
 | Situation | What you see in F4 |
 | --- | --- |
-| A personal job is active on Linux | In **Personal**, `Linux · running` and the pane description. |
-| A Workbox job needs input | In **Work**, `Workbox · waiting` and the description. Workbox jobs never appear in **Personal**. |
-| A paired device has no reported jobs | In **All jobs**, `Workbox · work · no jobs` while connected, or `Workbox · work · offline` when unavailable. |
+| A personal job is active on Linux | The **Linux** tab shows `Linux · running` and the pane description. |
+| A Workbox job needs input | The **Workbox** tab shows `Workbox · waiting` and the description. |
+| A paired device has no reported jobs | Its tab and **All jobs** show `Workbox · work · no jobs` while connected, or `Workbox · work · offline` when unavailable. |
 | An agent is between turns | The row reads `LABEL · idle`. |
 | The owner is reachable but its publishing window has quit | The row reads `LABEL · stopped`. If the pane reopens from the saved workspace, it keeps its Crit ID. |
 | The owner is unreachable | The last known jobs read `Waiting for LABEL`. |
-| You select a linked job | In **Personal**, **Enter** opens the agent's live terminal here; **m** moves the job itself here. **Work** shows status only. |
+| You select a linked job | **Enter** opens the live terminal on an authorized pairing. **m** requests a move here. An ordinary personal peer sees only status for a work job. |
 
-**All jobs** lists this profile’s jobs alongside jobs reported by its directly paired profiles, including the last known status of unreachable peers. Use **Local** for this window's project tree, or `[` and `]` for the linked-job filters. Ordinary shell prompts are not jobs.
+**All jobs** lists this profile’s jobs alongside jobs reported by its directly paired profiles, including the last known status of unreachable peers. Press **a** again to return to the device you were browsing. Ordinary shell prompts are not jobs.
 
 ## Setup
 
@@ -42,12 +44,25 @@ Click a personal remote chat to use it on its host. Remote Work chats open statu
 - The desktop reaches Workbox only while Workbox is running. Otherwise its rows read `Waiting for Workbox`.
 - Every SSH session to Workbox starts it on the desktop when it is stopped. A MacBook paired with `--ssh workbox` connects whenever Crit is open there, so Workbox starts again shortly after `workbox stop`. Run `crit link unpair Workbox` on the MacBook to end that.
 
+### Work chats on Workbox and a MacBook Air
+
+Use the labels from **each profile’s own** `crit link status`. The following commands assume the Air calls its peer `Workbox` and Workbox calls its peer `MacBook`.
+
+| Profile | Grant the direct pairing | In the company project’s checkout |
+| --- | --- | --- |
+| MacBook Air | `crit link trust-work Workbox` | `crit link project --work` |
+| Workbox | `crit link trust-work MacBook` | `crit link project` |
+
+Workbox classifies its projects as work automatically. The Air can keep personal projects linked to Linux and mark individual company checkouts as work. Personal Linux can see a work job’s status on either host. The trusted Workbox–Air pairing can use **Enter** for the live terminal, **m** to move an eligible chat with its checkout, or **F10**, then **m**, for shutdown handoff. Keep the receiving Crit workspace open. Both devices need a linked checkout of the company project for handoff.
+
+To return a pairing to status only for work, run `crit link trust-work --remove LABEL` on either profile. This closes linked work terminals and blocks new transfers. A file or chat transfer already in progress can finish.
+
 ## Link projects
 
 Link a project so that paired devices know which checkout holds it on each of them. The checkouts may be in different folders and use different remote URLs.
 
 1. On each device, run `crit link project` inside the project, or `crit link project PATH`. From any folder or worktree of the project, Crit links its main checkout.
-2. Run `crit link status`. Each linked project lists this profile's checkout and every personal peer's:
+2. Run `crit link status` to see the local checkout and the checkouts reported by peers with access to the project.
 
    ```
    project crit: /Users/you/code/crit
@@ -61,7 +76,7 @@ Link a project so that paired devices know which checkout holds it on each of th
 | You link the project again from another clone | The new checkout replaces the old one: `Linked NEW (was OLD)`. |
 | The clone is shallow | Crit refuses. Run `git fetch --unshallow` first. |
 
-Devices match a project by the first commit of the branch its main checkout is on. Run `crit link project --remove [PATH]` to unlink a project. Work profiles do not link projects. A personal profile does not send its projects to a work peer and does not keep a work peer's.
+Devices match a project by the first commit of the branch its main checkout is on. Run `crit link project --remove [PATH]` to unlink a project. Crit remembers a project’s work classification when its checkout is unlinked.
 
 ## Send a checkout
 
@@ -94,7 +109,7 @@ A peer can fetch only a copy that was offered to it; the rest of the repository 
 
 ## Run a job on another device
 
-Either personal device can host a linked project's jobs. Link the project on both devices first.
+Link the project on both devices first. A personal project can run on a paired personal device. A work project can run on a device with work access.
 
 1. On the device you want to **type on**, press **Ctrl+Shift+T** in the linked project.
 2. Choose an agent with **←/→**. Keep **This checkout · automatic host** selected, or choose a device with **↑/↓**.
@@ -102,13 +117,13 @@ Either personal device can host a linked project's jobs. Link the project on bot
 
    | Choice | Where the agent starts |
    | --- | --- |
-   | `This checkout · automatic host` | Crit chooses among this device and ready personal peers for this project. A remote host receives a copy of the focused checkout first. |
+   | `This checkout · automatic host` | Crit chooses among this device and ready peers with access to this project. A remote host receives a copy of the focused checkout first. |
    | `LABEL · its checkout as it is` | The project's main checkout on that device, untouched. |
    | `LABEL · send this checkout first` | A copy of the focused checkout, which lands there as a sent checkout does. |
 
 The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Both devices can type into the session. Its chat files stay on the host.
 
-With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The confirmation names the host. Choose **Yes** to end the agent there and close the tab here. The checkout and saved chat files stay on the host. Quitting the viewing window or losing SSH leaves the hosted agent running. To reconnect, select its chat on the top row or in **F4 → Personal**. A disconnected view can be closed locally. Both devices need a current Crit to end a chat from its live view.
+With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The confirmation names the host. Choose **Yes** to end the agent there and close the tab here. The checkout and saved chat files stay on the host. Quitting the viewing window or losing SSH leaves the hosted agent running. To reconnect, select its chat on the top row or under its device name in **F4**. A disconnected view can be closed locally. Both devices need a current Crit to end a chat from its live view.
 
 Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 
@@ -124,12 +139,12 @@ Open the chat in each device’s own Crit window. A wide desktop can show a para
 
 ## Move a job
 
-Moving a personal job sends its checkout and saved conversation to the receiving device. Crit stops the source agent, stages both on the receiver, and records which device now owns the original job ID. The receiving tab shows **(inherited)**.
+Moving a job sends its checkout and saved conversation to the receiving device. Crit stops the source agent, stages both on the receiver, and records which device now owns the original job ID. The receiving tab shows **(inherited)**. A work job retains its work classification on the Air.
 
 | To move | Do this |
 | --- | --- |
 | A session of this window to a paired device | In F4, select the session and press **m**, or run **Move session to another device** from the command palette. Choose the device and press **Enter**. |
-| A paired device's job to this device | In F4 → **Personal**, select the job, press **m**, and confirm. The job opens here in its project's tab. |
+| A paired device's job to this device | In **F4**, choose the device running the job, select the job, press **m**, and confirm. The job opens here in its project's tab. |
 
 The checkout lands as a sent checkout does. The chat is installed for the folder the checkout lands in, with the old checkout's path rewritten to the new one, and the agent resumes it there. Chats of Claude Code, Codex CLI, Gemini CLI, and OMP move.
 
@@ -151,32 +166,32 @@ Git sends the checkout directly over the paired SSH connection. The conversation
 
 | What happens | Where work runs |
 | --- | --- |
-| Both personal devices are awake and running Crit | Existing chats keep their host. New chats in a linked project can use automatic placement. Any paired personal instance can reopen an active terminal in F4. |
+| Both devices are awake and running Crit | Existing chats keep their host. New chats in a linked project can use automatic placement. A paired device with access can reopen an active terminal in F4. |
 | You plan to shut down the host | Press **F10**, then **m** on the host. Keep the receiving Crit workspace running until the handoff finishes. On a normal system termination signal, Crit also tries to hand off within the time the OS allows. |
 | The host loses power or connectivity | New jobs can run on the available machine. An existing job stays assigned to its last owner until that owner can release it or its previously granted checkpoint reaches the destination. |
 | The old host comes back | Its dashboard shows the current owner. Use **Enter** to view the running chat or **m** to bring an eligible chat and its files back. |
 | Both devices are off or asleep | Execution pauses. The current owner can reopen its saved workspace when it returns. |
 
-An eligible chat belongs to a linked personal checkout, has an identified conversation, and has a ready personal peer running this version. A shutdown handoff can continue interrupted Claude Code, managed local Codex, and OMP turns. Crit checks the native Codex writer before exporting a chat. A daemon-backed or unidentifiable conversation can stay on the original host. Continue an interactive or approval prompt yourself. A resumed agent starts a new process from its saved conversation and files. External processes or commands that were already running may need inspection.
+An eligible chat belongs to a linked checkout, has an identified conversation, and has a ready peer with project access running this version. A shutdown handoff can continue interrupted Claude Code, managed local Codex, and OMP turns. Crit checks the native Codex writer before exporting a chat. A daemon-backed or unidentifiable conversation can stay on the original host. Continue an interactive or approval prompt yourself. A resumed agent starts a new process from its saved conversation and files. External processes or commands that were already running may need inspection.
 
-To keep a host available when its terminal closes, start its workspace with `crit attach` and keep the machine awake. Use `ssh workbox` for a terminal in the company environment. Work-linked files, chat history, and execution stay there.
+To keep a host available when its terminal closes, start its workspace with `crit attach` and keep the machine awake. Use `ssh workbox` for a terminal in the company environment.
 
 ## What a peer learns
 
 A paired profile receives a job’s Crit ID, state, work classification, and short description. If you set a pane label, that is the description; otherwise it uses the program and project labels plus the workspace label if it differs. Do not put secrets in those labels. Linked jobs and their descriptions are not sent to the model used by Ask Crit.
 
-For each linked project, a personal peer also receives the ID of its first commit and the path of its checkout.
+For each linked project it can access, a peer also receives the ID of its first commit and the path of its checkout.
 
-A paired personal peer can open a dedicated agent's terminal: its visible screen and subsequent output cross the link, and keys typed on the peer go to the host. Viewing does not copy the agent's stored transcript. A manual or shutdown handoff gives the receiving personal peer the checkout and the agent's chat files. Automatic placement of a new chat sends its checkout when a peer is selected.
+Opening a dedicated agent’s terminal sends its visible screen and subsequent output across the link. Keys typed on the peer go to the host. A manual or shutdown handoff gives the receiving peer the checkout and the agent’s chat files. Automatic placement of a new chat sends its checkout when a peer is selected.
 
-A paired personal peer can do the following without a confirmation on the host:
+A personal peer for personal jobs, or a peer granted work access for work jobs, can perform these actions without a confirmation on the host.
 
 - Start an agent in a linked project. Crit starts agents with their permission prompts off.
 - Read and type into a running agent pane, including agents outside a linked project.
 - End the agent in an attached pane after confirmation on the viewing device.
 - Ask for one of this device's jobs, which then moves to that peer.
 
-Pair personal profiles only with devices you trust to control your agents. A Work pairing shares job status. Open or close a Work chat in its own environment.
+Work pairings default to job status. Grant work access only to the direct peer you intend to use for these actions.
 
 ## Later
 

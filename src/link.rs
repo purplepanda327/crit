@@ -25,8 +25,10 @@ use std::{
 };
 
 pub use ownership::HandoffClaim;
+pub(crate) use projects::{ProjectKey, checkout_key};
 use requests::{Answer, Note};
 pub use runtime::Runtime;
+pub(crate) use runtime::WorkCheckouts;
 use store::Dirs;
 
 macro_rules! id {
@@ -197,8 +199,18 @@ pub struct PeerView {
     pub device: DeviceId,
     pub label: String,
     pub work: bool,
+    pub work_trusted: bool,
     pub reachable: bool,
     pub jobs: Vec<Summary>,
+}
+
+pub(crate) fn allows_job(
+    local_work: bool,
+    peer_work: bool,
+    work_trusted: bool,
+    job_work: bool,
+) -> bool {
+    work_trusted || (!local_work && !peer_work && !job_work)
 }
 
 impl PeerView {
@@ -357,7 +369,7 @@ impl PendingHandoffs {
     }
 }
 
-/// A window's side of the requests that paired personal profiles make of each other.
+/// A window's side of the requests that paired profiles make of each other.
 #[derive(Clone)]
 pub struct Requests {
     dirs: Dirs,
@@ -374,11 +386,10 @@ impl Requests {
         self.dirs.drain_lease()
     }
 
-    /// The personal peers that linked the project whose main checkout here is `checkout`.
+    /// The eligible peers that linked the project whose main checkout here is `checkout`.
     /// An error says what is missing before any device can host the project.
     pub fn hosts(&self, checkout: &Path) -> Result<Vec<Host>> {
         let config = self.dirs.config()?.context("run crit link init first")?;
-        ensure!(!config.work, "work profiles keep their jobs");
         let project = config
             .projects
             .iter()
@@ -401,6 +412,47 @@ impl Requests {
         self.dirs.post(device, note, SystemTime::now())
     }
 
+    pub(crate) fn authorize_local_job(
+        &self,
+        device: &DeviceId,
+        job: &JobId,
+        main_checkout: Option<&Path>,
+    ) -> Result<()> {
+        let config = self.dirs.config()?.context("link is not initialized")?;
+        let peer = config
+            .peers
+            .iter()
+            .find(|p| &p.device == device)
+            .context("device is no longer paired")?;
+        if self.dirs.work_ready(peer)? {
+            return Ok(());
+        }
+        ensure!(
+            !config.work && !peer.work,
+            "this device cannot control a work terminal"
+        );
+        let personal_checkout = |path: &Path| {
+            if config
+                .work_projects
+                .iter()
+                .any(|p| path.starts_with(&p.path))
+            {
+                return false;
+            }
+            match checkout_key(path) {
+                Ok(Some(key)) => !config.project_is_work(&key),
+                Ok(None) => true,
+                Err(_) => false,
+            }
+        };
+        ensure!(
+            !ownership::is_work_job(&self.dirs, job)?
+                && (config.work_projects.is_empty() || main_checkout.is_none_or(personal_checkout)),
+            "this device cannot control this work chat"
+        );
+        Ok(())
+    }
+
     /// Asks the window on `device` to start `program` in the project whose main checkout here
     /// is `checkout`: in `path` there, or in its main checkout there. `resume` reopens a chat
     /// that device holds.
@@ -418,6 +470,16 @@ impl Requests {
             .iter()
             .find(|linked| Path::new(&linked.path) == checkout)
             .context("this project is not linked; run crit link project in its checkout")?;
+        let peer = config
+            .peers
+            .iter()
+            .find(|peer| &peer.device == device)
+            .context("device is no longer paired")?;
+        ensure!(
+            config.can_share_project(peer, &project.key)
+                && ((!config.work && !peer.work) || self.dirs.work_ready(peer)?),
+            "this device cannot start agents in this project"
+        );
         let request = RequestId::random()?;
         let note = Note::Start(requests::Start {
             request: request.clone(),
@@ -433,6 +495,7 @@ impl Requests {
 
     /// Asks the window on `device` to move its job here.
     pub fn fetch(&self, device: &DeviceId, job: &JobId) -> Result<RequestId> {
+        self.authorize_remote_job(device, job)?;
         let request = RequestId::random()?;
         self.post(
             device,
@@ -450,19 +513,8 @@ impl Requests {
         job: &JobId,
         view: &RequestId,
     ) -> Result<RequestId> {
-        let config = self
-            .dirs
-            .config()?
-            .context("Linked devices are unavailable")?;
-        ensure!(!config.work, "Work profiles cannot close linked chats.");
         let now = SystemTime::now();
-        let peer = self
-            .dirs
-            .view(&config, now, protocol::Timing::DEFAULT.stale)?
-            .into_iter()
-            .find(|peer| &peer.device == device)
-            .context("The host is no longer paired.")?;
-        ensure!(!peer.work, "Work jobs stay in their environment.");
+        let peer = self.authorize_remote_job(device, job)?;
         ensure!(
             peer.reachable,
             "{} is disconnected. Reopen the chat when it reconnects.",
@@ -479,6 +531,27 @@ impl Requests {
             now,
         )?;
         Ok(request)
+    }
+
+    fn authorize_remote_job(&self, device: &DeviceId, job: &JobId) -> Result<PeerView> {
+        let config = self
+            .dirs
+            .config()?
+            .context("Linked devices are unavailable")?;
+        let peer = self
+            .dirs
+            .view(&config, SystemTime::now(), protocol::Timing::DEFAULT.stale)?
+            .into_iter()
+            .find(|p| &p.device == device)
+            .context("The host is no longer paired.")?;
+        // A successful remote start returns the job ID before the next inventory.
+        // Its owner checks the actual pane and checkout before opening the terminal.
+        let work = peer.jobs.iter().any(|row| &row.id == job && row.work);
+        ensure!(
+            allows_job(config.work, peer.work, peer.work_trusted, work),
+            "Work jobs stay on approved devices."
+        );
+        Ok(peer)
     }
 
     /// Tells `device` how its request went. A request may be answered more than once: accepted
@@ -514,7 +587,7 @@ impl Requests {
         for peer in config
             .peers
             .iter()
-            .filter(|peer| !config.work && !peer.work)
+            .filter(|peer| peer.can_control(config.work))
         {
             let wanted = |note: &Note| match note {
                 Note::Result(answer) => mine(&answer.request),
@@ -527,11 +600,12 @@ impl Requests {
                 let device = peer.device.clone();
                 inbound.push(match note {
                     Note::Start(start) => {
-                        let linked = config
-                            .projects
-                            .iter()
-                            .find(|linked| linked.key == start.project);
-                        let Some(linked) = linked else {
+                        let linked = config.projects.iter().find(|linked| {
+                            linked.key == start.project
+                                && config.can_share_project(peer, &linked.key)
+                        });
+                        let mutual = (!config.work && !peer.work) || self.dirs.work_ready(peer)?;
+                        let Some(linked) = linked.filter(|_| mutual) else {
                             self.answer(&device, &start.request, false, sync::NOT_LINKED)?;
                             continue;
                         };
@@ -668,7 +742,7 @@ pub(crate) fn portable_checkout(cwd: &Path) -> bool {
         let Some(config) = dirs.config()? else {
             return Ok(false);
         };
-        if config.work || config.projects.is_empty() {
+        if config.projects.is_empty() {
             return Ok(false);
         }
         let actual = projects::identify(cwd)?;
@@ -795,6 +869,42 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             )
         }
         Some("unpair") if args.len() == 1 => dirs()?.unpair(args.next().unwrap()?),
+        Some("trust-work") if args.len() == 0 => {
+            let dirs = dirs()?;
+            let config = dirs.config()?.context("run crit link init first")?;
+            for peer in &config.peers {
+                let state = if dirs.work_ready(peer)? {
+                    "trusted on both devices"
+                } else if peer.work_trusted {
+                    "allowed here, waiting for peer"
+                } else {
+                    "work access off"
+                };
+                println!("{}: {state}", peer.label);
+            }
+            Ok(())
+        }
+        Some("trust-work") => {
+            const USAGE: &str = "usage: crit link trust-work [--remove] LABEL";
+            let first = args.next().transpose()?.context(USAGE)?;
+            let remove = first == "--remove";
+            let label = if remove {
+                args.next().transpose()?.context(USAGE)?
+            } else {
+                first
+            };
+            ensure!(args.len() == 0, USAGE);
+            dirs()?.trust_work(label, !remove)?;
+            println!(
+                "{}",
+                if remove {
+                    "Work access removed."
+                } else {
+                    "Work access allowed on this end of the pairing."
+                }
+            );
+            Ok(())
+        }
         Some("send") => {
             const USAGE: &str = "usage: crit link send LABEL [PATH]";
             let label = args.next().transpose()?.context(USAGE)?;
@@ -879,18 +989,31 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             stream::view(&dirs()?, &device.parse()?, &job.parse()?)
         }
         // Started by a window: its end of the stream that shows one of its panes elsewhere.
-        Some("stream") if args.len() == 2 => {
+        Some("stream") if (2..=4).contains(&args.len()) => {
             let (device, stream) = (args.next().unwrap()?, args.next().unwrap()?);
-            stream::bridge(&dirs()?, &device.parse()?, &stream.parse()?)
+            let job = args
+                .next()
+                .transpose()?
+                .map(str::parse::<JobId>)
+                .transpose()?;
+            let path = args.next().transpose()?.map(Path::new);
+            stream::bridge(
+                &dirs()?,
+                &device.parse()?,
+                &stream.parse()?,
+                job.as_ref().map(|job| (job, path)),
+            )
         }
         Some("project") => {
             let mut remove = false;
+            let mut work = false;
             let mut path = None;
             for arg in args {
                 match arg? {
-                    "--remove" if !remove => remove = true,
+                    "--remove" if !remove && !work => remove = true,
+                    "--work" if !work && !remove => work = true,
                     value if path.is_none() && !value.starts_with('-') => path = Some(value),
-                    _ => bail!("usage: crit link project [--remove] [PATH]"),
+                    _ => bail!("usage: crit link project [--work | --remove] [PATH]"),
                 }
             }
             let path = std::path::absolute(path.unwrap_or("."))?;
@@ -910,14 +1033,19 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             } else {
                 let project = projects::identify(&path)?;
                 let path = project.path.clone();
-                match dirs.link_project(project)? {
+                let previous = if work {
+                    dirs.link_classified_project(project, true)?
+                } else {
+                    dirs.link_project(project)?
+                };
+                match previous {
                     Some(previous) => println!("Linked {path} (was {previous})"),
                     None => println!("Linked {path}"),
                 }
             }
             Ok(())
         }
-        _ => bail!("usage: crit link [status|init|invite|pair|unpair|project|serve]"),
+        _ => bail!("usage: crit link [status|init|invite|pair|unpair|trust-work|project|serve]"),
     }
 }
 

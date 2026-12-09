@@ -38,6 +38,8 @@ struct PriorRelease {
     target: DeviceId,
     generation: u64,
     request: RequestId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    work: bool,
 }
 
 impl PriorRelease {
@@ -46,6 +48,7 @@ impl PriorRelease {
             && self.request == grant.request
             && self.source == grant.source
             && self.target == grant.target
+            && self.work == grant.work
     }
 }
 
@@ -63,6 +66,9 @@ pub(super) struct Grant {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prior: Vec<PriorRelease>,
     program: String,
+    /// Once a work profile, checkout or owner classifies a job, later owners keep the mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     interrupted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +87,7 @@ impl Grant {
             target: self.target.clone(),
             generation: self.generation,
             request: self.request.clone(),
+            work: self.work,
         });
         prior
     }
@@ -125,9 +132,13 @@ impl Grant {
         }
         let mut sources = std::collections::BTreeSet::new();
         self.prior.iter().all(|proof| {
-            proof.generation > 0 && proof.source != proof.target && sources.insert(&proof.source)
+            proof.generation > 0
+                && proof.source != proof.target
+                && (!proof.work || self.work)
+                && sources.insert(&proof.source)
         }) && self.prior.windows(2).all(|pair| {
             pair[0].generation < pair[1].generation
+                && (!pair[0].work || pair[1].work)
                 && (pair[0].generation + 1 != pair[1].generation
                     || pair[0].target == pair[1].source)
         })
@@ -196,6 +207,7 @@ pub struct Handoff {
     pub path: PathBuf,
     pub program: String,
     pub resume: String,
+    pub work: bool,
     pub interrupted: bool,
     pub label: Option<String>,
 }
@@ -211,12 +223,30 @@ fn pairing(peer: &Peer) -> String {
     format!("{:x}", Sha256::digest(peer.key.as_bytes()))
 }
 
-fn personal_peer<'a>(config: &'a Config, device: &DeviceId) -> Result<&'a Peer> {
-    config
+fn control_peer<'a>(dirs: &Dirs, config: &'a Config, device: &DeviceId) -> Result<&'a Peer> {
+    let peer = config
         .peers
         .iter()
-        .find(|peer| !config.work && !peer.work && peer.device == *device)
-        .context("only paired personal profiles can move chats")
+        .find(|peer| peer.device == *device && peer.can_control(config.work))
+        .context("the pairing is not authorized to move chats")?;
+    check_work_capability(dirs, config, peer)?;
+    Ok(peer)
+}
+
+fn allows_grant(config: &Config, peer: &Peer, grant: &Grant, project: Option<&ProjectKey>) -> bool {
+    let work_origin = config.work
+        || peer.work
+        || config.peers.iter().filter(|known| known.work).any(|known| {
+            grant
+                .prior
+                .iter()
+                .any(|release| known.device == release.source || known.device == release.target)
+        });
+    peer.allows_job(config.work, grant.work)
+        && (!work_origin || grant.work)
+        && project.is_none_or(|key| {
+            config.can_share_project(peer, key) && (grant.work || !config.project_is_work(key))
+        })
 }
 
 fn configured(dirs: &Dirs) -> Result<Config> {
@@ -263,6 +293,10 @@ fn sent_path(dirs: &Dirs, checkpoint: &SnapshotId) -> PathBuf {
         .join(format!("{checkpoint}.json"))
 }
 
+fn sent_project(dirs: &Dirs, checkpoint: &SnapshotId) -> Result<Option<ProjectKey>> {
+    read_json(&sent_path(dirs, checkpoint).with_extension("project"))
+}
+
 fn records(dirs: &Dirs) -> Result<Vec<Record>> {
     let entries = match fs::read_dir(dirs.root.join("ownership")) {
         Ok(entries) => entries,
@@ -284,23 +318,41 @@ fn records(dirs: &Dirs) -> Result<Vec<Record>> {
 /// An old workspace can still contain a released pane if the source died before its next save.
 pub(super) fn reconcile_local(dirs: &Dirs, jobs: &mut Vec<super::Summary>) -> Result<()> {
     let owned = records(dirs)?;
-    jobs.retain(|job| {
-        !owned
-            .iter()
-            .any(|record| record.grant.job == job.id && record.phase != Phase::Installed)
+    jobs.retain_mut(|job| {
+        let Some(record) = owned.iter().find(|record| record.grant.job == job.id) else {
+            return true;
+        };
+        job.work |= record.grant.work;
+        record.phase == Phase::Installed
     });
     Ok(())
 }
 
 pub(super) fn reconcile_peers(dirs: &Dirs, peers: &mut [super::PeerView]) -> Result<()> {
-    for record in records(dirs)? {
+    let records = records(dirs)?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let config = configured(dirs)?;
+    let native_work = dirs.work_job_ids()?;
+    for record in records {
         let grant = &record.grant;
+        let work = grant.work
+            || config.work
+            || native_work.contains(&grant.job)
+            || (record.phase == Phase::Released
+                && !config.work_projects.is_empty()
+                && sent_project(dirs, &grant.checkpoint)?
+                    .is_some_and(|project| config.project_is_work(&project)));
+        let eligible = |peer: &super::PeerView| {
+            super::allows_job(config.work, peer.work, peer.work_trusted, work)
+        };
         // A confirmed recipient may have released the chat onward. Prefer a live row to
         // an offline/stopped cache, using the last directly known owner to break a tie.
         let owner = if record.phase == Phase::Released && record.confirmed {
             peers
                 .iter()
-                .filter(|peer| !peer.work)
+                .filter(|peer| eligible(peer))
                 .filter_map(|peer| {
                     let job = peer.jobs.iter().find(|job| job.id == grant.job)?;
                     Some((
@@ -318,30 +370,38 @@ pub(super) fn reconcile_peers(dirs: &Dirs, peers: &mut [super::PeerView]) -> Res
         } else {
             Some(grant.target.clone())
         };
-        for peer in peers.iter_mut().filter(|peer| !peer.work) {
+        for peer in peers.iter_mut() {
+            if !eligible(peer) {
+                if let Some(row) = peer.jobs.iter_mut().find(|row| row.id == grant.job) {
+                    row.work |= work;
+                    if row.work {
+                        row.description = None;
+                    }
+                }
+                continue;
+            }
             if record.phase != Phase::Released || owner.as_ref() != Some(&peer.device) {
                 peer.jobs.retain(|job| job.id != grant.job);
-            } else if !record.confirmed {
-                if let Some(row) = peer.jobs.iter_mut().find(|row| row.id == grant.job) {
+            } else if let Some(row) = peer.jobs.iter_mut().find(|row| row.id == grant.job) {
+                row.work |= work;
+                if !record.confirmed {
                     row.state = super::JobState::Waiting;
-                } else {
-                    peer.jobs.push(super::Summary {
-                        id: grant.job.clone(),
-                        state: super::JobState::Waiting,
-                        work: false,
-                        description: Some(
-                            grant.label.clone().unwrap_or_else(|| grant.program.clone()),
-                        ),
-                    });
-                    peer.jobs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
                 }
+            } else if !record.confirmed {
+                peer.jobs.push(super::Summary {
+                    id: grant.job.clone(),
+                    state: super::JobState::Waiting,
+                    work,
+                    description: Some(grant.label.clone().unwrap_or_else(|| grant.program.clone())),
+                });
+                peer.jobs.sort_unstable_by(|a, b| a.id.cmp(&b.id));
             }
         }
     }
     Ok(())
 }
 
-fn capability_path(dirs: &Dirs, peer: &Peer) -> PathBuf {
+pub(super) fn capability_path(dirs: &Dirs, peer: &Peer) -> PathBuf {
     dirs.root
         .join("handoff-peers")
         .join(peer.device.to_string())
@@ -378,6 +438,13 @@ fn local_record(dirs: &Dirs, job: &JobId) -> Result<Option<Record>> {
     Ok(record)
 }
 
+pub(super) fn is_work_job(dirs: &Dirs, job: &JobId) -> Result<bool> {
+    Ok(
+        local_record(dirs, job)?.is_some_and(|record| record.grant.work)
+            || dirs.work_job_ids()?.contains(job),
+    )
+}
+
 fn next_generation(record: Option<&Record>) -> Result<(u64, Option<RequestId>)> {
     let Some(record) = record else {
         return Ok((1, None));
@@ -395,18 +462,21 @@ fn next_generation(record: Option<&Record>) -> Result<(u64, Option<RequestId>)> 
 }
 
 fn can_receive(dirs: &Dirs, grant: &Grant) -> Result<bool> {
-    if !grant.valid_proof() {
+    if !grant.valid_proof() || (!grant.work && dirs.work_job_ids()?.contains(&grant.job)) {
         return Ok(false);
     }
     let Some(record) = local_record(dirs, &grant.job)? else {
-        // The sender may already have hosted this personal chat after an earlier move.
+        // The sender may already have hosted this chat after an earlier move.
         // An incoming ID cannot claim a pre-link or unrelated local pane with that ID.
         return Ok((grant.generation == 1 || !grant.prior.is_empty())
             && !dirs
-                .outgoing(false, true)?
+                .outgoing(configured(dirs)?.work, true)?
                 .iter()
                 .any(|job| job.id == grant.job));
     };
+    if record.grant.work && !grant.work {
+        return Ok(false);
+    }
     if record.grant == *grant {
         return Ok(record.phase != Phase::Released);
     }
@@ -425,6 +495,7 @@ pub(super) fn prepare(
     config: &Config,
     peer: &Peer,
     moving: Moving<'_>,
+    project: &ProjectKey,
     checkpoint: &SnapshotId,
     program: &str,
 ) -> Result<Grant> {
@@ -439,12 +510,16 @@ pub(super) fn prepare(
     let _lock = dirs.config_lock()?;
     let current = configured(dirs)?;
     ensure!(
-        current.device == config.device && personal_peer(&current, &peer.device)? == peer,
+        current.device == config.device && control_peer(dirs, &current, &peer.device)? == peer,
         "the pairing changed"
     );
+    ensure!(
+        current.can_share_project(peer, project),
+        "this project cannot be shared with that device"
+    );
     check_capability(dirs, peer)?;
-    check_personal_job(dirs, job)?;
     let old = local_record(dirs, job)?;
+    let work = job_work(dirs, &current, peer, job, Some(project), old.as_ref())?;
     let (generation, previous) = next_generation(old.as_ref())?;
     let prior = old
         .as_ref()
@@ -460,28 +535,54 @@ pub(super) fn prepare(
         previous,
         prior,
         program: program.to_owned(),
+        work,
         interrupted,
         label: label.map(str::to_owned),
     })
 }
 
+pub(super) fn has_capability(dirs: &Dirs, peer: &Peer) -> Result<bool> {
+    Ok(read_json::<String>(&capability_path(dirs, peer))? == Some(pairing(peer)))
+}
+
+pub(super) fn check_work_capability(dirs: &Dirs, config: &Config, peer: &Peer) -> Result<()> {
+    ensure!(
+        !(config.work || peer.work) || dirs.work_ready(peer)?,
+        "both devices must authorize this work pairing"
+    );
+    Ok(())
+}
+
 fn check_capability(dirs: &Dirs, peer: &Peer) -> Result<()> {
     ensure!(
-        read_json::<String>(&capability_path(dirs, peer))? == Some(pairing(peer)),
+        has_capability(dirs, peer)?,
         "both devices must run a Crit version that can safely hand off a chat"
     );
     Ok(())
 }
 
-fn check_personal_job(dirs: &Dirs, job: &JobId) -> Result<()> {
-    ensure!(
-        !dirs
-            .outgoing(false, true)?
+fn job_work(
+    dirs: &Dirs,
+    config: &Config,
+    peer: &Peer,
+    job: &JobId,
+    project: Option<&ProjectKey>,
+    old: Option<&Record>,
+) -> Result<bool> {
+    let work = config.work
+        || peer.work
+        || project.is_some_and(|key| config.project_is_work(key))
+        || old.is_some_and(|record| record.grant.work)
+        || dirs.work_job_ids()?.contains(job)
+        || dirs
+            .outgoing(config.work, true)?
             .iter()
-            .any(|row| row.id == *job && row.work),
-        "work chats stay on their work profile"
+            .any(|row| row.id == *job && row.work);
+    ensure!(
+        peer.allows_job(config.work, work),
+        "this device cannot receive work chats"
     );
-    Ok(())
+    Ok(work)
 }
 
 fn digest(files: &[(String, Vec<u8>)]) -> String {
@@ -581,10 +682,11 @@ pub(super) fn stage(
     }
     let config = configured(dirs)?;
     ensure!(
-        personal_peer(&config, &peer.device)? == peer
+        control_peer(dirs, &config, &peer.device)? == peer
             && grant.source == peer.device
             && grant.target == config.device
-            && grant.checkpoint == *checkpoint,
+            && grant.checkpoint == *checkpoint
+            && allows_grant(&config, peer, &grant, Some(project)),
         "invalid checkpoint destination"
     );
     let commit = sync::verify_landing(dirs, peer, checkpoint, project, path)?;
@@ -603,8 +705,9 @@ pub(super) fn stage(
     let _lock = dirs.config_lock()?;
     let config = configured(dirs)?;
     ensure!(
-        personal_peer(&config, &peer.device)? == peer,
-        "the pairing changed"
+        control_peer(dirs, &config, &peer.device)? == peer
+            && allows_grant(&config, peer, &grant, Some(project)),
+        "the pairing or project authorization changed"
     );
     ensure!(
         config.projects.iter().any(|linked| linked.key == *project),
@@ -648,9 +751,27 @@ pub(super) fn stage(
 }
 
 /// The sender's proof that this particular recipient durably staged these bytes.
-pub(super) fn acknowledged(dirs: &Dirs, peer: &Peer, grant: &Grant) -> Result<()> {
+pub(super) fn acknowledged(
+    dirs: &Dirs,
+    peer: &Peer,
+    grant: &Grant,
+    project: &ProjectKey,
+) -> Result<()> {
+    let _lock = dirs.config_lock()?;
+    let config = configured(dirs)?;
+    ensure!(
+        control_peer(dirs, &config, &peer.device)? == peer
+            && grant.source == config.device
+            && grant.target == peer.device
+            && allows_grant(&config, peer, grant, Some(project)),
+        "the pairing or project authorization changed"
+    );
+    // Personal grants retain their old format for an already-running sender. Save the
+    // project first so a new sender can recheck it before exposing the acknowledgment.
+    let path = sent_path(dirs, &grant.checkpoint);
+    write_json(&path.with_extension("project"), project, true)?;
     write_json(
-        &sent_path(dirs, &grant.checkpoint),
+        &path,
         &Sent {
             grant: grant.clone(),
             pairing: pairing(peer),
@@ -665,20 +786,27 @@ pub(super) fn releases(dirs: &Dirs, peer: &Peer) -> Result<Vec<Grant>> {
         return Ok(Vec::new());
     }
     let _lock = dirs.config_lock()?;
-    if personal_peer(&configured(dirs)?, &peer.device).ok() != Some(peer) {
+    let config = configured(dirs)?;
+    if control_peer(dirs, &config, &peer.device).ok() != Some(peer) {
         return Ok(Vec::new());
     }
     let key = pairing(peer);
-    let grants: Vec<_> = records(dirs)?
-        .into_iter()
-        .filter(|record| {
-            record.phase == Phase::Released
-                && !record.confirmed
-                && record.grant.target == peer.device
-                && record.pairing == key
-        })
-        .map(|record| record.grant)
-        .collect();
+    let native_work = dirs.work_job_ids()?;
+    let mut grants = Vec::new();
+    for record in records(dirs)? {
+        if record.phase != Phase::Released
+            || record.confirmed
+            || record.grant.target != peer.device
+            || record.pairing != key
+            || (!record.grant.work && native_work.contains(&record.grant.job))
+        {
+            continue;
+        }
+        let project = sent_project(dirs, &record.grant.checkpoint)?;
+        if allows_grant(&config, peer, &record.grant, project.as_ref()) {
+            grants.push(record.grant);
+        }
+    }
     if !grants.is_empty() {
         // The releasing process could have died between rename and fsync. No independent
         // status server can export the grant before its source fence is durable.
@@ -691,14 +819,26 @@ pub(super) fn releases(dirs: &Dirs, peer: &Peer) -> Result<Vec<Grant>> {
 pub(super) fn receive_release(dirs: &Dirs, peer: &Peer, grant: &Grant) -> Result<Option<bool>> {
     let _lock = dirs.config_lock()?;
     let config = configured(dirs)?;
-    if personal_peer(&config, &peer.device).ok() != Some(peer)
+    if control_peer(dirs, &config, &peer.device).ok() != Some(peer)
         || grant.source != peer.device
         || grant.target != config.device
+        || !allows_grant(&config, peer, grant, None)
     {
         return Ok(None);
     }
     let key = pairing(peer);
     let old = local_record(dirs, &grant.job)?;
+    let Some(staged): Option<Staged> =
+        read_json(&staging_path(dirs, &peer.device, &grant.checkpoint))?
+    else {
+        return Ok(None);
+    };
+    if staged.grant != *grant
+        || staged.pairing != key
+        || !allows_grant(&config, peer, grant, Some(&staged.project))
+    {
+        return Ok(None);
+    }
     if let Some(record) = &old
         && record.grant == *grant
     {
@@ -707,14 +847,6 @@ pub(super) fn receive_release(dirs: &Dirs, peer: &Peer, grant: &Grant) -> Result
         }
         return Ok((record.phase != Phase::Released && record.pairing == key)
             .then_some(record.phase == Phase::Installed));
-    }
-    let Some(staged): Option<Staged> =
-        read_json(&staging_path(dirs, &peer.device, &grant.checkpoint))?
-    else {
-        return Ok(None);
-    };
-    if staged.grant != *grant || staged.pairing != key {
-        return Ok(None);
     }
     // Its installed acknowledgment may have been lost just before we released onward.
     // A replay can recover that receipt without reclaiming or reopening the old chat.
@@ -757,7 +889,8 @@ pub(super) fn receive_receipt(
     let Some(mut record) = local_record(dirs, job)? else {
         return Ok(());
     };
-    if personal_peer(&config, &peer.device).ok() == Some(peer)
+    if control_peer(dirs, &config, &peer.device).ok() == Some(peer)
+        && allows_grant(&config, peer, &record.grant, None)
         && record.phase == Phase::Released
         && !record.confirmed
         && record.grant.request == *request
@@ -778,8 +911,10 @@ impl Requests {
     /// view personal jobs and send checkouts.
     pub fn can_handoff(&self, job: &JobId, device: &DeviceId) -> Result<()> {
         let config = configured(&self.dirs)?;
-        let peer = personal_peer(&config, device)?;
+        let peer = control_peer(&self.dirs, &config, device)?;
         check_capability(&self.dirs, peer)?;
+        let old = local_record(&self.dirs, job)?;
+        job_work(&self.dirs, &config, peer, job, None, old.as_ref())?;
         ensure!(
             self.dirs
                 .view(&config, SystemTime::now(), Timing::DEFAULT.stale)?
@@ -787,8 +922,7 @@ impl Requests {
                 .any(|peer| peer.device == *device && peer.reachable),
             "the receiving device is offline"
         );
-        check_personal_job(&self.dirs, job)?;
-        next_generation(local_record(&self.dirs, job)?.as_ref())?;
+        next_generation(old.as_ref())?;
         Ok(())
     }
 
@@ -807,9 +941,10 @@ impl Requests {
             .context("the receiving device did not acknowledge a safe checkpoint")?;
         let _lock = self.dirs.config_lock()?;
         let config = configured(&self.dirs)?;
-        let peer = personal_peer(&config, device)?;
+        let peer = control_peer(&self.dirs, &config, device)?;
         let sent: Sent = read_json(&sent_path(&self.dirs, checkpoint))?
             .context("missing checkpoint acknowledgment")?;
+        let project = sent_project(&self.dirs, checkpoint)?;
         let grant = sent.grant;
         ensure!(
             sent.pairing == pairing(peer)
@@ -817,7 +952,8 @@ impl Requests {
                 && grant.target == *device
                 && grant.job == *job
                 && grant.checkpoint == *checkpoint
-                && grant.program == program,
+                && grant.program == program
+                && allows_grant(&config, peer, &grant, project.as_ref()),
             "the checkpoint belongs to another job or device"
         );
         let old = local_record(&self.dirs, job)?;
@@ -829,8 +965,16 @@ impl Requests {
             return Ok(grant.request);
         }
         let (generation, previous) = next_generation(old.as_ref())?;
+        let work = job_work(
+            &self.dirs,
+            &config,
+            peer,
+            job,
+            project.as_ref(),
+            old.as_ref(),
+        )?;
         ensure!(
-            grant.generation == generation && grant.previous == previous,
+            grant.generation == generation && grant.previous == previous && (!work || grant.work),
             "the checkpoint is from an older owner"
         );
         let request = grant.request.clone();
@@ -875,7 +1019,7 @@ impl Requests {
         let grant = &record.grant;
         let config = configured(&self.dirs)?;
         ensure!(
-            !config.work && config.device == grant.target,
+            config.device == grant.target && (grant.work || !config.work),
             "the checkpoint belongs to a different profile"
         );
         let metadata = staging_path(&self.dirs, &grant.source, &grant.checkpoint);
@@ -885,6 +1029,14 @@ impl Requests {
             staged.grant == *grant && staged.pairing == record.pairing,
             "the checkpoint does not match its owner"
         );
+        if grant.work || config.project_is_work(&staged.project) {
+            let source = control_peer(&self.dirs, &config, &grant.source)?;
+            ensure!(
+                pairing(source) == record.pairing
+                    && allows_grant(&config, source, grant, Some(&staged.project)),
+                "this profile is not authorized to install this work checkpoint"
+            );
+        }
         let project = config
             .projects
             .iter()
@@ -923,6 +1075,7 @@ impl Requests {
                 path: staged.opened.unwrap_or(staged.path),
                 program: grant.program.clone(),
                 resume,
+                work: grant.work,
                 interrupted: grant.interrupted,
                 label: grant.label.clone(),
             },

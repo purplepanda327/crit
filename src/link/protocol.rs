@@ -51,6 +51,8 @@ enum Incoming {
         key: String,
         #[serde(default)]
         handoff: bool,
+        #[serde(default)]
+        work_access: bool,
     },
     Pair {
         version: u64,
@@ -63,6 +65,8 @@ enum Incoming {
         work: bool,
         #[serde(default)]
         handoff: bool,
+        #[serde(default)]
+        work_access: bool,
     },
     Paired {
         device: DeviceId,
@@ -140,6 +144,8 @@ enum Outgoing<'a> {
         key: &'a str,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         handoff: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        work_access: bool,
     },
     Pair {
         version: u64,
@@ -152,6 +158,8 @@ enum Outgoing<'a> {
         work: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         handoff: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        work_access: bool,
     },
     Paired {
         device: &'a DeviceId,
@@ -269,6 +277,7 @@ pub(super) fn pair(
             device,
             label: label.to_owned(),
             work,
+            work_trusted: false,
             key,
             command: Some(command),
         },
@@ -319,19 +328,23 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             device,
             key,
             handoff,
+            work_access,
         } => {
             let (config, peer) = authenticate(dirs, &device, &key)?;
-            let handoff = handoff && !config.work && !peer.work;
+            let work_access = work_access && peer.work_trusted;
+            let control = (!config.work && !peer.work) || work_access;
+            let handoff = handoff && control;
             ownership::negotiated(dirs, &peer, handoff).ok()?;
             let reply = encode(Outgoing::Welcome {
                 device: &config.device,
                 work: config.work,
                 handoff,
+                work_access,
             })
             .ok()?;
             Some(Accepted::Session(
                 reply,
-                Session::new(dirs, peer, config.work, timing, &now, None),
+                Session::new(dirs, peer, config.work, control, timing, &now, None),
             ))
         }
         Incoming::Pair {
@@ -394,7 +407,8 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             stream,
         } => {
             let (config, peer) = authenticate(dirs, &device, &key)?;
-            (!config.work && !peer.work).then_some(Accepted::Terminal(dirs, peer, stream))
+            ((!config.work && !peer.work) || dirs.work_ready(&peer).ok()?)
+                .then_some(Accepted::Terminal(dirs, peer, stream))
         }
         _ => None,
     });
@@ -450,7 +464,8 @@ pub(super) fn dial(
             version: VERSION,
             device: &config.device,
             key: &peer.key,
-            handoff: !config.work && !peer.work,
+            handoff: peer.can_control(config.work),
+            work_access: peer.work_trusted,
         })?;
         stream.send(&request, deadline, stop)?;
         let response = decode(stream.receive(deadline, stop)?);
@@ -458,13 +473,15 @@ pub(super) fn dial(
             device,
             work,
             handoff,
+            work_access,
         }) = response
         else {
             bail!("link refused")
         };
         ensure!(device == peer.device && work == peer.work, "link refused");
-        ownership::negotiated(dirs, peer, handoff && !config.work && !peer.work)?;
-        let mut session = Session::new(dirs, peer.clone(), config.work, timing, now, stop);
+        let control = (!config.work && !peer.work) || (peer.work_trusted && work_access);
+        ownership::negotiated(dirs, peer, handoff && control)?;
+        let mut session = Session::new(dirs, peer.clone(), config.work, control, timing, now, stop);
         let result = session.exchange(&mut stream);
         seen_jobs = session.seen_jobs;
         result
@@ -476,6 +493,7 @@ struct Session<'a> {
     dirs: &'a Dirs,
     peer: Peer,
     work: bool,
+    control: bool,
     timing: Timing,
     now: &'a dyn Fn() -> SystemTime,
     stop: Option<&'a Stop>,
@@ -489,6 +507,7 @@ impl<'a> Session<'a> {
         dirs: &'a Dirs,
         peer: Peer,
         work: bool,
+        control: bool,
         timing: Timing,
         now: &'a dyn Fn() -> SystemTime,
         stop: Option<&'a Stop>,
@@ -497,6 +516,7 @@ impl<'a> Session<'a> {
             dirs,
             peer,
             work,
+            control,
             timing,
             now,
             stop,
@@ -505,9 +525,8 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Work profiles neither link projects nor learn a peer's.
     fn shares_projects(&self) -> bool {
-        !self.work && !self.peer.work
+        self.control
     }
 
     fn exchange<R: Read + AsRawFd, W: Write + AsRawFd>(
@@ -525,7 +544,8 @@ impl<'a> Session<'a> {
         // Both ends start a session knowing none of the other's projects.
         let mut projects = Vec::new();
         let mut projects_changed = false;
-        if self.shares_projects() {
+        let mut work_projects = None;
+        if self.shares_projects() || self.peer.work_trusted {
             self.dirs.receive_projects(&self.peer, Vec::new())?;
         }
         let mut offers = self.dirs.watch_offers(&self.peer.device);
@@ -548,9 +568,27 @@ impl<'a> Session<'a> {
                     if !current.peers.contains(&self.peer) {
                         return Ok(());
                     }
-                    if self.shares_projects() && projects != current.projects {
-                        projects = current.projects;
-                        projects_changed = true;
+                    if self.shares_projects() {
+                        // An old offer, release or partly written frame may have been
+                        // prepared before the checkout became work. Reconnect with an
+                        // empty send buffer before advertising the new classification.
+                        if work_projects
+                            .as_ref()
+                            .is_some_and(|old| old != &current.work_projects)
+                        {
+                            return Ok(());
+                        }
+                        let permitted: Vec<_> = current
+                            .projects
+                            .iter()
+                            .filter(|p| current.can_share_project(&self.peer, &p.key))
+                            .cloned()
+                            .collect();
+                        work_projects = Some(current.work_projects);
+                        if projects != permitted {
+                            projects = permitted;
+                            projects_changed = true;
+                        }
                     }
                 }
                 if offset == sent.len() {
@@ -587,7 +625,16 @@ impl<'a> Session<'a> {
                 }
                 next_poll = Instant::now() + self.timing.tick;
                 if self.shares_projects() && offers.changed()? {
-                    let current = self.dirs.offers(&self.peer.device)?;
+                    let policy = self.dirs.config()?.context("link is not initialized")?;
+                    let mut current = self.dirs.offers(&self.peer.device)?;
+                    current.retain(|(_, offer)| {
+                        policy.can_share_project(&self.peer, &offer.project)
+                            && self.peer.allows_job(
+                                policy.work,
+                                offer.work
+                                    || policy.work_checkout(std::path::Path::new(&offer.checkout)),
+                            )
+                    });
                     offered.retain(|sent| current.iter().any(|(snapshot, _)| snapshot == sent));
                     for (snapshot, offer) in current {
                         if !offered.contains(&snapshot) {
@@ -601,7 +648,9 @@ impl<'a> Session<'a> {
                     }
                 }
                 if self.shares_projects() && writable {
-                    if ownership.changed()? {
+                    if ownership.changed()?
+                        || (!releases.is_empty() && next_release <= Instant::now())
+                    {
                         releases = ownership::releases(self.dirs, &self.peer)?;
                         next_release = Instant::now();
                     }
@@ -613,7 +662,21 @@ impl<'a> Session<'a> {
                     }
                 }
                 if self.shares_projects() && outbox.changed()? {
-                    for note in self.dirs.take_outbox(&self.peer.device, (self.now)())? {
+                    let policy = self.dirs.config()?.context("link is not initialized")?;
+                    let now = (self.now)();
+                    for note in self.dirs.take_outbox(&self.peer.device, now)? {
+                        if let Note::Start(start) = &note
+                            && (!policy.projects.iter().any(|p| p.key == start.project)
+                                || !policy.can_share_project(&self.peer, &start.project))
+                        {
+                            let answer = Note::Result(Answer::new(
+                                start.request.clone(),
+                                false,
+                                "The project is no longer shared with this device.",
+                            ));
+                            self.dirs.deliver(&self.peer.device, answer, now)?;
+                            continue;
+                        }
                         pending.extend_from_slice(&line(&note)?);
                     }
                 }

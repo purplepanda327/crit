@@ -765,6 +765,9 @@ impl Session {
         // Only this authenticated attachment receives its token, before any agent output.
         // An older viewer ignores the private OSC.
         write!(shown, "\x1b]7502;view;{close_token}\x07")?;
+        if self.kind == "codex" {
+            shown.extend_from_slice(b"\x1b]7502;layout;codex\x07");
+        }
         if alternate {
             shown.extend_from_slice(b"\x1b[?1049h");
         }
@@ -988,12 +991,11 @@ impl Session {
         {
             return;
         }
-        *fitted = view::FittedView::new(
-            reading.as_deref().unwrap_or(live),
-            body.height,
-            body.width,
-            offset,
-        );
+        let source = reading.as_deref().unwrap_or(live);
+        let codex = self.kind == "codex"
+            || (self.kind == "remote"
+                && (parser.callbacks().codex_layout || view::recognizable_codex(source)));
+        *fitted = view::FittedView::new(source, body.height, body.width, offset, codex);
         self.fitted_revision.set(parser.revision());
     }
 
@@ -1029,9 +1031,13 @@ impl Session {
         x: u16,
         y: u16,
     ) -> crate::selection::Selection {
-        self.with_view_screen(screen, |displayed| {
-            crate::selection::Selection::new(self.id, body, displayed, x, y)
-        })
+        let fitted = self.fitted.borrow();
+        let displayed = fitted.as_ref().map_or(screen, |view| &view.screen);
+        let mut selection = crate::selection::Selection::new(self.id, body, displayed, x, y);
+        if let Some(view) = fitted.as_ref() {
+            view.selection(&mut selection);
+        }
+        selection
     }
 
     pub(crate) fn scroll_range(&self, screen: &vt100::Screen) -> (usize, usize) {
@@ -1887,6 +1893,7 @@ pub struct Responses {
     muted: bool,
     /// A new host has advertised the shared grid. Older hosts use the local PTY size.
     host_sized: bool,
+    codex_layout: bool,
     close_token: Option<RequestId>,
     /// Where the program's output goes besides the screen: see `Session::mirror`.
     mirrors: Vec<Mirror>,
@@ -1907,6 +1914,7 @@ impl Responses {
             wake_on_sync_end: false,
             muted: false,
             host_sized: false,
+            codex_layout: false,
             close_token: None,
             mirrors: Vec::new(),
         }
@@ -2155,6 +2163,10 @@ impl vt100::Callbacks for Responses {
         let input = match params {
             [b"7502", b"view", token] if self.muted && self.close_token.is_none() => {
                 self.close_token = std::str::from_utf8(token).ok().and_then(|s| s.parse().ok());
+                return;
+            }
+            [b"7502", b"layout", b"codex"] if self.muted => {
+                self.codex_layout = true;
                 return;
             }
             [b"7502", b"grid", rows, cols] if self.muted => {

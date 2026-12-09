@@ -5334,6 +5334,7 @@ mod tests {
                 device: job.device.clone(),
                 label: job.owner.clone(),
                 work: job.work,
+                work_trusted: false,
                 reachable: true,
                 jobs: Vec::new(),
             })

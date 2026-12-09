@@ -1,5 +1,5 @@
 use super::valid_hex;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path};
 
@@ -11,7 +11,7 @@ const MAX_PATH: usize = 512;
 /// or remote URL.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "String")]
-pub(super) struct ProjectKey(String);
+pub(crate) struct ProjectKey(String);
 
 impl TryFrom<String> for ProjectKey {
     type Error = anyhow::Error;
@@ -82,6 +82,24 @@ pub(super) fn identify(path: &Path) -> Result<Project> {
             .ok()
             .context("a linked project's path must be UTF-8")?,
     })
+}
+
+/// Classify an existing pane even when its checkout has never been linked.
+pub(crate) fn checkout_key(path: &Path) -> Result<Option<ProjectKey>> {
+    let Some(repository) = crate::worktree::discover_optional(path)? else {
+        // Git also reports some broken repositories as being outside a worktree.
+        for parent in path.ancestors() {
+            match parent.join(".git").symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => bail!("could not identify this checkout's Git history"),
+            }
+        }
+        return Ok(None);
+    };
+    crate::worktree::identity_if_initialized(&repository)?
+        .map(|(_, key)| key.try_into())
+        .transpose()
 }
 
 pub(super) fn name(path: &str) -> &str {

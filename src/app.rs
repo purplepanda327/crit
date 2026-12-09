@@ -854,6 +854,13 @@ pub struct Project {
     pub order: u64,
 }
 impl Project {
+    fn main_checkout(&self) -> Option<&Path> {
+        self.trees
+            .iter()
+            .find(|tree| tree.is_main && tree.is_checkout())
+            .map(|tree| tree.path.as_path())
+    }
+
     /// Any folder: a Git checkout when present, otherwise an ordinary workspace.
     fn open(path: &Path) -> Result<Self> {
         let path = folder(path)?;
@@ -1273,10 +1280,37 @@ type LinkIds = HashMap<u64, PaneJob>;
 #[derive(Default)]
 struct PaneJob {
     id: Option<link::JobId>,
+    work: bool,
+    /// A restored agent can have started in a different repository from its workspace.
+    external_checkout: Option<PathBuf>,
     reporting_group: Option<libc::pid_t>,
     /// Exact chat of the stopped supervisor while its checkpoint travels.
     paused_resume: Option<String>,
     seen: bool,
+}
+
+impl PaneJob {
+    fn checkout<'a>(
+        &'a mut self,
+        project: &'a Project,
+        workspace: &Workspace,
+        pane: &'a Session,
+    ) -> Result<&'a Path> {
+        if pane.launch_cwd == workspace.tree.path {
+            return Ok(project.main_checkout().unwrap_or(&pane.launch_cwd));
+        }
+        if self.external_checkout.is_none() {
+            let main = match worktree::discover_optional(&pane.launch_cwd)? {
+                Some(repo) => worktree::list(&repo)?
+                    .into_iter()
+                    .find(|tree| tree.is_main && tree.is_checkout())
+                    .map(|tree| tree.path),
+                None => None,
+            };
+            self.external_checkout = Some(main.unwrap_or_else(|| pane.launch_cwd.clone()));
+        }
+        Ok(self.external_checkout.as_deref().unwrap())
+    }
 }
 
 struct WindowLink {
@@ -1386,11 +1420,14 @@ fn live_link_pane(pane: &Session) -> bool {
 fn collect_link_jobs(
     project: &Project,
     ids: &mut LinkIds,
-    work: bool,
+    work_profile: bool,
+    work_checkouts: &mut link::WorkCheckouts,
     jobs: &mut Vec<link::Published>,
 ) -> Result<bool> {
     let mut assigned = false;
+    // A checkout without a verifiable Git history is withheld until it can be classified.
     for workspace in &project.workspaces {
+        let mut project_work = None;
         let label = workspace.label();
         for pane in &workspace.sessions {
             let mut existing = ids.get_mut(&pane.id);
@@ -1439,10 +1476,34 @@ fn collect_link_jobs(
             } else {
                 &pane.kind
             };
+            if !job.work {
+                let workspace_work = *project_work.get_or_insert_with(|| {
+                    if work_profile {
+                        Some(true)
+                    } else {
+                        work_checkouts
+                            .classify(project.main_checkout().unwrap_or(&workspace.tree.path))
+                    }
+                });
+                let actual_work = if workspace_work != Some(true)
+                    && work_checkouts.has_marked()
+                    && pane.launch_cwd != workspace.tree.path
+                {
+                    job.checkout(project, workspace, pane)
+                        .ok()
+                        .and_then(|path| work_checkouts.classify(path))
+                } else {
+                    Some(false)
+                };
+                job.work = workspace_work == Some(true) || actual_work == Some(true);
+                if !job.work && (workspace_work.is_none() || actual_work.is_none()) {
+                    continue;
+                }
+            }
             jobs.push(link::Published {
                 id,
                 state,
-                work,
+                work: job.work,
                 description: Some(job_description(
                     pane.label.as_deref(),
                     program,
@@ -1572,11 +1633,13 @@ fn environment_summary(label: &str, environment: &compose::Environment) -> Strin
 }
 
 impl App {
-    pub(crate) fn set_remote_jobs(&mut self, mut jobs: Vec<crate::overview::RemoteJob>) -> bool {
+    fn set_link_peers(&mut self, peers: Vec<link::PeerView>) -> bool {
+        let devices_changed = self.chat_strip.set_peers(&peers);
+        let mut jobs = remote_rows(peers);
         jobs.sort_unstable_by(|left, right| {
             (&left.owner, &left.id).cmp(&(&right.owner, &right.id))
         });
-        if jobs == self.remote_jobs {
+        if !devices_changed && jobs == self.remote_jobs {
             return false;
         }
         self.remote_jobs = jobs;
@@ -1605,13 +1668,7 @@ impl App {
             return false;
         };
         match link::view(config_dir, state_dir, SystemTime::now()) {
-            Ok(peers) => {
-                let changed = self.chat_strip.set_peers(&peers);
-                if changed {
-                    self.tab_views.clear();
-                }
-                self.set_remote_jobs(remote_rows(peers)) || changed
-            }
+            Ok(peers) => self.set_link_peers(peers),
             Err(_) => false,
         }
     }
@@ -1625,10 +1682,21 @@ impl App {
             return Ok(false);
         }
         window.next_publish = now + WindowLink::PUBLISH_INTERVAL;
-        let work = window.publisher.as_ref().is_some_and(link::Runtime::work);
+        let work_profile = window.publisher.as_ref().is_some_and(link::Runtime::work);
+        let mut unlinked = link::WorkCheckouts::default();
+        let work_checkouts = match &mut window.publisher {
+            Some(publisher) => publisher.work_checkouts()?,
+            None => &mut unlinked,
+        };
         let mut jobs = Vec::new();
         for project in std::iter::once(&self.project).chain(&self.saved_projects) {
-            self.state_dirty |= collect_link_jobs(project, &mut self.link_ids, work, &mut jobs)?;
+            self.state_dirty |= collect_link_jobs(
+                project,
+                &mut self.link_ids,
+                work_profile,
+                work_checkouts,
+                &mut jobs,
+            )?;
         }
         self.link_ids.retain(|_, job| std::mem::take(&mut job.seen));
         if let Some(publisher) = &mut window.publisher {
@@ -2602,6 +2670,10 @@ impl App {
         std::iter::once(&mut self.project)
             .chain(self.saved_projects.iter_mut())
             .flat_map(|project| project.workspaces.iter_mut())
+    }
+
+    fn project_at(&self, slot: Option<usize>) -> &Project {
+        slot.map_or(&self.project, |slot| &self.saved_projects[slot])
     }
 
     /// The project in `slot`: `None` is the current project, `Some(i)` is `saved_projects[i]`.
@@ -7516,6 +7588,100 @@ mod tests {
     }
 
     #[test]
+    fn publication_classifies_other_clones_of_a_work_project_including_restored_external_agents() {
+        let (mut app, _, _events) = interaction_app();
+        let temp = tempfile::tempdir().unwrap();
+        let directory = std::fs::canonicalize(temp.path()).unwrap();
+        let marked = directory.join("marked");
+        let clone = directory.join("another-clone");
+        let git = |at: &Path, args: &[&str]| {
+            let output = worktree::git(at).args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&directory, &["init", "-q", "marked"]);
+        git(
+            &marked,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+        git(&directory, &["clone", "-q", "marked", "another-clone"]);
+        let shallow = directory.join("shallow");
+        git(
+            &directory,
+            &[
+                "clone",
+                "-q",
+                "--depth=1",
+                &format!("file://{}", marked.display()),
+                "shallow",
+            ],
+        );
+        let key = link::checkout_key(&marked).unwrap().unwrap().to_string();
+        let config = serde_json::json!({"device": "0".repeat(32), "work": false, "peers": [], "work_projects": [{"key": key, "path": marked}]});
+        std::fs::write(directory.join("link.json"), config.to_string()).unwrap();
+        let mut runtime = link::Runtime::start(&directory, &directory.join("state"), true, || {})
+            .unwrap()
+            .unwrap();
+        let external_cwd = clone.join("component");
+        std::fs::create_dir(&external_cwd).unwrap();
+        let mut restored = Project::terminal(&directory).unwrap();
+        let mut cloned = Project::open(&clone).unwrap();
+        let mut incomplete = Project::open(&shallow).unwrap();
+        let session = |id, cwd: &Path| {
+            Session::spawn(
+                id,
+                "claude",
+                None,
+                cwd,
+                &app.socket,
+                app.tx.clone(),
+                10,
+                40,
+                Some(("/bin/cat".into(), Vec::new())),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        cloned.workspaces[0].sessions.push(session(1, &clone));
+        incomplete.workspaces[0].sessions.push(session(4, &shallow));
+        restored.workspaces[0]
+            .sessions
+            .push(session(2, &external_cwd));
+        restored.workspaces[0].sessions.push(session(3, &directory));
+        let mut jobs = Vec::new();
+        let checkouts = runtime.work_checkouts().unwrap();
+        collect_link_jobs(&cloned, &mut app.link_ids, false, checkouts, &mut jobs).unwrap();
+        collect_link_jobs(&incomplete, &mut app.link_ids, false, checkouts, &mut jobs).unwrap();
+        collect_link_jobs(&restored, &mut app.link_ids, false, checkouts, &mut jobs).unwrap();
+        assert_eq!(
+            jobs.iter().map(|job| job.work).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(app.link_ids[&2].external_checkout.as_ref(), Some(&clone));
+        git(&shallow, &["fetch", "-q", "--unshallow"]);
+        jobs.clear();
+        collect_link_jobs(&incomplete, &mut app.link_ids, false, checkouts, &mut jobs).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].work);
+    }
+
+    #[test]
     fn link_publication_keeps_shell_identity_across_reports_and_omits_exits() {
         let (mut app, _, _events) = interaction_app();
         let temp = tempfile::tempdir().unwrap();
@@ -7536,7 +7702,14 @@ mod tests {
             .unwrap(),
         );
         let mut jobs = Vec::new();
-        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        collect_link_jobs(
+            &app.project,
+            &mut app.link_ids,
+            true,
+            &mut Default::default(),
+            &mut jobs,
+        )
+        .unwrap();
         assert!(jobs.is_empty());
 
         let report = |state| crate::program_status::Summary {
@@ -7549,7 +7722,14 @@ mod tests {
         };
         app.project.workspaces[0].sessions[0].program_status =
             Some(report(crate::program_status::State::Working));
-        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        collect_link_jobs(
+            &app.project,
+            &mut app.link_ids,
+            true,
+            &mut Default::default(),
+            &mut jobs,
+        )
+        .unwrap();
         let [job] = jobs.as_slice() else {
             panic!("expected one reported shell")
         };
@@ -7558,19 +7738,41 @@ mod tests {
         jobs.clear();
 
         app.project.workspaces[0].sessions[0].program_status = None;
-        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        collect_link_jobs(
+            &app.project,
+            &mut app.link_ids,
+            true,
+            &mut Default::default(),
+            &mut jobs,
+        )
+        .unwrap();
         assert!(jobs.is_empty());
 
         let pane = &mut app.project.workspaces[0].sessions[0];
         pane.program_status = Some(report(crate::program_status::State::Idle));
         pane.label = Some("CI checks".into());
-        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        collect_link_jobs(
+            &app.project,
+            &mut app.link_ids,
+            false,
+            &mut Default::default(),
+            &mut jobs,
+        )
+        .unwrap();
+        assert!(jobs[0].work, "a running job keeps its work classification");
         assert_eq!(jobs[0].id, id);
         assert_eq!(jobs[0].description.as_deref(), Some("CI checks"));
         jobs.clear();
 
         app.project.workspaces[0].sessions[0].state = AgentState::Exited;
-        collect_link_jobs(&app.project, &mut app.link_ids, true, &mut jobs).unwrap();
+        collect_link_jobs(
+            &app.project,
+            &mut app.link_ids,
+            true,
+            &mut Default::default(),
+            &mut jobs,
+        )
+        .unwrap();
         assert!(jobs.is_empty());
     }
 
@@ -8244,7 +8446,7 @@ mod tests {
             let line: String = (0..width).map(|x| buffer[(x, row)].symbol()).collect();
             let rule = line.trim();
             assert!(rule.chars().count() >= usize::from(width - 6));
-            let tail = rule.strip_prefix("Local─All jobs").expect("job view tabs");
+            let tail = rule.strip_prefix("Local").expect("local device tab");
             assert!(tail.chars().all(|c| c == '─'), "{line}");
         }
     }

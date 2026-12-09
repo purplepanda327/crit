@@ -79,7 +79,7 @@ impl App {
             self.focused_session().map(|session| session.id),
         );
         if let Some(Modal::Overview(browser)) = &mut self.modal {
-            browser.reconcile_jobs(&self.remote_jobs, focus);
+            browser.reconcile_jobs(&self.chat_strip.peers, &self.remote_jobs, focus);
         }
     }
 
@@ -403,10 +403,15 @@ impl App {
                     .find(|job| job.device == device && job.id == id)
                     .context("That job is no longer listed.")?;
                 anyhow::ensure!(
-                    !self.link_is_work() && !job.work,
-                    "Work profiles cannot move linked jobs between devices."
+                    self.allows_remote_job(&device, job.work),
+                    "This pairing shares only status for this job."
                 );
                 anyhow::ensure!(job.reachable, "{} is not connected.", job.owner);
+                anyhow::ensure!(
+                    job.state != link::JobState::Stopped,
+                    "Reopen this job on {} first.",
+                    job.owner
+                );
                 self.modal = Some(Modal::Confirm(Confirm::Fetch {
                     device: job.device.clone(),
                     job: job.id.parse()?,
@@ -466,8 +471,8 @@ mod tests {
     use super::*;
     use crate::{
         app::tests::interaction_app,
-        link::JobState,
-        overview::{Action, Overview, remote::RemoteJob},
+        link::{JobState, PeerView},
+        overview::{Action, Overview},
     };
     use crossterm::event::MouseEvent;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Modifier};
@@ -523,44 +528,56 @@ mod tests {
             })
     }
 
-    fn linked_jobs() -> Vec<RemoteJob> {
+    fn linked_peers() -> Vec<PeerView> {
         [
             ("Linux", true, JobState::Running, false, "Personal task"),
-            ("Mac", true, JobState::Running, true, "Review"),
+            ("MacBook", true, JobState::Running, false, "Review"),
             ("Workbox", false, JobState::Waiting, true, "Compile"),
         ]
         .into_iter()
         .enumerate()
         .map(
-            |(i, (owner, reachable, state, work, description))| RemoteJob {
+            |(i, (label, reachable, state, work, description))| PeerView {
                 device: format!("{:032x}", i + 100).parse().unwrap(),
-                id: format!("{:032x}", i + 1),
-                owner: owner.into(),
+                label: label.into(),
                 reachable,
-                state,
                 work,
-                description: Some(description.into()),
+                work_trusted: false,
+                jobs: vec![link::Summary {
+                    id: format!("{:032x}", i + 1).parse().unwrap(),
+                    state,
+                    work,
+                    description: Some(description.into()),
+                }],
             },
         )
         .collect()
     }
 
     #[test]
-    fn overview_without_linked_jobs_keeps_the_local_frame() {
+    fn overview_without_pairings_keeps_the_local_frame() {
         let (mut app, _jobs, _events) = interaction_app();
         app.window_focused = false;
         let mut browser = Overview::open(&app);
         let baseline = render(&app, &browser, 32, 10);
         locate(&baseline, "Workspace overview");
-        locate(&baseline, "Local─All jobs");
+        let (_, y) = locate(&baseline, "Local─");
+        assert_eq!(
+            lines(&baseline)
+                .nth(y as usize)
+                .unwrap()
+                .trim()
+                .trim_end_matches('─'),
+            "Local"
+        );
         locate(&baseline, "Projects Workspaces");
         locate(&baseline, "Live preview");
         locate(&baseline, "? keys");
         assert!(!lines(&baseline).any(|line| line.contains("Personal") || line.contains("Work─")));
-        app.set_remote_jobs(linked_jobs());
+        app.set_link_peers(linked_peers());
         assert_eq!(key(&mut browser, &app, KeyCode::Char(']')), Action::None);
         app.modal = Some(Modal::Overview(browser));
-        app.set_remote_jobs(Vec::new());
+        app.set_link_peers(Vec::new());
         let Some(Modal::Overview(browser)) = &mut app.modal else {
             panic!("dashboard closed")
         };
@@ -628,45 +645,103 @@ mod tests {
     }
 
     #[test]
-    fn overview_linked_views_are_disjoint_and_clickable_in_every_layout() {
+    fn overview_device_tabs_show_only_their_host_and_switch_by_click_or_keyboard() {
         for (width, height, sidebar) in [(160, 30, false), (160, 30, true), (42, 22, false)] {
             let (mut app, _jobs, _events) = interaction_app();
             app.overview_sidebar = sidebar;
-            app.set_remote_jobs(linked_jobs());
+            let peers = linked_peers();
+            let linux_device = peers[0].device.clone();
+            let linux_job = peers[0].jobs[0].id.to_string();
+            app.set_link_peers(peers);
             let mut browser = Overview::open(&app);
             let local = render(&app, &browser, width, height);
             locate(&local, "Projects");
-            let (personal_x, tabs_y) = locate(&local, "Personal");
-            let (work_x, _) = locate(&local, "Work─");
-            let (all_x, _) = locate(&local, "All jobs");
-            assert_eq!(click(&mut browser, &app, personal_x, tabs_y), Action::None);
+            let (local_x, tabs_y) = locate(&local, "Local─Workbox─Linux─MacBook");
+            let (linux_x, _) = locate(&local, "Linux");
+            let (work_x, _) = locate(&local, "Workbox");
+            assert_eq!(click(&mut browser, &app, linux_x, tabs_y), Action::None);
             let personal = render(&app, &browser, width, height);
             locate(&personal, "Linux · running · Personal task");
             assert!(
                 !lines(&personal)
-                    .any(|line| line.contains("Mac ·") || line.contains("Waiting for Workbox"))
+                    .any(|line| line.contains("MacBook ·") || line.contains("Waiting for Workbox"))
+            );
+            key(&mut browser, &app, KeyCode::Down);
+            assert_eq!(
+                key(&mut browser, &app, KeyCode::Enter),
+                Action::View(linux_device.clone(), linux_job.clone())
+            );
+            assert_eq!(
+                key(&mut browser, &app, KeyCode::Char('m')),
+                Action::Fetch(linux_device, linux_job)
             );
             assert_eq!(click(&mut browser, &app, work_x, tabs_y), Action::None);
             let work = render(&app, &browser, width, height);
-            locate(&work, "Mac · running · Review");
             let (x, y) = locate(&work, "Waiting for Workbox · Compile");
             assert!(work[(x, y)].modifier.contains(Modifier::DIM));
             assert!(!lines(&work).any(|line| line.contains("Linux · running")));
-            assert_eq!(key(&mut browser, &app, KeyCode::Char('[')), Action::None);
-            locate(
-                &render(&app, &browser, width, height),
-                "Linux · running · Personal task",
-            );
-            assert_eq!(click(&mut browser, &app, all_x, tabs_y), Action::None);
+            assert_eq!(key(&mut browser, &app, KeyCode::Char(']')), Action::None);
+            locate(&render(&app, &browser, width, height), "Linux · running");
+            assert_eq!(key(&mut browser, &app, KeyCode::Char(']')), Action::None);
+            let mac = render(&app, &browser, width, height);
+            locate(&mac, "MacBook · running · Review");
+            assert!(!lines(&mac).any(|line| line.contains("Linux · running")));
+            let (all_x, all_y) = locate(&mac, "a All jobs");
+            assert_eq!(click(&mut browser, &app, all_x, all_y), Action::None);
             let all = render(&app, &browser, width, height);
-            locate(&all, "Crit UI on");
+            locate(&all, "All jobs · Crit UI on");
             locate(&all, "Linux · personal · running");
-            locate(&all, "Mac · work · running");
+            locate(&all, "MacBook · personal · running");
             let (x, y) = locate(&all, "Workbox · work · waiting (stale)");
             assert_eq!(click(&mut browser, &app, x, y), Action::None);
             assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
             assert_eq!(key(&mut browser, &app, KeyCode::Char('m')), Action::None);
+            assert_eq!(key(&mut browser, &app, KeyCode::Char('a')), Action::None);
+            locate(&render(&app, &browser, width, height), "MacBook · running");
+            key(&mut browser, &app, KeyCode::Char('a'));
+            assert_eq!(click(&mut browser, &app, local_x, tabs_y), Action::None);
+            locate(&render(&app, &browser, width, height), "Projects");
         }
+    }
+
+    #[test]
+    fn narrow_overview_pages_peer_names_with_clicks_and_keeps_the_keyboard_selection_visible() {
+        let (mut app, _, _) = interaction_app();
+        let mut peers = linked_peers();
+        peers[1].label = "奥田のMacBook".into();
+        peers[2].label = "Build workstation".into();
+        app.set_link_peers(peers);
+        let mut browser = Overview::open(&app);
+        let narrow = |browser: &Overview| render(&app, browser, 18, 20);
+        let (x, y) = locate(&narrow(&browser), "›");
+        click(&mut browser, &app, x, y);
+        let linux = narrow(&browser);
+        let (x, y) = locate(&linux, "Linux");
+        assert!(linux[(x, y)].modifier.contains(Modifier::UNDERLINED));
+        let (next, _) = locate(&linux, "›");
+        click(&mut browser, &app, next, y);
+        let last = narrow(&browser);
+        assert!((0..last.area.width).any(|x| {
+            last[(x, y)].symbol() == "…" && last[(x, y)].modifier.contains(Modifier::UNDERLINED)
+        }));
+        let expanded = render(&app, &browser, 100, 20);
+        let (first, y) = locate(&expanded, "Local─Build workstation─Linux─");
+        let first_wide_cell = first + "Local─Build workstation─Linux─".chars().count() as u16;
+        assert_eq!(expanded[(first_wide_cell, y)].symbol(), "奥");
+        assert!(
+            expanded[(first_wide_cell, y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        key(&mut browser, &app, KeyCode::Char(']'));
+        locate(&narrow(&browser), "Projects");
+        key(&mut browser, &app, KeyCode::Char('['));
+        let last = narrow(&browser);
+        let (previous, y) = locate(&last, "‹");
+        click(&mut browser, &app, previous, y);
+        let linux = narrow(&browser);
+        let (x, y) = locate(&linux, "Linux");
+        assert!(linux[(x, y)].modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]
@@ -689,13 +764,12 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut jobs = linked_jobs();
-        jobs[2].state = JobState::Stopped;
-        jobs[0].state = JobState::Idle;
-        app.set_remote_jobs(jobs);
+        let mut peers = linked_peers();
+        peers[2].reachable = true;
+        app.set_link_peers(peers);
         let mut browser = Overview::open(&app);
         assert_eq!(browser.preview_session(&app), Some(1));
-        assert_eq!(key(&mut browser, &app, KeyCode::Char('[')), Action::None);
+        assert_eq!(key(&mut browser, &app, KeyCode::Char(']')), Action::None);
         assert!(browser.preview_pane(&app).is_none());
         for selected_row in [false, true] {
             if selected_row {
@@ -706,6 +780,7 @@ mod tests {
                 KeyCode::Char('r'),
                 KeyCode::Char('x'),
                 KeyCode::Char('d'),
+                KeyCode::Char('m'),
                 KeyCode::Enter,
                 KeyCode::Char('t'),
                 KeyCode::Tab,
@@ -716,19 +791,17 @@ mod tests {
             assert_eq!(browser.preview_session(&app), None);
         }
         let work = render(&app, &browser, 160, 30);
-        let (x, y) = locate(&work, "Mac · running");
+        let (x, y) = locate(&work, "Workbox · waiting");
         for _ in 0..2 {
             assert_eq!(click(&mut browser, &app, x, y), Action::None);
         }
-        let (x, y) = locate(&work, "? keys");
-        assert_eq!(click(&mut browser, &app, x, y), Action::None);
         let work = render(&app, &browser, 160, 30);
         for detail in [
-            "Owner: Mac",
-            "State: running",
+            "Owner: Workbox",
+            "State: waiting",
             "Work-linked: yes",
-            "Crit ID: 00000000000000000000000000000002",
-            "Chat and terminal stay on the owner.",
+            "Crit ID: 00000000000000000000000000000003",
+            "Chat and terminal stay on the execution host.",
         ] {
             locate(&work, detail);
         }
@@ -739,45 +812,93 @@ mod tests {
                 .any(|label| footer.contains(label))
         );
         assert_eq!(key(&mut browser, &app, KeyCode::Char('p')), Action::None);
-        assert!(!lines(&render(&app, &browser, 160, 30)).any(|line| line.contains("Owner: Mac")));
-        assert_eq!(key(&mut browser, &app, KeyCode::Char('?')), Action::None);
+        let work = render(&app, &browser, 160, 30);
+        assert!(!lines(&work).any(|line| line.contains("Owner: Workbox")));
+        let (x, y) = locate(&work, "? keys");
+        assert_eq!(click(&mut browser, &app, x, y), Action::None);
         key(&mut browser, &app, KeyCode::End);
-        locate(&render(&app, &browser, 160, 30), "Switch linked-job views");
+        locate(&render(&app, &browser, 160, 30), "Switch devices");
         assert_eq!(key(&mut browser, &app, KeyCode::Esc), Action::None);
         assert_eq!(key(&mut browser, &app, KeyCode::Char('q')), Action::Dismiss);
     }
 
     #[test]
-    fn overview_linked_rows_order_by_owner_then_job_id() {
+    fn device_jobs_sort_by_id_and_respect_each_jobs_work_classification() {
         let (mut app, _, _) = interaction_app();
-        let mut jobs = linked_jobs();
-        let mut same_owner = jobs[0].clone();
-        same_owner.id = format!("{:032x}", 9);
-        same_owner.description = Some("Later ID".to_owned());
-        jobs[1].work = false;
-        jobs[1].id = format!("{:032x}", 0);
-        jobs.insert(0, same_owner);
-        jobs.swap(2, 3);
-        app.set_remote_jobs(jobs);
+        let mut peers = linked_peers();
+        let mut work_job = peers[0].jobs[0].clone();
+        work_job.id = format!("{:032x}", 9).parse().unwrap();
+        work_job.work = true;
+        work_job.description = Some("Work task".to_owned());
+        peers[0].jobs.insert(0, work_job);
+        app.set_link_peers(peers);
         let mut browser = Overview::open(&app);
+        key(&mut browser, &app, KeyCode::Char(']'));
         key(&mut browser, &app, KeyCode::Char(']'));
         let frame = render(&app, &browser, 160, 30);
         let (_, first) = locate(&frame, "Linux · running · Personal task");
-        let (_, second) = locate(&frame, "Linux · running · Later ID");
-        let (_, third) = locate(&frame, "Mac · running · Review");
-        assert!(first < second && second < third);
+        let (_, second) = locate(&frame, "Linux · running · Work task");
+        assert!(first < second);
+        key(&mut browser, &app, KeyCode::End);
+        locate(&render(&app, &browser, 160, 30), "Status only.");
+        assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
+        assert_eq!(key(&mut browser, &app, KeyCode::Char('m')), Action::None);
     }
 
     #[test]
-    fn overview_linked_selection_follows_its_id_then_returns_to_the_focused_project() {
+    fn work_actions_follow_the_selected_devices_current_trust_in_both_job_views() {
+        let (mut app, _, _) = interaction_app();
+        let peers = |trusted| {
+            let mut peers = linked_peers();
+            peers[0].jobs[0].work = true;
+            peers[2].work_trusted = trusted;
+            peers[2].reachable = true;
+            peers
+        };
+        let plain = peers(false);
+        let workbox = plain[2].device.clone();
+        let job = plain[2].jobs[0].id.to_string();
+        app.set_link_peers(plain);
+        let mut browser = Overview::open(&app);
+        key(&mut browser, &app, KeyCode::Char(']'));
+        key(&mut browser, &app, KeyCode::End);
+        assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
+        assert!(app.set_link_peers(peers(true)));
+        assert_eq!(
+            key(&mut browser, &app, KeyCode::Enter),
+            Action::View(workbox.clone(), job.clone())
+        );
+        assert_eq!(
+            key(&mut browser, &app, KeyCode::Char('m')),
+            Action::Fetch(workbox.clone(), job.clone())
+        );
+        key(&mut browser, &app, KeyCode::Char('a'));
+        key(&mut browser, &app, KeyCode::End);
+        assert_eq!(
+            key(&mut browser, &app, KeyCode::Enter),
+            Action::View(workbox, job)
+        );
+        app.set_link_peers(peers(false));
+        assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
+        assert_eq!(key(&mut browser, &app, KeyCode::Char('m')), Action::None);
+        app.set_link_peers(peers(true));
+        key(&mut browser, &app, KeyCode::Home);
+        assert_eq!(
+            key(&mut browser, &app, KeyCode::Enter),
+            Action::None,
+            "another peer's trust cannot open the work row on Linux"
+        );
+    }
+
+    #[test]
+    fn device_selection_survives_renames_and_empty_jobs_until_unpaired() {
         let (mut app, _jobs, _events) = interaction_app();
         let (background, _, _) = interaction_app();
         let mut project = background.project;
         project.order = 1;
         project.name = "Background".into();
         app.saved_projects.push(project);
-        let mut jobs = linked_jobs();
-        app.set_remote_jobs(jobs.clone());
+        app.set_link_peers(linked_peers());
         let mut browser = Overview::open(&app);
         assert_eq!(key(&mut browser, &app, KeyCode::Down), Action::None);
         assert!(matches!(
@@ -787,20 +908,42 @@ mod tests {
         assert_eq!(key(&mut browser, &app, KeyCode::Char('[')), Action::None);
         assert_eq!(key(&mut browser, &app, KeyCode::Down), Action::None);
         app.modal = Some(Modal::Overview(browser));
-        jobs[2].owner = "A Workbox".into();
-        app.set_remote_jobs(jobs.clone());
-        let Some(Modal::Overview(browser)) = &app.modal else {
-            panic!("dashboard closed")
+        let renamed = || {
+            let mut peers = linked_peers();
+            peers[1].label = "Air".into();
+            peers[1].reachable = false;
+            peers
         };
-        locate(&render(&app, browser, 160, 30), "Owner: Mac");
-        jobs.retain(|job| job.owner == "Linux");
-        app.set_remote_jobs(jobs);
+        app.set_link_peers(renamed());
+        let frame = |app: &App| match &app.modal {
+            Some(Modal::Overview(browser)) => render(app, browser, 160, 30),
+            _ => panic!("dashboard closed"),
+        };
+        let renamed_frame = frame(&app);
+        locate(&renamed_frame, "▎ Waiting for Air");
+        locate(&renamed_frame, "Owner: Air");
+        let mut empty = renamed();
+        empty[1].jobs.clear();
+        app.set_link_peers(empty);
+        let offline = frame(&app);
+        locate(&offline, "Air · personal · offline");
+        assert!(
+            !lines(&offline).any(|line| line.contains("Crit ID:") || line.contains("Projects"))
+        );
+        let mut online = renamed();
+        online[1].jobs.clear();
+        online[1].reachable = true;
+        app.set_link_peers(online);
+        locate(&frame(&app), "Air · personal · no jobs");
+        let mut unpaired = linked_peers();
+        unpaired.remove(1);
+        app.set_link_peers(unpaired);
         let Some(Modal::Overview(browser)) = &app.modal else {
             panic!("dashboard closed")
         };
         let local = render(&app, browser, 30, 12);
         assert!(lines(&local).any(|line| line.contains("▎ fixture")));
-        assert!(!lines(&local).any(|line| line.contains("Work─") || line.contains("Owner:")));
+        assert!(!lines(&local).any(|line| line.contains("Air") || line.contains("Owner:")));
         let mut browser = browser.clone();
         assert!(matches!(
             key(&mut browser, &app, KeyCode::Char('r')),

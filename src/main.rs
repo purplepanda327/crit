@@ -62,7 +62,8 @@ USAGE
   crit link invite LABEL
   crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
   crit link unpair LABEL
-  crit link project [--remove] [PATH]
+  crit link trust-work [--remove] LABEL
+  crit link project [--work|--remove] [PATH]
   crit link send LABEL [PATH]
   crit link serve
   crit setup kitty|ghostty|agents|all
@@ -131,8 +132,9 @@ AGENT SETTINGS
 LINKED ENVIRONMENTS
   The top row starts on All devices. Click its device selector or run “Filter
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
-  Click a personal chat to use it on its host. Remote Work chats show status
-  only. +N shows more chats; F4, then a, lists all jobs across paired profiles.
+  Click a chat to use it on its host. Work pairings default to job status.
+  +N shows more chats. F4 shows Local and the names of directly paired
+  devices. Use [ and ] to switch devices, or a to list all jobs.
 
   Run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.
@@ -147,9 +149,14 @@ LINKED ENVIRONMENTS
   Run crit link project in a Git project's checkout on each device to link
   that project. Devices match a project by its first commit, so its folder
   and remote URL may differ on each. crit link status lists every linked
-  project with each personal peer's checkout. crit link project --remove
+  project with the checkouts that eligible peers share. crit link project --remove
   unlinks it. A peer learns the first commit's ID and the checkout's path.
-  Work profiles do not link projects.
+
+  To use live work terminals and hand off work chats between Workbox and a
+  MacBook Air, run crit link trust-work LABEL on each of those two profiles.
+  For a handoff, link the company checkout with crit link project in Workbox
+  and crit link project --work on the Air. Personal Linux sees work job status.
+  Use crit link trust-work --remove LABEL to revoke the grant.
 
   Run crit link send LABEL in a checkout to copy its commits and its
   uncommitted changes into that peer's linked checkout of the same project.
@@ -160,7 +167,7 @@ LINKED ENVIRONMENTS
   beside it. Ignored files are not sent. The device that paired with --ssh
   or a command opens every connection, so sending to it needs Crit open there.
 
-  In a linked personal project, New tab defaults to This checkout · automatic
+  In a linked project, New tab defaults to This checkout · automatic
   host. Crit compares running jobs per available CPU on ready devices, keeps
   a tie local, and sends the focused checkout if the agent will run elsewhere.
   You can also choose a device by name. Its live terminal opens here.
@@ -168,12 +175,12 @@ LINKED ENVIRONMENTS
   prompt and footer to that window as it resizes.
   Confirm Ctrl+Shift+W or Ctrl+Shift+Q on a live linked tab to end the chat
   on its host. Quitting the viewing window or losing SSH leaves the chat
-  running there. Reopen its terminal with F4 → Personal → Enter.
+  running there. In F4, choose its device, select the job and press Enter.
   In F4, select an idle chat and press m to move its checkout, results and
   conversation. F10 then m hands eligible jobs to an awake peer before quitting.
   Crit also tries an orderly handoff on SIGTERM. An (inherited) job keeps its
   ID. If the owner disappears before releasing it, Crit waits for that owner.
-  Work files, conversations and execution stay in the company environment.
+  A work job keeps its classification after a handoff to the Air.
 
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,

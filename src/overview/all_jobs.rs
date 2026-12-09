@@ -89,15 +89,17 @@ impl<'a> Row<'a> {
         match self {
             Self::Local(job) if app.local_job_session(&job.id).is_some() => Access::Focus,
             Self::Local(_) => Access::OtherWindow,
-            Self::Remote(job) => remote_access(job, app.link_is_work()),
-            Self::EmptyDevice(device) if device.work || app.link_is_work() => Access::StatusOnly,
+            Self::Remote(job) => remote_access(job, app.allows_remote_job(&job.device, job.work)),
+            Self::EmptyDevice(device) if !device.allows_job(app.link_is_work(), device.work) => {
+                Access::StatusOnly
+            }
             Self::EmptyDevice(_) => Access::NoJobs,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
+pub(super) enum Access {
     Focus,
     OtherWindow,
     OpenRemote,
@@ -107,8 +109,22 @@ enum Access {
     NoJobs,
 }
 
-fn remote_access(job: &RemoteJob, work_profile: bool) -> Access {
-    if job.work || work_profile {
+impl Access {
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::Focus => "Enter focuses this job's pane.",
+            Self::OtherWindow => "Switch to the Crit window that owns this job to open it.",
+            Self::OpenRemote => "Enter opens its terminal here; m moves the job here.",
+            Self::StatusOnly => "Status only. Chat and terminal stay on the execution host.",
+            Self::Disconnected => "Reconnect to the execution host to open this job.",
+            Self::Stopped => "Reopen the job on its execution host first.",
+            Self::NoJobs => "No agent jobs have been reported by this device.",
+        }
+    }
+}
+
+pub(super) fn remote_access(job: &RemoteJob, allowed: bool) -> Access {
+    if !allowed {
         Access::StatusOnly
     } else if !job.reachable {
         Access::Disconnected
@@ -206,17 +222,11 @@ impl<'a> Rows<'a> {
         preview::middle(
             frame,
             header,
-            &format!("Crit UI on {}", link::local_host_name()),
+            &format!("All jobs · Crit UI on {}", link::local_host_name()),
             theme.primary.bold(),
         );
         rule(frame, layout.separator, theme.rule);
-        remote::draw_tabs(
-            frame,
-            self.remote,
-            layout.separator,
-            remote::Tab::All,
-            theme,
-        );
+        overview.draw_tabs(frame, app, layout.separator, theme);
         let area = layout.linked_rows;
         if self.count() == 0 {
             write(frame, area, "No agent jobs.", theme.muted);
@@ -251,6 +261,31 @@ impl<'a> Rows<'a> {
             selected.map(|(_, access)| access),
             |area, key, label| draw_shortcut(frame, area, key, label, theme),
         );
+    }
+}
+
+pub(super) fn draw_empty_device(
+    frame: &mut Frame,
+    app: &App,
+    layout: &Layout,
+    device: &PairedDevice,
+    theme: Theme,
+) {
+    let row = Row::EmptyDevice(device);
+    if !layout.linked_rows.is_empty() {
+        draw_row(
+            frame,
+            Rect {
+                height: 1,
+                ..layout.linked_rows
+            },
+            row,
+            false,
+            theme,
+        );
+    }
+    if !layout.preview.is_empty() {
+        details(frame, layout.preview, row, row.access(app), theme);
     }
 }
 
@@ -310,15 +345,6 @@ fn details(frame: &mut Frame, area: Rect, job: Row<'_>, access: Access, theme: T
         Row::Remote(job) => Some(job.id.as_str()),
         Row::EmptyDevice(_) => None,
     };
-    let action = match access {
-        Access::Focus => "Enter focuses this job's pane.",
-        Access::OtherWindow => "Switch to the Crit window that owns this job to open it.",
-        Access::OpenRemote => "Enter opens its terminal here; m moves the job here.",
-        Access::StatusOnly => "Status only. Chat and terminal stay on the execution host.",
-        Access::Disconnected => "Reconnect to the execution host to open this job.",
-        Access::Stopped => "Reopen the job on its execution host first.",
-        Access::NoJobs => "No agent jobs have been reported by this device.",
-    };
     let class = if work { "Work" } else { "Personal" };
     let mut lines = Vec::with_capacity(5);
     let heading = if id.is_some() {
@@ -334,7 +360,7 @@ fn details(frame: &mut Frame, area: Rect, job: Row<'_>, access: Access, theme: T
         "{class} · {state}{}",
         if stale { " (last known; stale)" } else { "" }
     )));
-    lines.push(Line::styled(action, theme.muted));
+    lines.push(Line::styled(access.hint(), theme.muted));
     if let Some(description) = description.filter(|text| !text.is_empty()) {
         lines.push(Line::from(description));
     }
@@ -410,9 +436,8 @@ impl Overview {
             {
                 return Action::ToggleSidebar;
             }
-            KeyCode::Char('[' | ']') if !app.remote_jobs.is_empty() => {
-                let prior = self.linked_rows(app).map(|rows| rows.view);
-                self.cycle_view(app, prior, key.code == KeyCode::Char('['));
+            KeyCode::Char('[' | ']') if !app.chat_strip.peers.is_empty() => {
+                self.cycle_view(app, key.code == KeyCode::Char('['));
             }
             KeyCode::Enter | KeyCode::Char('m') if key.kind == KeyEventKind::Press => {
                 if let Some(job) = rows.selected() {
@@ -514,8 +539,8 @@ mod tests {
             job.view(),
             Action::View(personal.device.clone(), id.to_string())
         );
-        assert_eq!(remote_access(job, false), Access::OpenRemote);
-        assert_eq!(remote_access(job, true), Access::StatusOnly);
+        assert_eq!(remote_access(job, true), Access::OpenRemote);
+        assert_eq!(remote_access(job, false), Access::StatusOnly);
         let remote = [personal, work];
         let reordered = Rows::from_inventory(&local, &remote, &[], &selection);
         assert_eq!(reordered.index, Some(1));

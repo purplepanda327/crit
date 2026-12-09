@@ -290,6 +290,14 @@ pub fn list(repository: &Repository) -> Result<Vec<Worktree>> {
 
 /// A project's main checkout and the commit its history starts from.
 pub fn identity(repository: &Repository) -> Result<(PathBuf, String)> {
+    identity_if_initialized(repository)?.context("the repository has no commits")
+}
+
+/// An empty repository has no project identity yet. A shallow or unreadable
+/// history may still belong to an existing project, so it remains an error.
+pub(crate) fn identity_if_initialized(
+    repository: &Repository,
+) -> Result<Option<(PathBuf, String)>> {
     let main = list(repository)?
         .into_iter()
         .find(|tree| tree.is_main && tree.is_checkout())
@@ -302,6 +310,16 @@ pub fn identity(repository: &Repository) -> Result<(PathBuf, String)> {
         shallow.stdout != b"true\n",
         "a shallow clone does not hold its first commit; run git fetch --unshallow"
     );
+    if !main.branch.is_empty() && !main.head.is_empty() && main.head.bytes().all(|b| b == b'0') {
+        // On an orphan branch the other refs may still hold a protected history.
+        let refs = git(&main.path)
+            .args(["show-ref", "--head"])
+            .output()
+            .context("inspect Git references")?;
+        if refs.status.code() == Some(1) && refs.stderr.is_empty() {
+            return Ok(None);
+        }
+    }
     let roots = checked(
         git(&main.path).args(["rev-list", "--max-parents=0", "HEAD"]),
         "find the first commit",
@@ -313,7 +331,7 @@ pub fn identity(repository: &Repository) -> Result<(PathBuf, String)> {
         .filter(|line| !line.is_empty())
         .min()
         .context("the repository has no commits")?;
-    Ok((main.path, String::from_utf8(first.to_vec())?))
+    Ok(Some((main.path, String::from_utf8(first.to_vec())?)))
 }
 
 /// How long a listing is trusted while its fingerprint holds, for what `stat` cannot see: two
@@ -404,6 +422,23 @@ fn admin_fingerprint(
         Stamp::of(fs::metadata(join_into(&mut path, admin, name))).hash(&mut hasher);
     }
     Some(hasher.finish())
+}
+
+/// Files that can change the ancestry inspected for a main checkout's project key.
+pub(crate) fn history_fingerprint(common_dir: &Path) -> Option<u64> {
+    let mut refs = Vec::new();
+    let admin = admin_fingerprint(
+        common_dir,
+        common_dir,
+        &[
+            "packed-refs",
+            "reftable/tables.list",
+            "shallow",
+            "info/grafts",
+        ],
+        Some(&mut refs),
+    )?;
+    Some(hash_one((admin, refs)))
 }
 
 /// Discover dependencies before asking Git to list. Stamp each ref before reading it so a

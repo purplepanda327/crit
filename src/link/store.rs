@@ -1,5 +1,5 @@
 use super::{
-    DeviceId, JobState, PeerView, ProjectView, RequestId, SnapshotId, Summary,
+    DeviceId, JobId, JobState, PeerView, ProjectView, RequestId, SnapshotId, Summary,
     projects::{self, Project, ProjectKey},
     protocol,
     requests::Note,
@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -31,9 +32,22 @@ pub(super) struct Peer {
     pub device: DeviceId,
     pub label: String,
     pub work: bool,
+    /// Local authorization for this exact pairing. Older windows still read link.json.
+    #[serde(skip)]
+    pub work_trusted: bool,
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+}
+
+impl Peer {
+    pub fn allows_job(&self, local_work: bool, job_work: bool) -> bool {
+        super::allows_job(local_work, self.work, self.work_trusted, job_work)
+    }
+
+    pub fn can_control(&self, local_work: bool) -> bool {
+        self.allows_job(local_work, false)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -44,9 +58,40 @@ pub(super) struct Config {
     pub peers: Vec<Peer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
+    /// Keep the classification after unlink. An older window that cannot enforce
+    /// work-project access must reject this config instead of sharing it as personal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_projects: Vec<Project>,
 }
 
 impl Config {
+    pub fn work_checkout(&self, path: &Path) -> bool {
+        self.work
+            || self
+                .work_projects
+                .iter()
+                .any(|project| Path::new(&project.path) == path)
+    }
+
+    pub fn project_is_work(&self, key: &ProjectKey) -> bool {
+        self.work
+            || self.work_projects.iter().any(|project| project.key == *key)
+            || self
+                .projects
+                .iter()
+                .any(|project| project.key == *key && self.work_checkout(Path::new(&project.path)))
+    }
+
+    pub fn can_share_project(&self, peer: &Peer, key: &ProjectKey) -> bool {
+        if self.work || peer.work {
+            peer.work_trusted
+                && self.project_is_work(key)
+                && self.projects.iter().any(|project| project.key == *key)
+        } else {
+            !self.project_is_work(key)
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         for (i, peer) in self.peers.iter().enumerate() {
             label_valid(&peer.label)?;
@@ -66,10 +111,15 @@ impl Config {
             );
         }
         ensure!(
-            !self.work || self.projects.is_empty(),
-            "work profiles cannot link projects"
+            !self.work
+                || self
+                    .projects
+                    .iter()
+                    .all(|project| self.work_projects.iter().any(|p| p == project)),
+            "work projects must be classified before linking"
         );
         projects::validate(&self.projects)?;
+        projects::validate(&self.work_projects)?;
         Ok(())
     }
 }
@@ -121,6 +171,8 @@ struct Spooled {
 #[serde(deny_unknown_fields)]
 pub(super) struct Offer {
     pub project: ProjectKey,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
     /// A checkout of the repository that holds the snapshot.
     pub checkout: String,
     /// Whether an agent's chat waits with the snapshot, in the file beside this one.
@@ -154,8 +206,11 @@ impl Dirs {
         Watch::new(self.root.join("ownership"))
     }
 
-    pub(super) fn watch_config(&self) -> Watch {
-        Watch::new(self.config_path())
+    pub(super) fn watch_config(&self) -> ConfigWatch {
+        ConfigWatch {
+            profile: Watch::new(self.config_path()),
+            access: Watch::new(self.work_access_path()),
+        }
     }
 
     pub(super) fn watch_activity(&self) -> ActivityWatch {
@@ -225,13 +280,67 @@ impl Dirs {
 
     pub fn config(&self) -> Result<Option<Config>> {
         let path = self.config_path();
-        let config: Option<Config> = read_json(&path)?;
-        if let Some(config) = &config {
+        let mut config: Option<Config> = read_json(&path)?;
+        if let Some(config) = &mut config {
             config
                 .validate()
                 .with_context(|| format!("invalid config in {}", path.display()))?;
+            if let Some(grants) = read_json::<BTreeMap<DeviceId, String>>(&self.work_access_path())?
+            {
+                for peer in &mut config.peers {
+                    peer.work_trusted = (config.work || peer.work)
+                        && grants
+                            .get(&peer.device)
+                            .is_some_and(|key| *key == hash(&peer.key));
+                }
+            }
         }
         Ok(config)
+    }
+
+    fn work_access_path(&self) -> PathBuf {
+        self.config.join("work-access.json")
+    }
+
+    pub(super) fn work_ready(&self, peer: &Peer) -> Result<bool> {
+        Ok(peer.work_trusted && super::ownership::has_capability(self, peer)?)
+    }
+
+    pub fn trust_work(&self, label: &str, allow: bool) -> Result<()> {
+        let _lock = self.config_lock()?;
+        let config = self.initialized()?;
+        let peer = config
+            .peers
+            .iter()
+            .find(|peer| peer.label == label)
+            .context("no paired device with that label")?;
+        ensure!(
+            config.work || peer.work,
+            "choose a pairing with a work profile"
+        );
+        if peer.work_trusted == allow {
+            return Ok(());
+        }
+        let path = self.work_access_path();
+        let mut grants: BTreeMap<DeviceId, String> = read_json(&path)?.unwrap_or_default();
+        if allow {
+            grants.insert(peer.device.clone(), hash(&peer.key));
+        } else {
+            grants.remove(&peer.device);
+        }
+        for cached in [
+            super::ownership::capability_path(self, peer),
+            self.peer_projects_path(&peer.device),
+        ] {
+            if let Err(e) = fs::remove_file(cached)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        write_json(&path, &grants, true)?;
+        self.notify_unpair();
+        Ok(())
     }
 
     fn initialized(&self) -> Result<Config> {
@@ -259,6 +368,7 @@ impl Dirs {
             work,
             peers: Vec::new(),
             projects: Vec::new(),
+            work_projects: Vec::new(),
         };
         write_json(&self.config_path(), &config, true)
     }
@@ -347,6 +457,7 @@ impl Dirs {
             device,
             label: invite.label,
             work,
+            work_trusted: false,
             key: key.clone(),
             command: None,
         });
@@ -367,6 +478,12 @@ impl Dirs {
             .position(|peer| peer.label == label)
             .context("no peer with that label")?;
         let peer = config.peers.remove(index);
+        let access = self.work_access_path();
+        if let Some(mut grants) = read_json::<BTreeMap<DeviceId, String>>(&access)?
+            && grants.remove(&peer.device).is_some()
+        {
+            write_json(&access, &grants, true)?;
+        }
         for path in [
             self.peer_path(&peer.device),
             self.capacity_path(&peer.device),
@@ -455,6 +572,30 @@ impl Dirs {
         read_activity(&self.activity_path())
     }
 
+    pub(super) fn work_job_ids(&self) -> Result<BTreeSet<JobId>> {
+        Ok(read_json(&self.root.join("work-jobs.json"))?.unwrap_or_default())
+    }
+
+    /// A mixed-use profile can reopen a saved job before its project is available.
+    /// Remember work classification before publishing that job or serving its terminal.
+    pub(super) fn classify_jobs(&self, jobs: &mut [Summary]) -> Result<()> {
+        let mut marked = self.work_job_ids()?;
+        if jobs.iter().any(|job| job.work && !marked.contains(&job.id)) {
+            let _lock = self.config_lock()?;
+            marked = self.work_job_ids()?;
+            let before = marked.len();
+            marked.extend(jobs.iter().filter(|job| job.work).map(|job| job.id.clone()));
+            if before != marked.len() {
+                write_json(&self.root.join("work-jobs.json"), &marked, true)?;
+                self.notify_unpair();
+            }
+        }
+        for job in jobs {
+            job.work |= marked.contains(&job.id);
+        }
+        Ok(())
+    }
+
     pub fn outgoing(&self, work: bool, running: bool) -> Result<Vec<Summary>> {
         let mut jobs = self.saved_activity()?;
         if !running || !held(&self.publisher_path())? {
@@ -470,6 +611,12 @@ impl Dirs {
             }
         }
         super::ownership::reconcile_local(self, &mut jobs)?;
+        if !work {
+            let marked = self.work_job_ids()?;
+            for job in &mut jobs {
+                job.work |= marked.contains(&job.id);
+            }
+        }
         protocol::validate_inventory(&mut jobs, work)?;
         Ok(jobs)
     }
@@ -516,6 +663,7 @@ impl Dirs {
                     device: peer.device.clone(),
                     label: peer.label.clone(),
                     work: peer.work,
+                    work_trusted: self.work_ready(peer)?,
                     reachable,
                     jobs,
                 })
@@ -535,9 +683,32 @@ impl Dirs {
 
     /// Links a project to its checkout here. Returns the checkout it was linked to before.
     pub fn link_project(&self, project: Project) -> Result<Option<String>> {
+        self.link_classified_project(project, false)
+    }
+
+    pub fn link_classified_project(&self, project: Project, work: bool) -> Result<Option<String>> {
         let _lock = self.config_lock()?;
         let mut config = self.initialized()?;
-        ensure!(!config.work, "work profiles cannot link projects");
+        if config.work {
+            ensure!(
+                config.peers.iter().any(|p| p.work_trusted),
+                "work profiles cannot link projects without a trusted work peer"
+            );
+        }
+        if work
+            || config.project_is_work(&project.key)
+            || config.work_projects.iter().any(|p| p.path == project.path)
+        {
+            if let Some(known) = config
+                .work_projects
+                .iter_mut()
+                .find(|p| p.key == project.key)
+            {
+                known.path.clone_from(&project.path);
+            } else {
+                config.work_projects.push(project.clone());
+            }
+        }
         // A repository created anew in the same folder replaces the one linked there.
         config
             .projects
@@ -558,6 +729,7 @@ impl Dirs {
         };
         config.validate()?;
         write_json(&self.config_path(), &config, true)?;
+        self.notify_unpair();
         Ok(previous)
     }
 
@@ -573,9 +745,13 @@ impl Dirs {
         write_json(&self.config_path(), &config, true)
     }
 
-    pub fn receive_projects(&self, peer: &Peer, projects: Vec<Project>) -> Result<()> {
+    pub fn receive_projects(&self, peer: &Peer, mut projects: Vec<Project>) -> Result<()> {
         let _lock = self.config_lock()?;
-        if self.initialized()?.peers.contains(peer) {
+        let config = self.initialized()?;
+        if config.peers.contains(peer) && peer.can_control(config.work) {
+            if !config.work && !peer.work {
+                projects.retain(|project| !config.project_is_work(&project.key));
+            }
             write_json(
                 &self.peer_projects_path(&peer.device),
                 &PeerProjects { projects },
@@ -594,12 +770,12 @@ impl Dirs {
 
     /// Every project linked here or on a personal peer: this profile's first, in link order.
     pub fn projects(&self, config: &Config) -> Result<Vec<ProjectView>> {
-        let peers = config
-            .peers
-            .iter()
-            .filter(|peer| !peer.work)
-            .map(|peer| Ok((peer.label.as_str(), self.peer_projects(peer)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut peers = Vec::new();
+        for peer in &config.peers {
+            if (!config.work && !peer.work) || self.work_ready(peer)? {
+                peers.push((peer.label.as_str(), self.peer_projects(peer)?));
+            }
+        }
         let mut keys: Vec<_> = config.projects.iter().map(|project| &project.key).collect();
         for project in peers.iter().flat_map(|(_, projects)| projects) {
             if !keys.contains(&&project.key) {
@@ -633,7 +809,14 @@ impl Dirs {
         stale: Duration,
     ) -> Result<Vec<super::Host>> {
         let mut hosts = Vec::new();
-        for peer in config.peers.iter().filter(|peer| !peer.work) {
+        for peer in config
+            .peers
+            .iter()
+            .filter(|peer| config.can_share_project(peer, key))
+        {
+            if (config.work || peer.work) && !self.work_ready(peer)? {
+                continue;
+            }
             if self
                 .peer_projects(peer)?
                 .iter()
@@ -1116,6 +1299,19 @@ pub(super) fn flock(file: &File, mode: libc::c_int) -> io::Result<()> {
 }
 
 // Link files are replaced atomically. Idle links needn't parse them on each poll.
+pub(super) struct ConfigWatch {
+    profile: Watch,
+    access: Watch,
+}
+
+impl ConfigWatch {
+    pub(super) fn changed(&mut self) -> Result<bool> {
+        let profile = self.profile.changed()?;
+        let access = self.access.changed()?;
+        Ok(profile || access)
+    }
+}
+
 pub(super) struct Watch {
     path: PathBuf,
     revision: Option<Revision>,

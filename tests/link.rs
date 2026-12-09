@@ -787,15 +787,13 @@ fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
     assert!(!Window::top_row(window.screen.screen()).contains("All ▾"));
-    let dashboard = window.drive(b"\x1bOS", "All jobs");
-    let (row, line) = dashboard
+    let dashboard = window.drive(b"\x1bOS", "Workspace overview");
+    let tabs = dashboard
         .lines()
-        .enumerate()
-        .find(|(_, line)| line.contains("Local") && line.contains("All jobs"))
-        .expect("the All jobs tab should be visible with no pairing");
-    let column = line.split_once("All jobs").unwrap().0.chars().count() + 1;
-    let click = format!("\x1b[<0;{column};{}M\x1b[<0;{column};{}m", row + 1, row + 1);
-    window.drive(click.as_bytes(), " · personal · idle");
+        .find(|line| line.contains("Local─"))
+        .unwrap();
+    assert_eq!(tabs.trim().trim_end_matches('─'), "Local");
+    window.drive(b"a", " · personal · idle");
     let all = window.drive(b"\x1b[H", "Enter focus");
     let host = all
         .lines()
@@ -835,7 +833,10 @@ fn all_jobs_shows_paired_devices_without_agent_jobs() {
     assert!(selected.contains("Status only."), "{selected}");
     assert!(!selected.contains("Crit ID:"), "{selected}");
     assert!(!selected.contains("Enter open"), "{selected}");
-    window.drive(b"\rma", "Workspace overview");
+    window.drive(b"\rma", "Local─Workbox─Linux");
+    window.drive(b"]", "Workbox · work · no jobs");
+    window.drive(b"]", "Linux · personal · offline");
+    window.drive(b"]", "Projects");
 }
 
 #[test]
@@ -862,15 +863,15 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     await_status(&mac, "Linux · running");
     await_status(&mac, "Workbox · running");
     mac_window.drive(b"\x1bOS", "Workspace overview");
-    mac_window.drive(b"", "Personal");
-    let work = mac_window.drive(b"[", "Workbox · running · opencode · work-project");
-    assert!(!work.contains("Linux · running"));
-    mac_window.drive(b"]", "Projects");
-    let personal = mac_window.drive(b"]", "Linux · running · claude · linux-project");
-    assert!(!personal.contains("Workbox · running"));
+    mac_window.drive(b"", "Local─Workbox─Linux");
     let work = mac_window.drive(b"]", "Workbox · running · opencode · work-project");
     assert!(!work.contains("Linux · running"));
+    mac_window.drive(b"[", "Projects");
     let personal = mac_window.drive(b"[", "Linux · running · claude · linux-project");
+    assert!(!personal.contains("Workbox · running"));
+    let work = mac_window.drive(b"[", "Workbox · running · opencode · work-project");
+    assert!(!work.contains("Linux · running"));
+    let personal = mac_window.drive(b"]", "Linux · running · claude · linux-project");
     assert!(!personal.contains("Workbox · running"));
 
     let all = mac_window.drive(b"a", "claude · mac-project");
@@ -916,9 +917,9 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     assert_eq!(read_linux_id("running"), id);
 
     mac_window.drive(b"j", &format!("Crit ID: {id}"));
-    mac_window.drive(b"]j", "▎ Workbox · running");
+    mac_window.drive(b"[j", "▎ Workbox · running");
     // Work rows neither open terminals nor move jobs; the overview still takes navigation.
-    mac_window.drive(b"\rm[", "Linux · running · claude · linux-project");
+    mac_window.drive(b"\rm]", "Linux · running · claude · linux-project");
     mac_window.drive(b"\x1b", "LOCAL_SHELL>");
     mac_window.drive(b"printf 'same local pane\\n'\r", "\n  same local pane");
 
@@ -1409,7 +1410,7 @@ fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     mac.ok(&["init"]);
     pair(&mac, &linux, "Linux", "Mac");
     Window::seed(&mac, "project", "shell");
-    Window::seed(&linux, "workbox", "claude");
+    Window::seed(&linux, "workbox", "codex");
     let state = linux.state.join("crit/workspace.json");
     let mut workspace: serde_json::Value =
         serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
@@ -1423,10 +1424,12 @@ fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     // input and its right-aligned help share the last row of the actual PTY.
     let paragraph = concat!(
         "A long answer should wrap to the available columns on each display. ",
-        "Both readers can follow the same sentence all the way to the last word."
+        "Both readers can follow the same sentence all the way to the last word. ",
+        "The application paints a message background and a hanging indent at every break. ",
+        "Previously the narrow terminal showed a long row followed by a fragment at every host line ending."
     );
     fs::write(
-        linux.home.join("bin/claude"),
+        linux.home.join("bin/codex"),
         r#"#!/bin/sh
 case "$1" in --version) echo 2.0.0; exit 0;; esac
 /bin/stty -echo
@@ -1439,7 +1442,17 @@ while read -r stage wanted_rows wanted_cols; do
         if [ "$size" != "$previous" ]; then
             prompt="input: $stage"
             printf '\033[H\033[2Jconversation %s (%sx%s)' "$stage" "$1" "$2"
-            printf '\r\n%s' '__PARAGRAPH__'
+            /usr/bin/awk -v width="$2" -v message='__PARAGRAPH__' 'BEGIN {
+                n = split(message, words, " "); line = ""; prefix = "› "
+                for (i = 1; i <= n; i++) {
+                    if (length(line) + length(words[i]) + 1 > width - 3) {
+                        printf "\r\n\033[48;5;238m\033[K%s%s\033[0m", prefix, line
+                        prefix = "  "; line = ""
+                    }
+                    line = line (line == "" ? "" : " ") words[i]
+                }
+                printf "\r\n\033[48;5;238m\033[K%s%s\033[0m", prefix, line
+            }'
             printf '\033[%s;1H%s%*s' "$1" "$prompt" "$(($2 - ${#prompt}))" '[Enter]'
             printf '\033[%s;%sH' "$1" "$((${#prompt} + 1))"
             previous=$size
@@ -1486,7 +1499,28 @@ done
                 .iter()
                 .flat_map(|line| line.split_whitespace())
                 .collect();
-            (last.starts_with(&prompt)
+            let mut expected = String::from("› ");
+            let mut native_rows = Vec::new();
+            for word in paragraph.split_whitespace() {
+                if expected.width() + word.len() + usize::from(!expected.ends_with(' '))
+                    >= usize::from(cols)
+                {
+                    native_rows.push(expected);
+                    expected = "  ".to_owned();
+                }
+                if !expected.ends_with(' ') {
+                    expected.push(' ');
+                }
+                expected.push_str(word);
+            }
+            native_rows.push(expected);
+            let start = lines.iter().position(|row| row.starts_with("› "))?;
+            (lines
+                .get(start..start + native_rows.len())?
+                .iter()
+                .zip(&native_rows)
+                .all(|(shown, expected)| shown.trim_end() == expected)
+                && last.starts_with(&prompt)
                 && last.ends_with("[Enter]")
                 && last.len() == usize::from(cols)
                 && lines.iter().any(|row| row.starts_with(&title))
@@ -1516,6 +1550,26 @@ done
     fitted_prompt(&mut viewer, "initial");
     viewer.resize_to(23, 110);
     fitted_prompt(&mut viewer, "initial");
+
+    // Two live panes in one real viewer: the split gutters leave 88 of its
+    // 180 columns for the chat. The host keeps its 184-column PTY.
+    viewer.resize_to(30, 180);
+    viewer.drive(b"\x1b[44;6u", "Split terminal");
+    viewer.drive(b"\x1b[B\r", "LOCAL_SHELL>");
+    viewer.wait_for_frame(
+        b"",
+        "split chat footer and separate shell",
+        Duration::from_secs(5),
+        |screen| {
+            let footer = screen.rows(1, 88).last()?;
+            (footer.starts_with("input: initial") && footer.ends_with("[Enter]")).then_some(())
+        },
+    );
+    viewer.send(b"\x1b[<0;12;6M\x1b[<0;12;6mfromsplit 34 184\r");
+    prompt(&mut host, b"", "fromsplit", (34, 184));
+    viewer.drive(b"\x1b[<0;110;6M\x1b[<0;110;6mexit\r", "input: fromsplit");
+    viewer.resize_to(23, 110);
+    fitted_prompt(&mut viewer, "fromsplit");
 
     // Even typing from the small Mac must leave the full Linux footer at the desktop edge.
     viewer.send(b"attached 34 184\r");
@@ -1711,7 +1765,7 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
     await_status(&mac, "Linux · idle");
 
-    // F4, Personal, the Linux job, m: Linux sends the job, and the Mac fetches it and its chat.
+    // F4, Linux, the job, m: Linux sends the job, and the Mac fetches it and its chat.
     mac_window.drive(b"\x1bOS", "Workspace overview");
     mac_window.drive(b"]", "Linux · idle · claude");
     mac_window.drive(b"j", "m moves the job here");
@@ -1764,3 +1818,6 @@ fn jobs_move_between_paired_windows_with_their_chats() {
 
 #[path = "link/placement.rs"]
 mod placement;
+
+#[path = "link/work_access.rs"]
+mod work_access;

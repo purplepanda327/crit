@@ -24,8 +24,9 @@ Run these steps on the Mac from its existing personal Crit checkout. Keep the cu
    crit link status
    ```
 
-5. Open the same disposable personal chat in each device’s own Crit window. With Linux wider than Ghostty, check the start and end of a long paragraph, the prompt, and the right-hand footer on the Air. Resize Ghostty while the chat is idle, then make Linux the smaller window. Verify that text rewraps, the prompt stays usable, and each footer fits its own pane. Switch the larger window to a different tab and back. Type on both devices and verify the chat continues. The native regression for this sequence is `cargo test --locked --test link linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs`.
+5. Open a disposable Codex chat in both devices’ own Crit windows. Send several sentences in one paragraph so Codex wraps it onto at least three rows on the host. Split the Linux pane side by side, then resize or zoom it. Check the word breaks and message background across the pane, the prompt, the right-hand footer, and input from both devices. Reverse the widths and scroll back while the other device continues typing. The host runs one PTY. Crit fits terminal soft wraps and recognizable Codex transcript continuations locally and keeps the app’s explicit layout for structured rows. The native regression is `cargo test --locked --test link linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs`.
 6. In a disposable personal chat, close the linked tab on the viewing device. Cancel once and verify that the host can still send input. Close it again and confirm the named host. Verify that the same chat closes on the host. Use a fresh disposable chat with the host and viewer reversed for the return direction.
+7. For company chats, configure work access on the direct Workbox–Air pairing and link a disposable work project on both devices. Verify that **F4** opens its live terminal on each trusted device, and that its row on ordinary personal Linux offers status only. [Work chats on Workbox and a MacBook Air](linked-instances-handoff.md#work-chats-on-workbox-and-a-macbook-air)
 
 ## Build and run verification on a Mac
 

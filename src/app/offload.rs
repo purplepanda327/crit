@@ -132,14 +132,31 @@ impl App {
 
     /// The main checkout of the project in `slot`, and the devices that can host the project.
     pub(super) fn link_hosts(&self, slot: Option<usize>) -> Result<(PathBuf, Vec<Host>)> {
-        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
-        let checkout = project
-            .trees
-            .iter()
-            .find(|tree| tree.is_main && tree.is_checkout())
+        let checkout = self
+            .project_at(slot)
+            .main_checkout()
             .context("Open a Git project first")?;
-        let hosts = self.requests()?.hosts(&checkout.path)?;
-        Ok((checkout.path.clone(), hosts))
+        let hosts = self.requests()?.hosts(checkout)?;
+        Ok((checkout.to_owned(), hosts))
+    }
+
+    /// A work job keeps its access boundary after a handoff, even if its project is relinked.
+    fn move_hosts(&self, slot: Option<usize>, session: u64) -> Result<(PathBuf, Vec<Host>)> {
+        let (checkout, mut hosts) = self.link_hosts(slot)?;
+        if let Some(job) = self
+            .link_ids
+            .get(&session)
+            .and_then(|pane| pane.id.as_ref())
+        {
+            let requests = self.requests()?;
+            hosts.retain(|host| {
+                requests
+                    .authorize_local_job(&host.device, job, Some(&checkout))
+                    .is_ok()
+            });
+            anyhow::ensure!(!hosts.is_empty(), "No paired device can run this job.");
+        }
+        Ok((checkout, hosts))
     }
 
     /// What moving pane `id` takes: its project's slot, its agent, what reopens its chat here,
@@ -178,7 +195,7 @@ impl App {
     /// Opens the dialog that moves pane `id` to a paired device.
     pub(super) fn begin_move(&mut self, id: u64) -> Result<()> {
         let (slot, ..) = self.movable(id)?;
-        let (checkout, hosts) = self.link_hosts(slot)?;
+        let (checkout, hosts) = self.move_hosts(slot, id)?;
         let (_, workspace, index) = self.find_session(id).unwrap();
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
         let workspace = &project.workspaces[workspace];
@@ -267,6 +284,7 @@ impl App {
             None => JobId::random()?,
         };
         let requests = self.requests()?;
+        requests.authorize_local_job(&host.device, &job, Some(&checkout))?;
         requests.can_handoff(&job, &host.device)?;
         let (slot, workspace, index) = self
             .find_session(session)
@@ -580,8 +598,18 @@ impl App {
             .unwrap();
         pane.label = label;
         let new = pane.id;
-        self.link_ids.remove(&session);
-        self.link_ids.entry(new).or_default().id = Some(job.clone());
+        let work = self
+            .link_ids
+            .remove(&session)
+            .is_some_and(|source| source.work);
+        self.link_ids.insert(
+            new,
+            PaneJob {
+                id: Some(job.clone()),
+                work,
+                ..PaneJob::default()
+            },
+        );
         self.close_session(slot, workspace, index)
     }
 
@@ -819,7 +847,15 @@ impl App {
         );
         let job = match &opening.claim {
             Some(claim) => claim.handoff.job.clone(),
-            None => opening.request.job_id(),
+            None => {
+                let job = opening.request.job_id();
+                self.requests()?.authorize_local_job(
+                    &opening.device,
+                    &job,
+                    Some(&opening.checkout),
+                )?;
+                job
+            }
         };
         let previous = self.local_job_session(&job);
         if let Some(old) = previous {
@@ -907,7 +943,12 @@ impl App {
             session.label = Some(format!("{} (inherited)", &name[..end]));
         }
         let session = session.id;
-        self.link_ids.entry(session).or_default().id = Some(job.clone());
+        let published = self.link_ids.entry(session).or_default();
+        published.id = Some(job.clone());
+        published.work |= opening
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.handoff.work);
         self.state_dirty = true;
         let awaited = self
             .link_requests
@@ -934,6 +975,29 @@ impl App {
         Ok(job)
     }
 
+    fn authorized_hosted_pane(
+        &mut self,
+        device: &DeviceId,
+        job: &JobId,
+    ) -> Result<(Option<usize>, usize, usize, PathBuf)> {
+        let session = self.local_job_session(job).context("That job has ended.")?;
+        let (slot, workspace, index) = self.find_session(session).context("That job has ended.")?;
+        let requests = self.requests()?;
+        let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+        let ws = &project.workspaces[workspace];
+        let pane = &ws.sessions[index];
+        let checkout = self
+            .link_ids
+            .get_mut(&session)
+            .unwrap()
+            .checkout(project, ws, pane)?;
+        if let Some(main) = project.main_checkout().filter(|main| *main != checkout) {
+            requests.authorize_local_job(device, job, Some(main))?;
+        }
+        requests.authorize_local_job(device, job, Some(checkout))?;
+        Ok((slot, workspace, index, checkout.to_owned()))
+    }
+
     /// A paired device wants to watch the job `job` of this window, in a terminal of `size`
     /// rows and columns. This window's end of the stream is a child process: see
     /// `link::stream`.
@@ -944,10 +1008,7 @@ impl App {
         job: &JobId,
         size: (u16, u16),
     ) -> Result<()> {
-        let (slot, workspace, index) = self
-            .local_job_session(job)
-            .and_then(|id| self.find_session(id))
-            .context("that job has ended")?;
+        let (slot, workspace, index, checkout) = self.authorized_hosted_pane(device, job)?;
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
         let pane = &project.workspaces[workspace].sessions[index];
         anyhow::ensure!(live_link_pane(pane), "that job has ended");
@@ -965,7 +1026,11 @@ impl App {
         cmd.args(["link", "stream"])
             .arg(device.to_string())
             .arg(request.to_string())
-            .stdin(OwnedFd::from(bridge.try_clone()?))
+            .arg(job.as_str());
+        if checkout.is_absolute() {
+            cmd.arg(checkout);
+        }
+        cmd.stdin(OwnedFd::from(bridge.try_clone()?))
             .stdout(OwnedFd::from(bridge))
             .stderr(Stdio::null());
         let requests = self.requests()?;
@@ -992,10 +1057,7 @@ impl App {
         job: &JobId,
         view: &RequestId,
     ) -> Result<crate::terminal::ClosingView> {
-        let (slot, workspace, at) = self
-            .local_job_session(job)
-            .and_then(|session| self.find_session(session))
-            .context("That chat has ended.")?;
+        let (slot, workspace, at, _) = self.authorized_hosted_pane(device, job)?;
         let pane = &self.project_mut(slot).workspaces[workspace].sessions[at];
         anyhow::ensure!(live_link_pane(pane), "That chat has ended.");
         let closing = pane
@@ -1111,27 +1173,27 @@ impl App {
         job: &JobId,
         started: Option<(&str, &str)>,
     ) -> Result<()> {
+        self.refresh_link_jobs();
+        let listed = self
+            .remote_jobs
+            .iter()
+            .find(|listed| &listed.device == device && listed.id == job.as_str());
         anyhow::ensure!(
-            !self.link_is_work(),
-            "Work profiles cannot open remote terminals."
+            self.allows_remote_job(device, listed.is_some_and(|row| row.work)),
+            "This pairing shares only status for this job."
         );
         let existing = self
             .viewer_session(device, job)
             .and_then(|id| self.find_session(id));
         if let Some((slot, workspace, at)) = existing
-            && live_link_pane(&self.project_mut(slot).workspaces[workspace].sessions[at])
+            && live_link_pane(&self.project_at(slot).workspaces[workspace].sessions[at])
         {
             return self.focus_tab(slot, workspace, Some(at));
         }
         let (owner, description) = match started {
             Some(details) => details,
             None => {
-                let listed = self
-                    .remote_jobs
-                    .iter()
-                    .find(|listed| &listed.device == device && listed.id == job.as_str())
-                    .context("That job is no longer listed.")?;
-                anyhow::ensure!(!listed.work, "Work jobs stay in their environment.");
+                let listed = listed.context("That job is no longer listed.")?;
                 anyhow::ensure!(listed.reachable, "{} is not connected.", listed.owner);
                 anyhow::ensure!(
                     listed.state != link::JobState::Stopped,
@@ -1208,8 +1270,8 @@ impl App {
 
     /// A paired device asks for the job `job` of this window.
     fn move_for_peer(&mut self, request: &RequestId, device: &DeviceId, job: &JobId) -> Result<()> {
-        let session = self.local_job_session(job).context("that job has ended")?;
-        let (slot, ..) = self.movable(session)?;
+        let (slot, workspace, index, _) = self.authorized_hosted_pane(device, job)?;
+        let session = self.project_at(slot).workspaces[workspace].sessions[index].id;
         let (checkout, hosts) = self.link_hosts(slot)?;
         let host = hosts
             .into_iter()
@@ -1378,7 +1440,7 @@ impl App {
             self.show_alert(
                 TITLE,
                 format!(
-                    "The session now runs on {}. F4 → Personal lists it.",
+                    "The session now runs on {}. Select its device tab in F4.",
                     host.label
                 ),
             );
@@ -1396,7 +1458,7 @@ impl App {
                 let job = request.job_id();
                 let running = self.remote_jobs.iter().any(|row| {
                     row.device == host.device && row.id == job.as_str()
-                        && row.reachable && !row.work && row.state != link::JobState::Stopped
+                        && row.reachable && self.allows_remote_job(&host.device, row.work) && row.state != link::JobState::Stopped
                 });
                 if running {
                     self.show_remote_launch(token, program, &host, job.as_str());

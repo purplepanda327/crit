@@ -636,6 +636,91 @@ pub(super) fn duplicate(fd: &impl AsRawFd) -> io::Result<OwnedFd> {
     unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) }.try_clone_to_owned()
 }
 
+fn current_pairing(dirs: &Dirs, expected: &Config, peer: &Peer) -> Result<Config> {
+    let current = dirs.config()?.context("link is not initialized")?;
+    ensure!(
+        current.device == expected.device && current.peers.contains(peer),
+        "the pairing changed"
+    );
+    ownership::check_work_capability(dirs, &current, peer)?;
+    Ok(current)
+}
+
+fn can_share_checkout(
+    config: &Config,
+    peer: &Peer,
+    project: &ProjectKey,
+    path: Option<&str>,
+) -> bool {
+    config.can_share_project(peer, project)
+        && path
+            .is_none_or(|path| peer.allows_job(config.work, config.work_checkout(Path::new(path))))
+}
+
+fn authorize_project(
+    config: &Config,
+    peer: &Peer,
+    project: &ProjectKey,
+    path: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        can_share_checkout(config, peer, project, path),
+        "this project cannot be shared with that device"
+    );
+    Ok(())
+}
+
+/// A download or report must still match the offer and its current authorization.
+fn transfer_checkout(
+    dirs: &Dirs,
+    config: &Config,
+    peer: &Peer,
+    snapshot: &SnapshotId,
+    action: &Action,
+) -> Result<String> {
+    ensure!(peer.can_control(config.work), "this pairing is status-only");
+    let offered = |project: Option<&ProjectKey>| {
+        dirs.offer(&peer.device, snapshot)?
+            .filter(|offer| {
+                project.is_none_or(|key| offer.project == *key)
+                    && can_share_checkout(config, peer, &offer.project, Some(&offer.checkout))
+                    && peer.allows_job(config.work, offer.work)
+            })
+            .context("that snapshot is not on offer")
+    };
+    let linked = |project: &ProjectKey| -> Result<&Project> {
+        authorize_project(config, peer, project, None)?;
+        config
+            .projects
+            .iter()
+            .find(|linked| linked.key == *project)
+            .context(NOT_LINKED)
+    };
+    Ok(match action {
+        Action::Fetch(project) => linked(project)?.path.clone(),
+        Action::Upload(project) => offered(Some(project))?.checkout,
+        Action::Install(project, path) => {
+            let repository = worktree::discover(Path::new(&linked(project)?.path))?;
+            ensure!(
+                worktree::list(&repository)?
+                    .iter()
+                    .any(|tree| tree.is_checkout() && tree.path == Path::new(path)),
+                "that folder is not a checkout of the project"
+            );
+            path.clone()
+        }
+        Action::Chat => {
+            let offer = offered(None)?;
+            ensure!(offer.chat, "no chat is on offer");
+            offer.checkout
+        }
+        Action::Report(outcome) => {
+            ensure!(outcome.valid(), "invalid outcome");
+            offered(None)?.checkout
+        }
+    })
+}
+
 /// Serves one transfer request and returns when its Git process has finished.
 pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
     request: Accepted<'_>,
@@ -649,44 +734,8 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
         snapshot,
         action,
     } = request;
-    let prepared = (|| -> Result<String> {
-        ensure!(
-            !config.work && !peer.work,
-            "work profiles do not exchange projects"
-        );
-        let offered = |project: Option<&ProjectKey>| {
-            dirs.offer(&peer.device, &snapshot)?
-                .filter(|offer| project.is_none_or(|project| offer.project == *project))
-                .context("that snapshot is not on offer")
-        };
-        Ok(match &action {
-            Action::Fetch(project) => {
-                let linked = config.projects.iter().find(|linked| linked.key == *project);
-                linked.context(NOT_LINKED)?.path.clone()
-            }
-            Action::Upload(project) => offered(Some(project))?.checkout,
-            Action::Install(project, path) => {
-                let linked = config.projects.iter().find(|linked| linked.key == *project);
-                let repository = worktree::discover(Path::new(&linked.context(NOT_LINKED)?.path))?;
-                ensure!(
-                    worktree::list(&repository)?
-                        .iter()
-                        .any(|tree| tree.is_checkout() && tree.path == Path::new(path)),
-                    "that folder is not a checkout of the project"
-                );
-                path.clone()
-            }
-            Action::Chat => {
-                let offer = offered(None)?;
-                ensure!(offer.chat, "no chat is on offer");
-                offer.checkout
-            }
-            Action::Report(outcome) => {
-                ensure!(outcome.valid(), "invalid outcome");
-                offered(None)?.checkout
-            }
-        })
-    })();
+    let prepared = current_pairing(dirs, &config, &peer)
+        .and_then(|current| transfer_checkout(dirs, &current, &peer, &snapshot, &action));
     let deadline = Instant::now() + timing.handshake;
     let checkout = match prepared {
         Ok(checkout) => checkout,
@@ -957,9 +1006,10 @@ fn without_chat(path: &str) -> String {
 fn offer(
     dirs: &Dirs,
     peer: &Peer,
-    project: Project,
+    project: &Project,
     id: &SnapshotId,
     chat: Option<&[(String, Vec<u8>)]>,
+    work: bool,
 ) -> Result<Outcome> {
     // The chat is in place before the peer hears of the offer.
     let offered = chat
@@ -971,9 +1021,10 @@ fn offer(
                 &peer.device,
                 id,
                 &Offer {
-                    project: project.key,
-                    checkout: project.path,
+                    project: project.key.clone(),
+                    checkout: project.path.clone(),
                     chat: chat.is_some(),
+                    work,
                 },
             )
         });
@@ -1017,18 +1068,22 @@ pub(super) fn send(
         .iter()
         .find(|peer| chosen(peer))
         .context("no peer with that label")?;
-    ensure!(
-        !config.work && !peer.work,
-        "work profiles do not exchange projects"
-    );
+    ownership::check_work_capability(dirs, &config, peer)?;
     let checkout = worktree::discover(path)?.root;
     let project = projects::identify(&checkout)?;
+    authorize_project(&config, peer, &project.key, Some(&project.path))?;
     let name = projects::name(&project.path).to_owned();
     let id = SnapshotId::random()?;
     let grant = match (job, chat) {
-        (Some(moving), Some((kind, _))) => {
-            Some(ownership::prepare(dirs, &config, peer, moving, &id, kind)?)
-        }
+        (Some(moving), Some((kind, _))) => Some(ownership::prepare(
+            dirs,
+            &config,
+            peer,
+            moving,
+            &project.key,
+            &id,
+            kind,
+        )?),
         (None, None) => None,
         _ => bail!("a chat transfer requires the stable job ID"),
     };
@@ -1045,11 +1100,26 @@ pub(super) fn send(
         }
         None => None,
     };
+    let work =
+        config.project_is_work(&project.key) || grant.as_ref().is_some_and(|grant| grant.work);
+    let authorized = || -> Result<()> {
+        let current = current_pairing(dirs, &config, peer)?;
+        authorize_project(&current, peer, &project.key, Some(&project.path))?;
+        ensure!(
+            peer.allows_job(current.work, work),
+            "this device cannot receive work chats"
+        );
+        Ok(())
+    };
     snapshot(&checkout, &id)?;
-    let outcome = if peer.command.is_some() {
+    let outcome = authorized().and_then(|()| {
+        if peer.command.is_none() {
+            return offer(dirs, peer, &project, &id, files.as_deref(), work);
+        }
         push(&config, peer, &checkout, &project.key, &id, timing).and_then(|outcome| {
             match (outcome, &files) {
                 (Outcome::Landed { path, branch, .. }, Some(files)) => {
+                    authorized()?;
                     send_chat(&config, peer, &project.key, &id, &path, files, timing)
                         .with_context(|| without_chat(&path))?;
                     Ok(Outcome::Landed {
@@ -1062,9 +1132,7 @@ pub(super) fn send(
                 (outcome, _) => Ok(outcome),
             }
         })
-    } else {
-        offer(dirs, peer, project, &id, files.as_deref())
-    };
+    });
     discard(&checkout, &id);
     let outcome = outcome.with_context(|| format!("sending to {}", peer.label))?;
     if let Some(grant) = &grant
@@ -1074,7 +1142,7 @@ pub(super) fn send(
             checkpoint.as_ref() == Some(&id),
             "the peer did not acknowledge the chat checkpoint"
         );
-        ownership::acknowledged(dirs, peer, grant)?;
+        ownership::acknowledged(dirs, peer, grant, &project.key)?;
     }
     Ok(Sent {
         project: name,
@@ -1098,7 +1166,8 @@ pub(super) fn pull(
         .iter()
         .find(|peer| peer.device == *device)
         .context("unknown link peer")?;
-    ensure!(!config.work && !peer.work, "link refused");
+    ownership::check_work_capability(dirs, &config, peer)?;
+    authorize_project(&config, peer, project, None)?;
     let outcome = Outcome::of((|| {
         let linked = config.projects.iter().find(|linked| linked.key == *project);
         let checkout = Path::new(&linked.context(NOT_LINKED)?.path);
@@ -1130,6 +1199,7 @@ pub(super) fn pull(
                 checkpoint: None,
                 ..
             } if chat => {
+                authorize_project(&current_pairing(dirs, &config, peer)?, peer, project, None)?;
                 fetch_chat(dirs, &config, peer, id, project, &path, timing)
                     .with_context(|| without_chat(&path))?;
                 let snapshot = verify_landing(dirs, peer, id, project, Path::new(&path))?;
@@ -1145,6 +1215,7 @@ pub(super) fn pull(
             landed => Ok(landed),
         }
     })());
+    authorize_project(&current_pairing(dirs, &config, peer)?, peer, project, None)?;
     let report = Request::Report {
         version: VERSION,
         device: &config.device,

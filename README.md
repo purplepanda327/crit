@@ -24,11 +24,11 @@ Closing the terminal tab or window ends a plain `crit` session and releases its 
 
 | Action | How |
 | --- | --- |
-| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked personal project, **This checkout · automatic host** picks a ready device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
-| See what’s running | Press **F4** for projects, workspaces, and live pane previews. Open **Tools** to manage Compose services and checks. |
-| See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Filtering leaves your current pane focused. Click a personal chat to use it on its host; Work chats on other profiles are status-only. **F4**, then **a**, lists all jobs. See [Linked environments](docs/linked-instances-handoff.md). |
-| Move a job to another device | In **F4**, select a session and press **m** to send it, with its checkout and chat, to a paired device. On a **Personal** row, **m** brings that job here. |
-| Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake personal peer before Crit quits. Inherited chats keep their job IDs and appear with **(inherited)**. |
+| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
+| See what’s running | Press **F4**. **Local** shows projects, workspaces, live pane previews, and tools. Click a paired device’s name or press `[` and `]` to browse its jobs. |
+| See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. **F4**, then **a**, lists all jobs. See [Linked environments](docs/linked-instances-handoff.md). |
+| Move a job to another device | In **F4 → Local**, select a session and press **m** to send it with its checkout and chat. To bring a job here, select its device tab and press **m** on the job. Work projects can move between Workbox and a trusted MacBook Air. |
+| Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |

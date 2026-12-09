@@ -10,13 +10,15 @@ pub(in crate::app) struct Drain {
 
 impl App {
     pub(crate) fn offers_shutdown_handoff(&self) -> bool {
-        self.link.as_ref().is_some_and(|w| w.publisher.is_some()) && !self.link_is_work()
+        self.link.as_ref().is_some_and(|w| w.publisher.is_some())
+            && (!self.link_is_work() || self.chat_strip.peers.iter().any(|p| p.work_trusted))
     }
 
     pub(in crate::app) fn begin_shutdown_handoff(&mut self, budget: Duration) {
         if self.link.as_ref().is_some_and(|w| w.drain.is_some()) {
             return;
         }
+        self.refresh_link_jobs();
         if !self.offers_shutdown_handoff() {
             self.should_quit = true;
             return;
@@ -73,7 +75,7 @@ impl App {
             let Ok((slot, ..)) = self.movable(session) else {
                 continue;
             };
-            let Ok((checkout, hosts)) = self.link_hosts(slot) else {
+            let Ok((checkout, hosts)) = self.move_hosts(slot, session) else {
                 continue;
             };
             let Some(host) = link::execution_host(&hosts, None) else {

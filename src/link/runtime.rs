@@ -1,20 +1,22 @@
 use super::{
-    DeviceId, JobState, Published,
+    DeviceId, JobState, ProjectKey, Published,
     protocol::{self, Timing},
-    store::{ActivityWatch, Dirs, Peer, PeerWatch, Subscription, WindowActivity},
+    store::{
+        ActivityWatch, Config, ConfigWatch, Dirs, Peer, PeerWatch, Subscription, WindowActivity,
+    },
     transport::{Stop, wait},
 };
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
-    os::unix::net::UnixStream,
-    path::Path,
+    os::unix::{fs::MetadataExt, net::UnixStream},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub struct Runtime {
@@ -22,9 +24,89 @@ pub struct Runtime {
     leader: Arc<AtomicBool>,
     window: WindowActivity,
     inventory: ActivityWatch,
+    work_config: ConfigWatch,
+    work_checkouts: WorkCheckouts,
     dirs: Dirs,
     work: bool,
     published: Vec<Published>,
+}
+
+struct CheckoutKey {
+    git_file: Option<(u64, u64)>,
+    common_dir: Option<PathBuf>,
+    fingerprint: Option<u64>,
+    checked: Instant,
+    /// An inspection error differs from a confirmed ordinary folder or unborn repository.
+    key: Result<Option<ProjectKey>, ()>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkCheckouts {
+    config: Option<Config>,
+    keys: HashMap<PathBuf, CheckoutKey>,
+}
+
+impl WorkCheckouts {
+    pub(crate) fn has_marked(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| !config.work_projects.is_empty())
+    }
+
+    /// Cache ancestry by checkout, including for agents launched outside their workspace.
+    /// A failed inspection hides its row until the checkout, config, or retry deadline changes.
+    pub(crate) fn classify(&mut self, path: &Path) -> Option<bool> {
+        let Some(config) = self.config.as_ref().filter(|c| !c.work_projects.is_empty()) else {
+            return Some(false);
+        };
+        if config
+            .work_projects
+            .iter()
+            .any(|project| path.starts_with(&project.path))
+        {
+            return Some(true);
+        }
+        let git = path.join(".git");
+        let metadata = git.metadata().ok();
+        let git_file = metadata.as_ref().map(|m| (m.dev(), m.ino()));
+        let key = self.keys.get(path);
+        let now = Instant::now();
+        let reusable = key.is_some_and(|key| {
+            key.git_file == git_file
+                && key.fingerprint
+                    == key
+                        .common_dir
+                        .as_deref()
+                        .and_then(crate::worktree::history_fingerprint)
+                && ((key.fingerprint.is_some() && matches!(key.key, Ok(Some(_))))
+                    || now.duration_since(key.checked) < Duration::from_secs(30))
+        });
+        if !reusable {
+            let common_dir = if metadata.is_some_and(|m| m.is_dir()) {
+                Some(git)
+            } else {
+                crate::worktree::discover_optional(path)
+                    .ok()
+                    .flatten()
+                    .map(|repo| repo.common_dir)
+            };
+            let fingerprint = common_dir
+                .as_deref()
+                .and_then(crate::worktree::history_fingerprint);
+            self.keys.insert(
+                path.to_owned(),
+                CheckoutKey {
+                    git_file,
+                    common_dir,
+                    fingerprint,
+                    checked: now,
+                    key: super::checkout_key(path).map_err(|_| ()),
+                },
+            );
+        }
+        let key = self.keys.get(path)?.key.as_ref().ok()?;
+        Some(key.as_ref().is_some_and(|key| config.project_is_work(key)))
+    }
 }
 
 impl super::Runtime {
@@ -93,6 +175,8 @@ impl super::Runtime {
             leader,
             window,
             inventory: dirs.watch_activity(),
+            work_config: dirs.watch_config(),
+            work_checkouts: WorkCheckouts::default(),
             dirs,
             work: config.work,
             published: jobs,
@@ -101,6 +185,17 @@ impl super::Runtime {
 
     pub fn work(&self) -> bool {
         self.work
+    }
+
+    pub(crate) fn work_checkouts(&mut self) -> Result<&mut WorkCheckouts> {
+        if self.work_config.changed()? {
+            self.work_checkouts.config = None;
+            self.work_checkouts.keys.clear();
+        }
+        if self.work_checkouts.config.is_none() {
+            self.work_checkouts.config = self.dirs.config()?;
+        }
+        Ok(&mut self.work_checkouts)
     }
 
     pub fn accepts_starts(&self) -> bool {
@@ -129,6 +224,9 @@ impl super::Runtime {
             return Ok(());
         }
         protocol::validate_inventory(&mut jobs, self.work)?;
+        if !self.work {
+            self.dirs.classify_jobs(&mut jobs)?;
+        }
         if self.published != jobs {
             self.window.write(&jobs)?;
             self.published = jobs;
@@ -245,5 +343,39 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.cancel();
         let _ = self.thread.take().unwrap().join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_classification_reuses_the_checkout_key_until_git_metadata_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        assert!(
+            crate::worktree::git(path)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = serde_json::from_value(serde_json::json!({
+            "device": "0".repeat(32), "work": false, "peers": [],
+            "work_projects": [{"key": "1".repeat(40), "path": path.join("elsewhere")}]
+        }))
+        .unwrap();
+        let mut checkouts = WorkCheckouts {
+            config: Some(config),
+            ..Default::default()
+        };
+        assert_eq!(checkouts.classify(path), Some(false));
+        let first = checkouts.keys[path].checked;
+        assert_eq!(checkouts.classify(path), Some(false));
+        assert_eq!(checkouts.keys[path].checked, first);
+        std::fs::write(path.join(".git/HEAD"), "ref: refs/heads/company\n").unwrap();
+        assert_eq!(checkouts.classify(path), Some(false));
+        assert_ne!(checkouts.keys[path].checked, first);
     }
 }

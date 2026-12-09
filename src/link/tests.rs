@@ -80,6 +80,7 @@ fn install_peer(dirs: &Dirs, label: &str, device: &str, work: bool, command: Opt
             label: label.to_owned(),
             device: device.parse().unwrap(),
             work,
+            work_trusted: false,
             key: KEY.into(),
             command,
         },
@@ -811,7 +812,156 @@ fn linked_projects_match_a_peers_by_first_commit_and_each_session_starts_without
 }
 
 #[test]
-fn work_profiles_neither_link_projects_nor_learn_a_peers() {
+fn a_mixed_mac_grants_one_pair_and_keeps_work_classification_after_unlink() {
+    let (_tmp, mac) = dirs();
+    init(&mac, false);
+    install_peer(&mac, "Workbox", CALLER, true, None);
+    install_peer(&mac, "Linux", OTHER, false, None);
+    let legacy = fs::read(mac.config.join("link.json")).unwrap();
+    mac.trust_work("Workbox", true).unwrap();
+    assert_eq!(legacy, fs::read(mac.config.join("link.json")).unwrap());
+    assert!(mac.trust_work("Linux", true).is_err());
+    let config = mac.config().unwrap().unwrap();
+    let workbox = &config.peers[0];
+    assert!(workbox.work_trusted);
+    assert!(!mac.work_ready(workbox).unwrap());
+
+    let work = project(PROJECT, "/air/company");
+    let personal = project(OTHER_PROJECT, "/air/home");
+    mac.link_classified_project(work.clone(), true).unwrap();
+    mac.link_project(personal.clone()).unwrap();
+    let requests = Requests { dirs: mac.clone() };
+    let device = CALLER.parse().unwrap();
+    assert!(
+        requests
+            .start(&device, Path::new(&work.path), None, "codex", None)
+            .is_err()
+    );
+    let timing = Timing {
+        tick: Duration::from_millis(4),
+        ..Timing::DEFAULT
+    };
+    for (label, device, allowed, expected) in [
+        ("Workbox", CALLER, true, &work),
+        ("Linux", OTHER, false, &personal),
+    ] {
+        let (mut client, session) = server(&mac, timing, NOW);
+        let mut msg = hello(device, KEY);
+        msg["work_access"] = json!(true);
+        msg["handoff"] = json!(true);
+        send(&mut client, &msg);
+        let welcome = recv(&mut client);
+        assert_eq!(
+            welcome["work_access"].as_bool().unwrap_or(false),
+            allowed,
+            "{label}"
+        );
+        assert_eq!(recv(&mut client)["type"], "jobs");
+        assert_eq!(recv(&mut client)["projects"], json!([expected]));
+        client.get_mut().shutdown(Shutdown::Write).unwrap();
+        session.join().unwrap().unwrap();
+    }
+    assert!(mac.work_ready(workbox).unwrap());
+    mac.trust_work("Workbox", false).unwrap();
+    assert!(!mac.work_ready(workbox).unwrap());
+    mac.unlink_project(&work.path).unwrap();
+    let config = mac.config().unwrap().unwrap();
+    assert!(config.project_is_work(&work.key));
+    assert!(!config.can_share_project(&config.peers[1], &work.key));
+
+    let job = published(CALLER, true);
+    mac.classify_jobs(&mut [job.clone()]).unwrap();
+    let mut restored = [published(CALLER, false)];
+    mac.classify_jobs(&mut restored).unwrap();
+    assert!(restored[0].work);
+    assert!(
+        Requests { dirs: mac.clone() }
+            .authorize_local_job(&OTHER.parse().unwrap(), &job.id, None)
+            .is_err()
+    );
+    mac.unpair("Workbox").unwrap();
+    install_peer(&mac, "Workbox", CALLER, true, None);
+    assert!(
+        !mac.config()
+            .unwrap()
+            .unwrap()
+            .peers
+            .last()
+            .unwrap()
+            .work_trusted
+    );
+}
+
+#[test]
+fn mixed_profile_personal_views_allow_plain_and_empty_folders_and_protect_work_history() {
+    let (temp, mac) = dirs();
+    let root = temp.path().canonicalize().unwrap();
+    init(&mac, false);
+    install_peer(&mac, "Linux", OTHER, false, None);
+    let git = |cwd: &Path, args: &[&str]| {
+        let mut cmd = crate::worktree::git(cwd);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Crit Test",
+                "-c",
+                "user.email=crit@example.invalid",
+            ])
+            .args(args);
+        crate::worktree::checked(&mut cmd, "prepare test checkout").unwrap();
+    };
+    git(&root, &["init", "-q", "company"]);
+    let company = root.join("company");
+    git(
+        &company,
+        &["commit", "-q", "--allow-empty", "-m", "company fixture"],
+    );
+    mac.link_classified_project(projects::identify(&company).unwrap(), true)
+        .unwrap();
+    git(&root, &["clone", "-q", "company", "second-clone"]);
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--depth=1",
+            "company",
+            "shallow",
+        ],
+    );
+    git(&root, &["init", "-q", "empty"]);
+    fs::create_dir(root.join("personal")).unwrap();
+    fs::create_dir_all(root.join("unreadable/.git")).unwrap();
+    let requests = Requests { dirs: mac.clone() };
+    let linux = OTHER.parse().unwrap();
+    let job = published(CALLER, false).id;
+    let view = |path: &Path| requests.authorize_local_job(&linux, &job, Some(path));
+    view(&root.join("personal")).unwrap();
+    view(&root.join("empty")).unwrap();
+    git(
+        &root.join("empty"),
+        &["commit", "-q", "--allow-empty", "-m", "personal fixture"],
+    );
+    view(&root.join("empty")).unwrap();
+    for path in ["company", "second-clone", "shallow", "unreadable"] {
+        assert!(view(&root.join(path)).is_err(), "{path}");
+    }
+    git(
+        &root.join("second-clone"),
+        &["checkout", "-q", "--orphan", "draft"],
+    );
+    assert!(view(&root.join("second-clone")).is_err());
+    fs::rename(company.join(".git"), root.join("relocated-git")).unwrap();
+    fs::create_dir(company.join("component")).unwrap();
+    assert!(view(&company.join("component")).is_err());
+    mac.classify_jobs(&mut [published(CALLER, true)]).unwrap();
+    assert!(view(&root.join("personal")).is_err());
+}
+
+#[test]
+fn unapproved_work_profiles_neither_link_projects_nor_learn_a_peers() {
     let (_tmp, work) = dirs();
     init(&work, true);
     let error = work
@@ -856,6 +1006,40 @@ fn work_profiles_neither_link_projects_nor_learn_a_peers() {
         }]
     );
     assert!(!dirs.root.join("projects").exists());
+}
+
+#[test]
+fn a_queued_start_is_refused_locally_after_its_project_becomes_work() {
+    let (_tmp, mac) = dirs();
+    init(&mac, false);
+    install_peer(&mac, "Linux", CALLER, false, None);
+    let checkout = project(PROJECT, "/air/checkout");
+    mac.link_project(checkout.clone()).unwrap();
+    let requests = Requests { dirs: mac.clone() };
+    let device = CALLER.parse().unwrap();
+    let request = requests
+        .start(&device, Path::new(&checkout.path), None, "codex", None)
+        .unwrap();
+    mac.link_classified_project(checkout, true).unwrap();
+
+    let (mut client, session) = server(&mac, Timing::DEFAULT, SystemTime::now());
+    send(&mut client, &hello(CALLER, KEY));
+    assert_eq!(recv(&mut client)["type"], "welcome");
+    assert_eq!(recv(&mut client)["type"], "jobs");
+    await_condition(|| {
+        requests.inbox(false, |_| false, |r| r == &request).unwrap().iter().any(|note|
+        matches!(note, Inbound::Answer { ok: false, request: denied, .. } if denied == &request))
+    });
+    client.get_mut().shutdown(Shutdown::Write).unwrap();
+    let mut line = String::new();
+    while client.read_line(&mut line).unwrap() != 0 {
+        assert_ne!(
+            serde_json::from_str::<Value>(&line).unwrap()["type"],
+            "start"
+        );
+        line.clear();
+    }
+    session.join().unwrap().unwrap();
 }
 
 fn recv_type(socket: &mut BufReader<UnixStream>, wanted: &str) -> Value {
@@ -1060,9 +1244,11 @@ fn a_work_peer_cannot_start_move_or_close_a_job() {
             .to_string()
             .contains("Work")
     );
-    requests
-        .start(&device, Path::new("/mac/crit"), None, "codex", None)
-        .unwrap();
+    assert!(
+        requests
+            .start(&device, Path::new("/mac/crit"), None, "codex", None)
+            .is_err()
+    );
     let timing = Timing {
         tick: Duration::from_millis(3),
         heartbeat: Duration::from_millis(3),

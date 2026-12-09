@@ -3,6 +3,7 @@
 use ratatui::layout::Position;
 use std::ops::Range;
 
+mod grid;
 mod transcript;
 
 pub(super) fn recognizable_codex(screen: &vt100::Screen) -> bool {
@@ -102,15 +103,21 @@ impl ViewRow {
 pub(crate) struct FittedView {
     /// An independent screen, including styles, OSC 8 links, wide cells and soft wraps.
     pub screen: vt100::Screen,
-    rows: Vec<ViewRow>,
+    map: CellMap,
     source_size: (u16, u16),
     history: usize,
     requested_offset: Option<usize>,
+    requested_column: Option<usize>,
     /// Scrollbar units are rows at this viewer's width. While live, earlier unvisited
     /// history contributes one unit per physical row until it is opened.
     pub offset: usize,
     pub max_offset: usize,
     pub native_offset: usize,
+}
+
+enum CellMap {
+    Lines(Vec<ViewRow>),
+    Grid(grid::GridView),
 }
 
 impl FittedView {
@@ -119,11 +126,15 @@ impl FittedView {
         height: u16,
         width: u16,
         offset: Option<usize>,
+        column: Option<usize>,
         codex: bool,
     ) -> Option<Self> {
         let (source_height, source_width) = screen.size();
         if width == 0 || height == 0 || (source_width == width && source_height == height) {
             return None;
+        }
+        if !(codex && transcript::active_composer(screen)) && grid::is_grid(screen) {
+            return Some(grid::fit(screen, height, width, offset, column));
         }
         let history = screen.history_rows();
         // The common case never walks historic cells during a live repaint. Only an
@@ -230,33 +241,56 @@ impl FittedView {
         );
         Some(Self {
             screen: displayed,
-            rows,
+            map: CellMap::Lines(rows),
             source_size: screen.size(),
             history,
             requested_offset: offset,
+            requested_column: column,
             offset: bottom - top,
             max_offset: bottom + if include_history { 0 } else { history },
             native_offset,
         })
     }
 
-    pub fn matches(&self, height: u16, width: u16, offset: Option<usize>) -> bool {
-        self.screen.size() == (height, width) && self.requested_offset == offset
+    pub fn matches(
+        &self,
+        height: u16,
+        width: u16,
+        offset: Option<usize>,
+        column: Option<usize>,
+    ) -> bool {
+        self.screen.size() == (height, width)
+            && self.requested_offset == offset
+            && self.requested_column == column
+    }
+
+    pub(super) fn columns(&self) -> Option<(usize, usize)> {
+        match &self.map {
+            CellMap::Grid(grid) => Some((grid.left, grid.max_left)),
+            _ => None,
+        }
     }
 
     pub(super) fn selection(&self, selection: &mut crate::selection::Selection) {
-        for (y, row) in self.rows.iter().enumerate() {
-            selection.set_text_range(y, row.text_start, row.text_end);
+        if let CellMap::Lines(rows) = &self.map {
+            for (y, row) in rows.iter().enumerate() {
+                selection.set_text_range(y, row.text_start, row.text_end);
+            }
         }
     }
 
     /// Only real cells of the live PTY have application mouse coordinates.
     pub fn source(&self, x: u16, y: u16) -> Option<Position> {
-        let displayed = self.rows.get(usize::from(y))?;
-        if displayed.synthetic || x < displayed.text_start {
-            return None;
-        }
-        let (row, column) = displayed.source(x)?;
+        let (row, column) = match &self.map {
+            CellMap::Lines(rows) => {
+                let displayed = rows.get(usize::from(y))?;
+                if displayed.synthetic || x < displayed.text_start {
+                    return None;
+                }
+                displayed.source(x)?
+            }
+            CellMap::Grid(grid) => grid.source(x, y)?,
+        };
         let row = u16::try_from(row.checked_sub(self.history)?).ok()?;
         (row < self.source_size.0 && column < self.source_size.1)
             .then_some(Position::new(column, row))
@@ -523,7 +557,8 @@ mod tests {
         );
         assert!(parser.screen().row_wrapped(0));
         let body = Rect::new(0, 0, 4, 9);
-        let fit = FittedView::new(parser.screen(), body.height, body.width, None, false).unwrap();
+        let fit =
+            FittedView::new(parser.screen(), body.height, body.width, None, None, false).unwrap();
         assert_eq!(fit.screen.contents(), text);
         let wide = fit.screen.cell(1, 0).unwrap();
         assert_eq!(wide.contents(), "界");
@@ -548,7 +583,7 @@ mod tests {
     fn a_fullscreen_box_its_color_bar_and_its_prompt_fit_between_both_edges() {
         let mut parser = vt100::Parser::new(10, 32, 0);
         parser.process(format!("\x1b[?1049h╭{}╮\x1b[6;1H\x1b[44m\x1b[2K\x1b[0m\x1b[10;1Hask>\x1b[10;28H[Tab]\x1b[10;6H", "─".repeat(30)).as_bytes());
-        let fit = FittedView::new(parser.screen(), 3, 14, None, false).unwrap();
+        let fit = FittedView::new(parser.screen(), 3, 14, None, None, false).unwrap();
         assert!(fit.screen.alternate_screen());
         assert_eq!(
             fit.screen.rows(0, 14).next().unwrap(),
@@ -564,11 +599,59 @@ mod tests {
     }
 
     #[test]
+    fn a_picker_keeps_its_frame_and_focus_below_a_wider_section_on_either_buffer() {
+        for alternate in [false, true] {
+            let mut parser = vt100::Parser::new(11, 46, 0);
+            if alternate {
+                parser.process(b"\x1b[?1049h");
+            }
+            parser.process(b"\x1b[?25l0123456789012345678901234567890123456789012345\r\nsecond line\r\nthird line");
+            parser.process(format!("\x1b[5;6H╭{}╮\x1b[6;6H│ ❯ First\x1b[6;40H│\x1b[7;6H│   Second\x1b[7;40H│\x1b[8;6H╰{}╯\x1b[11;5HEsc closes picker", "─".repeat(33), "─".repeat(33)).as_bytes());
+            let view = FittedView::new(parser.screen(), 5, 22, None, None, false).unwrap();
+            let lines: Vec<_> = view.screen.rows(0, 22).collect();
+            let first = lines.iter().position(|s| s.contains("❯ First")).unwrap();
+            assert!(lines[first + 1].contains("Second"));
+            let edges: Vec<_> = (first - 1..=first + 2)
+                .map(|y| {
+                    (0..22)
+                        .rev()
+                        .find(|&x| {
+                            matches!(
+                                view.screen.cell(y as u16, x).unwrap().contents(),
+                                "╮" | "│" | "╯"
+                            )
+                        })
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(edges, vec![edges[0]; 4]);
+            assert_eq!(
+                view.source(edges[0], first as u16),
+                Some(Position::new(39, 5))
+            );
+        }
+    }
+
+    #[test]
+    fn dense_grid_preserves_wide_glyph_boundaries_and_original_history_columns() {
+        let mut parser = vt100::Parser::new(4, 16, 8);
+        parser.process("history-01234567\r\n\r\n\r\n\r\n\x1b[H0123456789abcdef\x1b[2;1H│ 界abcdefg   │\x1b[3;1H│ right      │".as_bytes());
+        let clipped = FittedView::new(parser.screen(), 4, 7, None, Some(3), false).unwrap();
+        assert_eq!(clipped.screen.cell(1, 0).unwrap().contents(), "");
+        assert_eq!(clipped.source(0, 1), None);
+        assert_eq!(clipped.source(1, 1), Some(Position::new(4, 1)));
+        let history =
+            FittedView::new(parser.screen(), 4, 7, Some(usize::MAX), Some(8), false).unwrap();
+        assert_eq!(history.screen.rows(0, 7).next().unwrap(), "0123456");
+        assert_eq!(history.source(3, 0), None);
+    }
+
+    #[test]
     fn rewrapping_code_keeps_leading_indentation_and_normal_word_spaces() {
         let mut parser = vt100::Parser::new(4, 40, 0);
         let code = "        print('a   long sentence here')";
         parser.process(code.as_bytes());
-        let fit = FittedView::new(parser.screen(), 5, 19, None, false).unwrap();
+        let fit = FittedView::new(parser.screen(), 5, 19, None, None, false).unwrap();
         assert_eq!(fit.screen.contents(), code);
     }
 
@@ -578,13 +661,13 @@ mod tests {
         parser.process("• First reply\r\n\r\n• Edited main.rs\r\n\r\n• Second reply\r\n\r\n› Next question\r\n\r\nask> ".as_bytes());
         let source = parser.screen();
         for codex in [false, true] {
-            let fit = FittedView::new(source, 5, 32, None, codex).unwrap();
+            let fit = FittedView::new(source, 5, 32, None, None, codex).unwrap();
             assert_eq!(
                 fit.screen.contents(),
                 "• Second reply\n\n› Next question\n\nask> "
             );
             assert_eq!(fit.screen.cursor_position(), (4, 5));
-            let top = FittedView::new(source, 5, 32, Some(fit.max_offset), codex).unwrap();
+            let top = FittedView::new(source, 5, 32, Some(fit.max_offset), None, codex).unwrap();
             assert_eq!(
                 top.screen.contents(),
                 "• First reply\n\n• Edited main.rs\n\n• Second reply"
@@ -603,7 +686,8 @@ mod tests {
             .as_bytes(),
         );
         let body = Rect::new(0, 0, 24, 9);
-        let fit = FittedView::new(parser.screen(), body.height, body.width, None, true).unwrap();
+        let fit =
+            FittedView::new(parser.screen(), body.height, body.width, None, None, true).unwrap();
         let shown: Vec<_> = fit.screen.rows(0, body.width).collect();
         let first = shown.iter().position(|line| line.contains("58 +")).unwrap();
         let next = shown.iter().position(|line| line.contains("59 -")).unwrap();
@@ -636,7 +720,7 @@ mod tests {
     fn a_larger_view_stretches_the_frame_and_keeps_new_cells_out_of_mouse_input() {
         let mut parser = vt100::Parser::new(5, 20, 0);
         parser.process(format!("\x1b[?1049h╭{}╮\x1b[2;1H│\x1b[2;20H│\x1b[3;1H│\x1b[3;20H│\x1b[4;1H│\x1b[4;20H│\x1b[5;1Hask>\x1b[5;16H[Tab]\x1b[5;6H", "─".repeat(18)).as_bytes());
-        let fit = FittedView::new(parser.screen(), 9, 39, None, false).unwrap();
+        let fit = FittedView::new(parser.screen(), 9, 39, None, None, false).unwrap();
         let rows: Vec<_> = fit.screen.rows(0, 39).collect();
         assert_eq!(rows[0], format!("╭{}╮", "─".repeat(37)));
         for line in &rows[1..8] {
@@ -683,7 +767,8 @@ mod tests {
             ),
         ] {
             let body = Rect::new(0, 0, width, 14);
-            let fit = FittedView::new(parser.screen(), body.height, width, None, true).unwrap();
+            let fit =
+                FittedView::new(parser.screen(), body.height, width, None, None, true).unwrap();
             let mut rows = fit.screen.rows(0, width);
             for (y, expected) in expected.iter().enumerate() {
                 assert_eq!(rows.next().unwrap().trim_end(), *expected);
@@ -712,12 +797,30 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_banner_keeps_chat_reflow_until_focus_moves_to_a_picker() {
+        let mut parser = vt100::Parser::new(10, 46, 0);
+        parser.process("\x1b[?1049h╭── Codex ──╮\r\n╰───────────╯\r\n• The project has several long descriptive\r\n  names here.\x1b[10;1H› ".as_bytes());
+        let fit = |parser: &vt100::Parser| {
+            FittedView::new(parser.screen(), 8, 25, None, None, true).unwrap()
+        };
+        let chat = fit(&parser);
+        assert!(chat.columns().is_none());
+        assert!(
+            chat.screen
+                .rows(0, 25)
+                .any(|s| s.contains("descriptive names"))
+        );
+        parser.process("\x1b[?25l\x1b[4;7H❯ Select model".as_bytes());
+        assert!(fit(&parser).columns().is_some());
+    }
+
+    #[test]
     fn unmarked_code_at_the_source_margin_keeps_its_explicit_newline() {
         let first = "  value = compute_result(index);";
         let second = "  return value;";
         let mut parser = vt100::Parser::new(6, first.len() as u16 + 1, 0);
         parser.process(format!("{first}\r\n{second}\x1b[6;1H").as_bytes());
-        let fit = FittedView::new(parser.screen(), 7, 17, None, true).unwrap();
+        let fit = FittedView::new(parser.screen(), 7, 17, None, None, true).unwrap();
         assert!(
             fit.screen
                 .contents()
@@ -729,7 +832,7 @@ mod tests {
     fn scrollback_cells_have_no_live_mouse_target() {
         let mut parser = vt100::Parser::new(3, 8, 8);
         parser.process(b"old row\r\nother\r\nactive\r\nlast");
-        let fit = FittedView::new(parser.screen(), 2, 4, Some(usize::MAX), false).unwrap();
+        let fit = FittedView::new(parser.screen(), 2, 4, Some(usize::MAX), None, false).unwrap();
         assert!(fit.screen.contents().starts_with("old row"));
         assert_eq!(fit.source(0, 0), None);
     }

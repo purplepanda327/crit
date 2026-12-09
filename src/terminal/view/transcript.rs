@@ -157,6 +157,18 @@ pub(super) fn recognizable(screen: &vt100::Screen) -> bool {
     })
 }
 
+/// A banner or an earlier tool result may contain a box while the reader
+/// is still in the regular chat. An active Codex composer keeps its transcript layout.
+pub(super) fn active_composer(screen: &vt100::Screen) -> bool {
+    if screen.hide_cursor() {
+        return false;
+    }
+    let (y, _) = screen.cursor_position();
+    screen.buffer_row(screen.history_rows() + usize::from(y)).is_some_and(|row| {
+        matches!(row.as_slice(), [marker, space, ..] if marker.contents() == "›" && blank(space))
+    })
+}
+
 pub(super) fn draw(layout: &mut Layout, lines: &[Line<'_>]) {
     let first = &lines[0];
     let width = layout.width - 1;

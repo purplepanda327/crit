@@ -2266,9 +2266,10 @@ fn draw_workspace(
         return (body, None);
     }
     if area.y < body.y {
-        if pane_count > 1 || session.is_some_and(|pane| pane.remote_host.is_some()) {
-            draw_pane_header(frame, session, area, focused, chrome);
-        } else if let Some(session) = session {
+        if session.is_none() && pane_count > 1 {
+            draw_pane_header(frame, None, area, focused, chrome);
+        } else if let Some(session) = session.filter(|s| pane_count == 1 && s.remote_host.is_none())
+        {
             frame.render_widget(
                 Paragraph::new(format!(
                     " Exited ({}) · Ctrl+Shift+P → New agent / shell session",
@@ -2325,6 +2326,9 @@ fn draw_workspace(
             }
             bar
         };
+        if area.y < body.y && (pane_count > 1 || session.remote_host.is_some()) {
+            draw_pane_header(frame, Some(session), area, focused, chrome);
+        }
         // A frozen selection owns its cells. New output can be parsed as we paint them.
         if let Some(selection) = selection.filter(|_| !body.is_empty()) {
             for ((cells, highlight), y) in selection.rows().zip(body.y..body.bottom()) {
@@ -2407,10 +2411,20 @@ fn draw_pane_header(
     } else {
         title.push(Span::styled("Terminal", chrome.fg(color)));
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(title)),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
+    let mut header = Rect::new(area.x, area.y, area.width, 1);
+    if focused
+        && session.is_some_and(|s| s.remote_host.is_some() && s.can_pan_view())
+        && area.width >= 32
+    {
+        let hint = " Alt+Shift+arrows pan";
+        let width = hint.len() as u16;
+        header.width -= width;
+        frame.render_widget(
+            Paragraph::new(hint).style(chrome.fg(MUTED)),
+            Rect::new(header.right(), area.y, width, 1),
+        );
+    }
+    frame.render_widget(Paragraph::new(Line::from(title)), header);
 }
 
 fn draw_viewer_controls(

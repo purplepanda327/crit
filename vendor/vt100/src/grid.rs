@@ -175,6 +175,14 @@ impl Grid {
         self.scrollback.iter().chain(&self.rows)
     }
 
+    pub fn buffer_row(&self, row: usize) -> Option<&crate::Row> {
+        if row < self.scrollback.len() {
+            self.scrollback.get(row)
+        } else {
+            self.rows.get(row - self.scrollback.len())
+        }
+    }
+
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
         let scrollback_len = self.scrollback.len();
         let rows_len = self.rows.len();
@@ -277,13 +285,23 @@ impl Grid {
     }
 
     pub fn write_contents_formatted(&self, contents: &mut Vec<u8>) -> crate::attrs::Attrs {
+        let (pos, attrs) = self.write_rows(contents, self.visible_rows());
+        self.write_cursor_position_formatted(contents, Some(pos), Some(attrs.clone()));
+        attrs
+    }
+
+    fn write_rows<'a>(
+        &self,
+        contents: &mut Vec<u8>,
+        rows: impl Iterator<Item = &'a crate::Row>,
+    ) -> (Pos, crate::attrs::Attrs) {
         crate::term::ClearAttrs.write_buf(contents);
         crate::term::ClearScreen.write_buf(contents);
 
         let mut prev_attrs = crate::attrs::Attrs::default();
         let mut prev_pos = Pos::default();
         let mut wrapping = false;
-        for (i, row) in self.visible_rows().enumerate() {
+        for (i, row) in rows.enumerate() {
             // we limit the number of cols to a u16 (see Size), so
             // visible_rows() can never return more rows than will fit
             let i = i.try_into().unwrap();
@@ -301,9 +319,81 @@ impl Grid {
             wrapping = row.wrapped();
         }
 
-        self.write_cursor_position_formatted(contents, Some(prev_pos), Some(prev_attrs.clone()));
+        (prev_pos, prev_attrs)
+    }
 
-        prev_attrs
+    /// Initialize this buffer of a fresh live replica. Frame rendering alone
+    /// does not set the region or the DECSC slot used by subsequent app output.
+    pub fn write_replay(
+        &self,
+        out: &mut Vec<u8>,
+        saved_attrs: &crate::attrs::Attrs,
+        saved_no_wrap: bool,
+    ) {
+        use std::io::Write as _;
+        let default = crate::attrs::Attrs::default();
+        // Establish the saved absolute position before drawing, so even a saved
+        // pending wrap can be recreated without touching the final cell contents.
+        out.extend_from_slice(b"\x1b[?6l\x1b[r\x1b[?7h");
+        if self.saved_origin_mode {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
+        crate::term::MoveTo::new(Pos {
+            col: self.saved_pos.col.min(self.size.cols - 1),
+            ..self.saved_pos
+        })
+        .write_buf(out);
+        if self.saved_pos.col >= self.size.cols {
+            out.push(b' ');
+        }
+        saved_attrs.write_escape_code_diff(out, &default);
+        if saved_no_wrap {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        crate::term::SaveCursor.write_buf(out);
+        out.extend_from_slice(b"\x1b[?6l\x1b[?7h");
+        let (last, attrs) = self.write_rows(out, self.drawing_rows());
+        if self.scroll_region_active() {
+            write!(
+                out,
+                "\x1b[{};{}r",
+                self.scroll_top + 1,
+                self.scroll_bottom + 1
+            )
+            .unwrap();
+        }
+        if self.origin_mode {
+            out.extend_from_slice(b"\x1b[?6h");
+        }
+        if self.scroll_region_active() || self.origin_mode || self.pos.col >= self.size.cols {
+            let mut pos = self.report_pos();
+            if self.pos.col >= self.size.cols {
+                // CUP can address the last column. Reprinting its glyph also
+                // restores the pending wrap without using the app's DECSC slot.
+                let mut at = Pos {
+                    col: self.size.cols - 1,
+                    ..self.pos
+                };
+                if self.drawing_cell(at).unwrap().is_wide_continuation() {
+                    at.col -= 1;
+                    pos.col -= 1;
+                }
+                let cell = self.drawing_cell(at).unwrap();
+                crate::term::MoveTo::new(pos).write_buf(out);
+                cell.attrs().write_escape_code_diff(out, &attrs);
+                if cell.has_contents() {
+                    out.extend_from_slice(cell.contents().as_bytes());
+                } else {
+                    out.push(b' ');
+                }
+                default.write_escape_code_diff(out, cell.attrs());
+                return;
+            }
+            crate::term::MoveTo::new(pos).write_buf(out);
+        } else {
+            self.write_cursor_position_formatted(out, Some(last), Some(attrs.clone()));
+        }
+        default.write_escape_code_diff(out, &attrs);
     }
 
     pub fn write_contents_diff(

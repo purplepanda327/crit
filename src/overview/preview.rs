@@ -188,28 +188,15 @@ pub(super) fn draw(
     // Rearm notifications under the snapshot lock; new output can now wake the overview.
     let parser = session.parser.lock();
     session.dirty.store(false, Ordering::Release);
-    let screen = parser.screen();
     let body = Rect::new(area.x, next, area.width, area.bottom() - next);
     if body.is_empty() {
         return;
     }
-    // A smaller preview follows the visible prompt. A scrolled pane keeps its chosen origin.
-    let first = if screen.scrollback() == 0 && !screen.hide_cursor() {
-        screen
-            .cursor_position()
-            .0
-            .saturating_add(1)
-            .saturating_sub(body.height)
-    } else {
-        0
-    };
-    for (row, y) in screen
-        .visible_rows()
-        .skip(usize::from(first))
-        .zip(body.y..body.bottom())
-    {
-        ui::copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
-    }
+    session.with_preview(&parser, body, |screen| {
+        for (row, y) in screen.visible_rows().zip(body.y..body.bottom()) {
+            ui::copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
+        }
+    });
 }
 
 pub(super) fn help(

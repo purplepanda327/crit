@@ -22,6 +22,7 @@ pub const HELP: &str = "Crit shortcuts
   F3                     Toggle Linux agent quotas or lower priority for new macOS agents
   F4                     Workspace dashboard, live previews and tools
   F6                     Zoom the focused split or tiled pane, or restore the layout
+  Alt+Shift+arrows       Pan a linked application screen that exceeds this pane
   Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
   F10                    Exit Crit (confirmation required)
 

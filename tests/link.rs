@@ -1687,6 +1687,65 @@ done
 }
 
 #[test]
+fn attaching_inside_an_agent_picker_keeps_its_columns_and_restores_the_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = Profile::new(temp.path(), "host");
+    let reader = Profile::new(temp.path(), "reader");
+    host.ok(&["init"]);
+    reader.ok(&["init"]);
+    pair(&reader, &host, "Host", "Reader");
+    Window::seed(&host, "project", "opencode");
+    Window::seed(&reader, "other", "shell");
+    // A two-column command picker opens over a chat. Dismissing it restores
+    // the saved buffer and cursor; the application does not repaint the chat.
+    fs::write(
+        host.home.join("bin/opencode"),
+        r#"#!/bin/sh
+case "$1" in --version) echo 2.0.0; exit 0;; api) echo '{"data":[]}'; exit 0;; esac
+/bin/stty -echo
+printf '\033]7501;state=idle\007\033[2J\033[Horiginal conversation\033[4;1Hdraft> '
+printf '\033[?1049h\033[?25l\033[2;3HSearch commands\033[2;71Hesc'
+printf '\033[3;3H│ Switch model\033[3;57H│\033[3;65Hctrl+x m'
+printf '\033[4;3H│ Open settings\033[4;57H│\033[4;69Htab'
+printf '\033[5;3H│ View status\033[5;57H│\033[5;65Hctrl+x s'
+read -r line
+printf '\033[?1049l\033[?25h%s' "$line"
+exec /bin/sleep 30
+"#,
+    )
+    .unwrap();
+    let mut hosted = Window::open_at(&host, 30, 110);
+    hosted.drive(b"", "Search commands");
+    let mut viewer = Window::open_at(&reader, 18, 68);
+    let title = "Host: project";
+    viewer.wait_for_frame(b"", title, Duration::from_secs(10), |s| {
+        Window::top_row(s).contains(title).then_some(())
+    });
+    viewer.click_top(title);
+    for (rows, cols) in [(18, 68), (13, 46), (38, 150), (18, 68)] {
+        viewer.resize_to(rows, cols);
+        viewer.wait_for_frame(b"", "aligned picker", Duration::from_secs(5), |s| {
+            let lines: Vec<_> = s.rows(0, cols).collect();
+            let at = lines.iter().position(|s| s.contains("Switch model"))?;
+            let middle = lines.get(at + 1)?;
+            let last = lines.get(at + 2)?;
+            let divider = lines[at].rfind('│')?;
+            (middle.contains("Open settings")
+                && last.contains("View status")
+                && lines[at].contains("ctrl+x m")
+                && middle.contains("tab")
+                && last.contains("ctrl+x s")
+                && middle.rfind('│') == Some(divider)
+                && last.rfind('│') == Some(divider))
+            .then_some(())
+        });
+    }
+    viewer.drive(b"returned\r", "draft> returned");
+    viewer.drive(b"", "original conversation");
+    hosted.drive(b"", "draft> returned");
+}
+
+#[test]
 fn paired_windows_start_interactive_jobs_on_either_host_and_reopen_without_restarting() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");

@@ -230,6 +230,29 @@ impl Screen {
         contents
     }
 
+    /// Initialize a fresh parser at this size for subsequent live output.
+    /// Both allocated buffers retain their contents, scroll regions and saved
+    /// cursors. A local scrollback offset is a reader preference.
+    pub fn write_live_state(&self, out: &mut Vec<u8>) {
+        self.grid
+            .write_replay(out, &self.saved_attrs[0], self.saved_no_autowrap[0]);
+        if self.alternate_grid.drawing_rows().next().is_some() {
+            out.extend_from_slice(b"\x1b[?47h");
+            self.alternate_grid
+                .write_replay(out, &self.saved_attrs[1], self.saved_no_autowrap[1]);
+            if !self.alternate_screen() {
+                out.extend_from_slice(b"\x1b[?47l");
+            }
+        }
+        self.attrs
+            .write_escape_code_diff(out, &crate::attrs::Attrs::default());
+        if self.mode(MODE_NO_AUTOWRAP) {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        crate::term::HideCursor::new(self.hide_cursor()).write_buf(out);
+        self.write_input_mode_formatted(out);
+    }
+
     /// Return escape codes sufficient to turn the terminal state of the
     /// screen `prev` into the current terminal state. This is a convenience
     /// wrapper around [`contents_diff`](Self::contents_diff) and
@@ -546,6 +569,12 @@ impl Screen {
         self.grid().all_rows()
     }
 
+    /// Index one physical row in the same order as [`all_rows`](Self::all_rows).
+    #[must_use]
+    pub fn buffer_row(&self, row: usize) -> Option<&crate::Row> {
+        self.grid().buffer_row(row)
+    }
+
     /// Returns the rows of the terminal from top to bottom, after taking the
     /// scrollback offset into account like [`cell`](Self::cell) does.
     ///
@@ -580,14 +609,13 @@ impl Screen {
         result.mouse_protocol_mode = self.mouse_protocol_mode;
         result.mouse_protocol_encoding = self.mouse_protocol_encoding;
         result.attrs.clone_from(&self.attrs);
-        let source_rows: Vec<_> = self.all_rows().collect();
         let grid = result.grid_mut();
         for (y, dest) in (0..size.rows).zip(grid.drawing_rows_mut()) {
             for x in 0..size.cols {
                 let Some((row, col)) = source(y, x) else {
                     continue;
                 };
-                let Some(cell) = source_rows.get(row).and_then(|line| line.get(col)) else {
+                let Some(cell) = self.buffer_row(row).and_then(|line| line.get(col)) else {
                     continue;
                 };
                 let intact = if cell.is_wide() {

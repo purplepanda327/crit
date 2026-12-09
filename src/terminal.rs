@@ -289,7 +289,9 @@ pub struct Session {
     /// The last fitted view is also the coordinate map for pointer input.
     fitted: std::cell::RefCell<Option<view::FittedView>>,
     fitted_revision: std::cell::Cell<u64>,
+    preview: std::cell::RefCell<Option<(u64, view::FittedView)>>,
     view_scroll: std::cell::Cell<Option<usize>>,
+    view_column: std::cell::Cell<Option<usize>>,
     /// While reading rewrapped history, keep its rows stable through incoming repaints.
     reading: std::cell::RefCell<Option<Box<vt100::Screen>>>,
     /// The size actually applied to the PTY.
@@ -659,7 +661,9 @@ impl Session {
             pid,
             fitted: std::cell::RefCell::new(None),
             fitted_revision: std::cell::Cell::new(0),
+            preview: std::cell::RefCell::new(None),
             view_scroll: std::cell::Cell::new(None),
+            view_column: std::cell::Cell::new(None),
             reading: std::cell::RefCell::new(None),
             size: initial_pty_size,
             sync,
@@ -745,11 +749,6 @@ impl Session {
             !connection.closed.load(Ordering::Acquire),
             "viewer disconnected"
         );
-        let screen = parser.screen_mut();
-        // The host may be reading earlier output. New viewers start on the live
-        // grid, where the application's next cursor-addressed update belongs.
-        let scrollback = screen.scrollback();
-        let alternate = screen.alternate_screen();
         let mut shown = grid_marker(self.size);
         // Only this authenticated attachment receives its token, before any agent output.
         // An older viewer ignores the private OSC.
@@ -757,15 +756,19 @@ impl Session {
         if self.kind == "codex" {
             shown.extend_from_slice(b"\x1b]7502;layout;codex\x07");
         }
-        if alternate {
-            shown.extend_from_slice(b"\x1b[?1049h");
+        // The initial snapshot can span frames. Only present the visible
+        // buffer after both buffers and their input modes are in place.
+        shown.extend_from_slice(b"\x1b[?2026h");
+        let [primary, alternate] = &parser.callbacks().keyboard;
+        primary.write_state(&mut shown)?;
+        if alternate.depth != 0 || alternate.flags != 0 {
+            shown.extend_from_slice(b"\x1b[?47h");
+            alternate.write_state(&mut shown)?;
+            shown.extend_from_slice(b"\x1b[?47l");
         }
-        screen.set_scrollback(0);
-        shown.extend_from_slice(&screen.state_formatted());
-        screen.set_scrollback(scrollback);
-        let keyboard = parser.callbacks().keyboard_flags(alternate);
-        if keyboard != 0 {
-            write!(shown, "\x1b[>{keyboard}u")?;
+        parser.screen().write_live_state(&mut shown);
+        if parser.callbacks().sync.load(Ordering::Acquire) == 0 {
+            shown.extend_from_slice(b"\x1b[?2026l");
         }
         // Under the lock of the reader, so that the viewer misses no byte and gets none twice.
         let _ = output.try_send(shown.into());
@@ -868,8 +871,7 @@ impl Session {
         }
         let (scrolled, application_cursor, keyboard) = {
             let mut parser = self.parser.lock();
-            let scrolled = self.view_scroll.take().is_some_and(|offset| offset > 0)
-                || parser.screen().scrollback() != 0;
+            let scrolled = self.resume_view(parser.screen());
             parser.screen_mut().set_scrollback(0);
             (
                 scrolled,
@@ -894,13 +896,105 @@ impl Session {
         }
         let (scrolled, bracketed) = {
             let mut parser = self.parser.lock();
-            let scrolled = self.view_scroll.take().is_some_and(|offset| offset > 0)
-                || parser.screen().scrollback() != 0;
+            let scrolled = self.resume_view(parser.screen());
             parser.screen_mut().set_scrollback(0);
             (scrolled, parser.screen().bracketed_paste())
         };
         self.send(paste_bytes(text, bracketed))?;
         Ok(scrolled)
+    }
+
+    fn resume_view(&self, screen: &vt100::Screen) -> bool {
+        let column = self.view_column.take();
+        self.view_scroll.take().is_some() || column.is_some() || screen.scrollback() != 0
+    }
+
+    pub(crate) fn pan_key(&self, key: KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        if self.kind != "remote" || key.modifiers != (KeyModifiers::ALT | KeyModifiers::SHIFT) {
+            return false;
+        }
+        let fitted = self.fitted.borrow();
+        let Some(view) = fitted.as_ref() else {
+            return false;
+        };
+        let Some((left, max)) = view.columns() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Left | KeyCode::Right if max > 0 => {
+                let at = self.view_column.get().unwrap_or(left).min(max);
+                self.view_column.set(Some(if key.code == KeyCode::Left {
+                    at.saturating_sub(8)
+                } else {
+                    (at + 8).min(max)
+                }));
+            }
+            KeyCode::Up | KeyCode::Down if view.max_offset > 0 => {
+                let at = self
+                    .view_scroll
+                    .get()
+                    .unwrap_or(view.offset)
+                    .min(view.max_offset);
+                self.scroll_to(if key.code == KeyCode::Up {
+                    at + 3
+                } else {
+                    at.saturating_sub(3)
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn can_pan_view(&self) -> bool {
+        self.fitted.borrow().as_ref().is_some_and(|view| {
+            view.columns()
+                .is_some_and(|(_, max)| max > 0 || view.max_offset > 0)
+        })
+    }
+
+    fn projected(
+        &self,
+        parser: &Parser,
+        source: &vt100::Screen,
+        body: ratatui::layout::Rect,
+        offset: Option<usize>,
+        column: Option<usize>,
+    ) -> Option<view::FittedView> {
+        let codex = self.kind == "codex"
+            || (self.kind == "remote"
+                && (parser.callbacks().codex_layout || view::recognizable_codex(source)));
+        view::FittedView::new(source, body.height, body.width, offset, column, codex)
+    }
+
+    pub(crate) fn with_preview<T>(
+        &self,
+        parser: &Parser,
+        body: ratatui::layout::Rect,
+        read: impl FnOnce(&vt100::Screen) -> T,
+    ) -> T {
+        let (offset, column) = (self.view_scroll.get(), self.view_column.get());
+        let live = parser.screen();
+        let reading = self.reading.borrow();
+        let source = reading
+            .as_deref()
+            .filter(|old| {
+                offset.is_some_and(|n| n > 0)
+                    && old.size() == live.size()
+                    && old.alternate_screen() == live.alternate_screen()
+            })
+            .unwrap_or(live);
+        let mut preview = self.preview.borrow_mut();
+        let revision = parser.revision();
+        if preview.as_ref().is_none_or(|(rev, view)| {
+            *rev != revision || !view.matches(body.height, body.width, offset, column)
+        }) {
+            *preview = self
+                .projected(parser, source, body, offset, column)
+                .map(|view| (revision, view));
+        }
+        read(preview.as_ref().map_or(source, |(_, view)| &view.screen))
     }
 
     pub(crate) fn fit_screen(&self, parser: &mut Parser, body: ratatui::layout::Rect) {
@@ -912,6 +1006,7 @@ impl Session {
         {
             let previous = fitted.take();
             self.reading.borrow_mut().take();
+            self.view_column.set(None);
             if self.view_scroll.take().is_some_and(|offset| offset > 0)
                 && let Some(view) = previous
             {
@@ -920,6 +1015,7 @@ impl Session {
             return;
         }
         let offset = self.view_scroll.get();
+        let column = self.view_column.get();
         let mut reading = self.reading.borrow_mut();
         let live = parser.screen();
         let mut new_snapshot = false;
@@ -937,15 +1033,19 @@ impl Session {
             && (reading.is_some() || self.fitted_revision.get() == parser.revision())
             && fitted
                 .as_ref()
-                .is_some_and(|view| view.matches(body.height, body.width, offset))
+                .is_some_and(|view| view.matches(body.height, body.width, offset, column))
         {
             return;
         }
         let source = reading.as_deref().unwrap_or(live);
-        let codex = self.kind == "codex"
-            || (self.kind == "remote"
-                && (parser.callbacks().codex_layout || view::recognizable_codex(source)));
-        *fitted = view::FittedView::new(source, body.height, body.width, offset, codex);
+        *fitted = self.projected(parser, source, body, offset, column);
+        if fitted
+            .as_ref()
+            .and_then(view::FittedView::columns)
+            .is_none_or(|(_, max)| max == 0)
+        {
+            self.view_column.set(None);
+        }
         self.fitted_revision.set(parser.revision());
     }
 
@@ -1951,6 +2051,19 @@ struct KeyboardModes {
 }
 
 impl KeyboardModes {
+    fn write_state(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let mut states = self.stack[..self.depth].iter().chain([&self.flags]);
+        if let Some(first) = states.next()
+            && *first != 0
+        {
+            write!(out, "\x1b[={first}u")?;
+        }
+        for flags in states {
+            write!(out, "\x1b[>{flags}u")?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, flags: u16) {
         if self.depth == self.stack.len() {
             self.stack.copy_within(1.., 0);
@@ -2693,6 +2806,60 @@ mod tests {
     }
 
     #[test]
+    fn attaching_mid_dialog_replays_both_buffers_scroll_regions_and_keyboard_stacks() {
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx.clone());
+        session.resize(8, 26).unwrap();
+        {
+            let mut host = session.parser.lock();
+            host.process(b"chat above\x1b[8;1Hprompt below\x1b[2;7r\x1b[?6h\x1b[3;5H\x1b[31m\x1b[=1u\x1b[>0u");
+            host.process(b"\x1b[?1049hpicker\x1b[8;1Hfooter\x1b[2;6r\x1b[?6h\x1b[3;3H\x1b[32m\x1b7\x1b[4;7H\x1b[?7l\x1b[>1u\x1b[>0u");
+        }
+        let (socket, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        session
+            .mirror(&"1".repeat(32).parse().unwrap(), (5, 18), socket, tx)
+            .unwrap();
+        let mut snapshot = Vec::new();
+        assert_eq!(
+            crate::link::stream::read_frame(&peer, &mut snapshot).unwrap(),
+            Some(crate::link::stream::DATA)
+        );
+        let (mut viewer, _input) = response_parser();
+        viewer.callbacks_mut().muted = true;
+        viewer.process(&snapshot);
+        let mut host = session.parser.lock();
+        for update in [
+            &b""[..],
+            b"\x1b[<u\x1b[1;1HX\x1b[5;1Hone\r\ntwo\r\nthree",
+            b"\x1b8selected",
+            b"\x1b[?1049l\x1b[<uagain",
+            b"\x1b[6;1Hscroll\r\nnext",
+            b"\x1b[?47h\x1b8back",
+        ] {
+            host.process(update);
+            viewer.process(update);
+            let reference = host.screen();
+            let shown = viewer.screen();
+            assert_eq!(
+                shown.cursor_report_position(),
+                reference.cursor_report_position()
+            );
+            assert_eq!(shown.cursor_position(), reference.cursor_position());
+            assert_eq!(shown.alternate_screen(), reference.alternate_screen());
+            for (a, b) in shown.visible_rows().zip(reference.visible_rows()) {
+                assert_eq!(a.as_slice(), b.as_slice(), "after {update:?}");
+            }
+            for alternate in [false, true] {
+                assert_eq!(
+                    viewer.callbacks().keyboard_flags(alternate),
+                    host.callbacks().keyboard_flags(alternate)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn huge_insert_and_scroll_counts_return_promptly() {
         // the counts past the row or the scroll region change nothing, but
         // used to be looped over: ICH alone took over a second
@@ -2737,6 +2904,55 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(bytes.try_recv(), Ok(Input::Bytes(report)) if report == b"\x1b[<0;18;9M"));
+    }
+
+    #[test]
+    fn panning_a_dense_linked_grid_keeps_mouse_coordinates_and_the_preview_independent() {
+        use crossterm::event::KeyCode;
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        let (input, bytes) = std::sync::mpsc::sync_channel(8);
+        session.input = input;
+        session.kind = "remote".into();
+        let body = ratatui::layout::Rect::new(2, 3, 12, 4);
+        {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(4, 32);
+            parser.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2;1H12345678901234567890123456789012\x1b[3;1H");
+            parser.process("│ left file     │ right file\x1b[3;4H".as_bytes());
+            session.fit_screen(&mut parser, body);
+        }
+        assert!(session.pan_key(KeyEvent::new(
+            KeyCode::Right,
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        )));
+        {
+            let mut parser = session.parser.lock();
+            session.fit_screen(&mut parser, body);
+            assert_eq!(session.view_position(1, 1), Some(Position::new(9, 1)));
+            // The dashboard has a different size and must never replace the
+            // coordinate map for the next press in the actual pane.
+            session.with_preview(&parser, ratatui::layout::Rect::new(0, 0, 6, 2), |s| {
+                assert_eq!(s.size(), (2, 6))
+            });
+        }
+        session
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 3,
+                    row: 4,
+                    modifiers: KeyModifiers::NONE,
+                },
+                1,
+                1,
+            )
+            .unwrap();
+        assert!(matches!(bytes.try_recv(), Ok(Input::Bytes(b)) if b == b"\x1b[<0;10;2M"));
+        assert!(session.paste("x").unwrap());
+        let mut parser = session.parser.lock();
+        session.fit_screen(&mut parser, body);
+        assert_eq!(session.view_position(1, 1), Some(Position::new(1, 1)));
     }
 
     #[test]

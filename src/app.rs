@@ -4812,6 +4812,11 @@ impl App {
                     self.modal_key(key)?;
                 } else if let Some(action) = action {
                     self.action(action)?;
+                } else if self
+                    .focused_session()
+                    .is_some_and(|session| session.pan_key(key))
+                {
+                    return Ok(true);
                 } else {
                     // Every other key is the pane's, Ctrl+D too: an agent quits on it and a shell
                     // reads end of input, and the pane then closes as a Kitty window would (see

@@ -42,7 +42,7 @@ pub(super) fn command(
         command
             .args([
                 "-c",
-                "exec 3>&1; exec >/dev/null 2>&1; exec \"$@\"",
+                "exec 3>&1 4>&2; exec >/dev/null 2>&1; exec \"$@\"",
                 "crit-watchdog-test",
             ])
             .arg(exe)
@@ -266,8 +266,9 @@ mod tests {
         };
         unsafe {
             assert!(libc::dup2(3, libc::STDOUT_FILENO) >= 0);
-            assert!(libc::dup2(3, libc::STDERR_FILENO) >= 0);
+            assert!(libc::dup2(4, libc::STDERR_FILENO) >= 0);
             libc::close(3);
+            libc::close(4);
         }
         let args: Vec<OsString> = serde_json::from_str(&args).unwrap();
         run(&args).unwrap();

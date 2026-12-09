@@ -21,6 +21,10 @@ pub(super) fn check(path: &Path) -> Result<Check> {
     if !installed.pre.is_empty() || installed == Version::new(0, 0, 0) {
         return Ok(Check::Ready);
     }
+    if let Some(brew) = homebrew_owner(path) {
+        update_cask(path, &installed, &brew)?;
+        return Ok(Check::Ready);
+    }
     let npm_package = package_version(path, PACKAGE, "codex").is_some();
     let published = if npm_package {
         let manifest = release_json("https://registry.npmjs.org/@openai%2Fcodex/latest")?;
@@ -49,6 +53,40 @@ pub(super) fn check(path: &Path) -> Result<Check> {
     let prefix = npm_package.then(|| npm_global_prefix(path)).flatten();
     update_if_needed(path, &installed, &published, prefix.as_deref())?;
     Ok(Check::Ready)
+}
+
+/// Use the Homebrew installation that owns the selected binary, including custom prefixes.
+fn homebrew_owner(path: &Path) -> Option<PathBuf> {
+    let binary = path.canonicalize().ok()?;
+    let cask = binary
+        .ancestors()
+        .find(|dir| dir.ends_with("Caskroom/codex"))?;
+    Some(cask.parent()?.parent()?.join("bin/brew"))
+}
+
+fn update_cask(path: &Path, installed: &Version, brew: &Path) -> Result<()> {
+    let info = UpdateProcess::probe_json(brew, &["info", "--json=v2", "--cask", "codex"])?;
+    let cask = info["casks"]
+        .as_array()
+        .and_then(|casks| casks.iter().find(|cask| cask["token"] == "codex"))
+        .context("Homebrew did not report its Codex cask")?;
+    if cask["pinned"] == true
+        || !cask["outdated"]
+            .as_bool()
+            .context("missing Homebrew update status")?
+    {
+        return Ok(());
+    }
+    let published = Version::parse(
+        cask["version"]
+            .as_str()
+            .context("missing Codex cask version")?,
+    )?;
+    if published.pre.is_empty() && published.cmp_precedence(installed).is_gt() {
+        UpdateProcess::spawn_at(brew, &["upgrade", "--cask", "codex"], UPDATE_DEADLINE)?.wait()?;
+        verify_update(path, &published)?;
+    }
+    Ok(())
 }
 
 fn npm_platform_release(manifest: &serde_json::Value, published: &Version) -> Result<Version> {
@@ -115,6 +153,10 @@ fn update_if_needed(
         UpdateProcess::spawn_at(path, &["update"], UPDATE_DEADLINE)?
     };
     process.wait()?;
+    verify_update(path, published)
+}
+
+fn verify_update(path: &Path, published: &Version) -> Result<()> {
     let actual = command_version(path)?;
     ensure!(
         !actual.cmp_precedence(published).is_lt(),
@@ -128,6 +170,61 @@ fn update_if_needed(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn homebrew_codex_only_installs_and_verifies_an_upgrade_offered_by_its_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("brew prefix/bin");
+        let build = bin.parent().unwrap().join("Caskroom/codex/0.174.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        let cli = bin.join("codex");
+        let selected = build.join("codex");
+        fs::write(&selected, "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho codex-cli \"$(cat \"$0.version\")\"\n").unwrap();
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&selected, &cli).unwrap();
+        fs::write(cli.with_extension("version"), "0.174.0").unwrap();
+        let brew = bin.join("brew");
+        fs::write(&brew, r#"#!/bin/sh
+case "$*" in
+  'info --json=v2 --cask codex') echo 'brew warning' >&2; cat "$0.json" ;;
+  'upgrade --cask codex') echo upgrade >> "$0.calls"; [ -f "$0.skip" ] || echo 0.175.0 > "${0%/*}/codex.version" ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&brew, fs::Permissions::from_mode(0o700)).unwrap();
+        let offer = |version, outdated, pinned| {
+            fs::write(
+                brew.with_extension("json"),
+                serde_json::json!({"casks": [{
+                    "token": "codex", "version": version, "outdated": outdated, "pinned": pinned
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        offer("0.174.0", false, false);
+        check(&cli).unwrap();
+        offer("0.175.0", true, true);
+        check(&cli).unwrap();
+        assert!(!brew.with_extension("calls").exists());
+        offer("0.175.0", true, false);
+        check(&cli).unwrap();
+        check(&cli).unwrap();
+        assert_eq!(
+            fs::read_to_string(brew.with_extension("calls")).unwrap(),
+            "upgrade\n"
+        );
+        fs::write(cli.with_extension("version"), "0.174.0").unwrap();
+        fs::write(brew.with_extension("skip"), "").unwrap();
+        assert!(
+            check(&cli)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("still reports 0.174.0")
+        );
+    }
 
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -389,9 +389,10 @@ UPDATES
   manager's release or local package index and reports available upgrades.
   Standalone Gemini binaries get a release notice. Crit leaves these installs
   with their owners and honors disabled native update notifications.
-  For stable Codex, Crit compares the CLI on PATH with the official npm or
-  GitHub release. Global npm installations update at their existing prefix.
-  Other supported installations use codex update. Crit verifies the CLI
+  For stable Codex, Crit checks the release offered by its installer.
+  Homebrew casks update through their own brew and respect pins. Global npm
+  installations update at their existing prefix. Other supported installs
+  check the GitHub release and use codex update. Crit verifies the CLI
   version after installing. Development and prerelease builds retain their
   selected channel.
   For OpenCode 2, an explicit auto policy hands updates to OpenCode. An

@@ -78,11 +78,30 @@ impl UpdateProcess {
     }
 
     fn spawn_at(path: &Path, arguments: &[impl AsRef<OsStr>], deadline: Duration) -> Result<Self> {
-        Self::supervised(path, arguments, deadline, STOP_GRACE)
+        Self::supervised(path, arguments, deadline, STOP_GRACE, None)
     }
 
     fn probe(path: &Path, arguments: &[impl AsRef<OsStr>]) -> Result<Self> {
-        Self::supervised(path, arguments, CHECK_DEADLINE, Duration::ZERO)
+        Self::supervised(path, arguments, CHECK_DEADLINE, Duration::ZERO, None)
+    }
+
+    /// A package manager can emit warnings on stderr alongside valid JSON on stdout.
+    fn probe_json(path: &Path, arguments: &[&str]) -> Result<serde_json::Value> {
+        let mut stdout = tempfile::tempfile()?;
+        Self::supervised(
+            path,
+            arguments,
+            CHECK_DEADLINE,
+            Duration::ZERO,
+            Some(stdout.try_clone()?),
+        )?
+        .wait()?;
+        anyhow::ensure!(
+            stdout.metadata()?.len() <= 1024 * 1024,
+            "package metadata too large"
+        );
+        stdout.rewind()?;
+        serde_json::from_reader(stdout).context("read package metadata")
     }
 
     fn supervised(
@@ -90,6 +109,7 @@ impl UpdateProcess {
         arguments: &[impl AsRef<OsStr>],
         deadline: Duration,
         grace: Duration,
+        stdout: Option<File>,
     ) -> Result<Self> {
         let context = || {
             format!(
@@ -129,7 +149,10 @@ impl UpdateProcess {
         let started = Instant::now();
         let child = command
             .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
+            .stdout(match stdout {
+                Some(file) => file,
+                None => output.try_clone()?,
+            })
             .stderr(output.try_clone()?)
             .env("NO_COLOR", "1")
             .process_group(0)

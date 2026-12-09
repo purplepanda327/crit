@@ -2,7 +2,7 @@
 
 Read this first when continuing on another machine. It records what is built, what the owner decided, and what remains, in order.
 
-The Air already has a personal Crit pairing with the desktop. The Mac-side agent’s remaining installation and live verification steps are in the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
+The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (personal) and to the separate `Workbox` profile (work). The Air agent can update Crit, connect its own work status link and verify all three devices using the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
 
 ## Where things stand
 
@@ -13,9 +13,9 @@ The Air already has a personal Crit pairing with the desktop. The Mac-side agent
 | Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Not built. Design below. | `src/attached.rs` is today's manual `crit attach` |
-| Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Hardware usage and remote stop remain unimplemented. | |
+| Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Closing a live personal chat tab ends its hosted pane. Hardware usage and a direct stop action on dashboard rows remain open. | |
 
-Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-targets`, and `TMPDIR=/tmp cargo test` (482 unit tests, 3 link, 8 CLI, 5 checks, 26 terminal). The short `TMPDIR` keeps test sockets within the Unix pathname limit.
+Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp cargo test --locked` on Linux. The short `TMPDIR` keeps test sockets within the Unix pathname limit.
 
 ## What the owner decided
 
@@ -28,33 +28,9 @@ Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-t
 
 ## Remaining work, in order
 
-### 1. Bring up a new Mac profile
+### 1. Verify the paired Air
 
-Follow [macos-port-handoff.md](macos-port-handoff.md). First goals: `cargo build`, open a shell pane, open an agent pane, close it, then the listed tests. Then pair the MacBook with the desktop and check that F4 shows `Linux · running`.
-
-#### Pair the MacBook with the desktop
-
-Do these on the MacBook yourself. Ask the owner only for the two things marked **owner**.
-
-For a new pairing, use the desktop’s personal Linux login and its enrolled personal Crit profile.
-
-1. Make sure a key exists: `ls ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519`.
-2. Add to `~/.ssh/config` if no `Host desktop` entry exists:
-
-   ```
-   Host desktop
-       HostName 100.67.170.104
-       User jyq
-   ```
-3. **Owner:** authorize the key on the desktop. Either run `ssh-copy-id desktop` in a MacBook terminal and type the desktop password, or append the contents of `~/.ssh/id_ed25519.pub` to `~/.ssh/authorized_keys` on the desktop (mode 600, directory 700).
-4. Verify without prompts: `ssh -o BatchMode=yes desktop crit link status` prints a line starting with `personal`. If `crit` is not found, use `/home/jyq/.local/bin/crit` here and pair in step 7 with `-- ssh -o BatchMode=yes desktop /home/jyq/.local/bin/crit link serve` instead of `--ssh desktop`.
-5. Enroll the MacBook: `crit link init`.
-6. Get a code from the desktop: `ssh desktop crit link invite MacBook`. It prints a one-time code valid for ten minutes.
-7. Pair: `crit link pair Linux --code CODE --ssh desktop`.
-8. Check: `crit link status` lists `Linux (personal)`.
-9. **Owner:** restart Crit on the MacBook and on the desktop. Crit starts publishing a profile's jobs only at startup. Then F4 → Personal shows `Linux · …` on the MacBook and `MacBook · …` on the desktop.
-
-Do not pair the MacBook with Workbox unless the owner asks: that connection starts Workbox on the desktop whenever it is stopped.
+Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show the Air’s local hostname, **Linux**, and **Workbox** after the direct work link is paired. **F4 → All jobs** includes a row for a paired profile even when it reports no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
 
 ### 2. Automatic persistence
 
@@ -91,9 +67,9 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 - Job summaries gain optional `usage {cpu, memory, processes}`. The `jobs` message gains optional `machine {cpus, cpu, memory_total, memory_used, top[{name, cpu, memory}]}`. Validate them like every other peer field: bounded numbers, short names, drop the whole message when a known field is invalid.
 - Sample every 5 s, only while there is a consumer: the jobs views are open locally, or the window publishes to at least one paired peer.
 
-### 5. Stop
+### 5. Stop from a dashboard row
 
-- Stop becomes the one action a remote row has. `x` asks for confirmation naming the owner and the description, then sends `{"type":"stop","id":JOB}` to the owner. The owner's window closes that pane exactly as a local close does. Any paired peer may stop any job; only the request crosses.
+- A personal job can already be ended by opening its live tab and confirming **Ctrl+Shift+W**. A future direct `x` action on a personal dashboard row would need its own confirmation and a way to identify the current hosted pane. Work rows stay status-only.
 - A window and the endpoint that holds the connection (dialer thread or `crit link serve` process) exchange requests through spool files in the state directory, picked up within about a second. A request not sent within 30 s is discarded, never executed late. An unknown ID is dropped.
 - The requesting row reads `stopping` until the owner's summaries omit the job, and returns to its state after 15 s if they still list it.
 - On a local row, Enter opens the pane and `x` is the existing close flow. Preview, focus, and rename still cannot target a remote row.
@@ -122,7 +98,7 @@ Remaining, in order:
 - The profile shares job status across its open windows. A second window keeps a separate workspace, not a separate list of linked chats.
 - Saved workspaces now carry a `job` ID per pane. An older Crit refuses such a file and disables saving, so install this version in every profile that shares a state directory.
 - Pairing needs `crit` on the `PATH` of non-interactive SSH sessions. Otherwise pair with the full path: `crit link pair Linux --code CODE -- ssh -o BatchMode=yes desktop /full/path/to/crit link serve`.
-- The Workbox pairings have not been run. The desktop reaches Workbox with `workbox run -- crit link serve`, which passes standard input and output through and needs Workbox running. `workbox crit` passes only its listed subcommands to Crit, and `link` is not one of them. From the MacBook, `--ssh workbox` runs the same command through Workbox’s SSH server. That server starts Workbox when it is stopped, so a paired MacBook keeps Workbox running while Crit is open there.
+- The desktop’s existing work pairing runs `workbox run -- crit link serve` while Workbox is running. The Air reaches that same company Crit profile through the pinned `ssh workbox` shortcut. That SSH listener starts Workbox on demand, including when the Air opens a status connection.
 - Crit decides at startup whether to publish. After `crit link init`, a window that is already open publishes only after a restart.
 - A publishing window re-evaluates its panes once a second, also while unfocused.
 - The macOS cross-check used on the desktop (`rustup` toolchain plus `cargo-zigbuild check --target aarch64-apple-darwin --all-targets`) cannot link or run. On the Mac, build natively.

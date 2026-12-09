@@ -2,7 +2,7 @@
 
 Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
-The top row starts on **All**: open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer is not listed twice. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**), then choose this device or a pairing label such as **Linux** or **Workbox**. Click a device, or use **↑/↓** and **Enter**. **Esc** closes the picker without changing the filter. The row shows only that device’s live chats; your current pane stays focused. Choose **All devices** to bring back the open-pane tabs.
+The top row starts on **All** with open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer appears once. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**). The picker shows the local hostname with **this device**, followed by the labels of all directly paired profiles, including offline devices and devices with no jobs. Choose a device with a click or **↑/↓** and **Enter**. **Esc** closes the picker. The selected device’s live chats appear above your current pane. Choose **All devices** to bring back the open-pane tabs.
 
 On the top row, an unnamed agent chat shows its project, with a non-default branch in parentheses. Chats with the same caption on one device get an agent name or number when needed. Idle chats have no status mark; **F4** keeps the full job descriptions.
 
@@ -12,12 +12,13 @@ Click a personal remote chat to use it on its host. Remote Work chats open statu
 | --- | --- |
 | A personal job is active on Linux | In **Personal**, `Linux · running` and the pane description. |
 | A Workbox job needs input | In **Work**, `Workbox · waiting` and the description. Workbox jobs never appear in **Personal**. |
+| A paired device has no reported jobs | In **All jobs**, `Workbox · work · no jobs` while connected, or `Workbox · work · offline` when unavailable. |
 | An agent is between turns | The row reads `LABEL · idle`. |
 | The owner is reachable but its publishing window has quit | The row reads `LABEL · stopped`. If the pane reopens from the saved workspace, it keeps its Crit ID. |
 | The owner is unreachable | The last known jobs read `Waiting for LABEL`. |
 | You select a linked job | In **Personal**, **Enter** opens the agent's live terminal here; **m** moves the job itself here. **Work** shows status only. |
 
-**All jobs** lists this profile’s jobs alongside jobs reported by its directly paired profiles, including the last known status of unreachable peers. Use **Local** for this window's project tree, or `[` and `]` for the linked-job filters. Ordinary shell prompts are not jobs. Closing a viewer leaves its host job running.
+**All jobs** lists this profile’s jobs alongside jobs reported by its directly paired profiles, including the last known status of unreachable peers. Use **Local** for this window's project tree, or `[` and `]` for the linked-job filters. Ordinary shell prompts are not jobs.
 
 ## Setup
 
@@ -37,7 +38,7 @@ Click a personal remote chat to use it on its host. Remote Work chats open statu
 ### Workbox
 
 - Workbox needs this version of Crit. On the desktop, `workbox tools install --update` replaces Workbox’s copies of Crit, OMP, Bun, and uv with the desktop’s and updates OpenCode. Restart Crit in Workbox afterwards.
-- Run Workbox’s own link commands in a Workbox shell, or from the desktop as `workbox run -- crit link init --work` and `workbox run -- crit link invite Linux`. `workbox crit link …` opens a Crit window instead of running the command.
+- Run Workbox’s link commands in a Workbox shell, or use `workbox crit link status` on the desktop. The shortcut runs the company Crit CLI directly. `workbox run -- crit link serve` also works as the desktop’s existing status transport.
 - The desktop reaches Workbox only while Workbox is running. Otherwise its rows read `Waiting for Workbox`.
 - Every SSH session to Workbox starts it on the desktop when it is stopped. A MacBook paired with `--ssh workbox` connects whenever Crit is open there, so Workbox starts again shortly after `workbox stop`. Run `crit link unpair Workbox` on the MacBook to end that.
 
@@ -105,11 +106,13 @@ Either personal device can host a linked project's jobs. Link the project on bot
    | `LABEL · its checkout as it is` | The project's main checkout on that device, untouched. |
    | `LABEL · send this checkout first` | A copy of the focused checkout, which lands there as a sent checkout does. |
 
-The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Closing the viewer or losing the link does not end the host's job. Reopen it with **F4 → Personal**, select the job and press **Enter**. Both devices can type into the same session. Viewing does not transfer a chat file.
+The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Both devices can type into the session. Its chat files stay on the host.
+
+With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The confirmation names the host. Choose **Yes** to end the agent there and close the tab here. The checkout and saved chat files stay on the host. Quitting the viewing window or losing SSH leaves the hosted agent running. To reconnect, select its chat on the top row or in **F4 → Personal**. A disconnected view can be closed locally. Both devices need a current Crit to end a chat from its live view.
 
 Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 
-The shared terminal uses the smallest available row count and column count across the host pane and its viewers. A larger pane can have unused space; a smaller pane still shows the prompt and footer. Resizing a pane or closing a viewer updates the shared size.
+Connecting a smaller laptop leaves the desktop chat at full size. The shared terminal uses the largest row and column counts requested by its connected viewers and its visible host pane. A smaller pane follows the cursor so you can see and click the prompt. Switching away from the host tab releases its dimensions. Disconnecting a viewer releases that viewer’s dimensions.
 
 | Situation | What happens |
 | --- | --- |
@@ -170,10 +173,11 @@ A paired personal peer can do the following without a confirmation on the host:
 
 - Start an agent in a linked project. Crit starts agents with their permission prompts off.
 - Read and type into a running agent pane, including agents outside a linked project.
+- End the agent in an attached pane after confirmation on the viewing device.
 - Ask for one of this device's jobs, which then moves to that peer.
 
-Pair personal profiles only with devices you trust to control your agents. Work profiles neither open remote terminals nor start or move linked jobs.
+Pair personal profiles only with devices you trust to control your agents. A Work pairing shares job status. Open or close a Work chat in its own environment.
 
 ## Later
 
-Moving an existing OpenCode conversation and stopping another device's job from the dashboard remain open work.
+Moving an existing OpenCode conversation and stopping a personal job directly from its dashboard row remain open work.

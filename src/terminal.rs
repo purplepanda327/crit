@@ -5,12 +5,14 @@ use crate::{
     intent::Agent,
     keys, kitty,
     limits::Limiter,
+    link::{DeviceId, RequestId},
     sandbox::Sandbox,
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
+use ratatui::layout::Position;
 #[cfg(target_os = "linux")]
 use std::os::{fd::FromRawFd, unix::process::CommandExt};
 #[cfg(any(not(target_os = "linux"), test))]
@@ -280,8 +282,12 @@ pub struct Session {
     #[cfg(not(target_os = "linux"))]
     supervisor: Arc<posix::PaneChild>,
     pid: Option<u32>,
-    /// The last pane body requested by this window, even while viewers constrain the PTY.
+    /// The last pane body requested by this window.
     local_size: (u16, u16),
+    /// A host tab running in the background does not need space on the shared grid.
+    local_visible: bool,
+    /// Top-left grid cell in the last painted viewport, used for pointer input.
+    pub(crate) view_origin: std::cell::Cell<Position>,
     /// The size actually applied to the PTY.
     size: (u16, u16),
     /// The app's open synchronized update, shared with the parser's callbacks.
@@ -641,6 +647,8 @@ impl Session {
             supervisor,
             pid,
             local_size: (rows, cols),
+            local_visible: false,
+            view_origin: std::cell::Cell::new(Position::ORIGIN),
             size: (rows, cols),
             sync,
             resized: AtomicU64::new(0),
@@ -669,6 +677,7 @@ impl Session {
     /// `link::stream`. `Event::ViewResized` and `Event::ViewClosed` report what the viewer does.
     pub fn mirror(
         &mut self,
+        device: &DeviceId,
         size: (u16, u16),
         socket: UnixStream,
         tx: SyncSender<Event>,
@@ -677,6 +686,7 @@ impl Session {
         ensure!(valid_size(size.0, size.1), "invalid viewer size");
         ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
         ensure!(!self.handoff_input_paused, "that job is moving");
+        let close_token = RequestId::random()?;
         static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
         let viewer = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let id = self.id;
@@ -734,10 +744,13 @@ impl Session {
             !connection.closed.load(Ordering::Acquire),
             "viewer disconnected"
         );
-        self.set_size(&mut parser, min_grid(self.local_size, size))?;
+        self.set_size(&mut parser, Some(size))?;
         let screen = parser.screen();
         let alternate = screen.alternate_screen();
         let mut shown = grid_marker(self.size);
+        // Only this authenticated attachment receives its token, before any agent output.
+        // An older viewer ignores the private OSC.
+        write!(shown, "\x1b]7502;view;{close_token}\x07")?;
         if alternate {
             shown.extend_from_slice(b"\x1b[?1049h");
         }
@@ -750,11 +763,33 @@ impl Session {
         let _ = output.try_send(shown.into());
         parser.callbacks_mut().mirrors.push(Mirror {
             viewer,
+            device: device.clone(),
+            close_token,
             size,
             output,
             connection,
         });
         Ok(())
+    }
+
+    pub(crate) fn take_closing_view(
+        &self,
+        device: &DeviceId,
+        token: &RequestId,
+    ) -> Option<ClosingView> {
+        let mut parser = self.parser.lock();
+        let mirrors = &mut parser.callbacks_mut().mirrors;
+        let at = mirrors.iter().position(|mirror| {
+            &mirror.device == device
+                && &mirror.close_token == token
+                && !mirror.connection.closed.load(Ordering::Acquire)
+        })?;
+        Some(ClosingView(mirrors.swap_remove(at)))
+    }
+
+    /// Available only after this viewer received its first frame from a supporting host.
+    pub(crate) fn remote_close_token(&self) -> Option<RequestId> {
+        self.parser.lock().callbacks().close_token.clone()
     }
 
     /// Only the stream that reported this size may change its constraint. Its resize event
@@ -771,32 +806,47 @@ impl Session {
             return Ok(());
         };
         mirror.size = (rows, cols);
-        self.set_size(&mut parser, self.local_size)
+        self.set_size(&mut parser, None)
     }
 
-    /// A closed (or backpressured) stream no longer constrains even a hidden host pane.
+    /// Recalculate even when the host pane is hidden and will not get a layout pass.
     pub fn viewer_left(&mut self) -> Result<()> {
-        self.set_size(&mut self.parser.clone().lock(), self.local_size)
+        self.set_size(&mut self.parser.clone().lock(), None)
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         let local = (rows.max(2), cols.max(2));
-        if self.local_size == local {
+        if self.local_size == local && self.local_visible {
             return Ok(());
         }
-        self.set_size(&mut self.parser.clone().lock(), local)?;
         self.local_size = local;
-        Ok(())
+        self.local_visible = true;
+        self.set_size(&mut self.parser.clone().lock(), None)
     }
 
-    /// `available` is the local pane, capped by the new viewer on attachment. The lock
-    /// orders the kernel resize, grid marker, initial snapshot and subsequent PTY output.
-    fn set_size(&mut self, parser: &mut Parser, available: (u16, u16)) -> Result<()> {
+    pub fn hide(&mut self) -> Result<()> {
+        self.local_visible = false;
+        self.set_size(&mut self.parser.clone().lock(), None)
+    }
+
+    /// One live PTY serves all views. A smaller viewer must never shrink a larger display.
+    /// The lock orders the kernel resize, grid marker, initial snapshot and subsequent output.
+    fn set_size(&mut self, parser: &mut Parser, joining: Option<(u16, u16)>) -> Result<()> {
         let mirrors = &mut parser.callbacks_mut().mirrors;
         mirrors.retain(|mirror| !mirror.connection.closed.load(Ordering::Acquire));
-        let size = mirrors
+        let viewer_size = mirrors
             .iter()
-            .fold(available, |size, m| min_grid(size, m.size));
+            .map(|m| m.size)
+            .chain(joining)
+            .reduce(larger_grid);
+        let size = match viewer_size {
+            Some(view) if self.local_visible => {
+                let host = crate::link::stream::bounded_size(self.local_size.0, self.local_size.1);
+                larger_grid(host, view)
+            }
+            Some(view) => view,
+            None => self.local_size,
+        };
         if self.size != size {
             // SIGWINCH can trigger an immediate repaint. Do not let the reader
             // process it against the old grid while the kernel has the new size.
@@ -902,7 +952,15 @@ impl Session {
             return Ok(());
         }
         let mut bytes = Vec::new();
-        write_mouse(&mut bytes, event, column, row, mode, encoding)?;
+        let origin = self.view_origin.get();
+        write_mouse(
+            &mut bytes,
+            event,
+            origin.x.saturating_add(column),
+            origin.y.saturating_add(row),
+            mode,
+            encoding,
+        )?;
         self.send(bytes)
     }
 
@@ -1691,6 +1749,7 @@ pub struct Responses {
     muted: bool,
     /// A new host has advertised the shared grid. Older hosts use the local PTY size.
     host_sized: bool,
+    close_token: Option<RequestId>,
     /// Where the program's output goes besides the screen: see `Session::mirror`.
     mirrors: Vec<Mirror>,
 }
@@ -1710,6 +1769,7 @@ impl Responses {
             wake_on_sync_end: false,
             muted: false,
             host_sized: false,
+            close_token: None,
             mirrors: Vec::new(),
         }
     }
@@ -1729,8 +1789,8 @@ impl Responses {
     }
 }
 
-fn min_grid(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
-    (a.0.min(b.0), a.1.min(b.1))
+fn larger_grid(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
+    (a.0.max(b.0), a.1.max(b.1))
 }
 
 /// Kept inside DATA so older viewers can ignore this private OSC.
@@ -1754,9 +1814,37 @@ impl MirrorConnection {
 
 struct Mirror {
     viewer: u64,
+    device: DeviceId,
+    close_token: RequestId,
     size: (u16, u16),
     output: SyncSender<Arc<[u8]>>,
     connection: Arc<MirrorConnection>,
+}
+
+/// Keeps the requester's stream alive while the host removes the actual pane.
+pub(crate) struct ClosingView(Mirror);
+
+impl ClosingView {
+    /// When this was the host's last pane, keep its status dialer alive until the
+    /// requester receives the acknowledgement and drops its viewer, or the link fails.
+    pub(crate) fn wait_for_departure(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut socket = libc::pollfd {
+            fd: self.0.connection.socket.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.0.connection.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let result = unsafe { libc::poll(&mut socket, 1, remaining.as_millis() as i32) };
+            if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
 }
 
 impl Drop for Mirror {
@@ -1927,6 +2015,10 @@ impl vt100::Callbacks for Responses {
 
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         let input = match params {
+            [b"7502", b"view", token] if self.muted && self.close_token.is_none() => {
+                self.close_token = std::str::from_utf8(token).ok().and_then(|s| s.parse().ok());
+                return;
+            }
             [b"7502", b"grid", rows, cols] if self.muted => {
                 let dimension = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<u16>().ok();
                 if let (Some(rows), Some(cols)) = (dimension(rows), dimension(cols))
@@ -2419,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_grid_fits_each_viewer_and_recovers_on_detach() {
+    fn mirrored_grid_keeps_visible_panes_full_and_releases_hidden_or_departed_panes() {
         use crate::link::stream::{DATA, RESIZE, read_frame, resize_frame, write_frame};
 
         let (tx, events) = std::sync::mpsc::sync_channel(32);
@@ -2428,12 +2520,14 @@ mod tests {
             &["-c", "read -r line; stty size; exec sleep 30"],
             tx.clone(),
         );
+        session.resize(24, 80).unwrap();
         session.parser.lock().process(b"before");
         let timeout = Duration::from_secs(5);
         let attach = |session: &mut Session, size| {
             let (socket, peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(timeout)).unwrap();
-            session.mirror(size, socket, tx.clone()).unwrap();
+            let device = "1".repeat(32).parse().unwrap();
+            session.mirror(&device, size, socket, tx.clone()).unwrap();
             peer
         };
         let data = |peer: &UnixStream| {
@@ -2453,16 +2547,16 @@ mod tests {
 
         let narrow = attach(&mut session, (30, 60));
         let snapshot = data(&narrow);
-        let mut screen = vt100::Parser::new(24, 60, 0);
-        screen.process(snapshot.strip_prefix(b"\x1b]7502;grid;24;60\x07").unwrap());
+        let mut screen = vt100::Parser::new(30, 80, 0);
+        screen.process(snapshot.strip_prefix(b"\x1b]7502;grid;30;80\x07").unwrap());
         assert_eq!(screen.screen().contents(), "before");
 
         let short = attach(&mut session, (14, 90));
-        assert_eq!(data(&narrow), b"\x1b]7502;grid;14;60\x07");
-        assert!(data(&short).starts_with(b"\x1b]7502;grid;14;60\x07"));
+        assert_eq!(data(&narrow), b"\x1b]7502;grid;30;90\x07");
+        assert!(data(&short).starts_with(b"\x1b]7502;grid;30;90\x07"));
         session.resize(12, 100).unwrap();
         for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;12;60\x07");
+            assert_eq!(data(peer), b"\x1b]7502;grid;30;100\x07");
         }
 
         write_frame(&narrow, RESIZE, &resize_frame(20, 70)).unwrap();
@@ -2474,13 +2568,17 @@ mod tests {
         };
         session.fit_viewer(viewer, rows, cols).unwrap();
         for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;12;70\x07");
+            assert_eq!(data(peer), b"\x1b]7502;grid;20;100\x07");
         }
         session.resize(35, 110).unwrap();
         for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;14;70\x07");
+            assert_eq!(data(peer), b"\x1b]7502;grid;35;110\x07");
         }
 
+        session.hide().unwrap();
+        for peer in [&short, &narrow] {
+            assert_eq!(data(peer), b"\x1b]7502;grid;20;90\x07");
+        }
         detached(&mut session, narrow);
         session.fit_viewer(viewer, 2, 2).unwrap(); // queued by the departed stream
         write_frame(&short, DATA, b"\n").unwrap();
@@ -2514,6 +2612,29 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "{elapsed:?}"
         );
+    }
+
+    #[test]
+    fn mouse_in_a_cropped_view_reaches_the_visible_cell() {
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        let (input, bytes) = std::sync::mpsc::sync_channel(2);
+        session.input = input;
+        session.parser.lock().process(b"\x1b[?1000h\x1b[?1006h");
+        session.view_origin.set(Position::new(16, 6));
+        session
+            .mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 1,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                1,
+                2,
+            )
+            .unwrap();
+        assert!(matches!(bytes.try_recv(), Ok(Input::Bytes(report)) if report == b"\x1b[<0;18;9M"));
     }
 
     #[test]
@@ -2696,6 +2817,43 @@ mod tests {
         assert_eq!(parser.screen().cell(1, 0).unwrap().contents(), "g");
         parser.process(b"\x1b]7502;grid;0;1\x07\x1b]7502;grid;3;65535\x07");
         assert_eq!(parser.screen().size(), (3, 6));
+    }
+
+    #[test]
+    fn a_close_token_belongs_to_one_live_attachment_and_can_only_be_used_once() {
+        use crate::link::stream::{DATA, read_frame};
+        let (tx, events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx.clone());
+        let owner = "1".repeat(32).parse().unwrap();
+        let other = "2".repeat(32).parse().unwrap();
+        let timeout = Duration::from_secs(5);
+        let attach = |session: &mut Session| {
+            let (socket, client) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(timeout)).unwrap();
+            session
+                .mirror(&owner, (24, 80), socket, tx.clone())
+                .unwrap();
+            let mut bytes = Vec::new();
+            assert_eq!(read_frame(&client, &mut bytes).unwrap(), Some(DATA));
+            let (mut screen, _) = response_parser();
+            screen.callbacks_mut().muted = true;
+            screen.process(&bytes);
+            let token = screen.callbacks().close_token.clone().unwrap();
+            // Once attached, ordinary agent output cannot replace the host's token.
+            screen
+                .process(format!("\x1b]7502;view;{}\x07", RequestId::random().unwrap()).as_bytes());
+            assert_eq!(screen.callbacks().close_token.as_ref(), Some(&token));
+            (token, client)
+        };
+        let (old, first) = attach(&mut session);
+        drop(first);
+        while !matches!(events.recv_timeout(timeout).unwrap(), Event::ViewClosed(_)) {}
+        let (current, _second) = attach(&mut session);
+        assert_ne!(old, current);
+        assert!(session.take_closing_view(&owner, &old).is_none());
+        assert!(session.take_closing_view(&other, &current).is_none());
+        let _closing = session.take_closing_view(&owner, &current).unwrap();
+        assert!(session.take_closing_view(&owner, &current).is_none());
     }
 
     #[test]

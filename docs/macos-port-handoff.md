@@ -24,6 +24,9 @@ Run these steps on the Mac from its existing personal Crit checkout. Keep the cu
    crit link status
    ```
 
+5. With updated Crit windows on both devices, open a disposable linked chat and keep the Linux window larger than Ghostty. Watch the desktop prompt while the Air joins, types, resizes and disconnects. It should stay at the desktop edge. Reverse the window sizes and verify that the larger viewer fills its pane and the smaller window keeps the cursor visible. Repeat with two clients of the same persistent `crit attach` workspace.
+6. In a disposable personal chat, close the linked tab on the viewing device. Cancel once and verify that the host can still send input. Close it again and confirm the named host. Verify that the same chat closes on the host. Use a fresh disposable chat with the host and viewer reversed for the return direction.
+
 ## Build and run verification on a Mac
 
 Install Apple Command Line Tools (`xcode-select --install` if needed), Rust with the

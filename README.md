@@ -33,4 +33,6 @@ Closing the terminal tab or window ends a plain `crit` session and releases its 
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |
 
+When several terminals use `crit attach`, the workspace takes its width from the widest terminal and its height from the tallest. A smaller terminal follows the cursor. Disconnecting a terminal adjusts the workspace to fit the remaining clients.
+
 For a graphical window on Linux, run `crit desktop`. It uses Python 3, PyGObject, GTK 3, and VTE 2.91. For details on session restoration, agent updates, check environments, and scratch cleanup, run `crit --help`.

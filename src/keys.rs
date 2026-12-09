@@ -35,6 +35,8 @@ An agent that fails, or quits within a second of starting, stays open for
 inspection. Choose New agent / shell session in the command palette to try again.
 Close-tab choices use Up/Down and Enter; No is selected by default. Esc cancels.
 Yes closes only the focused instance and keeps its siblings and checkout.
+On a live linked tab, Ctrl+Shift+Q and Ctrl+Shift+W ask to end the chat on its host.
+Quitting the viewing window or losing the connection leaves the hosted chat running.
 Deletion closes all instances of that checkout and requires a clean, unlocked,
 non-main worktree with no active or blocked check runtime using it; the branch stays.
 Ordinary folders stay.

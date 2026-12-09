@@ -792,6 +792,17 @@ impl Crit {
         programs: &[(&str, &str)],
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_at_size(home, cwd, args, programs, env, (24, 160))
+    }
+
+    fn start_at_size(
+        home: &std::path::Path,
+        cwd: &std::path::Path,
+        args: &[&str],
+        programs: &[(&str, &str)],
+        env: &[(&str, &str)],
+        (rows, cols): (u16, u16),
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -811,8 +822,8 @@ impl Crit {
         }
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize {
-                rows: 24,
-                cols: 160,
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -869,7 +880,7 @@ impl Crit {
             _master: pair.master,
             writer,
             rx,
-            screen: vt100::Parser::new(24, 160, 0),
+            screen: vt100::Parser::new(rows, cols, 0),
         }
     }
 
@@ -974,13 +985,28 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
             let _ = self.0.status();
         }
     }
-    let mut cleanup = Command::new(tmux);
+    let tmux_command = || {
+        let mut cmd = Command::new(&tmux);
+        cmd.env("TMUX_TMPDIR", home).args(["-L", &label]);
+        cmd
+    };
+    let mut cleanup = tmux_command();
     cleanup
-        .env("TMUX_TMPDIR", home)
-        .args(["-L", &label, "kill-server"])
+        .arg("kill-server")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _server = Server(cleanup);
+    let tmux_output = |args: &[&str]| {
+        let output = tmux_command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let display = |format| tmux_output(&["display-message", "-p", "-t", "=crit:", format]);
+    let geometry = "#{session_attached} #{pane_width}x#{pane_height}";
     let env = [("TMUX_TMPDIR", home.to_str().unwrap())];
     let title = home.file_name().unwrap().to_str().unwrap();
     let mut first = Crit::start_with_env(
@@ -998,9 +1024,40 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         &env,
     );
     first.drive(b"", |screen| screen.contains(title));
-    first.drive(
-        b"export CRIT_ATTACH_TEST=LIVE-SHELL; printf '\\nFIRST-ATTACH\\n'\r",
-        |screen| screen.lines().any(|line| line.trim() == "FIRST-ATTACH"),
+    // Leave a foreground job waiting for input beyond both edges of the smaller terminal.
+    let job = concat!(
+        "export CRIT_ATTACH_TEST=LIVE-SHELL; ",
+        "/bin/sh -c 'printf \"\\033[999;120Hpan-%s\" ready; read -r reply; ",
+        "printf \"\\n%s-%s\\n\" \"$reply\" \"$CRIT_ATTACH_TEST\"'\r",
+    );
+    first.drive(job.as_bytes(), |screen| {
+        screen
+            .lines()
+            .skip(16)
+            .any(|line| line.find("pan-ready").is_some_and(|col| col >= 90))
+    });
+    assert_eq!(display("#{window-size}"), "largest");
+    // Older workspaces inherit tmux's activity-based sizing and may have a local override.
+    tmux_output(&["set-option", "-gw", "window-size", "latest"]);
+    tmux_output(&["set-option", "-w", "-t", "=crit:", "window-size", "latest"]);
+    let mut smaller = Crit::start_at_size(home, home, &["attach"], &[], &env, (16, 90));
+    smaller.drive(b"", |screen| screen.contains("pan-ready"));
+    smaller.drive(b"SMALL\r", |screen| screen.contains("SMALL-LIVE-SHELL"));
+    first.drive(b"", |screen| screen.contains("SMALL-LIVE-SHELL"));
+    assert_eq!(
+        display(geometry),
+        "2 160x24",
+        "the smaller client's input resized Crit"
+    );
+    first.drive(b"\x02d", |screen| screen.contains("[detached"));
+    smaller.drive(
+        b"printf '\\nALONE-%s\\n' \"$CRIT_ATTACH_TEST\"\r",
+        |screen| screen.contains("ALONE-LIVE-SHELL"),
+    );
+    assert_eq!(
+        display(geometry),
+        "1 90x16",
+        "the remaining client must be able to use its full window"
     );
     let state_alias = home.join("state-alias");
     std::os::unix::fs::symlink(home.join(".local/state"), &state_alias).unwrap();
@@ -1013,12 +1070,14 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         .status()
         .unwrap();
     assert!(status.success());
-    drop(first);
+    drop(smaller);
     let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
     second.drive(b"", |screen| screen.contains(title));
-    second.drive(b"printf '\\n%s\\n' \"$CRIT_ATTACH_TEST\"\r", |screen| {
-        screen.lines().any(|line| line.trim() == "LIVE-SHELL")
-    });
+    second.drive(
+        b"printf '\\nAGAIN-%s\\n' \"$CRIT_ATTACH_TEST\"\r",
+        |screen| screen.contains("AGAIN-LIVE-SHELL"),
+    );
+    assert_eq!(display(geometry), "1 160x24");
 }
 
 #[cfg(target_os = "macos")]

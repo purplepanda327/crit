@@ -163,8 +163,10 @@ LINKED ENVIRONMENTS
   In a linked personal project, New tab defaults to This checkout · automatic
   host. Crit compares running jobs per available CPU on ready devices, keeps
   a tie local, and sends the focused checkout if the agent will run elsewhere.
-  You can also choose a device by name. Its live terminal opens here. Reopen
-  the terminal with F4 → Personal → Enter. The job keeps running on its host.
+  You can also choose a device by name. Its live terminal opens here.
+  Confirm Ctrl+Shift+W or Ctrl+Shift+Q on a live linked tab to end the chat
+  on its host. Quitting the viewing window or losing SSH leaves the chat
+  running there. Reopen its terminal with F4 → Personal → Enter.
   In F4, select an idle chat and press m to move its checkout, results and
   conversation. F10 then m hands eligible jobs to an awake peer before quitting.
   Crit also tries an orderly handoff on SIGTERM. An (inherited) job keeps its

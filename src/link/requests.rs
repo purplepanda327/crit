@@ -42,6 +42,14 @@ pub(super) struct View {
     pub cols: u16,
 }
 
+/// End the exact live pane that issued this attachment's token.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Close {
+    pub request: RequestId,
+    pub job: JobId,
+    pub view: RequestId,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Answer {
     pub request: RequestId,
@@ -65,6 +73,7 @@ pub(super) enum Note {
     Start(Start),
     Move(Move),
     View(View),
+    Close(Close),
     Result(Answer),
 }
 
@@ -78,6 +87,7 @@ impl Note {
             Self::Start(start) => &start.request,
             Self::Move(moved) => &moved.request,
             Self::View(view) => &view.request,
+            Self::Close(close) => &close.request,
             Self::Result(answer) => &answer.request,
         }
     }
@@ -97,7 +107,7 @@ impl Note {
                         .as_deref()
                         .is_none_or(|resume| !resume.is_empty() && text(resume, MAX_RESUME))
             }
-            Self::Move(_) => true,
+            Self::Move(_) | Self::Close(_) => true,
             Self::View(view) => (2..=1000).contains(&view.rows) && (2..=1000).contains(&view.cols),
             Self::Result(answer) => text(&answer.text, MAX_TEXT),
         }

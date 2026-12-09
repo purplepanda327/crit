@@ -454,12 +454,7 @@ impl App {
                     Column::Workspace if workspace.sessions.is_empty() => vec![workspace.instance],
                     _ => Vec::new(),
                 };
-                self.modal = Some(Modal::CloseGroup {
-                    empty_tabs,
-                    sessions,
-                    name,
-                    back: None,
-                });
+                self.confirm_close_group(name, sessions, empty_tabs);
             }
         }
         Ok(false)

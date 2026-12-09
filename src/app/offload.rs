@@ -36,6 +36,13 @@ pub(super) struct Pending {
     purpose: Purpose,
 }
 
+/// Pin a confirmation to this local viewer pane and the attachment it had when reviewed.
+pub struct ViewerClose {
+    pub session: u64,
+    pub owner: String,
+    pub view: Option<RequestId>,
+}
+
 enum Purpose {
     /// The launcher whose `opening` is `token` waits for the pane to open there.
     Launch {
@@ -52,7 +59,13 @@ enum Purpose {
         asked: Option<RequestId>,
     },
     /// The device was asked to move one of its jobs here.
-    Fetch { job: JobId, accepted: bool },
+    Fetch {
+        job: JobId,
+        accepted: bool,
+    },
+    Close {
+        session: u64,
+    },
 }
 
 /// A checkout on its way to `host`. `checkout` is the project's main checkout here.
@@ -702,12 +715,34 @@ impl App {
                         let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
                     }
                 }
+                Inbound::Close {
+                    request,
+                    device,
+                    job,
+                    view,
+                } => match self.close_for_peer(&device, &job, &view) {
+                    Ok(view) => {
+                        let answered = requests.answer(&device, &request, true, "");
+                        if self.should_quit
+                            && answered.is_ok()
+                            && let Some(window) = &mut self.link
+                        {
+                            window.closing_view = Some(view);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
+                    }
+                },
                 Inbound::Answer {
                     device,
                     request,
                     ok,
                     text,
                 } => self.link_answered(&device, &request, ok, &text),
+            }
+            if self.should_quit {
+                return true;
             }
         }
         let unanswered: Vec<_> = self
@@ -934,7 +969,7 @@ impl App {
             .stdout(OwnedFd::from(bridge))
             .stderr(Stdio::null());
         let requests = self.requests()?;
-        let (device, request) = (device.clone(), request.clone());
+        let (peer, request) = (device.clone(), request.clone());
         // Spawn inside the worker: if the thread cannot start there is no child to reap.
         std::thread::Builder::new()
             .name("crit-stream".into())
@@ -944,10 +979,127 @@ impl App {
                     Ok(status) => format!("terminal bridge exited with {status}"),
                     Err(error) => error.to_string(),
                 };
-                let _ = requests.answer(&device, &request, false, &error);
+                let _ = requests.answer(&peer, &request, false, &error);
             })?;
         let tx = self.tx.clone();
-        self.project_mut(slot).workspaces[workspace].sessions[index].mirror(size, socket, tx)
+        self.project_mut(slot).workspaces[workspace].sessions[index]
+            .mirror(device, size, socket, tx)
+    }
+
+    fn close_for_peer(
+        &mut self,
+        device: &DeviceId,
+        job: &JobId,
+        view: &RequestId,
+    ) -> Result<crate::terminal::ClosingView> {
+        let (slot, workspace, at) = self
+            .local_job_session(job)
+            .and_then(|session| self.find_session(session))
+            .context("That chat has ended.")?;
+        let pane = &self.project_mut(slot).workspaces[workspace].sessions[at];
+        anyhow::ensure!(live_link_pane(pane), "That chat has ended.");
+        let closing = pane
+            .take_closing_view(device, view)
+            .context("This view has disconnected. Reopen the chat before closing it.")?;
+        // Only dedicated agent panes can issue a token. Moving a job also drops its mirrors.
+        if let Err(error) = self.close_session(slot, workspace, at) {
+            // The hosted pane was removed. Opening its local replacement can separately fail.
+            self.show_error(format!("{error:#}"));
+        }
+        Ok(closing)
+    }
+
+    pub(super) fn confirm_close_group(
+        &mut self,
+        name: String,
+        sessions: Vec<u64>,
+        empty_tabs: Vec<u64>,
+    ) {
+        let viewers = sessions
+            .iter()
+            .filter_map(|&session| {
+                let (slot, ws, at) = self.find_session(session)?;
+                let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
+                let pane = &project.workspaces[ws].sessions[at];
+                let host = pane.remote_host.as_ref()?;
+                Some(ViewerClose {
+                    session,
+                    owner: host.label.clone(),
+                    view: live_link_pane(pane)
+                        .then(|| pane.remote_close_token())
+                        .flatten(),
+                })
+            })
+            .collect();
+        self.modal = Some(Modal::CloseGroup {
+            empty_tabs,
+            sessions,
+            viewers,
+            name,
+            back: None,
+        });
+    }
+
+    pub(super) fn close_viewer(&mut self, target: &ViewerClose) -> Result<()> {
+        let Some((slot, workspace, at)) = self.find_session(target.session) else {
+            return Ok(());
+        };
+        let Some(view) = &target.view else {
+            // This confirmation explicitly offered to remove only the local view.
+            return self.close_session(slot, workspace, at);
+        };
+        let pane = &self.project_mut(slot).workspaces[workspace].sessions[at];
+        let host = pane
+            .remote_host
+            .as_ref()
+            .context("This pane is no longer a remote view.")?;
+        anyhow::ensure!(
+            live_link_pane(pane) && pane.remote_close_token().as_ref() == Some(view),
+            "The connection to {} ended. Reopen the chat before closing it.",
+            host.label
+        );
+        let (device, job) = (host.device.clone(), host.job.clone());
+        let pending = self.link_requests.values().any(|pending|
+            matches!(pending.purpose, Purpose::Close { session } if session == target.session));
+        if !pending {
+            let request = self.requests()?.close_view(&device, &job, view)?;
+            self.link_requests.insert(
+                request,
+                Pending {
+                    host: Host {
+                        device,
+                        label: target.owner.clone(),
+                        reachable: true,
+                        capacity: None,
+                    },
+                    deadline: Instant::now() + ANSWER,
+                    purpose: Purpose::Close {
+                        session: target.session,
+                    },
+                },
+            );
+        }
+        self.modal = Some(Modal::ClosingView {
+            session: target.session,
+            owner: target.owner.clone(),
+        });
+        Ok(())
+    }
+
+    fn finish_viewer_close(&mut self, session: u64, result: Result<()>) {
+        if matches!(self.modal, Some(Modal::ClosingView { session: waiting, .. }) if waiting == session)
+        {
+            self.modal = None;
+        }
+        let result = result.and_then(|()| {
+            if let Some((slot, workspace, index)) = self.find_session(session) {
+                self.close_session(slot, workspace, index)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.show_alert(TITLE, format!("{error:#}"));
+        }
     }
 
     /// A job has one viewer in this window, even after a disconnect. A start or move
@@ -1171,6 +1323,14 @@ impl App {
                 &format!("{text}. The checkpoint is at {path} there. That device owns the chat."),
             ),
             Purpose::Fetch { .. } => self.show_alert(TITLE, format!("{}: {text}", host.label)),
+            Purpose::Close { session } => {
+                let result = if ok {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("{}: {text}", host.label))
+                };
+                self.finish_viewer_close(session, result);
+            }
         }
     }
 
@@ -1259,6 +1419,9 @@ impl App {
                 self.show_alert(TITLE, format!("{} {SILENT}", host.label));
             }
             Purpose::Fetch { accepted: true, .. } => {}
+            Purpose::Close { session } => self.finish_viewer_close(session, Err(anyhow::anyhow!(
+                "{} did not confirm closing the chat. Check its jobs when connected.", host.label
+            ))),
         }
     }
 }

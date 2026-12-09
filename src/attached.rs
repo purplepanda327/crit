@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
   Open a persistent Crit workspace or reconnect to the running one.
   Startup options apply when creating the workspace. Requires tmux.
+  The workspace uses the largest connected width and height. Smaller terminals follow the cursor.
   Ctrl+B then d disconnects this terminal. F10 exits Crit and saves its workspace.
 crit detach
   Disconnect clients from this profile's persistent workspace and keep its panes running.";
@@ -119,8 +120,18 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
             bail!("there is no persistent Crit workspace for this profile");
         }
         client.args(["detach-client", "-s", "=crit"]);
-    } else if exists {
-        client.args(["attach-session", "-t", "=crit"]);
+        return Err(client.exec()).context("disconnecting the persistent Crit clients");
+    }
+    // Apply the policy before attaching so live workspaces created by older versions
+    // also keep their full size when a smaller terminal becomes active.
+    client
+        .args(["start-server", ";"])
+        .args(["set", "-gw", "window-size", "largest", ";"]);
+    if exists {
+        // resize-window can leave a window-specific override in an existing workspace.
+        client
+            .args(["set", "-wu", "-t", "=crit:", "window-size", ";"])
+            .args(["attach-session", "-t", "=crit"]);
     } else {
         // An ordinary Crit window may own this profile's snapshot. Starting a second one
         // would open a disposable workspace with no restoration or saving.
@@ -132,8 +143,6 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
         let executable = std::env::current_exe().context("locating the Crit executable")?;
         client
             .args([
-                "start-server",
-                ";",
                 "set",
                 "-g",
                 "status",

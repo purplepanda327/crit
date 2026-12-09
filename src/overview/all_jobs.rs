@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::PairedDevice;
 use ratatui::{
     text::Line,
     widgets::{Paragraph, Wrap},
@@ -8,6 +9,7 @@ use ratatui::{
 enum Key {
     Local(link::JobId),
     Remote(remote::JobKey),
+    Device(link::DeviceId),
 }
 
 #[derive(Clone)]
@@ -16,9 +18,13 @@ pub(super) struct Selection(Option<Key>);
 impl Selection {
     pub(super) fn first(app: &App) -> Self {
         Self(
-            jobs(app.local_link_jobs(), &app.remote_jobs)
-                .next()
-                .map(Job::key),
+            inventory(
+                app.local_link_jobs(),
+                &app.remote_jobs,
+                &app.chat_strip.peers,
+            )
+            .next()
+            .map(Row::key),
         )
     }
 
@@ -31,16 +37,18 @@ impl Selection {
 }
 
 #[derive(Clone, Copy)]
-enum Job<'a> {
+enum Row<'a> {
     Local(&'a link::Published),
     Remote(&'a RemoteJob),
+    EmptyDevice(&'a PairedDevice),
 }
 
-impl<'a> Job<'a> {
+impl<'a> Row<'a> {
     fn key(self) -> Key {
         match self {
             Self::Local(job) => Key::Local(job.id.clone()),
             Self::Remote(job) => Key::Remote(job.key()),
+            Self::EmptyDevice(device) => Key::Device(device.id.clone()),
         }
     }
 
@@ -48,6 +56,7 @@ impl<'a> Job<'a> {
         match (self, key) {
             (Self::Local(job), Key::Local(id)) => job.id == *id,
             (Self::Remote(job), Key::Remote(key)) => key.matches(job),
+            (Self::EmptyDevice(peer), Key::Device(id)) => peer.id == *id,
             _ => false,
         }
     }
@@ -56,13 +65,23 @@ impl<'a> Job<'a> {
         match self {
             Self::Local(_) => link::local_host_name(),
             Self::Remote(job) => &job.owner,
+            Self::EmptyDevice(device) => &device.label,
         }
     }
 
-    fn metadata(self) -> (link::JobState, bool, Option<&'a str>) {
+    fn metadata(self) -> (&'static str, bool, Option<&'a str>) {
         match self {
-            Self::Local(job) => (job.state, job.work, job.description.as_deref()),
-            Self::Remote(job) => (job.state, job.work, job.description.as_deref()),
+            Self::Local(job) => (job.state.as_str(), job.work, job.description.as_deref()),
+            Self::Remote(job) => (job.state.as_str(), job.work, job.description.as_deref()),
+            Self::EmptyDevice(device) => (
+                if device.reachable {
+                    "no jobs"
+                } else {
+                    "offline"
+                },
+                device.work,
+                None,
+            ),
         }
     }
 
@@ -71,6 +90,8 @@ impl<'a> Job<'a> {
             Self::Local(job) if app.local_job_session(&job.id).is_some() => Access::Focus,
             Self::Local(_) => Access::OtherWindow,
             Self::Remote(job) => remote_access(job, app.link_is_work()),
+            Self::EmptyDevice(device) if device.work || app.link_is_work() => Access::StatusOnly,
+            Self::EmptyDevice(_) => Access::NoJobs,
         }
     }
 }
@@ -83,6 +104,7 @@ enum Access {
     StatusOnly,
     Disconnected,
     Stopped,
+    NoJobs,
 }
 
 fn remote_access(job: &RemoteJob, work_profile: bool) -> Access {
@@ -97,49 +119,59 @@ fn remote_access(job: &RemoteJob, work_profile: bool) -> Access {
     }
 }
 
-fn jobs<'a>(
+fn inventory<'a>(
     local: &'a [link::Published],
     remote: &'a [RemoteJob],
-) -> impl Iterator<Item = Job<'a>> {
+    devices: &'a [PairedDevice],
+) -> impl Iterator<Item = Row<'a>> {
     local
         .iter()
-        .map(Job::Local)
-        .chain(remote.iter().map(Job::Remote))
+        .map(Row::Local)
+        .chain(remote.iter().map(Row::Remote))
+        .chain(devices.iter().filter(|p| !p.has_jobs).map(Row::EmptyDevice))
 }
 
 pub(super) struct Rows<'a> {
     local: &'a [link::Published],
     remote: &'a [RemoteJob],
+    devices: &'a [PairedDevice],
     index: Option<usize>,
 }
 
 impl<'a> Rows<'a> {
     pub(super) fn new(app: &'a App, selection: &Selection) -> Self {
-        Self::from_jobs(app.local_link_jobs(), &app.remote_jobs, selection)
+        Self::from_inventory(
+            app.local_link_jobs(),
+            &app.remote_jobs,
+            &app.chat_strip.peers,
+            selection,
+        )
     }
 
-    fn from_jobs(
+    fn from_inventory(
         local: &'a [link::Published],
         remote: &'a [RemoteJob],
+        devices: &'a [PairedDevice],
         selection: &Selection,
     ) -> Self {
         Self {
             local,
             remote,
+            devices,
             index: selection
                 .0
                 .as_ref()
-                .and_then(|key| jobs(local, remote).position(|job| job.matches(key))),
+                .and_then(|key| inventory(local, remote, devices).position(|row| row.matches(key))),
         }
     }
 
     fn count(&self) -> usize {
-        self.local.len() + self.remote.len()
+        self.local.len() + self.remote.len() + self.devices.iter().filter(|p| !p.has_jobs).count()
     }
 
-    fn selected(&self) -> Option<Job<'a>> {
+    fn selected(&self) -> Option<Row<'a>> {
         self.index
-            .and_then(|i| jobs(self.local, self.remote).nth(i))
+            .and_then(|i| inventory(self.local, self.remote, self.devices).nth(i))
     }
 
     fn start(&self, area: Rect) -> usize {
@@ -199,7 +231,7 @@ impl<'a> Rows<'a> {
                 );
             }
         }
-        for ((index, job), y) in jobs(self.local, self.remote)
+        for ((index, job), y) in inventory(self.local, self.remote, self.devices)
             .enumerate()
             .skip(self.start(area))
             .zip(area.y..area.bottom())
@@ -222,12 +254,12 @@ impl<'a> Rows<'a> {
     }
 }
 
-fn draw_row(frame: &mut Frame, row: Rect, job: Job<'_>, selected: bool, theme: Theme) {
+fn draw_row(frame: &mut Frame, row: Rect, job: Row<'_>, selected: bool, theme: Theme) {
     let (state, work, description) = job.metadata();
-    let stale = matches!(job, Job::Remote(job) if !job.reachable);
+    let stale = matches!(job, Row::Remote(job) if !job.reachable);
     let style = if selected {
         theme.primary.bold()
-    } else if stale {
+    } else if stale || matches!(job, Row::EmptyDevice(device) if !device.reachable) {
         theme.muted
     } else {
         theme.primary
@@ -270,12 +302,13 @@ fn draw_row(frame: &mut Frame, row: Rect, job: Job<'_>, selected: bool, theme: T
     }
 }
 
-fn details(frame: &mut Frame, area: Rect, job: Job<'_>, access: Access, theme: Theme) {
+fn details(frame: &mut Frame, area: Rect, job: Row<'_>, access: Access, theme: Theme) {
     let (state, work, description) = job.metadata();
-    let stale = matches!(job, Job::Remote(job) if !job.reachable);
+    let stale = matches!(job, Row::Remote(job) if !job.reachable);
     let id = match job {
-        Job::Local(job) => format!("Crit ID: {}", job.id),
-        Job::Remote(job) => format!("Crit ID: {}", job.id),
+        Row::Local(job) => Some(job.id.as_str()),
+        Row::Remote(job) => Some(job.id.as_str()),
+        Row::EmptyDevice(_) => None,
     };
     let action = match access {
         Access::Focus => "Enter focuses this job's pane.",
@@ -284,11 +317,17 @@ fn details(frame: &mut Frame, area: Rect, job: Job<'_>, access: Access, theme: T
         Access::StatusOnly => "Status only. Chat and terminal stay on the execution host.",
         Access::Disconnected => "Reconnect to the execution host to open this job.",
         Access::Stopped => "Reopen the job on its execution host first.",
+        Access::NoJobs => "No agent jobs have been reported by this device.",
     };
     let class = if work { "Work" } else { "Personal" };
     let mut lines = Vec::with_capacity(5);
+    let heading = if id.is_some() {
+        "Execution host"
+    } else {
+        "Paired device"
+    };
     lines.push(Line::styled(
-        format!("Execution host: {}", job.host()),
+        format!("{heading}: {}", job.host()),
         theme.accent.bold(),
     ));
     lines.push(Line::from(format!(
@@ -299,7 +338,9 @@ fn details(frame: &mut Frame, area: Rect, job: Job<'_>, access: Access, theme: T
     if let Some(description) = description.filter(|text| !text.is_empty()) {
         lines.push(Line::from(description));
     }
-    lines.push(Line::from(id));
+    if let Some(id) = id {
+        lines.push(Line::from(format!("Crit ID: {id}")));
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(theme.primary)
@@ -345,7 +386,7 @@ fn shortcuts(layout: &Layout, access: Option<Access>, mut visit: impl FnMut(Rect
 impl Overview {
     fn select_all_job(&mut self, rows: &Rows<'_>, index: usize) {
         if rows.index != Some(index)
-            && let Some(job) = jobs(rows.local, rows.remote).nth(index)
+            && let Some(job) = inventory(rows.local, rows.remote, rows.devices).nth(index)
         {
             self.all_jobs = Some(Selection(Some(job.key())));
         }
@@ -376,11 +417,11 @@ impl Overview {
             KeyCode::Enter | KeyCode::Char('m') if key.kind == KeyEventKind::Press => {
                 if let Some(job) = rows.selected() {
                     return match (job, job.access(app), key.code) {
-                        (Job::Local(job), Access::Focus, KeyCode::Enter) => {
+                        (Row::Local(job), Access::Focus, KeyCode::Enter) => {
                             Action::OpenJob(job.id.clone())
                         }
-                        (Job::Remote(job), Access::OpenRemote, KeyCode::Enter) => job.view(),
-                        (Job::Remote(job), Access::OpenRemote, _) => job.fetch(),
+                        (Row::Remote(job), Access::OpenRemote, KeyCode::Enter) => job.view(),
+                        (Row::Remote(job), Access::OpenRemote, _) => job.fetch(),
                         _ => Action::None,
                     };
                 }
@@ -465,8 +506,8 @@ mod tests {
         };
         let selection = Selection::for_job(Some(&personal.device), &id);
         let remote = [work.clone(), personal.clone()];
-        let rows = Rows::from_jobs(&local, &remote, &selection);
-        let Some(Job::Remote(job)) = rows.selected() else {
+        let rows = Rows::from_inventory(&local, &remote, &[], &selection);
+        let Some(Row::Remote(job)) = rows.selected() else {
             panic!("expected the selected peer's job");
         };
         assert_eq!(
@@ -476,9 +517,9 @@ mod tests {
         assert_eq!(remote_access(job, false), Access::OpenRemote);
         assert_eq!(remote_access(job, true), Access::StatusOnly);
         let remote = [personal, work];
-        let reordered = Rows::from_jobs(&local, &remote, &selection);
+        let reordered = Rows::from_inventory(&local, &remote, &[], &selection);
         assert_eq!(reordered.index, Some(1));
-        let departed = Rows::from_jobs(&local, &remote[1..], &selection);
+        let departed = Rows::from_inventory(&local, &remote[1..], &[], &selection);
         assert!(
             departed.selected().is_none(),
             "must not select another host's job on departure"

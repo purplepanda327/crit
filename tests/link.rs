@@ -716,8 +716,8 @@ impl Window {
             .skip(1)
             .find_map(|(row, line)| {
                 let (left, _) = line.split_once(title)?;
-                // On Linux both the local choice and a paired device mention Linux.
-                (title != "Linux" || !left.ends_with("This ")).then(|| (row + 1, left.width() + 1))
+                (title == "this device" || !line.contains("this device"))
+                    .then(|| (row + 1, left.width() + 1))
             })
             .unwrap_or_else(|| panic!("{title:?} absent: {}", screen.contents()));
         self.send(format!("\x1b[<0;{x};{row}M\x1b[<0;{x};{row}m").as_bytes());
@@ -814,15 +814,28 @@ fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
 }
 
 #[test]
-fn all_jobs_explains_an_empty_dashboard() {
+fn all_jobs_shows_paired_devices_without_agent_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
-    fs::create_dir_all(local.config.join("crit")).unwrap();
+    local.ok(&["init"]);
     Window::seed(&local, "local-project", "shell");
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
     window.drive(b"\x1bOSa", "No agent jobs.");
-    window.drive(b"\ra", "Workspace overview");
+
+    let linux = Profile::new(temp.path(), "linux");
+    let workbox = Profile::new(temp.path(), "workbox");
+    linux.ok(&["init"]);
+    workbox.ok(&["init", "--work"]);
+    pair(&linux, &local, "MacBook", "Linux");
+    pair(&local, &workbox, "Workbox", "MacBook");
+    let all = window.drive_within(b"", "Workbox · work · no jobs", Duration::from_secs(10));
+    assert!(all.contains("Linux · personal · offline"), "{all}");
+    let selected = window.drive(b"\x1b[F", "Paired device: Workbox");
+    assert!(selected.contains("Status only."), "{selected}");
+    assert!(!selected.contains("Crit ID:"), "{selected}");
+    assert!(!selected.contains("Enter open"), "{selected}");
+    window.drive(b"\rma", "Workspace overview");
 }
 
 #[test]
@@ -1161,6 +1174,8 @@ exec /usr/bin/env "$@"
         assert_eq!(top.matches("crit @ Linux").count(), 1, "{top}");
         assert!(!top.contains("Linux: crit"), "{top}");
     }
+    viewer.drive(b"\x1b[119;6u", "Close this view here?");
+    viewer.drive(b"y", "LOCAL_SHELL>");
     fs::remove_file(refusal).unwrap();
     viewer.click_top("All ▾");
     viewer.drive(b"", "Filter chats by device");
@@ -1181,6 +1196,15 @@ exec /usr/bin/env "$@"
             .count(),
         1
     );
+    // Even a confirmation opened while connected cannot end a chat after unpairing.
+    viewer.drive(b"\x1b[113;6u", "End this chat on Linux?");
+    mac.ok(&["unpair", "Linux"]);
+    viewer.wait_for_frame(b"y", "close refused after unpairing", patience, |screen| {
+        let text = screen.contents();
+        (text.contains("no longer paired") || text.contains("connection to Linux ended"))
+            .then_some(())
+    });
+    host.drive(b"still on host\r", "linux reply #3: still on host");
     assert_eq!(launches(&linux).len(), 1);
 }
 
@@ -1233,11 +1257,6 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     let remote_title = "Linux: Build API";
     let work_title = "Workbox [Work]: Audit";
     let unopened = "Release notes";
-    let this_device = if cfg!(target_os = "macos") {
-        "This Mac"
-    } else {
-        "This Linux"
-    };
     let top_with = |viewer: &mut Window, marker: &str| {
         viewer.wait_for_frame(b"", marker, patience, |screen| {
             let top = Window::top_row(screen);
@@ -1312,8 +1331,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 
     viewer.click_top("Workbox ▾");
     viewer.drive(b"", "Filter chats by device");
-    viewer.click_chat_menu(this_device);
-    let top = top_with(&mut viewer, this_device);
+    viewer.click_chat_menu("this device");
+    let top = top_with(&mut viewer, "Local Build");
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
     assert!(!top.contains("Build API"), "{top}");
     assert!(!top.contains("Audit"), "{top}");
@@ -1343,10 +1362,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     assert_eq!(top.matches("Build API @ Linux").count(), 1, "{top}");
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
     assert!(top.contains(work_title), "{top}");
-    viewer.drive(b"\x1b[119;6u", "End the focused session?");
-    viewer.wait_for_frame(b"y", remote_title, patience, |screen| {
-        Window::top_row(screen).contains(remote_title).then_some(())
-    });
+    viewer.drive(b"\x1b[119;6u", "End this chat on Linux?");
+    viewer.drive(b"nstill attached\r", "linux reply #6: still attached");
     viewer.click_top("Local Build");
     viewer.drive(b"", "claude ready on mac");
 
@@ -1365,17 +1382,26 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     viewer.drive(b"", "All jobs");
     viewer.drive(b"qunchanged\r", "mac reply #2: unchanged");
     viewer.resize(160);
-    viewer.wait_for_frame(b"", remote_title, patience, |screen| {
-        Window::top_row(screen).contains(remote_title).then_some(())
-    });
-    viewer.click_top(remote_title);
-    viewer.drive_within(b"", "linux reply #5: local-filter", patience);
-    viewer.drive(b"reopened\r", "linux reply #6: reopened");
+    top_with(&mut viewer, "Build API @ Linux");
+    viewer.click_top("Build API @ Linux");
+    viewer.drive_within(b"", "linux reply #6: still attached", patience);
+    viewer.drive(b"\x1b[113;6u", "End this chat on Linux?");
+    viewer.wait_for_frame(
+        b"y",
+        "closed chat disappears on both devices",
+        patience,
+        |screen| {
+            let top = Window::top_row(screen);
+            (top.contains("Local Build") && top.contains(work_title) && !top.contains("Build API"))
+                .then_some(())
+        },
+    );
+    linux_host.drive(b"", "LOCAL_SHELL>");
     assert_eq!(hosts.map(launches), before);
 }
 
 #[test]
-fn linked_chat_fits_both_windows_and_grows_back_after_detaching() {
+fn linked_chat_keeps_the_larger_display_full_when_a_smaller_device_attaches() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");
     let mac = Profile::new(temp.path(), "mac");
@@ -1384,6 +1410,14 @@ fn linked_chat_fits_both_windows_and_grows_back_after_detaching() {
     pair(&mac, &linux, "Linux", "Mac");
     Window::seed(&mac, "project", "shell");
     Window::seed(&linux, "workbox", "claude");
+    let state = linux.state.join("crit/workspace.json");
+    let mut workspace: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    workspace["projects"][0]["workspaces"][0]["sessions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "shell"}));
+    fs::write(&state, workspace.to_string()).unwrap();
 
     // Draw like an interactive chat: the transcript starts at the top, and the
     // input and its right-aligned help share the last row of the actual PTY.
@@ -1433,48 +1467,67 @@ done
         })
     };
 
-    let mut host = Window::open_at(&linux, 20, 76);
+    let cropped_prompt = |window: &mut Window, stage: &str| {
+        let prompt = format!("input: {stage}");
+        window.wait_for_frame(b"", &prompt, Duration::from_secs(5), |screen| {
+            let (rows, cols) = screen.size();
+            let last = screen.rows(0, cols).last()?;
+            (last.starts_with(&prompt)
+                && screen.cursor_position() == (rows - 1, prompt.len() as u16))
+                .then_some(())
+        })
+    };
+
+    let mut host = Window::open_at(&linux, 36, 184);
     host.drive(b"", "grid chat ready");
+    assert_eq!(
+        prompt(&mut host, b"initial 34 184\r", "initial", (34, 184)),
+        35
+    );
+
     let mut viewer = Window::open_at(&mac, 23, 110);
     let title = "Linux: workbox";
     viewer.wait_for_frame(b"", title, Duration::from_secs(10), |screen| {
         Window::top_row(screen).contains(title).then_some(())
     });
     viewer.click_top(title);
-    viewer.drive_within(b"", "grid chat ready", Duration::from_secs(10));
-    let top = Window::top_row(viewer.screen.screen());
-    assert!(
-        top.contains("workbox @ Linux") && !top.contains("claude ·"),
-        "{top}"
-    );
+    cropped_prompt(&mut viewer, "initial");
 
-    // The host is smaller in both dimensions. The same input and footer fit
-    // its local bottom row, and are visible in the larger mirrored pane.
+    // Even typing from the small Mac must leave the full Linux footer at the desktop edge.
+    viewer.send(b"attached 34 184\r");
+    assert_eq!(prompt(&mut host, b"", "attached", (34, 184)), 35);
+    cropped_prompt(&mut viewer, "attached");
+
+    // A host that isn't showing the chat no longer needs its large grid. Returning
+    // to its tab restores the desktop layout while the Mac remains connected.
+    host.drive(b"\x1b[9;5u", "LOCAL_SHELL>");
     assert_eq!(
-        prompt(&mut viewer, b"attached 19 76\r", "attached", (19, 76)),
-        20
-    );
-    assert_eq!(prompt(&mut host, b"", "attached", (19, 76)), 19);
-
-    // The viewer is now shorter but still wider: each side limits one dimension.
-    viewer.resize_to(16, 92);
-    assert_eq!(
-        prompt(&mut viewer, b"viewer 14 76\r", "viewer", (14, 76)),
-        15
-    );
-    assert_eq!(prompt(&mut host, b"", "viewer", (14, 76)), 14);
-
-    // Enlarging the host while both panes are watching makes the viewer the
-    // limit in both dimensions, without restarting or reopening the chat.
-    host.resize_to(23, 102);
-    assert_eq!(prompt(&mut host, b"host 14 92\r", "host", (14, 92)), 14);
-    assert_eq!(prompt(&mut viewer, b"", "host", (14, 92)), 15);
-
-    viewer.drive(b"\x1b[119;6u", "End the focused session?");
-    viewer.drive(b"y", "LOCAL_SHELL>");
-    assert_eq!(
-        prompt(&mut host, b"detached 22 102\r", "detached", (22, 102)),
+        prompt(&mut viewer, b"alone 21 110\r", "alone", (21, 110)),
         22
+    );
+    host.send(b"\x1b[9;5u");
+    assert_eq!(
+        prompt(&mut host, b"returned 34 184\r", "returned", (34, 184)),
+        35
+    );
+
+    // Reversing the sizes gives the wider viewer its full grid. The smaller host
+    // still sees and can use its prompt without restarting the process.
+    host.resize_to(18, 70);
+    viewer.resize_to(30, 152);
+    assert_eq!(
+        prompt(&mut viewer, b"larger 27 152\r", "larger", (27, 152)),
+        29
+    );
+    cropped_prompt(&mut host, "larger");
+    host.send(b"fromhost 27 152\r");
+    assert_eq!(prompt(&mut viewer, b"", "fromhost", (27, 152)), 29);
+
+    // A broken transport just removes that viewer's dimensions.
+    drop(viewer);
+    assert_eq!(
+        prompt(&mut host, b"detached 17 70\r", "detached", (17, 70)),
+        17
     );
 }
 
@@ -1506,14 +1559,15 @@ fn paired_windows_start_interactive_jobs_on_either_host_and_reopen_without_resta
     assert_eq!(first_launch, ["fresh"]);
     assert!(launches(&linux).is_empty());
 
-    // Closing the viewer leaves the Mac's background process and the local shells alone.
-    linux_window.drive(b"\x1b[119;6u", "End the focused session?");
-    linux_window.drive(b"y", "LOCAL_SHELL>");
+    // Quitting the viewing UI detaches. The same Mac process can be reopened later.
+    linux_window.confirm_exit(b"\x1b[21~", "Exit Crit");
     mac_window.drive(
         b"printf 'still the host shell\\n'\r",
         "\n  still the host shell",
     );
     await_status(&linux, "Mac · idle");
+    let mut linux_window = Window::open(&linux);
+    linux_window.drive(b"", "LOCAL_SHELL>");
     linux_window.drive(b"\x1bOS", "Workspace overview");
     linux_window.drive(b"a", "Mac · personal · idle");
     linux_window.drive(b"\x1b[F", "Enter opens its terminal here");
@@ -1530,6 +1584,70 @@ fn paired_windows_start_interactive_jobs_on_either_host_and_reopen_without_resta
     mac_window.drive(b"from-mac\r", "linux reply #1: from-mac");
     assert_eq!(launches(&linux), ["fresh"]);
     assert_eq!(launches(&mac), first_launch);
+
+    // Explicit close targets the original hosting pane, also when the host dials SSH.
+    linux_window.drive(b"\x1b[119;6u", "End this chat on Mac?");
+    linux_window.drive_within(b"y", "linux reply #1: from-mac", patience);
+    eventually("the closed Mac chat is still listed", || {
+        !linux.ok(&["status"]).contains("Mac · idle")
+    });
+    mac_window.drive(b"still-running\r", "linux reply #2: still-running");
+}
+
+#[test]
+fn closing_the_dialing_hosts_last_chat_ends_its_process_and_acknowledges_the_viewer() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = Profile::new(temp.path(), "mac");
+    let viewer = Profile::new(temp.path(), "linux");
+    host.ok(&["init"]);
+    viewer.ok(&["init"]);
+    pair(&host, &viewer, "Linux", "Mac");
+    Window::seed(&viewer, "local", "shell");
+    Window::seed(&host, "remote-project", "claude");
+    fs::write(
+        host.home.join("bin/claude"),
+        r#"#!/bin/sh
+case "$1" in --version) echo 2.0.0; exit 0;; esac
+echo "$$" > "$HOME/agent-pid"
+printf '\033]7501;state=idle\007last chat on the Mac'
+exec /bin/sleep 120
+"#,
+    )
+    .unwrap();
+    let mut host_window = Window::open(&host);
+    host_window.drive(b"", "last chat on the Mac");
+    let pid: i32 = fs::read_to_string(host.home.join("agent-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let patience = Duration::from_secs(12);
+    let mut window = Window::open(&viewer);
+    let tab = "Mac: remote-project";
+    window.drive_within(b"", tab, patience);
+    window.click_top(tab);
+    window.drive_within(b"", "last chat on the Mac", patience);
+    window.drive(b"\x1b[119;6u", "End this chat on Mac?");
+    window.drive_within(b"y", "LOCAL_SHELL>", patience);
+    eventually("the host window did not close cleanly", || {
+        host_window
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+    host_window.child = None;
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "the hosted agent is still alive"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[test]

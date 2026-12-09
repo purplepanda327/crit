@@ -76,7 +76,7 @@ impl RequestId {
         JobId(self.0.clone())
     }
 
-    fn random() -> Result<Self> {
+    pub(crate) fn random() -> Result<Self> {
         Ok(Self(store::random_hex::<16>()?))
     }
 }
@@ -318,6 +318,12 @@ pub enum Inbound {
         rows: u16,
         cols: u16,
     },
+    Close {
+        request: RequestId,
+        device: DeviceId,
+        job: JobId,
+        view: RequestId,
+    },
     Answer {
         request: RequestId,
         device: DeviceId,
@@ -438,6 +444,43 @@ impl Requests {
         Ok(request)
     }
 
+    pub fn close_view(
+        &self,
+        device: &DeviceId,
+        job: &JobId,
+        view: &RequestId,
+    ) -> Result<RequestId> {
+        let config = self
+            .dirs
+            .config()?
+            .context("Linked devices are unavailable")?;
+        ensure!(!config.work, "Work profiles cannot close linked chats.");
+        let now = SystemTime::now();
+        let peer = self
+            .dirs
+            .view(&config, now, protocol::Timing::DEFAULT.stale)?
+            .into_iter()
+            .find(|peer| &peer.device == device)
+            .context("The host is no longer paired.")?;
+        ensure!(!peer.work, "Work jobs stay in their environment.");
+        ensure!(
+            peer.reachable,
+            "{} is disconnected. Reopen the chat when it reconnects.",
+            peer.label
+        );
+        let request = RequestId::random()?;
+        self.dirs.post(
+            device,
+            Note::Close(requests::Close {
+                request: request.clone(),
+                job: job.clone(),
+                view: view.clone(),
+            }),
+            now,
+        )?;
+        Ok(request)
+    }
+
     /// Tells `device` how its request went. A request may be answered more than once: accepted
     /// first, and failed later.
     pub fn answer(
@@ -455,7 +498,7 @@ impl Requests {
         self.dirs.retract(device, request);
     }
 
-    /// Answers go to their requester, starts to the elected window, and view/move
+    /// Answers go to their requester, starts to the elected window, and job-specific
     /// requests only to the window that owns the named job.
     pub fn inbox(
         &self,
@@ -478,6 +521,7 @@ impl Requests {
                 Note::Start(_) => accepts_starts,
                 Note::Move(moved) => owns_job(&moved.job),
                 Note::View(view) => owns_job(&view.job),
+                Note::Close(close) => owns_job(&close.job),
             };
             for note in self.dirs.take_inbox(&peer.device, now, wanted)? {
                 let device = peer.device.clone();
@@ -511,6 +555,12 @@ impl Requests {
                         job: view.job,
                         rows: view.rows,
                         cols: view.cols,
+                    },
+                    Note::Close(close) => Inbound::Close {
+                        request: close.request,
+                        device,
+                        job: close.job,
+                        view: close.view,
                     },
                     Note::Result(answer) => Inbound::Answer {
                         device,

@@ -8,15 +8,16 @@ use unicode_width::UnicodeWidthStr;
 enum Scope {
     #[default]
     All,
-    Local(&'static str),
+    Local,
     Peer(DeviceId),
 }
 
-struct Peer {
-    id: DeviceId,
-    label: String,
-    work: bool,
-    reachable: bool,
+pub(crate) struct PairedDevice {
+    pub id: DeviceId,
+    pub label: String,
+    pub work: bool,
+    pub reachable: bool,
+    pub has_jobs: bool,
 }
 
 /// Cached with `tab_views`. All devices supplements the open tabs; a device
@@ -24,7 +25,7 @@ struct Peer {
 #[derive(Default)]
 pub(crate) struct ChatStrip {
     scope: Scope,
-    peers: Vec<Peer>,
+    pub(crate) peers: Vec<PairedDevice>,
     pub chips: Vec<ChatChip>,
     /// Frame-owned hit regions: `None` is the overflow button.
     pub hits: Vec<(Rect, Option<usize>)>,
@@ -154,7 +155,7 @@ impl ChatStrip {
     pub fn filter_label(&self) -> Option<&str> {
         match &self.scope {
             Scope::All => (!self.peers.is_empty()).then_some("All"),
-            Scope::Local(label) => Some(label),
+            Scope::Local => Some(link::local_host_name()),
             Scope::Peer(id) => self
                 .peers
                 .iter()
@@ -169,10 +170,10 @@ impl ChatStrip {
         if self
             .peers
             .iter()
-            .map(|p| (&p.id, &p.label, p.work, p.reachable))
+            .map(|p| (&p.id, &p.label, p.work, p.reachable, p.has_jobs))
             .eq(peers
                 .iter()
-                .map(|p| (&p.device, &p.label, p.work, p.reachable)))
+                .map(|p| (&p.device, &p.label, p.work, p.reachable, !p.jobs.is_empty())))
         {
             return false;
         }
@@ -182,11 +183,12 @@ impl ChatStrip {
             self.scope = Scope::All;
         }
         self.peers.clear();
-        self.peers.extend(peers.iter().map(|p| Peer {
+        self.peers.extend(peers.iter().map(|p| PairedDevice {
             id: p.device.clone(),
             label: p.label.clone(),
             work: p.work,
             reachable: p.reachable,
+            has_jobs: !p.jobs.is_empty(),
         }));
         true
     }
@@ -298,7 +300,7 @@ impl App {
                 }
             }
         }
-        if !matches!(scope, Scope::Local(_)) && !self.remote_jobs.is_empty() {
+        if *scope != Scope::Local && !self.remote_jobs.is_empty() {
             let open: HashMap<_, _> = self
                 .viewers()
                 .map(|(host, id)| ((&host.device, host.job.as_str()), id))
@@ -339,15 +341,6 @@ impl App {
 
     pub(crate) fn open_chat_filter(&mut self) {
         let work = self.link_is_work();
-        let local = if work {
-            "This work profile"
-        } else if cfg!(target_os = "macos") {
-            "This Mac"
-        } else if cfg!(target_os = "linux") {
-            "This Linux"
-        } else {
-            "This device"
-        };
         let mut rows = Vec::with_capacity(2 + self.chat_strip.peers.len());
         rows.push(ChatMenuRow {
             label: "All devices".into(),
@@ -355,9 +348,13 @@ impl App {
             choice: Choice::Filter(Scope::All),
         });
         rows.push(ChatMenuRow {
-            label: local.into(),
-            hint: "",
-            choice: Choice::Filter(Scope::Local(local)),
+            label: link::local_host_name().into(),
+            hint: if work {
+                "this device · work"
+            } else {
+                "this device"
+            },
+            choice: Choice::Filter(Scope::Local),
         });
         for p in &self.chat_strip.peers {
             rows.push(ChatMenuRow {
@@ -568,6 +565,11 @@ mod tests {
         };
         app.chat_strip.set_peers(std::slice::from_ref(&peer));
         app.open_chat_filter();
+        let Some(Modal::ChatMenu(menu)) = &app.modal else {
+            panic!("missing device menu");
+        };
+        assert_eq!(menu.rows[1].label, link::local_host_name());
+        assert_eq!(menu.rows[1].hint, "this device");
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.modal_key(key(KeyCode::End)).unwrap();
         app.modal_key(key(KeyCode::Enter)).unwrap();

@@ -20,7 +20,7 @@ use anyhow::Result;
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::{Rect, Size},
+    layout::{Position, Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph, Wrap},
@@ -400,10 +400,12 @@ pub fn resize_sessions(app: &mut App, size: Size) -> Result<bool> {
     app.next_panes.clear();
     // Nothing is drawn below the minimum; keep the last usable PTY size.
     if size.width < 30 || size.height < 10 {
+        app.update_visible_sessions(&[])?;
         return Ok(false);
     }
     let placements = VisiblePanes::new(app, size);
     let panes = placements.panes();
+    app.update_visible_sessions(panes)?;
     let mut already_drawn = !panes.is_empty() && app.panes.len() == panes.len();
     for (slot, tile) in panes.iter().enumerate() {
         let (index, selected) = (tile.workspace, tile.session);
@@ -2154,6 +2156,29 @@ fn draw_resource_row(
     }
 }
 
+/// A smaller window onto a shared PTY follows the cursor. While reading history, keep
+/// the bottom in view until the oldest lines would otherwise become unreachable.
+fn viewport_origin(screen: &vt100::Screen, body: Rect) -> Position {
+    let (rows, cols) = screen.size();
+    if rows <= body.height && cols <= body.width {
+        return Position::ORIGIN;
+    }
+    if screen.scrollback() != 0 {
+        let remaining = screen.history_rows().saturating_sub(screen.scrollback());
+        return Position::new(
+            0,
+            usize::from(rows.saturating_sub(body.height)).min(remaining) as u16,
+        );
+    }
+    let (row, col) = screen.cursor_position();
+    Position::new(
+        col.min(cols.saturating_sub(1))
+            .saturating_add(1)
+            .saturating_sub(body.width),
+        row.saturating_add(1).saturating_sub(body.height),
+    )
+}
+
 // One pane's frame, header and body: each parameter is one thing the frame decided about it.
 #[expect(clippy::too_many_arguments)]
 fn draw_workspace(
@@ -2194,9 +2219,21 @@ fn draw_workspace(
             // Clear under the lock so output parsed after this snapshot wakes us again.
             session.dirty.store(false, Ordering::Release);
             let screen = parser.screen();
+            let origin = selection.map_or_else(|| viewport_origin(screen, body), |s| s.origin);
+            session.view_origin.set(origin);
             if selection.is_none() && !body.is_empty() {
-                for (row, y) in screen.visible_rows().zip(body.y..body.bottom()) {
-                    copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
+                for (row, y) in screen
+                    .visible_rows()
+                    .skip(usize::from(origin.y))
+                    .zip(body.y..body.bottom())
+                {
+                    copy_row(
+                        frame.buffer_mut(),
+                        body,
+                        y,
+                        row.cells().skip(usize::from(origin.x)),
+                        0..0,
+                    );
                 }
             }
             if focused
@@ -2209,8 +2246,11 @@ fn draw_workspace(
                 let (row, col) = screen.cursor_position();
                 // Pending wrap parks the cursor at `cols`; show it on the last column.
                 let col = col.min(screen.size().1.saturating_sub(1));
-                if row < body.height && col < body.width {
-                    frame.set_cursor_position((body.x + col, body.y + row));
+                if let (Some(y), Some(x)) = (row.checked_sub(origin.y), col.checked_sub(origin.x))
+                    && y < body.height
+                    && x < body.width
+                {
+                    frame.set_cursor_position((body.x + x, body.y + y));
                 }
             }
             let track_x = body.right().min(area.right() - 1);
@@ -2219,7 +2259,7 @@ fn draw_workspace(
                 && (track_x >= body.right() || selection.is_none())
             {
                 for y in bar.thumb.y..bar.thumb.bottom() {
-                    if bar.has_space(screen, body, y) {
+                    if bar.has_space(screen, body, y, origin) {
                         frame.buffer_mut()[(track_x, y)]
                             .set_symbol("┃")
                             .set_fg(chrome.color(MUTED));
@@ -2371,7 +2411,9 @@ pub(crate) fn copy_row<'a>(
     let targets = &mut buffer.content[start..end];
     for ((col, cell), target) in (0..body.width).zip(cells).zip(targets) {
         if cell.is_wide_continuation() {
-            target.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+            if col > 0 {
+                target.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+            }
             continue;
         }
         // History keeps wider rows across a resize. Half a wide glyph at the
@@ -3171,11 +3213,28 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             let panel = dialog(frame, "Ask Crit", 76, 22, 4);
             intent_dialog(frame, panel, intent, &ink);
         }
-        Modal::CloseGroup { name, sessions, .. } => {
+        Modal::CloseGroup {
+            name,
+            sessions,
+            viewers,
+            ..
+        } => {
             let panel = dialog(frame, "Close", 68, 11, 4);
             let width = usize::from(panel.content.width);
             let name = middle_ellipsis(name, width.saturating_sub("Close ?".len()));
-            let message = if sessions.is_empty() {
+            let mut message = if let [target] = viewers.as_slice()
+                && sessions.len() == 1
+            {
+                let owner = middle_ellipsis(
+                    &target.owner,
+                    width.saturating_sub("End this chat on ?".len()),
+                );
+                if target.view.is_some() {
+                    format!("End this chat on {owner}?\n{name}\nIts tab closes on both devices.")
+                } else {
+                    format!("Close this view here?\n{name}\nOnly the local tab closes.")
+                }
+            } else if sessions.is_empty() {
                 format!("Close {name}?\nFiles and Git worktrees stay on disk.")
             } else {
                 format!(
@@ -3188,7 +3247,20 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     }
                 )
             };
+            if sessions.len() > 1 && viewers.iter().any(|target| target.view.is_some()) {
+                message.push_str("\nLive linked chats also end on their hosts.");
+            }
             draw_confirmation(frame, panel, &message, &ink);
+        }
+        Modal::ClosingView { owner, .. } => {
+            let panel = dialog(frame, "Close", 56, 9, 2);
+            draw_message(
+                frame,
+                &format!("Waiting for {owner} to end the chat…"),
+                panel.content,
+                &ink,
+            );
+            footer(frame, panel.footer, "", "", "Esc hide", &ink);
         }
         Modal::Confirm(Confirm::CloseWorktree { selected }) => {
             let panel = dialog(frame, "Close tab", 48, 11, 4);
@@ -4485,6 +4557,20 @@ mod tests {
             .unwrap();
         let cursor = terminal.get_cursor_position().unwrap();
         assert_eq!((cursor.x, cursor.y), (content.x + 9, content.y));
+    }
+
+    #[test]
+    fn cropped_linked_view_selects_the_cells_shown_at_the_cursor() {
+        let mut parser = vt100::Parser::new(6, 20, 0);
+        parser.process(b"\x1b[6;1Habcde\x1b]8;;https://example.org\x07link\x1b]8;;\x07\x1b[6;11H");
+        let body = Rect::new(2, 1, 6, 3);
+        let origin = viewport_origin(parser.screen(), body);
+        assert_eq!(origin, Position::new(5, 3));
+        let mut selection =
+            crate::selection::Selection::from_view(1, body, parser.screen(), origin, 2, 3);
+        assert_eq!(selection.link().as_deref(), Some("https://example.org"));
+        selection.update(5, 3);
+        assert_eq!(selection.text(), "link");
     }
 
     #[test]

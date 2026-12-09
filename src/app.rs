@@ -26,7 +26,7 @@ use crate::{
     worktree::{self, Worktree},
 };
 use anyhow::{Context, Result};
-pub(crate) use chat_strip::{ChatMenu, ChatStrip};
+pub(crate) use chat_strip::{ChatMenu, ChatStrip, PairedDevice};
 pub(crate) use cleanup::{Cleanup, CleanupStep};
 use crossterm::{
     event::{
@@ -532,8 +532,13 @@ pub enum Modal {
     CloseGroup {
         empty_tabs: Vec<u64>,
         sessions: Vec<u64>,
+        viewers: Vec<offload::ViewerClose>,
         name: String,
         back: Option<crate::overview::Overview>,
+    },
+    ClosingView {
+        session: u64,
+        owner: String,
     },
     Settings(SettingsDialog),
     Intent(IntentDialog),
@@ -694,10 +699,19 @@ pub struct Scrollbar {
 impl Scrollbar {
     /// A full-width terminal shares its outer column with the scroll thumb. Text,
     /// wide characters, links and application colours keep ownership of their cells.
-    pub fn has_space(self, screen: &vt100::Screen, body: Rect, row: u16) -> bool {
+    pub fn has_space(
+        self,
+        screen: &vt100::Screen,
+        body: Rect,
+        row: u16,
+        origin: ratatui::layout::Position,
+    ) -> bool {
         self.track.x >= body.right()
             || screen
-                .cell(row - body.y, self.track.x - body.x)
+                .cell(
+                    origin.y.saturating_add(row - body.y),
+                    origin.x.saturating_add(self.track.x - body.x),
+                )
                 .is_none_or(|cell| {
                     !cell.has_contents()
                         && !cell.is_wide_continuation()
@@ -1195,6 +1209,8 @@ pub struct App {
     /// The `(workspace, session)` of each pane the next frame draws, as `ui::resize_sessions`
     /// last sized them. `panes` is only what the last frame drew, and empty after a layout change.
     pub next_panes: Vec<(usize, usize)>,
+    /// Stable IDs of the panes whose local dimensions participated in the last layout.
+    visible_sessions: Vec<u64>,
     scroll_drag: Option<(u64, u16)>,
     /// The session and pane body that received a forwarded press, until its release.
     mouse_capture: Option<MouseCapture>,
@@ -1266,6 +1282,8 @@ struct WindowLink {
     state_dir: Option<PathBuf>,
     /// Every enrolled window publishes, whether or not it owns the saved workspace.
     publisher: Option<link::Runtime>,
+    /// The other device can receive its close acknowledgement before our last dialer exits.
+    closing_view: Option<crate::terminal::ClosingView>,
     inventory: Vec<link::Published>,
     next_publish: Instant,
     next_refresh: Instant,
@@ -1311,6 +1329,7 @@ impl WindowLink {
             handoffs,
             state_dir,
             publisher,
+            closing_view: None,
             inventory: Vec::new(),
             next_publish: now,
             next_refresh: now,
@@ -1658,6 +1677,9 @@ impl App {
             }
         };
         changed |= self.poll_link_requests();
+        if self.should_quit {
+            return true;
+        }
         if self.link.as_ref().is_some_and(|window| {
             window.publisher.is_some() && Instant::now() >= window.next_refresh
         }) {
@@ -2465,6 +2487,27 @@ impl App {
                 .max()
         }
         .unwrap_or_default()
+    }
+
+    pub(crate) fn update_visible_sessions(&mut self, tiles: &[crate::tiles::Tile]) -> Result<()> {
+        let visible = tiles.iter().filter_map(|tile| {
+            self.project.workspaces[tile.workspace]
+                .sessions
+                .get(tile.session)
+                .map(|pane| pane.id)
+        });
+        if self.visible_sessions.iter().copied().eq(visible.clone()) {
+            return Ok(());
+        }
+        let visible = visible.collect();
+        for id in std::mem::replace(&mut self.visible_sessions, visible) {
+            if !self.visible_sessions.contains(&id)
+                && let Some((slot, workspace, index)) = self.find_session(id)
+            {
+                self.project_mut(slot).workspaces[workspace].sessions[index].hide()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn focused_index(&self) -> usize {
@@ -3870,10 +3913,20 @@ impl App {
             Action::NewTab => {
                 self.modal = Some(Modal::NewTab(NewTabPicker::new(self)?));
             }
-            Action::CloseWorktree => {
-                self.modal = Some(Modal::Confirm(Confirm::CloseWorktree { selected: 2 }))
+            Action::CloseWorktree | Action::CloseSession => {
+                if let Some(pane) = self.focused_session()
+                    && let Some(host) = &pane.remote_host
+                {
+                    let name = pane.label.clone().unwrap_or_else(|| host.label.clone());
+                    self.confirm_close_group(name, vec![pane.id], Vec::new());
+                } else {
+                    self.modal = Some(Modal::Confirm(if action == Action::CloseWorktree {
+                        Confirm::CloseWorktree { selected: 2 }
+                    } else {
+                        Confirm::CloseSession
+                    }));
+                }
             }
-            Action::CloseSession => self.modal = Some(Modal::Confirm(Confirm::CloseSession)),
             Action::NextWorktree | Action::PreviousWorktree => {
                 if let Some((slot, workspace, session)) =
                     self.adjacent_tab(action == Action::NextWorktree)
@@ -4072,6 +4125,7 @@ impl App {
                 Modal::CloseGroup {
                     sessions,
                     empty_tabs,
+                    viewers,
                     ..
                 } => {
                     if key.kind == KeyEventKind::Press
@@ -4096,7 +4150,15 @@ impl App {
                                     }
                                 }
                                 for id in sessions {
-                                    if let Some((slot, workspace, index)) = self.find_session(*id) {
+                                    if let Some(target) =
+                                        viewers.iter().find(|target| target.session == *id)
+                                    {
+                                        if let Err(error) = self.close_viewer(target) {
+                                            self.show_error(format!("{error:#}"));
+                                        }
+                                    } else if let Some((slot, workspace, index)) =
+                                        self.find_session(*id)
+                                    {
                                         self.close_session(slot, workspace, index)?;
                                     }
                                 }
@@ -4107,7 +4169,7 @@ impl App {
                         }
                     }
                 }
-                Modal::Loading { .. } => {}
+                Modal::Loading { .. } | Modal::ClosingView { .. } => {}
                 Modal::Removal { confirm, error, .. } => {
                     if error.is_some() && key.code == KeyCode::Enter {
                         self.modal = Some(Modal::Confirm(match confirm {
@@ -4894,6 +4956,7 @@ impl App {
                                         session.parser.lock().screen(),
                                         body,
                                         mouse.row,
+                                        session.view_origin.get(),
                                     ))
                         }) {
                             match mouse.kind {
@@ -4919,10 +4982,11 @@ impl App {
                                 .paste(ClipboardTarget::Session(session.id), &self.tx)?;
                         } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
                             let parser = session.parser.lock();
-                            let selection = Selection::new(
+                            let selection = Selection::from_view(
                                 session.id,
                                 body,
                                 parser.screen(),
+                                session.view_origin.get(),
                                 mouse.column,
                                 mouse.row,
                             );
@@ -7152,6 +7216,7 @@ pub fn run(
         alert: None,
         panes: Vec::with_capacity(2),
         next_panes: Vec::with_capacity(2),
+        visible_sessions: Vec::new(),
         scroll_drag: None,
         mouse_capture: None,
         selection: None,
@@ -7248,6 +7313,9 @@ pub fn run(
         app.refresh_metadata();
         app.clean_sandbox();
         redraw |= app.maintain_link();
+        if app.should_quit {
+            break Ok(());
+        }
         if tick.is_some_and(|tick| last_draw.elapsed() >= tick) {
             redraw = true;
         }
@@ -7369,6 +7437,9 @@ pub fn run(
     };
     let linked = app.finish_link().context("updating linked jobs at exit");
     let saved = app.checkpoint_on_exit(store.as_ref(), &rx);
+    if let Some(view) = app.link.as_mut().and_then(|link| link.closing_view.take()) {
+        view.wait_for_departure(Duration::from_secs(5));
+    }
     signal_handle.close();
     drop(app);
     drop(store);
@@ -11667,6 +11738,7 @@ mod tests {
             alert: None,
             panes: Vec::new(),
             next_panes: Vec::new(),
+            visible_sessions: Vec::new(),
             scroll_drag: None,
             mouse_capture: None,
             selection: None,
@@ -12512,6 +12584,7 @@ mod tests {
             alert: None,
             panes: Vec::new(),
             next_panes: Vec::new(),
+            visible_sessions: Vec::new(),
             scroll_drag: None,
             mouse_capture: None,
             selection: None,
@@ -12590,6 +12663,7 @@ mod tests {
             alert: None,
             panes: Vec::new(),
             next_panes: Vec::new(),
+            visible_sessions: Vec::new(),
             scroll_drag: None,
             mouse_capture: None,
             selection: None,
@@ -13297,6 +13371,7 @@ mod tests {
             alert: None,
             panes: Vec::new(),
             next_panes: Vec::new(),
+            visible_sessions: Vec::new(),
             scroll_drag: None,
             mouse_capture: None,
             selection: None,
@@ -13514,6 +13589,7 @@ mod tests {
             alert: None,
             panes: Vec::new(),
             next_panes: Vec::new(),
+            visible_sessions: Vec::new(),
             scroll_drag: None,
             mouse_capture: None,
             selection: None,

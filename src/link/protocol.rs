@@ -2,7 +2,7 @@ use super::{
     DeviceId, RequestId, SnapshotId, Summary, WireSummary,
     ownership::{self, Grant},
     projects::{self, Project, ProjectKey, WireProject},
-    requests::{Answer, Move, Note, Start, View},
+    requests::{Answer, Close, Move, Note, Start, View},
     store::{Config, Dirs, Peer, secret_eq},
     stream,
     sync::{self, Outcome},
@@ -125,6 +125,7 @@ enum Incoming {
     Start(Start),
     Move(Move),
     View(View),
+    Close(Close),
     Result(Answer),
     #[serde(other)]
     Unknown,
@@ -709,6 +710,9 @@ impl<'a> Session<'a> {
             }
             Some(Incoming::View(view)) if self.shares_projects() => {
                 self.receive_note(Note::View(view))
+            }
+            Some(Incoming::Close(close)) if self.shares_projects() => {
+                self.receive_note(Note::Close(close))
             }
             Some(Incoming::Result(answer)) if self.shares_projects() => {
                 self.receive_note(Note::Result(answer))

@@ -235,14 +235,14 @@ fn windows_share_only_their_profiles_inventory_and_route_requests_to_the_owner()
         &mut peer,
         &json!({"type":"start","request":start,"project":PROJECT,"program":"codex"}),
     );
-    for kind in ["move", "view"] {
+    for kind in ["move", "view", "close"] {
         let request = RequestId::random().unwrap();
         send(
             &mut peer,
-            &json!({"type":kind,"request":request,"job":b.id,"rows":12,"cols":40}),
+            &json!({"type":kind,"request":request,"job":b.id,"rows":12,"cols":40,"view":start}),
         );
     }
-    // Make sure all three requests have reached the profile before the wrong
+    // Make sure all requests have reached the profile before the wrong
     // window polls first, so the assertion actually exercises spool routing.
     send(&mut peer, &json!({"type":"jobs","jobs":[]}));
     await_condition(|| peer_view(&dirs, SystemTime::now())[0].reachable);
@@ -253,7 +253,7 @@ fn windows_share_only_their_profiles_inventory_and_route_requests_to_the_owner()
     let targeted = requests
         .inbox(other.accepts_starts(), |id| *id == b.id, |_| false)
         .unwrap();
-    assert_eq!(targeted.len(), 2);
+    assert_eq!(targeted.len(), 3);
     assert!(
         targeted
             .iter()
@@ -264,6 +264,10 @@ fn windows_share_only_their_profiles_inventory_and_route_requests_to_the_owner()
             .iter()
             .any(|note| matches!(note, Inbound::View { job, .. } if *job == b.id))
     );
+    assert!(targeted.iter().any(
+        |note| matches!(note, Inbound::Close { job, view, device, .. }
+        if *job == b.id && *view == start && device.to_string() == CALLER)
+    ));
 
     drop(owner);
     await_condition(|| other.accepts_starts());
@@ -1040,7 +1044,7 @@ fn requests_cross_a_session_once_and_wait_for_the_window_that_publishes() {
 }
 
 #[test]
-fn a_work_peer_can_neither_start_nor_move_a_job() {
+fn a_work_peer_cannot_start_move_or_close_a_job() {
     let (_tmp, dirs) = dirs();
     init(&dirs, false);
     install_peer(&dirs, "Workbox", CALLER, true, None);
@@ -1048,6 +1052,14 @@ fn a_work_peer_can_neither_start_nor_move_a_job() {
     let _publisher = dirs.register(true).unwrap();
     let requests = Requests::new(&dirs.config, &dirs.state);
     let device: DeviceId = CALLER.parse().unwrap();
+    let view = RequestId::random().unwrap();
+    assert!(
+        requests
+            .close_view(&device, &OTHER.parse().unwrap(), &view)
+            .unwrap_err()
+            .to_string()
+            .contains("Work")
+    );
     requests
         .start(&device, Path::new("/mac/crit"), None, "codex", None)
         .unwrap();
@@ -1067,6 +1079,10 @@ fn a_work_peer_can_neither_start_nor_move_a_job() {
         &mut client,
         &json!({"type":"move", "request":OTHER, "job":OTHER}),
     );
+    send(
+        &mut client,
+        &json!({"type":"close", "request":OTHER, "job":OTHER, "view":view}),
+    );
     // A status frame after the requests shows the session has read them.
     send(
         &mut client,
@@ -1082,4 +1098,29 @@ fn a_work_peer_can_neither_start_nor_move_a_job() {
     }
     assert!(!dirs.root.join("inbox").exists());
     assert!(requests.inbox(true, |_| true, |_| true).unwrap().is_empty());
+}
+
+#[test]
+fn an_offline_personal_peer_is_never_queued_a_close() {
+    let (_root, dirs) = dirs();
+    init(&dirs, false);
+    install_peer(&dirs, "Mac", CALLER, false, None);
+    let device = CALLER.parse().unwrap();
+    let job = OTHER.parse().unwrap();
+    let view = RequestId::random().unwrap();
+    let requests = Requests::new(&dirs.config, &dirs.state);
+    let peer = &dirs.config().unwrap().unwrap().peers[0];
+    for last_heartbeat in [None, Some(NOW)] {
+        if let Some(stale) = last_heartbeat {
+            dirs.receive(peer, vec![published(OTHER, false)], None, stale)
+                .unwrap();
+        }
+        let error = requests.close_view(&device, &job, &view).unwrap_err();
+        assert!(error.to_string().contains("Mac is disconnected"));
+        assert!(
+            dirs.take_outbox(&device, SystemTime::now())
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

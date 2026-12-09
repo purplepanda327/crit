@@ -97,7 +97,11 @@ pub(crate) fn frame_size(payload: &[u8]) -> Option<(u16, u16)> {
 }
 
 pub(crate) fn valid_size(rows: u16, cols: u16) -> bool {
-    (2..=1000).contains(&rows) && (2..=1000).contains(&cols)
+    (rows, cols) == bounded_size(rows, cols)
+}
+
+pub(crate) fn bounded_size(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.clamp(2, 1000), cols.clamp(2, 1000))
 }
 
 /// One end of a stream, joined to the other.
@@ -525,7 +529,7 @@ fn terminal_size() -> io::Result<(u16, u16)> {
     if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((size.ws_row.clamp(2, 1000), size.ws_col.clamp(2, 1000)))
+    Ok(bounded_size(size.ws_row, size.ws_col))
 }
 
 /// Passes every byte through while it lives, and gives the terminal back as it was.

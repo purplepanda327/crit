@@ -4,6 +4,8 @@ Link Crit profiles to see where your jobs are running without opening their chat
 
 The top row starts on **All** with open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer appears once. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**). The picker shows the local hostname with **this device**, followed by the labels of all directly paired profiles, including offline devices and devices with no jobs. Choose a device with a click or **↑/↓** and **Enter**. **Esc** closes the picker. The selected device’s live chats appear above your current pane. Choose **All devices** to bring back the open-pane tabs.
 
+A device’s chat tabs disappear from the top row while it is offline. When it comes back online, its open viewers return with their scrollback. If you switched to another chat, it keeps focus.
+
 On the top row, an unnamed agent chat shows its project, with a non-default branch in parentheses. Chats with the same caption on one device get an agent name or number when needed. Idle chats have no status mark; **F4** keeps the full job descriptions.
 
 Click a personal remote chat to use it on its host. Work chats offer status by default. Two directly paired profiles can grant each other work access to open live terminals and hand off jobs. **+N** opens the device’s chat list when filtered, or **All jobs** from **All**. **F4**, then **a**, always opens **All jobs**, including stopped and disconnected jobs.
@@ -123,7 +125,7 @@ Link the project on both devices first. A personal project can run on a paired p
 
 The agent opens in the host's Crit workspace without stealing focus. Your device opens an interactive view of that same pane. Both devices can type into the session. Its chat files stay on the host.
 
-With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The confirmation names the host. Choose **Yes** to end the agent there and close the tab here. The checkout and saved chat files stay on the host. Quitting the viewing window or losing SSH leaves the hosted agent running. To reconnect, select its chat on the top row or under its device name in **F4**. A disconnected view can be closed locally. Both devices need a current Crit to end a chat from its live view.
+With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The confirmation names the host. Choose **Yes** to end the agent there and close the tab here. The checkout and saved chat files stay on the host. Quitting the viewing window or losing SSH leaves the hosted agent running. To reconnect, select its chat on the top row or under its device name in **F4**. In a disconnected viewer, **r** retries when the host offers the chat and **x** closes the view locally. Both actions are also clickable. Both devices need a current Crit to end a chat from its live view.
 
 Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 

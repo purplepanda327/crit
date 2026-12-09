@@ -1,3 +1,4 @@
+mod chat_menu;
 mod new_tab;
 pub(crate) mod picker;
 
@@ -8,8 +9,8 @@ use crate::tiles::{Axis, Cut};
 use crate::{
     app::{
         App, ChatStrip, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker,
-        Scrollbar, SettingsDialog, SplitDivider, TabHit, Workspace, WorkspaceView, WorktreeHit,
-        WorktreeHitAction, project_slots,
+        Scrollbar, SettingsDialog, SplitDivider, TabHit, ViewerControls, Workspace, WorkspaceView,
+        WorktreeHit, WorktreeHitAction, project_slots,
     },
     checks::{Phase, View},
     integration::AgentState,
@@ -205,17 +206,25 @@ pub(crate) fn single_pane_body(area: Rect, kind: &str) -> Rect {
 }
 
 fn pane_body(area: Rect, count: usize, session: Option<&crate::terminal::Session>) -> Rect {
-    if count > 1 {
-        return split_body(area);
-    }
-    let Some(session) = session else {
-        return area;
+    let mut body = if count > 1 {
+        split_body(area)
+    } else if let Some(session) = session {
+        let mut body = single_pane_body(area, &session.kind);
+        if session.state == AgentState::Exited || session.remote_host.is_some() {
+            // Keep execution provenance outside the mirrored screen.
+            body.y += body.height.min(1);
+            body.height = body.height.saturating_sub(1);
+        }
+        body
+    } else {
+        area
     };
-    let mut body = single_pane_body(area, &session.kind);
-    if session.state == AgentState::Exited || session.remote_host.is_some() {
-        // Keep execution provenance outside the mirrored screen, even for one full-width pane.
-        body.y += body.height.min(1);
-        body.height = body.height.saturating_sub(1);
+    if body.height > 1
+        && session
+            .is_some_and(|pane| pane.state == AgentState::Exited && pane.remote_host.is_some())
+    {
+        body.y += 1;
+        body.height -= 1;
     }
     body
 }
@@ -357,7 +366,12 @@ impl VisiblePanes {
             let area = terminal_area(size, app.resource_columns(size.width));
             let focus = (app.focused_index(), app.focused_session_index());
             if !app.zoomed {
-                return Self::Tiled(crate::tiles::visible(&app.project, focus, area));
+                return Self::Tiled(crate::tiles::visible(
+                    &app.project,
+                    &app.chat_strip,
+                    focus,
+                    area,
+                ));
             }
             return Self::Standard {
                 panes: [
@@ -382,6 +396,19 @@ impl VisiblePanes {
                 secondary,
                 area: regions[i],
             };
+        }
+        if count == 2 {
+            let online = panes.map(|p| {
+                app.project.workspaces[p.workspace]
+                    .sessions
+                    .get(p.session)
+                    .is_none_or(|s| app.chat_strip.shows_session(s))
+            });
+            if online[0] != online[1] {
+                panes[0] = panes[usize::from(online[1])];
+                panes[0].area = terminal_area(size, app.resource_columns(size.width));
+                return Self::Standard { panes, count: 1 };
+            }
         }
         Self::Standard { panes, count }
     }
@@ -548,6 +575,30 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             app.selection.as_ref(),
             chrome,
         );
+        let viewer_controls = if body.y > area.y.saturating_add(1) {
+            app.project.workspaces[index]
+                .sessions
+                .get(selected)
+                .and_then(|pane| {
+                    let host = pane.remote_host.as_ref()?;
+                    let unavailable = app.viewer_job(&host.device, &host.job).err();
+                    let status = unavailable.map_or_else(
+                        || host.reconnect_error.as_deref().unwrap_or("Disconnected"),
+                        |why| why.label(),
+                    );
+                    let bar = Rect::new(body.x, body.y - 1, body.width, 1);
+                    Some(draw_viewer_controls(
+                        frame,
+                        bar,
+                        pane.id,
+                        status,
+                        unavailable.is_none(),
+                        &Ink::for_window(app),
+                    ))
+                })
+        } else {
+            None
+        };
         app.panes.push(Pane {
             workspace: index,
             session: selected,
@@ -555,6 +606,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             area,
             body,
             scrollbar,
+            viewer_controls,
         });
     }
     for &d in &app.split_dividers {
@@ -766,7 +818,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
 
 fn place_tabs(app: &mut App, right: u16) -> Option<TabWindow> {
     if app.tab_views.is_empty() {
-        app.tab_views = workspace_views(&app.project, &app.saved_projects);
+        app.tab_views = workspace_views(&app.project, &app.saved_projects, &app.chat_strip);
         app.rebuild_chat_strip();
     }
     let left = app.chat_strip.place_filter(right);
@@ -795,11 +847,18 @@ fn place_workspace_tabs(app: &mut App, left: u16, right: u16) -> Option<TabWindo
     let saved_projects = saved_projects.as_slice();
     let first =
         tab_views.partition_point(|view| (view.order, view.workspace) < (project.order, focused));
-    let offset = tab_views[first..]
+    let active = tab_views[first..]
         .iter()
         .take_while(|view| view.order == project.order && view.workspace == focused)
-        .position(|view| view.contains(focused_session))?;
-    let focus = first + offset;
+        .position(|view| {
+            view.contains(focused_session)
+                && project.workspaces[focused]
+                    .sessions
+                    .get(focused_session)
+                    .is_none_or(|s| chat_strip.shows_session(s))
+        })
+        .map(|offset| first + offset);
+    let focus = active.unwrap_or(first.min(tab_views.len().checked_sub(1)?));
     let local_width = chat_strip.local_budget(right - left, tab_views, focus);
     let layout = TabWindow::new(tab_views, focus, local_width);
     let mut x = left;
@@ -812,8 +871,23 @@ fn place_workspace_tabs(app: &mut App, left: u16, right: u16) -> Option<TabWindo
         } else {
             open.active
         };
-        let session = if remembered == view.workspace && view.contains(open.pane_session(secondary))
+        let work = &open.workspaces[view.workspace];
+        let remembered_session = if remembered == view.workspace {
+            open.pane_session(secondary)
+        } else {
+            work.selected
+        };
+        let session = if work
+            .sessions
+            .get(remembered_session)
+            .is_some_and(|s| !chat_strip.shows_session(s))
         {
+            view.session.or_else(|| {
+                work.sessions
+                    .iter()
+                    .position(|s| chat_strip.shows_session(s))
+            })
+        } else if remembered == view.workspace && view.contains(remembered_session) {
             None
         } else {
             view.session
@@ -823,7 +897,7 @@ fn place_workspace_tabs(app: &mut App, left: u16, right: u16) -> Option<TabWindo
             view: index,
             compact: layout.compact,
             abbreviated: layout.abbreviates(view, index == focus),
-            active: index == focus,
+            active: Some(index) == active,
             project: view.project,
             workspace: view.workspace,
             session,
@@ -892,7 +966,7 @@ fn paint_workspace_tabs(
             clock,
             hit.active && !layout.compact,
         );
-        let (mark, color, mark_tick) = workspace_mark(workspace, view, clock);
+        let (mark, color, mark_tick) = workspace_mark(workspace, view, &app.chat_strip, clock);
         tick = [tick, label_tick, mark_tick].into_iter().flatten().min();
         let selected = hit.active;
         let label_style = if selected {
@@ -1311,10 +1385,13 @@ fn workspace_titles(project: &Project, saved: &[Project]) -> HashMap<(u64, usize
 
 /// Single-view worktrees have no session labels in their tabs. Keep their actual
 /// viewer hosts visible even after a pane is renamed or tiled with another viewer.
-fn viewer_hosts(work: &Workspace) -> Option<String> {
+fn viewer_hosts(work: &Workspace, visible: &[usize]) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
     let mut hosts = String::new();
-    for host in work.sessions.iter().filter_map(|s| s.remote_host.as_ref()) {
+    for host in visible
+        .iter()
+        .filter_map(|&i| work.sessions[i].remote_host.as_ref())
+    {
         if seen.insert(host.label.as_str()) {
             if !hosts.is_empty() {
                 hosts.push_str(" + ");
@@ -1327,11 +1404,20 @@ fn viewer_hosts(work: &Workspace) -> Option<String> {
 }
 
 /// A paired split is a single view even when it is parked behind another session.
-fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
+fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> Vec<WorkspaceView> {
     let names = workspace_titles(project, saved);
     let mut views = Vec::new();
     for (slot, open) in project_slots(project, saved) {
         for (index, work) in open.workspaces.iter().enumerate() {
+            let available: Vec<_> = work
+                .sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, session)| strip.shows_session(session).then_some(i))
+                .collect();
+            if !work.sessions.is_empty() && available.is_empty() {
+                continue;
+            }
             let base = &names[&(open.order, index)];
             let mut add = |session, peer, suffix: Option<String>| {
                 let mut title = base.clone();
@@ -1354,14 +1440,12 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                 });
             };
             if open.tiled || work.sessions.len() < 2 {
-                add(None, None, viewer_hosts(work));
+                add(None, None, viewer_hosts(work, &available));
                 continue;
             }
-            let positions: HashMap<_, _> = work
-                .sessions
+            let positions: HashMap<_, _> = available
                 .iter()
-                .enumerate()
-                .map(|(i, s)| (s.id, i))
+                .map(|&i| (work.sessions[i].id, i))
                 .collect();
             let mut peers = vec![None; work.sessions.len()];
             let mut pairs = 0;
@@ -1382,7 +1466,7 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                 }
             }
             if work.sessions.len() - pairs == 1 {
-                add(None, None, viewer_hosts(work));
+                add(None, None, viewer_hosts(work, &available));
                 continue;
             }
             let name = |at: usize| {
@@ -1392,7 +1476,7 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                     .unwrap_or(&work.sessions[at].kind)
             };
             let mut occurrences = HashMap::new();
-            for at in 0..work.sessions.len() {
+            for &at in &available {
                 *occurrences.entry(name(at)).or_insert(0) += 1;
             }
             let display = |at: usize| {
@@ -1403,7 +1487,8 @@ fn workspace_views(project: &Project, saved: &[Project]) -> Vec<WorkspaceView> {
                     label.to_owned()
                 }
             };
-            for (at, peer) in peers.into_iter().enumerate() {
+            for at in available {
+                let peer = peers[at];
                 if peer.is_some_and(|p| p < at) {
                     continue;
                 }
@@ -1541,7 +1626,11 @@ impl serde::Serialize for TabIndicator {
     }
 }
 
-pub(crate) fn tab_indicator(workspace: &Workspace, view: &WorkspaceView) -> Option<TabIndicator> {
+pub(crate) fn tab_indicator(
+    workspace: &Workspace,
+    view: &WorkspaceView,
+    strip: &ChatStrip,
+) -> Option<TabIndicator> {
     match view.session {
         Some(first) => workspace
             .sessions
@@ -1553,6 +1642,7 @@ pub(crate) fn tab_indicator(workspace: &Workspace, view: &WorkspaceView) -> Opti
         None => workspace
             .sessions
             .iter()
+            .filter(|s| strip.shows_session(s))
             .filter_map(TabIndicator::for_session)
             .max_by_key(|mark| mark.priority()),
     }
@@ -1561,9 +1651,10 @@ pub(crate) fn tab_indicator(workspace: &Workspace, view: &WorkspaceView) -> Opti
 fn workspace_mark(
     workspace: &Workspace,
     view: &WorkspaceView,
+    strip: &ChatStrip,
     clock: Duration,
 ) -> (&'static str, Color, Option<Duration>) {
-    let Some(indicator) = tab_indicator(workspace, view) else {
+    let Some(indicator) = tab_indicator(workspace, view, strip) else {
         return ("", MUTED, None);
     };
     let (_, frames, step, ink) = indicator.appearance();
@@ -2291,20 +2382,15 @@ fn draw_pane_header(
         if session.label.is_none() {
             title.push(Span::styled(format!(" #{}", session.id), chrome.fg(MUTED)));
         }
-        if session.state == AgentState::Exited {
-            let hint = if session.remote_host.is_some() {
-                "click the tab to reconnect"
-            } else {
-                "Ctrl+Shift+P → New agent / shell session"
-            };
+        if session.state == AgentState::Exited && session.remote_host.is_none() {
             title.push(Span::styled(
                 format!(
-                    "  Exited ({}) · {hint}",
+                    "  Exited ({}) · Ctrl+Shift+P → New agent / shell session",
                     session.message.as_deref().unwrap_or("finished")
                 ),
                 chrome.fg(AMBER),
             ));
-        } else {
+        } else if session.state != AgentState::Exited {
             let status = state_name(session);
             if !matches!(status, "idle" | "running" | "unknown" | "starting") {
                 title.push(Span::styled(
@@ -2325,6 +2411,56 @@ fn draw_pane_header(
         Paragraph::new(Line::from(title)),
         Rect::new(area.x, area.y, area.width, 1),
     );
+}
+
+fn draw_viewer_controls(
+    frame: &mut Frame,
+    area: Rect,
+    session: u64,
+    status: &str,
+    can_reconnect: bool,
+    ink: &Ink,
+) -> ViewerControls {
+    let row = picker::indented(area, if area.width >= 40 { 2 } else { 0 });
+    let full_width = status.width().min(21)
+        + "  x Close view".width()
+        + if can_reconnect {
+            "  r Reconnect".width()
+        } else {
+            0
+        };
+    let (retry, close) = if usize::from(row.width) >= full_width {
+        ("r Reconnect", "x Close view")
+    } else if row.width >= 23 {
+        ("r Retry", "x Close")
+    } else {
+        ("r", "x")
+    };
+    let retry = if can_reconnect { retry } else { "" };
+    let controls_width = close.width()
+        + 2
+        + if retry.is_empty() {
+            0
+        } else {
+            retry.width() + 2
+        };
+    let width = (status.width() + controls_width).min(usize::from(row.width)) as u16;
+    frame.buffer_mut().set_style(area, ink.surface);
+    let actions = footer(frame, Rect { width, ..row }, status, retry, close, ink);
+    // Make keyboard shortcuts distinguishable in monochrome as well as in the window palette.
+    for hit in [actions.accept, actions.back] {
+        if !hit.is_empty() {
+            frame.buffer_mut().set_style(
+                Rect { width: 1, ..hit },
+                Style::default().bold().underlined(),
+            );
+        }
+    }
+    ViewerControls {
+        session,
+        reconnect: actions.accept,
+        close: actions.back,
+    }
 }
 
 pub(crate) fn append_program_detail(line: &mut String, session: &crate::terminal::Session) {
@@ -3088,60 +3224,6 @@ fn settings_dialog(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDi
     register_choices(&dialog.pointer, list, visible, actions);
 }
 
-/// The native toolbar replaces the same top rows as the TUI strip. Start the
-/// popup at the pane origin, never in a row hidden by the desktop wrapper.
-fn draw_chat_menu(frame: &mut Frame, app: &App, menu: &crate::app::ChatMenu) {
-    let body = terminal_area(frame.area().as_size(), 0);
-    let x = app.chat_strip.filter_hit.map_or(body.x, |hit| hit.x);
-    let count = menu.rows.len().min(12) as u16;
-    let area = Rect::new(
-        x,
-        body.y,
-        (body.right() - x).min(48),
-        (count + 7).min(body.height),
-    );
-    let ink = picker::Ink::for_window(app);
-    let panel = ink.panel(frame, area, count);
-    picker::write(frame, panel.header, menu.title, Style::default().bold());
-    let list = Rect {
-        height: panel.content.height.min(count),
-        ..panel.content
-    };
-    let rows = usize::from(list.height);
-    let first = menu
-        .first
-        .get()
-        .min(menu.selected)
-        .max((menu.selected + 1).saturating_sub(rows))
-        .min(menu.rows.len().saturating_sub(rows));
-    menu.first.set(first);
-    menu.list.set(list);
-    menu.bounds.set(area);
-    for (offset, item) in menu.rows[first..].iter().take(rows).enumerate() {
-        let row = picker::line(list, list.y + offset as u16);
-        picker::option(
-            frame,
-            row,
-            &item.label,
-            item.hint,
-            menu.selected == first + offset,
-            &ink,
-        );
-    }
-    let hint = if menu.rows.len() > rows {
-        Cow::Owned(format!("↑↓ {}/{}", menu.selected + 1, menu.rows.len()))
-    } else {
-        Cow::Borrowed("↑↓ choose")
-    };
-    let (enter, esc) = if panel.footer.width < 38 {
-        ("Enter", "Esc")
-    } else {
-        ("Enter select", "Esc close")
-    };
-    menu.actions
-        .set(picker::footer(frame, panel.footer, &hint, enter, esc, &ink));
-}
-
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     let available = frame.area();
     let ink = Ink::for_window(app);
@@ -3159,7 +3241,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) | Modal::Find(_) => {
             unreachable!("drawn over their own workspace")
         }
-        Modal::ChatMenu(menu) => draw_chat_menu(frame, app, menu),
+        Modal::ChatMenu(menu) => chat_menu::draw(frame, app, menu),
         Modal::NewTab(picker) => new_tab::draw(frame, app, picker),
         Modal::Settings(settings) => settings_dialog(frame, &app.dialogs, settings, &ink),
         Modal::Split {
@@ -5494,6 +5576,60 @@ mod tests {
     }
 
     #[test]
+    fn device_picker_fits_full_status_and_both_lines_select_the_same_device() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = crate::app::strip_test_app();
+        let peers =
+            [("Linux", false), ("Workbox", true)].map(|(label, work)| crate::link::PeerView {
+                device: (if work { "2" } else { "1" }).repeat(32).parse().unwrap(),
+                label: label.into(),
+                work,
+                work_trusted: false,
+                reachable: false,
+                jobs: Vec::new(),
+            });
+        app.chat_strip.set_peers(&peers);
+        for (width, height) in [(149, 46), (80, 24), (30, 10)] {
+            app.open_chat_filter();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw_window(f, &mut app, true);
+                })
+                .unwrap();
+            let Some(Modal::ChatMenu(menu)) = &app.modal else {
+                panic!("missing filter")
+            };
+            let list = menu.list.get();
+            let bounds = menu.bounds.get();
+            let buffer = terminal.backend().buffer();
+            assert!(bounds.right() <= width && bounds.bottom() <= height);
+            let index = menu.rows.iter().position(|r| r.label == "Workbox").unwrap();
+            let rows: Vec<_> = menu
+                .visible_rows
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter_map(|(line, &item)| (item == index).then_some(list.y + line as u16))
+                .collect();
+            assert_eq!(rows.len(), if width == 30 { 2 } else { 1 });
+            let hit = *rows.last().unwrap();
+            assert!(row_text(buffer, list, rows[0]).contains("Workbox"));
+            assert!(row_text(buffer, list, hit).contains("status only · offline"));
+            assert!(menu.actions.get().back.y <= hit + 2);
+            app.chat_menu_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: list.x + 3,
+                row: hit,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+            assert!(app.modal.is_none());
+            assert_eq!(app.chat_strip.filter_label(), Some("Workbox"));
+        }
+    }
+
+    #[test]
     fn chat_strip_device_menu_scrolls_below_native_chrome_and_click_scopes_the_bar() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -5502,6 +5638,7 @@ mod tests {
         let (mut viewer, _rx) = cat_workspace(dir.path(), Rect::new(0, 2, 28, 8));
         let job = &app.remote_jobs[5];
         viewer.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            reconnect_error: None,
             label: job.owner.clone(),
             device: job.device.clone(),
             job: job.id.parse().unwrap(),
@@ -5514,7 +5651,7 @@ mod tests {
         };
         menu.selected = menu.rows.iter().position(|r| r.label == "studio").unwrap();
         let selected = menu.selected;
-        for (width, height) in [(80, 24), (30, 10)] {
+        for (width, height) in [(80, 24), (30, 10), (80, 24), (30, 10)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|f| {
@@ -5525,7 +5662,14 @@ mod tests {
                 unreachable!()
             };
             let list = menu.list.get();
-            let y = list.y + (selected - menu.first.get()) as u16;
+            let y = list.y
+                + menu
+                    .visible_rows
+                    .borrow()
+                    .iter()
+                    .position(|&i| i == selected)
+                    .unwrap() as u16;
+            assert_eq!(menu.first.get() == 0, width == 80);
             let buffer = terminal.backend().buffer();
             assert!(list.y > app.panes[0].area.y && y < list.bottom());
             let bounds = menu.bounds.get();
@@ -5542,10 +5686,16 @@ mod tests {
         };
         let list = menu.list.get();
         assert!(menu.first.get() > 0);
+        let selected_row = menu
+            .visible_rows
+            .borrow()
+            .iter()
+            .position(|&i| i == selected)
+            .unwrap();
         app.chat_menu_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: list.right() - 1,
-            row: list.y + (selected - menu.first.get()) as u16,
+            row: list.y + selected_row as u16,
             modifiers: KeyModifiers::NONE,
         })
         .unwrap();
@@ -5677,9 +5827,18 @@ mod tests {
         let mut app = crate::app::strip_test_app();
         let dir = tempfile::tempdir().unwrap();
         let (mut workspace, _rx) = cat_workspace(dir.path(), Rect::new(0, 2, 60, 12));
+        app.chat_strip.set_peers(&[crate::link::PeerView {
+            device: "1".repeat(32).parse().unwrap(),
+            label: "京都".into(),
+            reachable: true,
+            work: false,
+            work_trusted: false,
+            jobs: vec![],
+        }]);
         workspace.custom_name = Some("review".into());
         workspace.sessions[0].label = Some("renamed".into());
         workspace.sessions[0].remote_host = Some(crate::terminal::RemoteHost {
+            reconnect_error: None,
             label: "京都".into(),
             device: "1".repeat(32).parse().unwrap(),
             job: "2".repeat(32).parse().unwrap(),

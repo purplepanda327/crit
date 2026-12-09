@@ -1163,20 +1163,28 @@ exec /usr/bin/env "$@"
     let patience = Duration::from_secs(10);
     viewer.drive_within(b"", "Linux: crit", patience);
     for (tab, reason) in [
-        ("Linux: crit", "first refusal"),
-        ("crit @ Linux", "second refusal"),
+        (Some("Linux: crit"), "first refusal"),
+        (Some("crit @ Linux"), "second refusal"),
+        (None, "retry by key"),
     ] {
         fs::write(&refusal, format!("{reason}\n")).unwrap();
-        viewer.click_top(tab);
+        if let Some(tab) = tab {
+            viewer.click_top(tab);
+        } else {
+            viewer.send(b"r");
+        }
         let top = viewer.wait_for_frame(b"", reason, patience, |screen| {
             let text = screen.contents();
-            (text.contains(reason) && text.contains("Exited (")).then(|| Window::top_row(screen))
+            (text.contains(reason)
+                && text.contains("r Reconnect")
+                && text.contains("x Close view")
+                && !text.contains("Enter dismiss"))
+            .then(|| Window::top_row(screen))
         });
         assert_eq!(top.matches("crit @ Linux").count(), 1, "{top}");
         assert!(!top.contains("Linux: crit"), "{top}");
     }
-    viewer.drive(b"\x1b[119;6u", "Close this view here?");
-    viewer.drive(b"y", "LOCAL_SHELL>");
+    viewer.drive(b"x", "LOCAL_SHELL>");
     fs::remove_file(refusal).unwrap();
     viewer.click_top("All ▾");
     viewer.drive(b"", "Filter chats by device");

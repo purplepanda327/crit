@@ -536,7 +536,7 @@ impl Publisher {
                     .map(|start| &view.title[start..]),
                 detail: work.tree.path.to_str().unwrap_or_else(|| work.label()),
                 active: hit.active,
-                indicator: crate::ui::tab_indicator(work, view),
+                indicator: crate::ui::tab_indicator(work, view, &app.chat_strip),
                 x: hit.area.x,
                 width: hit.area.width,
             })

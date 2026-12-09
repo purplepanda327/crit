@@ -250,6 +250,7 @@ enum ColorQuery {
 pub type Parser = vt100::Parser<Responses>;
 
 pub(crate) struct RemoteHost {
+    pub reconnect_error: Option<String>,
     pub label: String,
     pub device: crate::link::DeviceId,
     pub job: crate::link::JobId,

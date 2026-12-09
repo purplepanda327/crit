@@ -33,7 +33,7 @@ pub(crate) struct ChatStrip {
     pub filter_hit: Option<Rect>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct ChatId {
     device: Option<DeviceId>,
     job: JobId,
@@ -119,6 +119,15 @@ fn name_host_chats(chips: &mut [ChatChip], names: &[(Cow<'_, str>, Option<&str>)
 }
 
 impl ChatStrip {
+    /// A remote viewer is a local PTY, but its tab belongs to its execution host.
+    pub(crate) fn shows_session(&self, pane: &Session) -> bool {
+        pane.remote_host.as_ref().is_none_or(|host| {
+            self.peers
+                .iter()
+                .any(|peer| peer.id == host.device && peer.reachable)
+        })
+    }
+
     pub(crate) fn filtered_peer(&self) -> Option<&DeviceId> {
         match &self.scope {
             Scope::Peer(device) => Some(device),
@@ -218,6 +227,7 @@ impl PairedDevice {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 enum Choice {
     Filter(Scope),
     Chat(ChatId),
@@ -237,9 +247,16 @@ pub struct ChatMenu {
     pub actions: Cell<ui::picker::Actions>,
     pub list: Cell<Rect>,
     pub first: Cell<usize>,
+    pub(crate) visible_rows: std::cell::RefCell<Vec<usize>>,
 }
 
 impl ChatMenu {
+    pub(crate) fn is_device_filter(&self) -> bool {
+        self.rows
+            .first()
+            .is_some_and(|row| matches!(row.choice, Choice::Filter(_)))
+    }
+
     fn new(title: &'static str, rows: Vec<ChatMenuRow>, selected: usize) -> Self {
         Self {
             title,
@@ -249,6 +266,7 @@ impl ChatMenu {
             actions: Cell::default(),
             list: Cell::default(),
             first: Cell::default(),
+            visible_rows: Default::default(),
         }
     }
 }
@@ -371,7 +389,7 @@ impl App {
         self.chat_strip.chips = chips;
     }
 
-    pub(crate) fn open_chat_filter(&mut self) {
+    fn device_filter(&self) -> ChatMenu {
         let work = self.link_is_work();
         let mut rows = Vec::with_capacity(2 + self.chat_strip.peers.len());
         rows.push(ChatMenuRow {
@@ -393,9 +411,9 @@ impl App {
                 label: p.label.clone(),
                 hint: match (p.allows_job(work, p.work), p.reachable) {
                     (false, false) => "status only · offline",
-                    (false, true) => "status only",
+                    (false, true) => "status only · online",
                     (true, false) => "offline",
-                    (true, true) => "",
+                    (true, true) => "online",
                 },
                 choice: Choice::Filter(Scope::Peer(p.id.clone())),
             });
@@ -404,23 +422,47 @@ impl App {
             .iter()
             .position(|r| matches!(&r.choice, Choice::Filter(s) if *s == self.chat_strip.scope))
             .unwrap_or(0);
-        self.modal = Some(Modal::ChatMenu(ChatMenu::new(
-            "Filter chats by device",
-            rows,
-            selected,
-        )));
+        ChatMenu::new("Filter chats by device", rows, selected)
+    }
+
+    pub(crate) fn open_chat_filter(&mut self) {
+        self.modal = Some(Modal::ChatMenu(self.device_filter()));
+    }
+
+    /// A device can disconnect, change its label or disappear while the picker is open.
+    pub(super) fn refresh_chat_menu(&mut self, devices_changed: bool) {
+        let Some(Modal::ChatMenu(old)) = &self.modal else {
+            return;
+        };
+        let filter = old.is_device_filter();
+        if filter && !devices_changed {
+            return;
+        }
+        let highlighted = old.rows.get(old.selected).map(|row| row.choice.clone());
+        let first = old.first.get();
+        let mut menu = if filter {
+            self.device_filter()
+        } else if self.chat_strip.is_filtered() {
+            self.rebuild_chat_strip();
+            self.device_chats()
+        } else {
+            self.modal = None;
+            return;
+        };
+        if let Some(index) = menu
+            .rows
+            .iter()
+            .position(|r| Some(&r.choice) == highlighted.as_ref())
+        {
+            menu.selected = index;
+        }
+        menu.first.set(first);
+        self.modal = Some(Modal::ChatMenu(menu));
     }
 
     fn open_chat(&mut self, key: &ChatId) -> Result<()> {
         if let Some(device) = &key.device {
-            let job = self
-                .remote_jobs
-                .iter()
-                .find(|j| j.device == *device && j.id == key.job.as_str())
-                .context("That chat is no longer listed.")?;
-            if self.allows_remote_job(device, job.work) {
-                return self.view_job(device, key.job.as_str());
-            }
+            return self.view_job(device, key.job.as_str());
         } else {
             let job = self
                 .local_link_jobs()
@@ -441,34 +483,34 @@ impl App {
         Ok(())
     }
 
+    fn device_chats(&self) -> ChatMenu {
+        let focused = self.focused_session().map(|s| s.id);
+        let selected = self
+            .chat_strip
+            .chips
+            .iter()
+            .position(|c| focused.is_some() && c.session == focused)
+            .unwrap_or(0);
+        let rows = self
+            .chat_strip
+            .chips
+            .iter()
+            .map(|c| ChatMenuRow {
+                label: c.label().to_owned(),
+                hint: c.state.as_str(),
+                choice: Choice::Chat(c.key.clone()),
+            })
+            .collect();
+        ChatMenu::new("Chats on this device", rows, selected)
+    }
+
     pub(super) fn open_chat_chip(&mut self, which: Option<usize>) -> Result<()> {
         if let Some(index) = which {
             if let Some(chip) = self.chat_strip.chips.get(index) {
                 return self.open_chat(&chip.key.clone());
             }
         } else if self.chat_strip.is_filtered() {
-            let focused = self.focused_session().map(|s| s.id);
-            let selected = self
-                .chat_strip
-                .chips
-                .iter()
-                .position(|c| focused.is_some() && c.session == focused)
-                .unwrap_or(0);
-            let rows = self
-                .chat_strip
-                .chips
-                .iter()
-                .map(|c| ChatMenuRow {
-                    label: c.label().to_owned(),
-                    hint: c.state.as_str(),
-                    choice: Choice::Chat(c.key.clone()),
-                })
-                .collect();
-            self.modal = Some(Modal::ChatMenu(ChatMenu::new(
-                "Chats on this device",
-                rows,
-                selected,
-            )));
+            self.modal = Some(Modal::ChatMenu(self.device_chats()));
         } else {
             self.modal = Some(Modal::Overview(crate::overview::Overview::open_all(
                 self, None,
@@ -518,7 +560,14 @@ impl App {
         let actions = menu.actions.get();
         let key = match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
-                menu.selected = menu.first.get() + usize::from(mouse.row - list.y);
+                let Some(&index) = menu
+                    .visible_rows
+                    .borrow()
+                    .get(usize::from(mouse.row - list.y))
+                else {
+                    return Ok(false);
+                };
+                menu.selected = index;
                 KeyCode::Enter
             }
             MouseEventKind::Down(MouseButton::Left) if actions.accept.contains(at) => {
@@ -588,15 +637,15 @@ mod tests {
     #[test]
     fn device_filter_survives_an_empty_or_renamed_peer_but_not_a_replacement() {
         let mut app = crate::app::strip_test_app();
-        let mut peer = PeerView {
-            device: "1".repeat(32).parse().unwrap(),
-            label: "Linux".into(),
+        let peer = |id: &str, label: &str, reachable| PeerView {
+            device: id.repeat(32).parse().unwrap(),
+            label: label.into(),
             work: false,
             work_trusted: false,
-            reachable: true,
+            reachable,
             jobs: Vec::new(),
         };
-        app.chat_strip.set_peers(std::slice::from_ref(&peer));
+        app.set_link_peers(vec![peer("1", "Linux", true)]);
         app.open_chat_filter();
         let Some(Modal::ChatMenu(menu)) = &app.modal else {
             panic!("missing device menu");
@@ -608,11 +657,9 @@ mod tests {
         app.modal_key(key(KeyCode::Enter)).unwrap();
         assert_eq!(app.chat_strip.filter_label(), Some("Linux"));
 
-        peer.reachable = false;
-        peer.label = "Studio".into();
-        app.chat_strip.set_peers(std::slice::from_ref(&peer));
-        assert_eq!(app.chat_strip.filter_label(), Some("Studio"));
         app.open_chat_filter();
+        app.set_link_peers(vec![peer("1", "Studio", false)]);
+        assert_eq!(app.chat_strip.filter_label(), Some("Studio"));
         let Some(Modal::ChatMenu(menu)) = &app.modal else {
             panic!("missing device menu")
         };
@@ -620,11 +667,10 @@ mod tests {
         assert_eq!((row.label.as_str(), row.hint), ("Studio", "offline"));
 
         // A new pairing may reuse the same display name while the menu is open.
-        peer.device = "2".repeat(32).parse().unwrap();
-        app.chat_strip.set_peers(&[peer]);
-        assert!(app.modal_key(key(KeyCode::Enter)).is_err());
+        app.set_link_peers(vec![peer("2", "Studio", true)]);
+        app.modal_key(key(KeyCode::Enter)).unwrap();
         assert_eq!(app.chat_strip.filter_label(), Some("All"));
-        app.chat_strip.set_peers(&[]);
+        app.set_link_peers(vec![]);
         assert_eq!(app.chat_strip.filter_label(), None);
     }
 }

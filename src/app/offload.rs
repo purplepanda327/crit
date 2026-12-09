@@ -43,6 +43,33 @@ pub struct ViewerClose {
     pub view: Option<RequestId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerUnavailable {
+    Offline,
+    Unlisted,
+    Stopped,
+    Unpaired,
+    StatusOnly,
+}
+
+impl ViewerUnavailable {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "Device offline",
+            Self::Unlisted => "Chat no longer listed",
+            Self::Stopped => "Chat stopped on host",
+            Self::Unpaired => "Device unpaired",
+            Self::StatusOnly => "Status only",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ViewerAction {
+    Reconnect,
+    Close,
+}
+
 enum Purpose {
     /// The launcher whose `opening` is `token` waits for the pane to open there.
     Launch {
@@ -1164,6 +1191,34 @@ impl App {
         }
     }
 
+    pub(crate) fn viewer_job(
+        &self,
+        device: &DeviceId,
+        job: &JobId,
+    ) -> std::result::Result<&crate::overview::RemoteJob, ViewerUnavailable> {
+        let peer = self
+            .chat_strip
+            .peers
+            .iter()
+            .find(|peer| peer.id == *device)
+            .ok_or(ViewerUnavailable::Unpaired)?;
+        let row = self
+            .remote_jobs
+            .iter()
+            .find(|row| row.device == *device && row.id == job.as_str());
+        if !peer.reachable || row.is_some_and(|r| !r.reachable) {
+            return Err(ViewerUnavailable::Offline);
+        }
+        if !peer.allows_job(self.link_is_work(), row.is_some_and(|r| r.work)) {
+            return Err(ViewerUnavailable::StatusOnly);
+        }
+        let row = row.ok_or(ViewerUnavailable::Unlisted)?;
+        if row.state == link::JobState::Stopped {
+            return Err(ViewerUnavailable::Stopped);
+        }
+        Ok(row)
+    }
+
     /// A job has one viewer in this window, even after a disconnect. A start or move
     /// supplies the host and description because its reply can precede the job listing.
     fn open_view(
@@ -1174,32 +1229,50 @@ impl App {
         started: Option<(&str, &str)>,
     ) -> Result<()> {
         self.refresh_link_jobs();
-        let listed = self
-            .remote_jobs
-            .iter()
-            .find(|listed| &listed.device == device && listed.id == job.as_str());
-        anyhow::ensure!(
-            self.allows_remote_job(device, listed.is_some_and(|row| row.work)),
-            "This pairing shares only status for this job."
-        );
+        if started.is_some() {
+            let work = self
+                .remote_jobs
+                .iter()
+                .any(|r| r.device == *device && r.id == job.as_str() && r.work);
+            anyhow::ensure!(
+                self.allows_remote_job(device, work),
+                "This pairing shares only status for this job."
+            );
+        }
         let existing = self
             .viewer_session(device, job)
             .and_then(|id| self.find_session(id));
-        if let Some((slot, workspace, at)) = existing
-            && live_link_pane(&self.project_at(slot).workspaces[workspace].sessions[at])
+        let available = self.viewer_job(device, job);
+        if started.is_none()
+            && matches!(
+                available,
+                Err(ViewerUnavailable::Offline | ViewerUnavailable::Unpaired)
+            )
         {
-            return self.focus_tab(slot, workspace, Some(at));
+            return Ok(());
+        }
+        if let Some((slot, workspace, at)) = existing {
+            let live = live_link_pane(&self.project_at(slot).workspaces[workspace].sessions[at]);
+            let permitted = !matches!(
+                available,
+                Err(ViewerUnavailable::Unpaired | ViewerUnavailable::StatusOnly)
+            );
+            if (live && permitted) || (!live && started.is_none() && available.is_err()) {
+                // A disconnected pane retains the last output and its local close action.
+                return self.focus_tab(slot, workspace, Some(at));
+            }
         }
         let (owner, description) = match started {
             Some(details) => details,
             None => {
-                let listed = listed.context("That job is no longer listed.")?;
-                anyhow::ensure!(listed.reachable, "{} is not connected.", listed.owner);
-                anyhow::ensure!(
-                    listed.state != link::JobState::Stopped,
-                    "This job is stopped. Reopen it on {} first.",
-                    listed.owner
-                );
+                let Ok(listed) = available else {
+                    // The inventory may have changed since the chat strip or overview was drawn.
+                    self.modal = Some(Modal::Overview(crate::overview::Overview::open_all(
+                        self,
+                        Some((Some(device), job)),
+                    )));
+                    return Ok(());
+                };
                 (
                     listed.owner.as_str(),
                     listed.description.as_deref().unwrap_or_default(),
@@ -1218,7 +1291,18 @@ impl App {
         if let Some((slot, workspace, at)) = existing {
             // Create the replacement before dropping the old screen. A fresh session ID
             // keeps late PTY events from the failed attempt out of the new connection.
-            let mut next = self.start_session(slot, workspace, "remote", Some(command), None)?;
+            let mut next = match self.start_session(slot, workspace, "remote", Some(command), None)
+            {
+                Ok(next) => next,
+                Err(error) => {
+                    if let Some(host) =
+                        &mut self.project_mut(slot).workspaces[workspace].sessions[at].remote_host
+                    {
+                        host.reconnect_error = Some(format!("{error:#}"));
+                    }
+                    return self.focus_tab(slot, workspace, Some(at));
+                }
+            };
             let open = &mut self.project_mut(slot).workspaces[workspace];
             let previous = &mut open.sessions[at];
             for split in &mut open.terminal_splits {
@@ -1229,11 +1313,15 @@ impl App {
                 }
             }
             next.remote_host = previous.remote_host.take();
+            if let Some(host) = &mut next.remote_host {
+                host.reconnect_error = None;
+            }
             next.label = previous.label.take();
             *previous = next;
             return self.focus_tab(slot, workspace, Some(at));
         }
         let host = crate::terminal::RemoteHost {
+            reconnect_error: None,
             label: owner.to_owned(),
             device: device.clone(),
             job: job.clone(),
@@ -1266,6 +1354,26 @@ impl App {
             self.open_view((None, self.focused_index()), &device, &job, None)?;
         }
         Ok(())
+    }
+
+    pub(super) fn exited_viewer_action(&mut self, id: u64, action: ViewerAction) -> Result<()> {
+        let Some((slot, workspace, at)) = self.find_session(id) else {
+            return Ok(());
+        };
+        let pane = &self.project_at(slot).workspaces[workspace].sessions[at];
+        let Some(host) = &pane.remote_host else {
+            return Ok(());
+        };
+        if pane.state != AgentState::Exited {
+            return Ok(());
+        }
+        match action {
+            ViewerAction::Close => self.close_session(slot, workspace, at),
+            ViewerAction::Reconnect => {
+                let (device, job) = (host.device.clone(), host.job.clone());
+                self.open_view((slot, workspace), &device, &job, None)
+            }
+        }
     }
 
     /// A paired device asks for the job `job` of this window.

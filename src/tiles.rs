@@ -1,5 +1,5 @@
 //! Placement of the selected project's existing terminals. A tile never owns a process.
-use crate::app::Project;
+use crate::app::{ChatStrip, Project};
 use crate::restore::SPLIT_RATIO_SCALE;
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
@@ -171,23 +171,30 @@ pub struct Tile {
     pub secondary: bool,
 }
 
-pub fn sessions(project: &Project) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub fn sessions<'a>(
+    project: &'a Project,
+    strip: &'a ChatStrip,
+) -> impl Iterator<Item = (usize, usize)> + Clone + 'a {
     project
         .workspaces
         .iter()
         .enumerate()
-        .flat_map(|(workspace, work)| {
-            (0..work.sessions.len()).map(move |session| (workspace, session))
+        .flat_map(move |(workspace, work)| {
+            work.sessions
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, pane)| strip.shows_session(pane).then_some((workspace, i)))
         })
 }
 
 pub fn adjacent(
     project: &Project,
+    strip: &ChatStrip,
     current: (usize, usize),
     forward: bool,
 ) -> Option<(usize, usize)> {
     let mut before = None;
-    let mut terminals = sessions(project);
+    let mut terminals = sessions(project, strip);
     let first = terminals.next()?;
     let mut terminals = std::iter::once(first).chain(terminals);
     while let Some(target) = terminals.next() {
@@ -204,32 +211,23 @@ pub fn adjacent(
 }
 
 /// The selected terminal is always visible, including on a narrow window or a later page.
-pub fn visible(project: &Project, focus: (usize, usize), area: Rect) -> Vec<Tile> {
-    let count: usize = project
-        .workspaces
-        .iter()
-        .map(|work| work.sessions.len())
-        .sum();
-    let active = project
-        .workspaces
-        .iter()
-        .take(focus.0)
-        .map(|work| work.sessions.len())
-        .sum::<usize>()
-        + focus.1;
-    if count == 0
-        || project
-            .workspaces
-            .get(focus.0)
-            .is_none_or(|w| focus.1 >= w.sessions.len())
-    {
+pub fn visible(
+    project: &Project,
+    strip: &ChatStrip,
+    focus: (usize, usize),
+    area: Rect,
+) -> Vec<Tile> {
+    let targets = sessions(project, strip);
+    let mut after = targets.clone();
+    let Some(active) = after.position(|target| target == focus) else {
         return vec![Tile {
             workspace: focus.0,
             session: focus.1,
             area,
             secondary: false,
         }];
-    }
+    };
+    let count = active + 1 + after.count();
     let max_columns = usize::from((area.width / 30).max(1));
     let max_rows = usize::from((area.height / 8).max(1));
     let capacity = if max_columns == 1 {
@@ -242,7 +240,7 @@ pub fn visible(project: &Project, focus: (usize, usize), area: Rect) -> Vec<Tile
     let columns = visible.isqrt().max(1);
     let columns = (columns + usize::from(columns * columns < visible))
         .clamp(visible.div_ceil(max_rows), max_columns);
-    sessions(project)
+    targets
         .skip(page)
         .take(visible)
         .enumerate()

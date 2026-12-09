@@ -42,7 +42,7 @@ use crossterm::{
 };
 pub(crate) use new_tab::{NewTabDestination, NewTabPicker, NewTabStep};
 pub(crate) use new_tab_pointer::{NewTabHit, NewTabPointer};
-pub(crate) use offload::MoveJob;
+pub(crate) use offload::{MoveJob, ViewerAction};
 use overview_actions::OverviewTarget;
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 pub(crate) use services::{ServiceAction, ServiceInventory, StopService};
@@ -679,6 +679,27 @@ pub struct Pane {
     pub area: Rect,
     pub body: Rect,
     pub scrollbar: Option<Scrollbar>,
+    pub(crate) viewer_controls: Option<ViewerControls>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ViewerControls {
+    pub session: u64,
+    pub reconnect: Rect,
+    pub close: Rect,
+}
+
+impl ViewerControls {
+    fn hit(self, column: u16, row: u16) -> Option<(u64, ViewerAction)> {
+        let at = (column, row).into();
+        if self.close.contains(at) {
+            Some((self.session, ViewerAction::Close))
+        } else if self.reconnect.contains(at) {
+            Some((self.session, ViewerAction::Reconnect))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1597,7 +1618,7 @@ pub enum CheckOperation {
 pub fn project_slots<'a>(
     current: &'a Project,
     saved: &'a [Project],
-) -> impl Iterator<Item = (Option<usize>, &'a Project)> {
+) -> impl DoubleEndedIterator<Item = (Option<usize>, &'a Project)> {
     let position = saved.partition_point(|project| project.order < current.order);
     (0..=saved.len()).map(move |slot| match slot.cmp(&position) {
         std::cmp::Ordering::Less => (Some(slot), &saved[slot]),
@@ -1643,7 +1664,10 @@ impl App {
             return false;
         }
         self.remote_jobs = jobs;
+        self.refresh_chat_menu(devices_changed);
         self.tab_views.clear();
+        self.tab_hits.clear();
+        self.chat_strip.hits.clear();
         self.reconcile_overview_jobs();
         true
     }
@@ -1711,6 +1735,7 @@ impl App {
         let changed = window.inventory != jobs;
         if changed {
             window.inventory = jobs;
+            self.refresh_chat_menu(false);
             self.tab_views.clear();
             self.reconcile_overview_jobs();
         }
@@ -1754,6 +1779,7 @@ impl App {
         }) {
             changed |= self.refresh_link_jobs();
         }
+        changed |= self.focus_available_tab();
         changed
     }
 
@@ -2712,16 +2738,17 @@ impl App {
     }
 
     /// The keyboard traversal order across projects, workspaces, and sessions.
-    #[cfg(test)]
-    fn tabs(&self) -> impl Iterator<Item = (Option<usize>, usize, Option<usize>)> + '_ {
-        project_slots(&self.project, &self.saved_projects).flat_map(|(slot, project)| {
+    fn tabs(&self) -> impl DoubleEndedIterator<Item = (Option<usize>, usize, Option<usize>)> + '_ {
+        project_slots(&self.project, &self.saved_projects).flat_map(move |(slot, project)| {
             project
                 .workspaces
                 .iter()
                 .enumerate()
                 .flat_map(move |(w, workspace)| {
-                    (0..workspace.sessions.len().max(1)).map(move |session| {
-                        (slot, w, (!workspace.sessions.is_empty()).then_some(session))
+                    (0..workspace.sessions.len().max(1)).filter_map(move |session| {
+                        let pane = workspace.sessions.get(session);
+                        pane.is_none_or(|s| self.chat_strip.shows_session(s))
+                            .then_some((slot, w, pane.map(|_| session)))
                     })
                 })
         })
@@ -2737,6 +2764,9 @@ impl App {
                 for (i, pane) in workspace.sessions.iter().enumerate() {
                     if Some(pane.id) == focused {
                         past_focus = true;
+                        continue;
+                    }
+                    if !self.chat_strip.shows_session(pane) {
                         continue;
                     }
                     if pane.state == AgentState::Blocked
@@ -2767,46 +2797,54 @@ impl App {
 
     /// Follow the adjacent session, then workspace, then project in tab-bar order.
     fn adjacent_tab(&self, forward: bool) -> Option<(Option<usize>, usize, Option<usize>)> {
-        let step = |at: usize, len: usize| {
-            if forward {
-                (at + 1 < len).then_some(at + 1)
-            } else {
-                at.checked_sub(1)
-            }
+        let current = (
+            self.project.order,
+            self.focused_index(),
+            self.focused_session_index(),
+        );
+        let order = |&(slot, workspace, session): &(_, _, Option<usize>)| {
+            (self.project_at(slot).order, workspace, session.unwrap_or(0))
         };
-        let edge = |len: usize| {
-            if forward {
-                (len != 0).then_some(0)
-            } else {
-                len.checked_sub(1)
-            }
-        };
-        let focused = self.focused_index();
-        let workspace = self.project.workspaces.get(focused)?;
-        if let Some(session) = step(self.focused_session_index(), workspace.sessions.len()) {
-            return Some((None, focused, Some(session)));
-        }
-        if let Some(next) = step(focused, self.project.workspaces.len()) {
-            return Some((
-                None,
-                next,
-                edge(self.project.workspaces[next].sessions.len()),
-            ));
-        }
-        let saved = &self.saved_projects;
-        let slot = if saved.is_empty() {
-            None
+        if forward {
+            self.tabs()
+                .find(|tab| order(tab) > current)
+                .or_else(|| self.tabs().next())
         } else {
-            let position = saved.partition_point(|project| project.order < self.project.order);
-            Some(if forward {
-                position % saved.len()
-            } else {
-                position.checked_sub(1).unwrap_or(saved.len() - 1)
-            })
-        };
-        let project = slot.map_or(&self.project, |index| &saved[index]);
-        let index = edge(project.workspaces.len())?;
-        Some((slot, index, edge(project.workspaces[index].sessions.len())))
+            self.tabs()
+                .rfind(|tab| order(tab) < current)
+                .or_else(|| self.tabs().next_back())
+        }
+    }
+
+    /// Park an offline view on its existing PTY. Choose an already-open neighbor without
+    /// starting a shell or changing the target of a pending dialog.
+    fn focus_available_tab(&mut self) -> bool {
+        if self.modal.is_some()
+            || self.alert.is_some()
+            || self.project.workspaces.is_empty()
+            || self
+                .focused_session()
+                .is_none_or(|s| self.chat_strip.shows_session(s))
+        {
+            return false;
+        }
+        let focused = self.focused_index();
+        let current = self.focused_session_index();
+        let neighbor = self
+            .tabs()
+            .filter_map(|(slot, w, session)| Some((slot, w, session?)))
+            .min_by_key(|(slot, w, s)| {
+                (slot.is_some(), focused.abs_diff(*w), current.abs_diff(*s))
+            });
+        if let Some((slot, workspace, session)) = neighbor {
+            if let Some(slot) = slot {
+                self.swap_project(slot);
+            }
+            self.focus_workspace(workspace);
+            self.select_session(session);
+            return true;
+        }
+        false
     }
 
     fn swap_project(&mut self, index: usize) {
@@ -3948,7 +3986,10 @@ impl App {
                 self.modal = Some(Modal::Overview(crate::overview::Overview::open(self)))
             }
             Action::Zoom => {
-                if (self.project.tiled && crate::tiles::sessions(&self.project).nth(1).is_some())
+                if (self.project.tiled
+                    && crate::tiles::sessions(&self.project, &self.chat_strip)
+                        .nth(1)
+                        .is_some())
                     || (self.project.secondary.is_some() && self.project.layout != LayoutMode::Full)
                 {
                     let zoomed = !self.zoomed;
@@ -3990,8 +4031,12 @@ impl App {
                 if let Some(pane) = self.focused_session()
                     && let Some(host) = &pane.remote_host
                 {
-                    let name = pane.label.clone().unwrap_or_else(|| host.label.clone());
-                    self.confirm_close_group(name, vec![pane.id], Vec::new());
+                    if pane.state == AgentState::Exited {
+                        self.exited_viewer_action(pane.id, ViewerAction::Close)?;
+                    } else {
+                        let name = pane.label.clone().unwrap_or_else(|| host.label.clone());
+                        self.confirm_close_group(name, vec![pane.id], Vec::new());
+                    }
                 } else {
                     self.modal = Some(Modal::Confirm(if action == Action::CloseWorktree {
                         Confirm::CloseWorktree { selected: 2 }
@@ -4009,33 +4054,58 @@ impl App {
             }
             Action::NextSession | Action::PreviousSession if self.project.tiled => {
                 let current = (self.focused_index(), self.focused_session_index());
-                if let Some((workspace, session)) =
-                    crate::tiles::adjacent(&self.project, current, action == Action::NextSession)
-                {
+                if let Some((workspace, session)) = crate::tiles::adjacent(
+                    &self.project,
+                    &self.chat_strip,
+                    current,
+                    action == Action::NextSession,
+                ) {
                     self.focus_tab(None, workspace, Some(session))?;
                 }
             }
             Action::NextSession | Action::PreviousSession => {
                 self.workspace_changed();
                 if self.project.layout != LayoutMode::Full {
-                    self.project.focus_secondary = !self.project.focus_secondary;
+                    let other = !self.project.focus_secondary;
+                    let index = if other {
+                        self.project.secondary.unwrap_or(self.project.active)
+                    } else {
+                        self.project.active
+                    };
+                    let pane = self.project.workspaces[index]
+                        .sessions
+                        .get(self.project.pane_session(other));
+                    if pane.is_none_or(|s| self.chat_strip.shows_session(s)) {
+                        self.project.focus_secondary = other;
+                    }
                 } else {
                     let workspace = &self.project.workspaces[self.project.active];
                     let count = workspace.sessions.len();
-                    if count > 0 {
-                        let selected = if action == Action::NextSession {
-                            (workspace.selected + 1) % count
+                    let mut cycle = (1..=count).map(|step| {
+                        let offset = if action == Action::NextSession {
+                            step
                         } else {
-                            (workspace.selected + count - 1) % count
+                            count - step
                         };
+                        (workspace.selected + offset) % count
+                    });
+                    if let Some(selected) =
+                        cycle.find(|&i| self.chat_strip.shows_session(&workspace.sessions[i]))
+                    {
                         self.select_session(selected);
                     }
                 }
             }
             Action::FocusSession(index) => {
                 let focused = self.focused_index();
-                if index < self.project.workspaces[focused].sessions.len() {
-                    self.select_session(index);
+                if let Some((selected, _)) = self.project.workspaces[focused]
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| self.chat_strip.shows_session(s))
+                    .nth(index)
+                {
+                    self.select_session(selected);
                 }
             }
             Action::SplitVertical => self.split(LayoutMode::Vertical)?,
@@ -4706,7 +4776,24 @@ impl App {
                 }
                 let selected = self.selection.take().is_some();
                 let action = keys::action(key);
-                if action == Some(Action::ToggleNative) {
+                if self.modal.is_none()
+                    && key.modifiers.is_empty()
+                    && let KeyCode::Char(ch @ ('r' | 'x')) = key.code
+                    && let Some(pane) = self.focused_session()
+                    && pane.remote_host.is_some()
+                    && pane.state == AgentState::Exited
+                {
+                    if key.kind == KeyEventKind::Press {
+                        self.exited_viewer_action(
+                            pane.id,
+                            if ch == 'r' {
+                                ViewerAction::Reconnect
+                            } else {
+                                ViewerAction::Close
+                            },
+                        )?;
+                    }
+                } else if action == Some(Action::ToggleNative) {
                     if key.kind == KeyEventKind::Press {
                         self.action(Action::ToggleNative)?;
                     }
@@ -4952,6 +5039,15 @@ impl App {
                     && area.contains((mouse.column, mouse.row).into())
                 {
                     return Ok(self.worktree_mouse(mouse)? || cleared_selection);
+                }
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && let Some((id, action)) = self
+                        .panes
+                        .iter()
+                        .find_map(|pane| pane.viewer_controls?.hit(mouse.column, mouse.row))
+                {
+                    self.exited_viewer_action(id, action)?;
+                    return Ok(true);
                 }
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && self
@@ -13467,6 +13563,99 @@ mod tests {
         }
         assert_eq!(app.next_session, next_session);
         assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
+    fn offline_viewer_tabs_return_once_without_stealing_focus_or_replacing_the_pane() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        let peer = |reachable| link::PeerView {
+            device: "1".repeat(32).parse().unwrap(),
+            label: "Linux".into(),
+            work: false,
+            work_trusted: false,
+            reachable,
+            jobs: vec![],
+        };
+        let mut viewer = sleeping_session(&app, directory.path(), 42);
+        viewer.kind = "remote".into();
+        viewer.state = AgentState::Exited;
+        viewer.label = Some("workbox @ Linux".into());
+        viewer.remote_host = Some(crate::terminal::RemoteHost {
+            label: "Linux".into(),
+            device: peer(true).device,
+            job: "2".repeat(32).parse().unwrap(),
+            reconnect_error: None,
+        });
+        viewer.parser.lock().process(b"crit: link refused");
+        viewer.mark_output();
+        let local = sleeping_session(&app, directory.path(), 21);
+        app.project.workspaces.truncate(1);
+        app.project.workspaces[0].sessions = vec![local, viewer];
+        app.project.workspaces[0].selected = 1;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        app.set_link_peers(vec![peer(true)]);
+        draw_frame(&mut app, &mut terminal);
+        assert!(screen_row(&terminal, 0).contains("workbox @ Linux"));
+        let next_id = app.next_session;
+        app.set_link_peers(vec![peer(false)]);
+        app.reconnect_focused_viewer().unwrap();
+        assert!(app.maintain_link());
+        assert_eq!(app.focused_session().unwrap().id, 21);
+        for tiled in [false, true] {
+            app.project.tiled = tiled;
+            app.tab_views.clear();
+            draw_frame(&mut app, &mut terminal);
+            assert!(!screen_row(&terminal, 0).contains("Linux"));
+            assert_eq!(app.tab_hits.len(), 1);
+            assert_eq!(app.panes.len(), 1);
+            assert_eq!(app.adjacent_tab(true), Some((None, 0, Some(0))));
+        }
+        app.project.tiled = false;
+        app.set_link_peers(vec![peer(true)]);
+        app.maintain_link();
+        draw_frame(&mut app, &mut terminal);
+        assert_eq!(
+            screen_row(&terminal, 0).matches("workbox @ Linux").count(),
+            1
+        );
+        assert_eq!(app.focused_session().unwrap().id, 21);
+        let hit = app
+            .tab_hits
+            .iter()
+            .find(|h| h.session == Some(1))
+            .unwrap()
+            .area;
+        app.handle(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.x + 1,
+            hit.y,
+        ))
+        .unwrap();
+        assert_eq!(app.focused_session().unwrap().id, 42);
+        app.native_keys = true;
+        for _ in 0..2 {
+            app.handle(key_event(KeyCode::Char('r'))).unwrap();
+        }
+        draw_frame(&mut app, &mut terminal);
+        let controls = app.panes[0].viewer_controls.unwrap();
+        assert!(controls.reconnect.is_empty());
+        assert!(screen_row(&terminal, controls.close.y).contains("Chat no longer listed"));
+        assert!(
+            screen_rows(&terminal)
+                .iter()
+                .any(|r| r.contains("crit: link refused"))
+        );
+        assert!(app.modal.is_none() && app.alert.is_none());
+        app.handle(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            controls.close.x,
+            controls.close.y,
+        ))
+        .unwrap();
+        assert!(app.find_session(42).is_none() && app.find_session(21).is_some());
+        assert_eq!(app.next_session, next_id);
+        assert!(app.modal.is_none() && app.alert.is_none());
     }
 
     #[test]

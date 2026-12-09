@@ -148,7 +148,12 @@ pub(crate) fn option(
         return;
     }
     let label_area = indented(row, 2);
-    let hint_width = hint.width().min(usize::from(label_area.width / 2)) as u16;
+    // A short label leaves its unused columns to the hint. When both are long,
+    // keep room for the label as well.
+    let spare = usize::from(label_area.width).saturating_sub(label.width() + 2);
+    let hint_width = hint
+        .width()
+        .min(spare.max(usize::from(label_area.width / 2))) as u16;
     let trailing = if hint_width == 0 { 0 } else { hint_width + 2 };
     write(
         frame,

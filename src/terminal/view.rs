@@ -633,6 +633,78 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
+    fn shaded_messages_keep_their_edges_and_rewrap_inside_the_panel() {
+        let first =
+            "A shaded message keeps its background while the words follow the width of the current";
+        let screen = |sidebar| {
+            let mut parser = vt100::Parser::new(20, if sidebar { 138 } else { 96 }, 0);
+            parser.process(b"\x1b[?1049h\x1b[?25l");
+            if sidebar {
+                for y in 1..=20 {
+                    parser.process(format!("\x1b[{y};97H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+                }
+            }
+            for (y, text) in (6..).zip(["", first, "pane.", "A separate paragraph.", ""]) {
+                parser.process(format!("\x1b[{y};3H\x1b[45m┃  {text:<89}\x1b[0m").as_bytes());
+            }
+            parser.process(
+                b"\x1b[8;6H\x1b[45;1m\x1b]8;;https://example.org\x07pane.\x1b]8;;\x07\x1b[0m",
+            );
+            parser
+        };
+        for (sidebar, width) in [
+            (true, 179),
+            (true, 138),
+            (true, 112),
+            (true, 80),
+            (true, 62),
+            (false, 179),
+            (false, 40),
+        ] {
+            let parser = screen(sidebar);
+            let fit = FittedView::new(parser.screen(), 28, width, None, false).unwrap();
+            let mut lines = Vec::new();
+            for (y, line) in fit.screen.rows(0, width).enumerate() {
+                if !line.starts_with("  ┃") {
+                    continue;
+                }
+                let y = y as u16;
+                let color = |x| fit.screen.cell(y, x).unwrap().bgcolor();
+                let edge = (0..width)
+                    .find(|&x| color(x) == vt100::Color::Idx(4))
+                    .unwrap_or(width);
+                for x in 0..edge {
+                    let expected = if (2..edge - 2).contains(&x) {
+                        vt100::Color::Idx(5)
+                    } else {
+                        vt100::Color::Default
+                    };
+                    assert_eq!(color(x), expected, "width {width}, cell ({x}, {y})");
+                }
+                let text = line.trim_start_matches("  ┃").trim();
+                if !text.is_empty() {
+                    lines.push(text.to_string());
+                }
+                if let Some(x) = line.find("pane.") {
+                    let x = line[..x].chars().count() as u16;
+                    assert_eq!(fit.source(x, y), Some(Position::new(5, 7)));
+                    let cell = fit.screen.cell(y, x).unwrap();
+                    assert!(cell.bold());
+                    assert_eq!(cell.hyperlink(), Some("https://example.org"));
+                }
+            }
+            assert_eq!(
+                lines.join(" "),
+                format!("{first} pane. A separate paragraph.")
+            );
+            assert_eq!(lines.last().unwrap(), "A separate paragraph.");
+            if width == 179 {
+                assert_eq!(lines[0], format!("{first} pane."));
+            }
+        }
+    }
+
+    #[test]
     fn table_columns_wrap_together_beside_a_fixed_sidebar_on_small_and_large_viewers() {
         let mut parser = vt100::Parser::new(12, 96, 0);
         parser.process(b"\x1b[?1049h");

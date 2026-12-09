@@ -5,6 +5,7 @@ use super::{FittedView, Layout, ViewRow, blank};
 use ratatui::layout::Rect;
 use std::ops::Range;
 
+mod cards;
 mod tabs;
 
 struct Grid<'a> {
@@ -45,7 +46,9 @@ pub(super) fn fit(
     if tabs.is_none()
         && band.is_none()
         && grid.composer(&full, &cols) == full.end
-        && !full.clone().any(|y| grid.table(y, &cols).is_some())
+        && !full
+            .clone()
+            .any(|y| grid.table(y, &cols).is_some() || grid.card_body(y, &cols).is_some())
     {
         return None;
     }
@@ -248,35 +251,55 @@ impl Grid<'_> {
         Some(Band { rows, edges })
     }
 
+    fn source_row(&self, y: usize, cols: Range<usize>) -> ViewRow {
+        let mut row = ViewRow::new();
+        row.append(y, cols.start as u16..cols.end as u16);
+        row.padding = self.rows[y][cols.clone()].iter().all(blank);
+        row.cursor = self
+            .cursor
+            .filter(|&(r, x)| r == y && cols.contains(&usize::from(x)))
+            .map(|(_, x)| x - cols.start as u16);
+        row
+    }
+
     fn flow(&self, rows: Range<usize>, cols: Range<usize>, width: u16) -> Vec<ViewRow> {
+        self.flow_region(rows, cols, width, false)
+    }
+
+    fn flow_region(
+        &self,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        width: u16,
+        inside_card: bool,
+    ) -> Vec<ViewRow> {
         if cols.len() == usize::from(width) {
-            return rows
-                .map(|y| {
-                    let mut row = ViewRow::new();
-                    row.append(y, cols.start as u16..cols.end as u16);
-                    row.padding = self.rows[y][cols.clone()].iter().all(blank);
-                    row.cursor = self
-                        .cursor
-                        .filter(|&(r, x)| r == y && cols.contains(&usize::from(x)))
-                        .map(|(_, x)| x - cols.start as u16);
-                    row
-                })
-                .collect();
+            return rows.map(|y| self.source_row(y, cols.clone())).collect();
         }
         let mut result = Vec::new();
         let mut y = rows.start;
         while y < rows.end {
-            if let Some(edges) = self.table(y, &cols) {
+            if !inside_card && let Some(body) = self.card_body(y, &cols) {
+                let rail = body.start - 1;
+                let end = (y + 1..rows.end)
+                    .find(|&r| {
+                        self.rows[r][rail] != self.rows[y][rail]
+                            || self.card_body(r, &cols).as_ref() != Some(&body)
+                    })
+                    .unwrap_or(rows.end);
+                self.flow_card(y..end, &cols, body, width, &mut result);
+                y = end;
+            } else if let Some(edges) = self.table(y, &cols) {
                 let end = (y + 1..rows.end)
                     .find(|&r| !self.table_row(r, &edges))
                     .unwrap_or(rows.end);
                 self.draw_table(y..end, &cols, &edges, width, &mut result);
                 y = end;
-            } else if let Some(text) = self.prose(y, &cols) {
+            } else if let Some(text) = self.prose(y, &cols, false) {
                 let mut lines = vec![(y, text)];
                 y += 1;
                 while y < rows.end {
-                    let Some(next) = self.prose(y, &cols) else {
+                    let Some(next) = self.prose(y, &cols, inside_card) else {
                         break;
                     };
                     let (_, previous) = lines.last().unwrap();
@@ -284,9 +307,12 @@ impl Grid<'_> {
                         .iter()
                         .take_while(|c| !blank(c))
                         .count();
-                    if next.start != previous.start
-                        || cols.end - previous.end
-                            > first_word + (next.start - cols.start).min(4) + 2
+                    let margin = if inside_card {
+                        0
+                    } else {
+                        (next.start - cols.start).min(4) + 2
+                    };
+                    if next.start != previous.start || cols.end - previous.end > first_word + margin
                     {
                         break;
                     }
@@ -332,13 +358,18 @@ impl Grid<'_> {
         Some(cols.start + first..cols.start + last + 1)
     }
 
-    fn prose(&self, y: usize, cols: &Range<usize>) -> Option<Range<usize>> {
+    fn prose(
+        &self,
+        y: usize,
+        cols: &Range<usize>,
+        allow_single_word: bool,
+    ) -> Option<Range<usize>> {
         let ink = self.ink(y, cols)?;
         let cells = &self.rows[y][ink.clone()];
         if self
             .cursor
             .is_some_and(|(r, c)| r == y && cols.contains(&usize::from(c)))
-            || !cells.iter().any(blank)
+            || (!allow_single_word && !cells.iter().any(blank))
             || cells.windows(2).any(|p| blank(&p[0]) && blank(&p[1]))
             || cells.iter().any(|c| {
                 c.contents()

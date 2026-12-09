@@ -284,6 +284,8 @@ impl Grid<'_> {
                 let end = (y + 1..rows.end)
                     .find(|&r| {
                         self.rows[r][rail] != self.rows[y][rail]
+                            || self.rows[r][body.end - 1].bgcolor()
+                                != self.rows[y][body.end - 1].bgcolor()
                             || self.card_body(r, &cols).as_ref() != Some(&body)
                     })
                     .unwrap_or(rows.end);
@@ -295,11 +297,11 @@ impl Grid<'_> {
                     .unwrap_or(rows.end);
                 self.draw_table(y..end, &cols, &edges, width, &mut result);
                 y = end;
-            } else if let Some(text) = self.prose(y, &cols, false) {
+            } else if let Some(text) = self.prose(y, &cols, inside_card, false) {
                 let mut lines = vec![(y, text)];
                 y += 1;
                 while y < rows.end {
-                    let Some(next) = self.prose(y, &cols, inside_card) else {
+                    let Some(next) = self.prose(y, &cols, inside_card, true) else {
                         break;
                     };
                     let (_, previous) = lines.last().unwrap();
@@ -319,7 +321,7 @@ impl Grid<'_> {
                     lines.push((y, next));
                     y += 1;
                 }
-                self.words(&lines, &cols, width, &mut result);
+                self.words(&lines, &cols, width, self.cursor, &mut result);
             } else {
                 let cursor = self
                     .cursor
@@ -362,14 +364,14 @@ impl Grid<'_> {
         &self,
         y: usize,
         cols: &Range<usize>,
-        allow_single_word: bool,
+        inside_card: bool,
+        continuation: bool,
     ) -> Option<Range<usize>> {
         let ink = self.ink(y, cols)?;
         let cells = &self.rows[y][ink.clone()];
-        if self
-            .cursor
-            .is_some_and(|(r, c)| r == y && cols.contains(&usize::from(c)))
-            || (!allow_single_word && !cells.iter().any(blank))
+        if self.cursor.is_some_and(|(r, c)| {
+            r == y && cols.contains(&usize::from(c)) && (!inside_card || usize::from(c) < ink.start)
+        }) || (!(inside_card && continuation) && !cells.iter().any(blank))
             || cells.windows(2).any(|p| blank(&p[0]) && blank(&p[1]))
             || cells.iter().any(|c| {
                 c.contents()
@@ -387,6 +389,7 @@ impl Grid<'_> {
         lines: &[(usize, Range<usize>)],
         cols: &Range<usize>,
         width: u16,
+        cursor: Option<(usize, u16)>,
         out: &mut Vec<ViewRow>,
     ) {
         let Some((first_y, first)) = lines.first() else {
@@ -406,19 +409,33 @@ impl Grid<'_> {
         for (y, ink) in lines {
             let y = *y;
             let cells = self.rows[y];
+            let caret = cursor
+                .filter(|&(r, c)| r == y && cols.contains(&usize::from(c)))
+                .map(|(_, c)| usize::from(c));
+            let end = caret.map_or(ink.end, |c| ink.end.max(c + 1));
             let mut x = ink.start;
-            while x < ink.end {
-                if blank(&cells[x]) {
+            while x < end {
+                let space = blank(&cells[x]);
+                // The insertion cell and all typed spaces leading up to it at
+                // the end of a draft need real coordinates, even at a wrap.
+                if space && caret != Some(x) && x < ink.end {
                     separator = Some((y, x));
                     x += 1;
                     continue;
                 }
-                let n = cells[x..ink.end]
-                    .iter()
-                    .position(blank)
-                    .unwrap_or(ink.end - x);
-                if row.width > indent && usize::from(row.width) + 1 + n > usize::from(width) {
-                    row.text_end = Some((row.width, true));
+                let n = if space {
+                    1
+                } else {
+                    cells[x..ink.end]
+                        .iter()
+                        .position(blank)
+                        .unwrap_or(ink.end - x)
+                };
+                if row.width > indent
+                    && usize::from(row.width) + usize::from(separator.is_some()) + n
+                        > usize::from(width)
+                {
+                    row.text_end = Some((row.width, separator.is_some()));
                     row.wrapped = true;
                     out.push(row);
                     row = make_row(y);
@@ -440,13 +457,18 @@ impl Grid<'_> {
                         row.text_start = indent;
                     }
                     if row.width + span <= width {
+                        if let Some(c) = caret.filter(|c| (x..x + usize::from(span)).contains(c)) {
+                            row.cursor = Some(row.width + (c - x) as u16);
+                        }
                         row.append(y, x as u16..x as u16 + span);
                     }
                     x += usize::from(span);
                 }
             }
             // A space painted in the source gutter can represent a hard-wrapped word break.
-            separator = if ink.end < cols.end && blank(&cells[ink.end]) {
+            separator = if caret.is_some_and(|c| c >= ink.end) {
+                None
+            } else if ink.end < cols.end && blank(&cells[ink.end]) {
                 Some((y, ink.end))
             } else {
                 cells[cols.clone()]
@@ -530,7 +552,7 @@ impl Grid<'_> {
                 for field in &fields {
                     if let Some(ink) = self.ink(y, field) {
                         let start = ink.start;
-                        self.words(&[(y, ink)], &(start..field.end), width, out);
+                        self.words(&[(y, ink)], &(start..field.end), width, None, out);
                     }
                 }
             }
@@ -568,6 +590,7 @@ impl Grid<'_> {
                         &[(y, ink)],
                         &(left..field.end),
                         w.saturating_sub(1).max(1),
+                        None,
                         &mut lines,
                     );
                 }

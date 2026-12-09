@@ -7,10 +7,8 @@ impl Grid<'_> {
     pub(super) fn card_body(&self, y: usize, cols: &Range<usize>) -> Option<Range<usize>> {
         let cells = &self.rows[y][cols.clone()];
         let rail = cells.iter().position(|c| !blank(c))?;
-        let color = cells[rail].bgcolor();
         let outside = cells.last()?.bgcolor();
         if !matches!(cells[rail].contents(), "┃" | "│" | "║")
-            || outside == color
             || !cells[..rail].iter().all(|c| c.bgcolor() == outside)
         {
             return None;
@@ -18,7 +16,12 @@ impl Grid<'_> {
         let last = cells
             .iter()
             .rposition(|c| c.bgcolor() != outside || !blank(c))?;
-        (last > rail && cells[last].bgcolor() == color)
+        // In a draft the rail is on the outer background. In a submitted
+        // message the same rail is on the message background.
+        let color = cells[last].bgcolor();
+        (last > rail
+            && color != outside
+            && (cells[rail].bgcolor() == color || cells[rail + 1].bgcolor() == color))
             .then_some(cols.start + rail + 1..cols.start + last + 1)
     }
 
@@ -59,7 +62,7 @@ impl Grid<'_> {
             // A host line can end on a glyph. Take the background for any new
             // display cells from a real painted blank inside this same message.
             if part.fill.is_none() {
-                let color = cells[body.start - 1].bgcolor();
+                let color = cells[body.end - 1].bgcolor();
                 part.fill = body
                     .clone()
                     .rev()

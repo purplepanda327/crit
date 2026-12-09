@@ -633,6 +633,76 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
+    fn a_live_composer_reflows_its_draft_background_and_cursor_together() {
+        let mut parser = vt100::Parser::new(24, 138, 0);
+        parser.process(b"\x1b[?1049h");
+        for y in 1..=24 {
+            parser.process(format!("\x1b[{y};97H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+        }
+        let first =
+            "A shaded message keeps its background while the words follow the width of the current";
+        let second = "pane while you type";
+        let draft = format!("{first} {second}");
+        for (y, line) in (18..).zip(["", first, second, "", "Build · Model"]) {
+            // The compositor paints the rail on the outer background and starts
+            // the input surface in the next cell.
+            parser.process(format!("\x1b[{y};3H\x1b[35m┃\x1b[0;45m  {line:<89}\x1b[0m").as_bytes());
+        }
+        for (cy, cx) in [
+            (19, 5 + second.len() + 2),
+            (19, 7),
+            (19, 9),
+            (18, 5),
+            (18, 6),
+        ] {
+            parser.process(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+            for width in [179, 138, 112, 80, 62, 30] {
+                let fit = FittedView::new(parser.screen(), 36, width, None, false).unwrap();
+                let mut visible = Vec::new();
+                for (y, line) in fit.screen.rows(0, width).enumerate() {
+                    let Some(text) = line.strip_prefix("  ┃") else {
+                        continue;
+                    };
+                    let y = y as u16;
+                    let color = |x| fit.screen.cell(y, x).unwrap().bgcolor();
+                    let edge = (0..width)
+                        .find(|&x| color(x) == vt100::Color::Idx(4))
+                        .unwrap_or(width);
+                    for x in 0..edge {
+                        let expected = if (3..edge - 2).contains(&x) {
+                            vt100::Color::Idx(5)
+                        } else {
+                            vt100::Color::Default
+                        };
+                        assert_eq!(color(x), expected, "width {width}, ({x},{y})");
+                    }
+                    let text = text.trim();
+                    if !text.is_empty() && text != "Build · Model" {
+                        visible.push(text.to_owned());
+                    }
+                    if let Some(i) = line.find("pane") {
+                        assert_eq!(
+                            fit.source(line[..i].chars().count() as u16, y),
+                            Some(Position::new(5, 19))
+                        );
+                    }
+                }
+                assert_eq!(visible.join(" "), draft);
+                assert!(!fit.screen.hide_cursor());
+                let (y, x) = fit.screen.cursor_position();
+                assert_eq!(fit.source(x, y), Some(Position::new(cx as u16, cy)));
+                if width == 179 {
+                    assert_eq!(visible, [draft.as_str()]);
+                    assert_eq!(
+                        usize::from(x),
+                        cx + if cy == 19 { first.len() + 1 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shaded_messages_keep_their_edges_and_rewrap_inside_the_panel() {
         let first =
             "A shaded message keeps its background while the words follow the width of the current";

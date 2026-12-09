@@ -2,6 +2,8 @@
 
 Read this first when continuing on another machine. It records what is built, what the owner decided, and what remains, in order.
 
+The Air already has a personal Crit pairing with the desktop. The Mac-side agent’s remaining installation and live verification steps are in the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
+
 ## Where things stand
 
 | Area | State | Details |
@@ -26,7 +28,7 @@ Linux checks that pass at this commit: `cargo fmt --check`, `cargo check --all-t
 
 ## Remaining work, in order
 
-### 1. macOS bring-up, on the Mac
+### 1. Bring up a new Mac profile
 
 Follow [macos-port-handoff.md](macos-port-handoff.md). First goals: `cargo build`, open a shell pane, open an agent pane, close it, then the listed tests. Then pair the MacBook with the desktop and check that F4 shows `Linux · running`.
 
@@ -34,7 +36,7 @@ Follow [macos-port-handoff.md](macos-port-handoff.md). First goals: `cargo build
 
 Do these on the MacBook yourself. Ask the owner only for the two things marked **owner**.
 
-Desktop facts: user `jyq`, Tailscale address `100.67.170.104` (LAN `192.168.1.84`), sshd on port 22, `crit` at `/home/jyq/.local/bin/crit`, already enrolled with `crit link init` (personal). The desktop has no `~/.ssh/authorized_keys` yet.
+For a new pairing, use the desktop’s personal Linux login and its enrolled personal Crit profile.
 
 1. Make sure a key exists: `ls ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519`.
 2. Add to `~/.ssh/config` if no `Host desktop` entry exists:

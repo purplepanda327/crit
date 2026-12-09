@@ -1,5 +1,29 @@
 # macOS (Apple Silicon) port handoff
 
+## Update a paired Mac
+
+Run these steps on the Mac from its existing personal Crit checkout. Keep the current device pairing and any running chats. Use a new Ghostty tab for verification.
+
+1. Run `git status --short --branch` and `git fetch origin main`. On a clean `main`, update with `git merge --ff-only origin/main`. If the checkout has local changes, is on a feature branch, or has diverged, build from `origin/main` in a temporary detached worktree. The linked checkout can keep its current work.
+2. From the updated source, run the native link tests. They exercise automatic placement, orderly handoff, loss of a host, and reconnecting a viewer using disposable profiles.
+
+   ```sh
+   TMPDIR=/tmp cargo test --locked --test link
+   ```
+
+3. Check `command -v crit` and install into the prefix Ghostty uses. For a standard Cargo installation, run the command below. If the existing executable is in `~/.local/bin`, append `--root "$HOME/.local"`.
+
+   ```sh
+   cargo install --locked --path . --force
+   ```
+
+4. Open the updated Crit in Ghostty. An existing window still uses its original binary. Once its jobs are idle, reopen the saved workspace with the updated binary so it can receive handoffs. If jobs are active, leave them running and record that restart as pending. In another local tab, run the checks below. The first identifies a binary with shutdown handoff support. When the desktop is awake and connected, the second should show the existing personal peer as connected and list the linked project.
+
+   ```sh
+   crit --help | grep -F 'F10 then m'
+   crit link status
+   ```
+
 ## Build and run verification on a Mac
 
 Install Apple Command Line Tools (`xcode-select --install` if needed), Rust with the

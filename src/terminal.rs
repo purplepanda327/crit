@@ -286,10 +286,6 @@ pub struct Session {
     #[cfg(not(target_os = "linux"))]
     supervisor: Arc<posix::PaneChild>,
     pid: Option<u32>,
-    /// The last pane body requested by this window.
-    local_size: (u16, u16),
-    /// A host tab running in the background does not need space on the shared grid.
-    local_visible: bool,
     /// The last fitted view is also the coordinate map for pointer input.
     fitted: std::cell::RefCell<Option<view::FittedView>>,
     fitted_revision: std::cell::Cell<u64>,
@@ -661,8 +657,6 @@ impl Session {
             input,
             supervisor,
             pid,
-            local_size: (rows, cols),
-            local_visible: false,
             fitted: std::cell::RefCell::new(None),
             fitted_revision: std::cell::Cell::new(0),
             view_scroll: std::cell::Cell::new(None),
@@ -692,7 +686,7 @@ impl Session {
     /// Mirrors this pane to a viewer on another device, whose terminal has `size` rows and
     /// columns. The socket carries the screen as it is and then what the program prints, and
     /// brings back input to the program, each as the frames of
-    /// `link::stream`. `Event::ViewResized` and `Event::ViewClosed` report what the viewer does.
+    /// `link::stream`. Only the host's pane can resize the underlying program.
     pub fn mirror(
         &mut self,
         device: &DeviceId,
@@ -700,13 +694,11 @@ impl Session {
         socket: UnixStream,
         tx: SyncSender<Event>,
     ) -> Result<()> {
-        use crate::link::stream::{DATA, RESIZE, frame_size, read_frame, valid_size, write_frame};
+        use crate::link::stream::{DATA, RESIZE, read_frame, valid_size, write_frame};
         ensure!(valid_size(size.0, size.1), "invalid viewer size");
         ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
         ensure!(!self.handoff_input_paused, "that job is moving");
         let close_token = RequestId::random()?;
-        static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
-        let viewer = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed);
         let id = self.id;
         let (output, printed) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(MIRROR_QUEUE);
         let connection = Arc::new(MirrorConnection {
@@ -736,13 +728,8 @@ impl Session {
                         DATA if !payload.is_empty() => input
                             .try_send(Input::Bytes(std::mem::take(&mut payload)))
                             .is_ok(),
-                        DATA | RESIZE => tx
-                            .send(Event::ViewResized {
-                                session: id,
-                                viewer,
-                                size: frame_size(&payload),
-                            })
-                            .is_ok(),
+                        // Older clients advertise their window size and release it when hidden.
+                        DATA | RESIZE => true,
                         _ => unreachable!("read_frame validated the frame kind"),
                     };
                     if !sent {
@@ -758,7 +745,6 @@ impl Session {
             !connection.closed.load(Ordering::Acquire),
             "viewer disconnected"
         );
-        self.set_size(&mut parser, Some(size))?;
         let screen = parser.screen_mut();
         // The host may be reading earlier output. New viewers start on the live
         // grid, where the application's next cursor-addressed update belongs.
@@ -784,10 +770,8 @@ impl Session {
         // Under the lock of the reader, so that the viewer misses no byte and gets none twice.
         let _ = output.try_send(shown.into());
         parser.callbacks_mut().mirrors.push(Mirror {
-            viewer,
             device: device.clone(),
             close_token,
-            size: Some(size),
             output,
             connection,
         });
@@ -814,44 +798,16 @@ impl Session {
         self.parser.lock().callbacks().close_token.clone()
     }
 
-    /// Only the stream that reported this size may change its constraint. Its resize event
-    /// can outlive it in the UI queue, even while another viewer is already attached.
-    pub fn fit_viewer(&mut self, viewer: u64, size: Option<(u16, u16)>) -> Result<()> {
-        let parser = self.parser.clone();
-        let mut parser = parser.lock();
-        let Some(mirror) = parser
+    pub fn viewer_left(&self) {
+        self.parser
+            .lock()
             .callbacks_mut()
             .mirrors
-            .iter_mut()
-            .find(|m| m.viewer == viewer)
-        else {
-            return Ok(());
-        };
-        mirror.size = size;
-        self.set_size(&mut parser, None)
-    }
-
-    /// Recalculate even when the host pane is hidden and will not get a layout pass.
-    pub fn viewer_left(&mut self) -> Result<()> {
-        self.set_size(&mut self.parser.clone().lock(), None)
-    }
-
-    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        let local = (rows.max(2), cols.max(2));
-        if self.local_size == local && self.local_visible {
-            return Ok(());
-        }
-        self.local_size = local;
-        self.local_visible = true;
-        self.set_size(&mut self.parser.clone().lock(), None)
+            .retain(|m| !m.connection.closed.load(Ordering::Acquire));
     }
 
     pub fn hide(&mut self) -> Result<()> {
-        self.local_visible = false;
-        if self.kind == "remote" {
-            if self.size == (0, 0) || !self.alive.load(Ordering::Acquire) {
-                return Ok(());
-            }
+        if self.kind == "remote" && self.size != (0, 0) && self.alive.load(Ordering::Acquire) {
             // Signal the link helper without changing the parser holding the host's grid.
             self.master.resize(PtySize {
                 rows: 0,
@@ -860,31 +816,15 @@ impl Session {
                 pixel_height: 0,
             })?;
             self.size = (0, 0);
-            return Ok(());
         }
-        self.set_size(&mut self.parser.clone().lock(), None)
+        Ok(())
     }
 
-    /// One live PTY serves all views. A smaller viewer must never shrink a larger display.
-    /// The lock orders the kernel resize, grid marker, initial snapshot and subsequent output.
-    fn set_size(&mut self, parser: &mut Parser, joining: Option<(u16, u16)>) -> Result<()> {
-        let mirrors = &mut parser.callbacks_mut().mirrors;
-        mirrors.retain(|mirror| !mirror.connection.closed.load(Ordering::Acquire));
-        let viewer_size = mirrors
-            .iter()
-            .filter_map(|m| m.size)
-            .chain(joining)
-            .reduce(larger_grid);
-        let size = match viewer_size {
-            Some(view) if self.local_visible => {
-                let host = crate::link::stream::bounded_size(self.local_size.0, self.local_size.1);
-                larger_grid(host, view)
-            }
-            Some(view) => view,
-            None if !self.local_visible && !mirrors.is_empty() => self.size,
-            None => self.local_size,
-        };
+    /// The lock orders the host's kernel resize, grid marker, snapshot and subsequent output.
+    pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        let size = (rows.max(2), cols.max(2));
         if self.size != size {
+            let mut parser = self.parser.lock();
             // SIGWINCH can trigger an immediate repaint. Do not let the reader
             // process it against the old grid while the kernel has the new size.
             self.master.resize(PtySize {
@@ -895,10 +835,14 @@ impl Session {
             })?;
             // A linked viewer's PTY reports the space available locally, but its parser
             // must keep wrapping and scrolling at the dimensions chosen by the host.
-            if !parser.callbacks().host_sized {
-                parser.screen_mut().set_size(size.0, size.1);
-            }
             self.size = size;
+            if parser.callbacks().host_sized {
+                // Resizing a viewer only changes its projection. Its host has no repaint
+                // to wait for, even if the chat is idle.
+                self.resized.store(0, Ordering::Release);
+                return Ok(());
+            }
+            parser.screen_mut().set_size(size.0, size.1);
             parser
                 .callbacks_mut()
                 .mirror_output(|| grid_marker(size).into());
@@ -962,7 +906,10 @@ impl Session {
     pub(crate) fn fit_screen(&self, parser: &mut Parser, body: ratatui::layout::Rect) {
         let mut fitted = self.fitted.borrow_mut();
         let (rows, cols) = parser.screen().size();
-        if body.is_empty() || (rows <= body.height && cols <= body.width) {
+        if body.is_empty()
+            || (rows == body.height && cols == body.width)
+            || (self.kind != "remote" && rows <= body.height && cols <= body.width)
+        {
             let previous = fitted.take();
             self.reading.borrow_mut().take();
             if self.view_scroll.take().is_some_and(|offset| offset > 0)
@@ -1938,10 +1885,6 @@ impl Responses {
     }
 }
 
-fn larger_grid(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
-    (a.0.max(b.0), a.1.max(b.1))
-}
-
 /// Kept inside DATA so older viewers can ignore this private OSC.
 fn grid_marker((rows, cols): (u16, u16)) -> Vec<u8> {
     format!("\x1b]7502;grid;{rows};{cols}\x07").into_bytes()
@@ -1962,10 +1905,8 @@ impl MirrorConnection {
 }
 
 struct Mirror {
-    viewer: u64,
     device: DeviceId,
     close_token: RequestId,
-    size: Option<(u16, u16)>,
     output: SyncSender<Arc<[u8]>>,
     connection: Arc<MirrorConnection>,
 }
@@ -2664,7 +2605,22 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_grid_keeps_visible_panes_full_and_releases_hidden_or_departed_panes() {
+    fn resizing_an_idle_linked_view_projects_immediately_at_its_own_size() {
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        {
+            let mut parser = session.parser.lock();
+            parser.callbacks_mut().muted = true;
+            parser.process(b"\x1b]7502;grid;66;282\x07hello");
+        }
+        session.mark_output();
+        session.resize(42, 179).unwrap();
+        assert_eq!(session.parser.lock().screen().size(), (66, 282));
+        assert!(session.frame_hold(false).is_zero());
+    }
+
+    #[test]
+    fn only_the_host_can_resize_the_pty_even_with_multiple_or_hidden_viewers() {
         use crate::link::stream::{DATA, RESIZE, read_frame, resize_frame, write_frame};
 
         let (tx, events) = std::sync::mpsc::sync_channel(32);
@@ -2697,7 +2653,7 @@ mod tests {
             drop(peer);
             loop {
                 if matches!(events.recv_timeout(timeout).unwrap(), Event::ViewClosed(1)) {
-                    session.viewer_left().unwrap();
+                    session.viewer_left();
                     break;
                 }
             }
@@ -2705,61 +2661,28 @@ mod tests {
 
         let narrow = attach(&mut session, (30, 60));
         let snapshot = data(&narrow);
-        let mut screen = vt100::Parser::new(30, 80, 0);
-        screen.process(snapshot.strip_prefix(b"\x1b]7502;grid;30;80\x07").unwrap());
+        let mut screen = vt100::Parser::new(24, 80, 0);
+        screen.process(snapshot.strip_prefix(b"\x1b]7502;grid;24;80\x07").unwrap());
         assert_eq!(screen.screen().contents(), "before");
         assert_eq!(session.parser.lock().screen().scrollback(), 5);
 
-        let short = attach(&mut session, (14, 90));
-        assert_eq!(data(&narrow), b"\x1b]7502;grid;30;90\x07");
-        assert!(data(&short).starts_with(b"\x1b]7502;grid;30;90\x07"));
-        session.resize(12, 100).unwrap();
-        for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;30;100\x07");
-        }
-
-        write_frame(&narrow, RESIZE, &resize_frame(20, 70)).unwrap();
-        let resize = |session: &mut Session, expected| {
-            let Event::ViewResized { viewer, size, .. } = events.recv_timeout(timeout).unwrap()
-            else {
-                panic!("missing viewer resize")
-            };
-            assert_eq!(size, expected);
-            session.fit_viewer(viewer, size).unwrap();
-            viewer
-        };
-        let viewer = resize(&mut session, Some((20, 70)));
-        for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;20;100\x07");
-        }
+        let short = attach(&mut session, (14, 180));
+        assert!(data(&short).starts_with(b"\x1b]7502;grid;24;80\x07"));
         session.resize(35, 110).unwrap();
         for peer in [&short, &narrow] {
             assert_eq!(data(peer), b"\x1b]7502;grid;35;110\x07");
         }
 
         session.hide().unwrap();
-        for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;20;90\x07");
-        }
-        // A viewer switching to another tab keeps its connection and input identity.
+        // Both older clients still send sizes on tab switches and window resizes.
         write_frame(&short, DATA, &[]).unwrap();
-        resize(&mut session, None);
-        for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;20;70\x07");
-        }
-        write_frame(&narrow, DATA, &[]).unwrap();
-        resize(&mut session, None);
-        assert_eq!(session.size, (20, 70));
+        write_frame(&narrow, RESIZE, &resize_frame(50, 220)).unwrap();
         write_frame(&short, RESIZE, &resize_frame(14, 90)).unwrap();
-        resize(&mut session, Some((14, 90)));
-        for peer in [&short, &narrow] {
-            assert_eq!(data(peer), b"\x1b]7502;grid;14;90\x07");
-        }
         detached(&mut session, narrow);
-        session.fit_viewer(viewer, Some((2, 2))).unwrap(); // queued by the departed stream
+        // Read the kernel's actual size from the running child, after the resize frames.
         write_frame(&short, DATA, b"\n").unwrap();
         let mut answer = Vec::new();
-        while !answer.windows(5).any(|s| s == b"14 90") {
+        while !answer.windows(6).any(|s| s == b"35 110") {
             answer.extend(data(&short));
         }
         detached(&mut session, short);

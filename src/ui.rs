@@ -191,10 +191,10 @@ fn split_body(area: Rect) -> Rect {
     )
 }
 
-/// Give an ordinary shell prompt room at the window edge. Apply the same width
-/// to the PTY at launch so its first prompt wraps where it will be drawn.
+/// Give shell prompts and linked views a gutter at the window edge. The same
+/// rectangle sets the wrap width and maps pointer input.
 pub(crate) fn single_pane_body(area: Rect, kind: &str) -> Rect {
-    if kind != "shell" {
+    if !matches!(kind, "shell" | "remote") {
         return area;
     }
     let inset = match area.width {
@@ -4790,6 +4790,10 @@ mod tests {
             assert_eq!(
                 single_pane_body(area, "shell"),
                 Rect::new(area.x + inset, area.y, width - 2 * inset, area.height)
+            );
+            assert_eq!(
+                single_pane_body(area, "remote"),
+                single_pane_body(area, "shell")
             );
             assert_eq!(single_pane_body(area, "codex"), area);
             assert_eq!(pane_body(area, 1, None), area);

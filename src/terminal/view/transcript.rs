@@ -1,12 +1,13 @@
 //! Codex emits completed chat messages as word-wrapped, cursor-independent
 //! terminal rows. Its explicit CRLF and two-cell gutter survive an attachment
-//! snapshot. Only those rows can be laid out as prose in a smaller viewer.
+//! snapshot. Lay them out again at the reader's width.
 
 use super::{Layout, background, blank};
 
 pub(super) struct Line<'a> {
     pub row: &'a vt100::Row,
     index: usize,
+    prefix: u16,
     end: usize,
     pub marker: bool,
 }
@@ -20,7 +21,8 @@ impl<'a> Line<'a> {
     ) -> Option<Self> {
         let cells = row.as_slice();
         if width < 6
-            || cells.len() <= usize::from(width)
+            || cells.len() < 3
+            || cells.len() == usize::from(width)
             || row.wrapped()
             || cursor.is_some_and(|(y, _)| y == index)
         {
@@ -57,8 +59,52 @@ impl<'a> Line<'a> {
         Some(Self {
             row,
             index,
+            prefix: 2,
             end,
             marker,
+        })
+    }
+
+    /// A numbered, full-width patch row as drawn by Codex, e.g. "    58 +text".
+    /// Keep its sign and line number on the first line and align wrapped code underneath.
+    pub fn diff(
+        index: usize,
+        row: &'a vt100::Row,
+        width: u16,
+        cursor: Option<(usize, u16)>,
+    ) -> Option<Self> {
+        let cells = row.as_slice();
+        if row.wrapped()
+            || cells.len() <= usize::from(width)
+            || cursor.is_some_and(|(y, _)| y == index)
+        {
+            return None;
+        }
+        let end = cells.iter().rposition(|cell| !blank(cell))? + 1;
+        if end <= usize::from(width)
+            || cells[0].bgcolor() == vt100::Color::Default
+            || cells[0].bgcolor() != cells.last()?.bgcolor()
+        {
+            return None;
+        }
+        let digit = |c: &vt100::Cell| matches!(c.contents().as_bytes(), [b'0'..=b'9']);
+        let number = cells[..end].iter().position(|c| !blank(c))?;
+        let space = number + cells[number..end].iter().take_while(|c| digit(c)).count();
+        let prefix = space + 2;
+        if space == number
+            || prefix >= end
+            || !blank(&cells[space])
+            || !matches!(cells[space + 1].contents(), "+" | "-")
+            || prefix + 3 > usize::from(width)
+        {
+            return None;
+        }
+        Some(Self {
+            row,
+            index,
+            prefix: prefix as u16,
+            end,
+            marker: true,
         })
     }
 
@@ -115,11 +161,11 @@ pub(super) fn draw(layout: &mut Layout, lines: &[Line<'_>]) {
     let first = &lines[0];
     let width = layout.width - 1;
     let gutter = lines.get(1).unwrap_or(first);
-    layout.line.append(first.index, 0..2);
+    layout.line.append(first.index, 0..first.prefix);
     layout.line.padding = false;
     for (i, line) in lines.iter().enumerate() {
         let cells = line.row.as_slice();
-        let mut start = 2;
+        let mut start = usize::from(line.prefix);
         // A formatter-inserted break consumed a single space between words.
         let mut space = (i != 0).then_some((line.index, 1..2));
         while start < line.end {
@@ -156,14 +202,17 @@ fn wrap(layout: &mut Layout, line: &Line<'_>, gutter: &Line<'_>, space: bool) {
     layout.line.fill = background(line.index, line.row.as_slice());
     layout.line.text_end = Some((layout.line.width, space));
     layout.finish(true);
-    // Continuations inherit the message's two blank gutter cells. A one-row
-    // message only has its marker and a blank, so use the blank for both.
+    // Use an actual blank from the gutter to preserve the message or diff background.
     if gutter.marker {
-        layout.line.append(gutter.index, 1..2);
-        layout.line.append(gutter.index, 1..2);
+        let blank = (0..gutter.prefix)
+            .find(|&x| blank(&gutter.row.as_slice()[usize::from(x)]))
+            .unwrap();
+        for _ in 0..gutter.prefix {
+            layout.line.append(gutter.index, blank..blank + 1);
+        }
     } else {
-        layout.line.append(gutter.index, 0..2);
+        layout.line.append(gutter.index, 0..gutter.prefix);
     }
-    layout.line.text_start = 2;
+    layout.line.text_start = gutter.prefix;
     layout.line.padding = false;
 }

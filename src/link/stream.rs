@@ -31,8 +31,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// What the program printed, or what the viewer typed. An empty frame from
-/// the viewer releases its size while hidden. Older hosts ignore that frame.
+/// What the program printed, or what the viewer typed. An empty input frame
+/// releases the viewer's size claim on hosts that still track one.
 pub(crate) const DATA: u8 = 0;
 /// The viewer's size: rows, then columns, each as two bytes.
 pub(crate) const RESIZE: u8 = 1;
@@ -443,14 +443,12 @@ impl<'a> RelayIo<'a> {
         })
     }
 
-    /// False when the additional descriptor woke the caller before I/O.
-    fn ready(&self, event: libc::c_short, wake: Option<RawFd>) -> io::Result<bool> {
+    fn ready(&self, event: libc::c_short) -> io::Result<()> {
         let mut fds = [
             pollfd(self.file.as_raw_fd(), event),
             pollfd(self.stop.as_raw_fd(), libc::POLLIN),
             pollfd(self.pairing.watch.fd(), libc::POLLIN),
             pollfd(self.source, 0),
-            pollfd(wake.unwrap_or(-1), libc::POLLIN),
         ];
         loop {
             match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } {
@@ -461,11 +459,8 @@ impl<'a> RelayIo<'a> {
                     if fds[2].revents != 0 {
                         self.pairing.notified().map_err(io::Error::other)?;
                     }
-                    if fds[4].revents != 0 {
-                        return Ok(false);
-                    }
                     if fds[0].revents != 0 {
-                        return Ok(true);
+                        return Ok(());
                     }
                     if fds[3].revents != 0 {
                         return Err(io::ErrorKind::BrokenPipe.into());
@@ -487,7 +482,7 @@ impl<'a> RelayIo<'a> {
         mut io: impl FnMut(&mut File) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
-            self.ready(event, None)?;
+            self.ready(event)?;
             match io(&mut self.file) {
                 Err(error)
                     if matches!(
@@ -554,8 +549,7 @@ fn terminal_size() -> io::Result<Option<(u16, u16)>> {
     Ok(((size.ws_row, size.ws_col) != (0, 0)).then(|| bounded_size(size.ws_row, size.ws_col)))
 }
 
-/// A user can switch tabs before the helper even starts. Open the mirror at
-/// the first visible size so the host never lays out the job for a hidden tab.
+/// A user can switch tabs before the helper even starts. Wait until the view is opened.
 fn first_visible_size() -> io::Result<(u16, u16)> {
     if let Some(size) = terminal_size()? {
         return Ok(size);
@@ -601,15 +595,17 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
     super::Requests { dirs: dirs.clone() }.authorize_remote_job(device, job)?;
     let pairing = Pairing::new(dirs, &peer)?;
     let stream = RequestId::random()?;
-    let (rows, cols) = first_visible_size().context("this is not a terminal")?;
+    let local_size = first_visible_size().context("this is not a terminal")?;
     println!("Connecting to {}…", peer.label);
     dirs.post(
         device,
         Note::View(View {
             request: stream.clone(),
             job: job.clone(),
-            rows,
-            cols,
+            // Older hosts take the larger of their pane and this request on each axis.
+            // The smallest valid request leaves a visible host at its native size.
+            rows: 2,
+            cols: 2,
         }),
         SystemTime::now(),
     )?;
@@ -648,17 +644,22 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
         reader.file.as_raw_fd(),
     )?;
     let _raw = Raw::enter()?;
-    let (resized, mut wake_resize) = UnixStream::pair()?;
-    // The size may have changed since we originally asked to view this job.
-    wake_resize.write_all(b"x")?;
-    let signal = signal_hook::low_level::pipe::register(libc::SIGWINCH, wake_resize)?;
+    let mut snapshot = Vec::new();
+    match read_frame(&mut reader, &mut snapshot)? {
+        None => return Ok(()),
+        Some(DATA) => (),
+        _ => anyhow::bail!("invalid terminal snapshot"),
+    }
+    release_view_size(&mut writer, &snapshot, local_size)?;
+    output.write_all(&snapshot)?;
+    output.flush()?;
     let viewed = thread::scope(|scope| -> io::Result<()> {
         let displayed = thread::Builder::new().spawn_scoped(scope, || {
             let result = display(&mut reader, &mut output);
             let _ = cancel.shutdown(Shutdown::Write);
             result
         })?;
-        let typed = type_in(&mut input, &mut writer, &resized);
+        let typed = type_in(&mut input, &mut writer);
         let _ = cancel.shutdown(Shutdown::Write);
         let displayed = displayed.join().unwrap();
         if typed
@@ -670,10 +671,24 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             typed
         }
     });
-    signal_hook::low_level::unregister(signal);
     // An EOF can also be a dropped transport. The host's inventory tells the UI
     // whether to remove the tab. Keep transport messages out of the mirrored screen.
     viewed.context("view linked terminal")
+}
+
+fn release_view_size(
+    mut writer: impl Write,
+    snapshot: &[u8],
+    (rows, cols): (u16, u16),
+) -> io::Result<()> {
+    // A hidden pane on a legacy host may have inherited the minimum request size.
+    // Give that pane a usable starting grid before releasing the claim. An old host
+    // without grid markers also needs an initial size to draw its first frame.
+    if snapshot.starts_with(b"\x1b]7502;grid;2;2\x07") || !snapshot.starts_with(b"\x1b]7502;grid;")
+    {
+        write_frame(&mut writer, RESIZE, &resize_frame(rows, cols))?;
+    }
+    write_frame(writer, DATA, &[])
 }
 
 fn display(mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -688,34 +703,13 @@ fn display(mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn type_in(
-    input: &mut RelayIo<'_>,
-    writer: &mut RelayIo<'_>,
-    mut resized: &UnixStream,
-) -> io::Result<()> {
+fn type_in(mut input: impl Read, mut writer: impl Write) -> io::Result<()> {
     let mut bytes = [0; 8192];
     loop {
-        if !input.ready(libc::POLLIN, Some(resized.as_raw_fd()))? {
-            match resized.read(&mut [0; 256]) {
-                Ok(0) => return Ok(()),
-                Ok(_) => (),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-            match terminal_size()? {
-                Some((rows, cols)) => write_frame(&mut *writer, RESIZE, &resize_frame(rows, cols))?,
-                None => write_frame(&mut *writer, DATA, &[])?,
-            }
-            continue;
-        }
-        match input.file.read(&mut bytes) {
+        match input.read(&mut bytes) {
             Ok(0) => return Ok(()),
-            Ok(count) => write_frame(&mut *writer, DATA, &bytes[..count])?,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
+            Ok(count) => write_frame(&mut writer, DATA, &bytes[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
@@ -724,6 +718,27 @@ fn type_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_new_viewer_releases_a_legacy_hosts_grid_after_its_snapshot() {
+        for (snapshot, needs_size) in [
+            (&b"\x1b]7502;grid;66;282\x07native screen"[..], false),
+            (&b"\x1b]7502;grid;2;20\x07short pane"[..], false),
+            (&b"\x1b]7502;grid;2;2\x07hidden legacy pane"[..], true),
+            (&b"\x1b[Hlegacy snapshot without a grid marker"[..], true),
+        ] {
+            let mut wire = Vec::new();
+            release_view_size(&mut wire, snapshot, (42, 179)).unwrap();
+            let mut wire = wire.as_slice();
+            let mut payload = Vec::new();
+            if needs_size {
+                assert_eq!(read_frame(&mut wire, &mut payload).unwrap(), Some(RESIZE));
+                assert_eq!(frame_size(&payload), Some((42, 179)));
+            }
+            assert_eq!(read_frame(&mut wire, &mut payload).unwrap(), Some(DATA));
+            assert!(payload.is_empty() && wire.is_empty());
+        }
+    }
 
     #[test]
     fn frames_keep_their_kind_and_bytes_and_a_cut_stream_is_not_a_frame() {

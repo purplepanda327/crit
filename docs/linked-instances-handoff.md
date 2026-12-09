@@ -131,7 +131,7 @@ With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The
 
 Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 
-Open the chat in each device’s own Crit window. A wide desktop can show a paragraph on one line while a narrow laptop wraps the same text and fits the prompt and footer to its pane. Resizing either window updates its view, including when the chat is idle. Switching tabs on either device releases the hidden pane’s dimensions. Returning to the tab resumes the same live chat.
+Open the chat in each device’s own Crit window. The host pane sets the terminal size for the running job and keeps its last size while hidden. Each viewer fits that screen to its own window or split, including while the chat is idle. Completed Codex messages wrap at the reader’s width. Turn breaks and patch line numbers stay visible. Scroll up to read the rows that no longer fit. Returning to the tab resumes the same live chat.
 
 | Situation | What happens |
 | --- | --- |

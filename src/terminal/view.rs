@@ -11,19 +11,24 @@ pub(super) fn recognizable_codex(screen: &vt100::Screen) -> bool {
 
 /// Each run copies consecutive columns of one physical row. A wrapped line can
 /// take cells from several rows, and a compact footer can skip application padding.
+#[derive(Clone)]
 struct Run {
     row: usize,
     cols: Range<u16>,
 }
 
+#[derive(Clone)]
 struct ViewRow {
     runs: Vec<Run>,
     width: u16,
     wrapped: bool,
     padding: bool,
+    synthetic: bool,
     cursor: Option<u16>,
     /// A full-width application background also covers unused cells after rewrapping.
     fill: Option<(usize, u16)>,
+    /// Extra display cells in an application's horizontal rule or right-aligned control.
+    stretch: Option<(Range<u16>, (usize, u16))>,
     /// The hanging indent and padding are display cells. Copied wrapped text
     /// uses the original word separator across that break.
     text_start: u16,
@@ -37,8 +42,10 @@ impl ViewRow {
             width: 0,
             wrapped: false,
             padding: true,
+            synthetic: false,
             cursor: None,
             fill: None,
+            stretch: None,
             text_start: 0,
             text_end: None,
         }
@@ -60,6 +67,14 @@ impl ViewRow {
     }
 
     fn source(&self, mut column: u16) -> Option<(usize, u16)> {
+        if let Some((range, _)) = &self.stretch {
+            if range.contains(&column) {
+                return None;
+            }
+            if column >= range.end {
+                column -= range.end - range.start;
+            }
+        }
         for run in &self.runs {
             let width = run.cols.end - run.cols.start;
             if column < width {
@@ -68,6 +83,15 @@ impl ViewRow {
             column -= width;
         }
         None
+    }
+
+    fn cell(&self, column: u16) -> Option<(usize, u16)> {
+        if let Some((range, cell)) = &self.stretch
+            && range.contains(&column)
+        {
+            return Some(*cell);
+        }
+        self.source(column).or(self.fill)
     }
 
     fn first_source(&self) -> Option<usize> {
@@ -98,7 +122,7 @@ impl FittedView {
         codex: bool,
     ) -> Option<Self> {
         let (source_height, source_width) = screen.size();
-        if width == 0 || height == 0 || (source_width <= width && source_height <= height) {
+        if width == 0 || height == 0 || (source_width == width && source_height == height) {
             return None;
         }
         let history = screen.history_rows();
@@ -143,6 +167,28 @@ impl FittedView {
                 true
             });
         }
+        // An application that places its prompt/footer at the bottom of its PTY
+        // expects the same alignment on a taller viewer. Grow the existing gap above
+        // those controls. Ordinary shell output with a cursor near the top stays put.
+        let extra = usize::from(height).saturating_sub(rows.len() - live);
+        if extra > 0
+            && rows
+                .last()
+                .is_some_and(|row| !row.padding || row.cursor.is_some())
+            && (codex || y.saturating_add(3) >= source_height)
+        {
+            let footer = rows
+                .iter()
+                .rposition(|row| row.cursor.is_some())
+                .unwrap_or(rows.len() - 1);
+            let gap = (live..footer)
+                .rev()
+                .find(|&i| rows[i].padding && rows[i].cursor.is_none());
+            let at = gap.map_or(live, |i| i + 1);
+            let mut filler = gap.map_or_else(ViewRow::new, |i| rows[i].clone());
+            filler.synthetic = true;
+            rows.splice(at..at, std::iter::repeat_n(filler, extra));
+        }
         let bottom = rows.len().saturating_sub(usize::from(height));
         let top = match offset {
             Some(offset) => bottom.saturating_sub(offset),
@@ -178,7 +224,7 @@ impl FittedView {
             cursor,
             |y, x| {
                 let row = rows.get(usize::from(y))?;
-                row.source(x).or(row.fill)
+                row.cell(x)
             },
             |y| rows.get(usize::from(y)).is_some_and(|row| row.wrapped),
         );
@@ -207,7 +253,7 @@ impl FittedView {
     /// Only real cells of the live PTY have application mouse coordinates.
     pub fn source(&self, x: u16, y: u16) -> Option<Position> {
         let displayed = self.rows.get(usize::from(y))?;
-        if x < displayed.text_start {
+        if displayed.synthetic || x < displayed.text_start {
             return None;
         }
         let (row, column) = displayed.source(x)?;
@@ -254,6 +300,13 @@ impl Layout {
         while let Some((row, source)) = rows.next() {
             if codex
                 && !self.continued
+                && let Some(diff) = transcript::Line::diff(row, source, self.width, self.cursor)
+            {
+                transcript::draw(self, &[diff]);
+                previous = Some(source);
+                in_message = false;
+            } else if codex
+                && !self.continued
                 && let Some(line) = transcript::Line::new(row, source, self.width, self.cursor)
                 && (in_message || line.starts_message())
             {
@@ -275,6 +328,19 @@ impl Layout {
                 in_message = true;
             } else {
                 self.push(row, source, previous);
+                // A single blank row separates turns, tool calls and replies in a chat.
+                // Repeated empty rows can still give space back to a shorter viewer.
+                if !source.wrapped()
+                    && source.as_slice().iter().all(blank)
+                    && previous.is_some_and(|last| !last.as_slice().iter().all(blank))
+                    && (codex
+                        || rows
+                            .peek()
+                            .is_some_and(|(_, next)| !next.as_slice().iter().all(blank)))
+                    && let Some(line) = self.rows.last_mut()
+                {
+                    line.padding = false;
+                }
                 previous = Some(source);
                 // A blank can separate paragraphs in one answer. Code, tool
                 // output, dividers and the composer end its prose layout.
@@ -326,6 +392,21 @@ impl Layout {
             let padding = (cells.len() - end).min(usize::from(self.width - self.line.width));
             self.line.append(row, end as u16..(end + padding) as u16);
             self.line.fill = background(row, cells);
+            if !self.continued
+                && cells.len() < usize::from(self.width)
+                && cells.len() - end <= (cells.len() / 12).max(2)
+                && let Some(run) = elastic_runs(cells, end, true, cursor.map(usize::from)).first()
+            {
+                let at = run.start as u16;
+                let count = self.width - cells.len() as u16;
+                self.line.stretch = Some((at..at + count, (row, at)));
+                if let Some(x) = &mut self.line.cursor
+                    && *x >= at
+                {
+                    *x += count;
+                }
+                self.line.width += count;
+            }
             // Keep an application-painted color bar. Identical adjacent blank
             // rows of the same panel can still share their vertical padding.
             if self.line.padding
@@ -363,10 +444,28 @@ fn elastic_columns(
     width: usize,
     cursor: Option<usize>,
 ) -> Vec<Range<usize>> {
-    let mut elastic = Vec::new();
     let margin = cells.len() - end;
     let at_right = margin <= (cells.len() / 12).max(2);
     let mut excess = if at_right { cells.len() } else { end } - width;
+    let mut cuts = Vec::new();
+    for run in elastic_runs(cells, end, at_right, cursor) {
+        let n = run.len().min(excess);
+        if n > 0 {
+            cuts.push(run.start..run.start + n);
+            excess -= n;
+        }
+    }
+    cuts.sort_unstable_by_key(|cut| cut.start);
+    cuts
+}
+
+fn elastic_runs(
+    cells: &[vt100::Cell],
+    end: usize,
+    at_right: bool,
+    cursor: Option<usize>,
+) -> Vec<Range<usize>> {
+    let mut elastic = Vec::new();
     let mut i = 0;
     while i < end {
         let start = i;
@@ -406,16 +505,7 @@ fn elastic_columns(
         }
     }
     elastic.sort_unstable_by_key(|run| std::cmp::Reverse(run.len()));
-    let mut cuts = Vec::new();
-    for run in elastic {
-        let n = run.len().min(excess);
-        if n > 0 {
-            cuts.push(run.start..run.start + n);
-            excess -= n;
-        }
-    }
-    cuts.sort_unstable_by_key(|cut| cut.start);
-    cuts
+    elastic
 }
 
 #[cfg(test)]
@@ -480,6 +570,83 @@ mod tests {
         parser.process(code.as_bytes());
         let fit = FittedView::new(parser.screen(), 5, 19, None, false).unwrap();
         assert_eq!(fit.screen.contents(), code);
+    }
+
+    #[test]
+    fn shorter_chat_keeps_turn_separators_and_earlier_turns_scroll_into_view() {
+        let mut parser = vt100::Parser::new(9, 60, 0);
+        parser.process("• First reply\r\n\r\n• Edited main.rs\r\n\r\n• Second reply\r\n\r\n› Next question\r\n\r\nask> ".as_bytes());
+        let source = parser.screen();
+        for codex in [false, true] {
+            let fit = FittedView::new(source, 5, 32, None, codex).unwrap();
+            assert_eq!(
+                fit.screen.contents(),
+                "• Second reply\n\n› Next question\n\nask> "
+            );
+            assert_eq!(fit.screen.cursor_position(), (4, 5));
+            let top = FittedView::new(source, 5, 32, Some(fit.max_offset), codex).unwrap();
+            assert_eq!(
+                top.screen.contents(),
+                "• First reply\n\n• Edited main.rs\n\n• Second reply"
+            );
+        }
+    }
+
+    #[test]
+    fn numbered_patch_rows_keep_one_gutter_their_color_and_the_original_copy_text() {
+        let mut parser = vt100::Parser::new(4, 84, 0);
+        let patch = "    58 +    return  wide界_value and more words here";
+        parser.process(
+            format!(
+                "\x1b[42m\x1b[K{patch}\x1b[0m\r\n\x1b[41m\x1b[K    59 -next\x1b[0m\r\n\r\nask> "
+            )
+            .as_bytes(),
+        );
+        let body = Rect::new(0, 0, 24, 9);
+        let fit = FittedView::new(parser.screen(), body.height, body.width, None, true).unwrap();
+        let shown: Vec<_> = fit.screen.rows(0, body.width).collect();
+        let first = shown.iter().position(|line| line.contains("58 +")).unwrap();
+        let next = shown.iter().position(|line| line.contains("59 -")).unwrap();
+        assert!(next > first + 1);
+        for (i, line) in shown.iter().enumerate().take(next).skip(first + 1) {
+            assert!(line.starts_with("        ") && !line.trim().is_empty());
+            assert_eq!(fit.source(7, i as u16), None);
+            assert_eq!(
+                fit.screen.cell(i as u16, body.width - 1).unwrap().bgcolor(),
+                vt100::Color::Idx(2)
+            );
+        }
+        let last = next as u16 - 1;
+        let mut selection = Selection::new(1, body, &fit.screen, 0, first as u16);
+        fit.selection(&mut selection);
+        selection.update(body.width - 1, last);
+        assert_eq!(selection.text(), patch);
+        let last_x =
+            unicode_width::UnicodeWidthStr::width(shown[usize::from(last)].trim_end()) as u16 - 1;
+        assert_eq!(
+            fit.source(last_x, last),
+            Some(Position::new(
+                unicode_width::UnicodeWidthStr::width(patch) as u16 - 1,
+                0
+            ))
+        );
+    }
+
+    #[test]
+    fn a_larger_view_stretches_the_frame_and_keeps_new_cells_out_of_mouse_input() {
+        let mut parser = vt100::Parser::new(5, 20, 0);
+        parser.process(format!("\x1b[?1049h╭{}╮\x1b[2;1H│\x1b[2;20H│\x1b[3;1H│\x1b[3;20H│\x1b[4;1H│\x1b[4;20H│\x1b[5;1Hask>\x1b[5;16H[Tab]\x1b[5;6H", "─".repeat(18)).as_bytes());
+        let fit = FittedView::new(parser.screen(), 9, 39, None, false).unwrap();
+        let rows: Vec<_> = fit.screen.rows(0, 39).collect();
+        assert_eq!(rows[0], format!("╭{}╮", "─".repeat(37)));
+        for line in &rows[1..8] {
+            assert_eq!(*line, format!("│{}│", " ".repeat(37)));
+        }
+        assert_eq!(fit.screen.cursor_position(), (8, 5));
+        assert!(rows[8].ends_with("[Tab]"));
+        assert_eq!(fit.source(38, 8), Some(Position::new(19, 4)));
+        assert_eq!(fit.source(12, 8), None);
+        assert_eq!(fit.source(38, 6), None);
     }
 
     #[test]

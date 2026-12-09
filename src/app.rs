@@ -5823,19 +5823,9 @@ impl App {
             Event::DrainOnShutdown => self.begin_shutdown_handoff(Duration::from_secs(25)),
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
             Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
-            Event::ViewResized {
-                session,
-                viewer,
-                size,
-            } => {
-                if let Some((slot, workspace, index)) = self.find_session(session) {
-                    self.project_mut(slot).workspaces[workspace].sessions[index]
-                        .fit_viewer(viewer, size)?;
-                }
-            }
             Event::ViewClosed(session) => {
                 if let Some((slot, workspace, index)) = self.find_session(session) {
-                    self.project_mut(slot).workspaces[workspace].sessions[index].viewer_left()?;
+                    self.project_mut(slot).workspaces[workspace].sessions[index].viewer_left();
                 }
             }
             Event::Error(error) => self.show_error(error),

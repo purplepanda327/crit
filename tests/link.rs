@@ -1458,10 +1458,14 @@ fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");
     let mac = Profile::new(temp.path(), "mac");
+    let desk = Profile::new(temp.path(), "desk");
     linux.ok(&["init"]);
     mac.ok(&["init"]);
+    desk.ok(&["init"]);
     pair(&mac, &linux, "Linux", "Mac");
+    pair(&desk, &linux, "Linux", "Desk");
     Window::seed(&mac, "project", "shell");
+    Window::seed(&desk, "reader", "shell");
     Window::seed(&linux, "workbox", "codex");
     let state = linux.state.join("crit/workspace.json");
     let mut workspace: serde_json::Value =
@@ -1544,7 +1548,13 @@ done
         let title = format!("conversation {stage} (");
         window.wait_for_frame(b"", &prompt, Duration::from_secs(5), |screen| {
             let (rows, cols) = screen.size();
-            let lines: Vec<_> = screen.rows(0, cols).collect();
+            let inset = match cols {
+                0..40 => 0,
+                40..80 => 1,
+                _ => 2,
+            };
+            let cols = cols - 2 * inset;
+            let lines: Vec<_> = screen.rows(inset, cols).collect();
             let last = lines.last()?;
             // Every word is reachable in reading order, regardless of where it wrapped.
             let text: String = lines
@@ -1566,7 +1576,9 @@ done
                 expected.push_str(word);
             }
             native_rows.push(expected);
-            let start = lines.iter().position(|row| row.starts_with("› "))?;
+            let start = lines
+                .iter()
+                .position(|row| row.trim_end() == native_rows[0])?;
             (lines
                 .get(start..start + native_rows.len())?
                 .iter()
@@ -1577,7 +1589,7 @@ done
                 && last.len() == usize::from(cols)
                 && lines.iter().any(|row| row.starts_with(&title))
                 && text.contains(&paragraph_letters)
-                && screen.cursor_position() == (rows - 1, prompt.len() as u16))
+                && screen.cursor_position() == (rows - 1, inset + prompt.len() as u16))
                 .then_some(())
         })
     };
@@ -1603,6 +1615,13 @@ done
     viewer.resize_to(23, 110);
     fitted_prompt(&mut viewer, "initial");
 
+    let mut other_viewer = Window::open_at(&desk, 42, 224);
+    other_viewer.wait_for_frame(b"", title, Duration::from_secs(10), |screen| {
+        Window::top_row(screen).contains(title).then_some(())
+    });
+    other_viewer.click_top(title);
+    fitted_prompt(&mut other_viewer, "initial");
+
     // Two live panes in one real viewer: the split gutters leave 88 of its
     // 180 columns for the chat. The host keeps its 184-column PTY.
     viewer.resize_to(30, 180);
@@ -1627,43 +1646,39 @@ done
     viewer.send(b"attached 34 184\r");
     assert_eq!(prompt(&mut host, b"", "attached", (34, 184)), 35);
     fitted_prompt(&mut viewer, "attached");
+    fitted_prompt(&mut other_viewer, "attached");
+    other_viewer.resize_to(23, 90);
+    fitted_prompt(&mut other_viewer, "attached");
 
-    // A host that isn't showing the chat no longer needs its large grid. Returning
-    // to its tab restores the desktop layout while the Mac remains connected.
+    // A tab switch on either device keeps the native dimensions and the live process.
     host.drive(b"\x1b[9;5u", "LOCAL_SHELL>");
-    assert_eq!(
-        prompt(&mut viewer, b"alone 21 110\r", "alone", (21, 110)),
-        22
-    );
+    viewer.send(b"alone 34 184\r");
+    fitted_prompt(&mut viewer, "alone");
     host.send(b"\x1b[9;5u");
     assert_eq!(
         prompt(&mut host, b"returned 34 184\r", "returned", (34, 184)),
         35
     );
 
-    // Reversing the sizes gives the wider viewer its full grid. The smaller host
-    // still sees and can use its prompt without restarting the process.
+    // A taller and wider viewer reassembles the same message and anchors its
+    // footer locally. Checking the actual host prompt also detects stray SIGWINCH.
     host.resize_to(18, 70);
     viewer.resize_to(30, 152);
-    assert_eq!(
-        prompt(&mut viewer, b"larger 27 152\r", "larger", (27, 152)),
-        29
-    );
-    fitted_prompt(&mut host, "larger");
-    host.send(b"fromhost 27 152\r");
-    assert_eq!(prompt(&mut viewer, b"", "fromhost", (27, 152)), 29);
+    viewer.send(b"larger 17 70\r");
+    assert_eq!(prompt(&mut host, b"", "larger", (17, 70)), 17);
+    fitted_prompt(&mut viewer, "larger");
+    fitted_prompt(&mut other_viewer, "larger");
+    host.send(b"fromhost 17 70\r");
+    fitted_prompt(&mut viewer, "fromhost");
 
-    // A background viewer releases its dimensions while keeping the same live chat.
     viewer.drive(b"\x1b[9;5u", "LOCAL_SHELL>");
     assert_eq!(prompt(&mut host, b"hidden 17 70\r", "hidden", (17, 70)), 17);
     viewer.send(b"\x1b[9;5u");
-    assert_eq!(
-        prompt(&mut viewer, b"visible 27 152\r", "visible", (27, 152)),
-        29
-    );
-    fitted_prompt(&mut host, "visible");
+    fitted_prompt(&mut viewer, "hidden");
+    viewer.send(b"visible 17 70\r");
+    assert_eq!(prompt(&mut host, b"", "visible", (17, 70)), 17);
+    fitted_prompt(&mut viewer, "visible");
 
-    // A broken transport just removes that viewer's dimensions.
     drop(viewer);
     assert_eq!(
         prompt(&mut host, b"detached 17 70\r", "detached", (17, 70)),

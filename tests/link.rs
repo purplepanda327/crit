@@ -1478,15 +1478,28 @@ printf '\033[?1049h\033[?1003h\033[?1006h\033]7501;state=idle\007'
 y=1
 while [ "$y" -le "$rows" ]; do
     printf '\033[%s;%sH\033[44m\033[K\033[0m' "$y" "$sidebar"
-    if [ "$y" -le "$((rows - 4))" ]; then printf '\033[%s;2Hmessage row %02d' "$y" "$y"; fi
+    if [ "$y" -ge 2 ] && [ "$y" -le "$((rows - 4))" ]; then printf '\033[%s;2Hmessage row %02d' "$y" "$((y - 1))"; fi
     y=$((y + 1))
 done
-printf '\033[1;%sH\033[44mContext\033[0m' "$((sidebar + 1))"
+tabwidth=$(((sidebar - 1) / 3))
+add_col=$((3 * tabwidth + 2))
+printf '\033[1;1H\033[44m%-*s\033[1;45m%-*s\033[22;44m%-*s\033[0m +\033[K' \
+    "$tabwidth" '   First chat' "$tabwidth" '   Second chat' "$tabwidth" '   Third chat'
+printf '\033[2;%sH\033[44mContext\033[0m' "$((sidebar + 1))"
 printf '\033[%s;2H┃\033[%s;2H┃ Prompt\033[%s;2H┃\033[%s;2HStatus\033[%s;10H' \
     "$((rows - 3))" "$((rows - 2))" "$((rows - 1))" "$rows" "$((rows - 2))"
+report=
 while :; do
     byte=$(/bin/dd bs=1 count=1 2>/dev/null) || exit
-    if [ "$byte" = M ]; then printf '\0337\033[1;2Hhost scrolled\0338'; fi
+    report=$report$byte
+    case "$byte" in
+        M|m)
+            case "$report" in
+                *"[<64;"*M) printf '\0337\033[2;2Hhost scrolled\0338' ;;
+                *"[<0;${add_col};1M") printf '\0337\033[%s;2Hadd button clicked\0338' "$((rows - 4))" ;;
+            esac
+            report= ;;
+    esac
 done
 "#,
     )
@@ -1506,7 +1519,14 @@ done
         let rows: Vec<_> = s.rows(0, s.size().1).collect();
         let footer = rows.iter().position(|r| r.contains("Status"))?;
         let top = rows.iter().find(|r| r.contains(first))?;
-        (footer == rows.len() - 1 && rows[footer - 2].contains("Prompt") && top.contains("Context"))
+        let tab_bar = rows.iter().position(|r| r.contains("Second chat"))?;
+        (footer == rows.len() - 1
+            && rows[footer - 2].contains("Prompt")
+            && top.contains("Context")
+            && rows[tab_bar].contains("First chat")
+            && rows[tab_bar].contains("Third chat")
+            && rows[tab_bar].contains('+')
+            && rows[tab_bar + 1] == *top)
             .then_some(())
     };
     // These are normal terminal wheel reports in an empty part of the message row.
@@ -1530,6 +1550,21 @@ done
     viewer.wait_for_frame(wheel, "host wheel", Duration::from_secs(5), |s| {
         viewport(s, "host scrolled")
     });
+    let (y, x) = viewer
+        .screen
+        .screen()
+        .rows(0, 100)
+        .enumerate()
+        .find_map(|(y, line)| {
+            let (left, _) = line.split_once('+')?;
+            line.contains("Third chat")
+                .then_some((y + 1, left.width() + 1))
+        })
+        .unwrap();
+    viewer.drive(
+        format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes(),
+        "add button clicked",
+    );
 }
 
 #[test]

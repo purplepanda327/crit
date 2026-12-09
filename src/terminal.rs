@@ -1056,6 +1056,28 @@ impl Session {
         }
         let mode = parser.screen().mouse_protocol_mode();
         let encoding = parser.screen().mouse_protocol_encoding();
+        if self.view_scroll.get().is_some()
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self
+                .fitted
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| view.tab_at(column, row))
+        {
+            // A newly selected chat starts live. A frozen header is safe to click
+            // only while the application still shows those same buttons there.
+            let unchanged = self.reading.borrow().as_ref().is_none_or(|held| {
+                let live = parser.screen();
+                held.size() == live.size()
+                    && held.alternate_screen() == live.alternate_screen()
+                    && held.visible_rows().next().map(vt100::Row::as_slice)
+                        == live.visible_rows().next().map(vt100::Row::as_slice)
+            });
+            if unchanged {
+                self.reading.borrow_mut().take();
+                self.view_scroll.set(None);
+            }
+        }
         let vertical = matches!(
             event.kind,
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown

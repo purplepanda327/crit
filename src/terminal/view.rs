@@ -144,6 +144,8 @@ pub(crate) struct FittedView {
     pub native_offset: usize,
     /// The independently overflowing application content. Chrome keeps its own wheel events.
     scroll_body: Option<Rect>,
+    /// End of the native header's clickable tabs and add button, when pinned.
+    tab_controls: Option<u16>,
 }
 
 impl FittedView {
@@ -278,6 +280,7 @@ impl FittedView {
             scroll_body: screen
                 .alternate_screen()
                 .then_some(Rect::new(0, 0, width, height)),
+            tab_controls: None,
         })
     }
 
@@ -303,6 +306,14 @@ impl FittedView {
     pub(super) fn scrolls_at(&self, x: u16, y: u16) -> bool {
         self.scroll_body
             .is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    pub(super) fn tab_at(&self, x: u16, y: u16) -> bool {
+        y == 0
+            && self.tab_controls.is_some_and(|end| {
+                self.source(x, y)
+                    .is_some_and(|pos| pos.y == 0 && pos.x < end)
+            })
     }
 
     /// Wheel events belong to a region, including its unpainted padding. Clicks still

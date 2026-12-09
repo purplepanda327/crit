@@ -5,6 +5,8 @@ use super::{FittedView, Layout, ViewRow, blank};
 use ratatui::layout::Rect;
 use std::ops::Range;
 
+mod tabs;
+
 struct Grid<'a> {
     rows: Vec<&'a [vt100::Cell]>,
     cursor: Option<(usize, u16)>,
@@ -30,9 +32,18 @@ pub(super) fn fit(
         }),
     };
     let cols = 0..usize::from(w);
-    let full = 0..usize::from(h);
-    let band = grid.band();
-    if band.is_none()
+    // A tab edge can line up exactly with the sidebar below it. Identify fixed
+    // application chrome before looking for vertical seams in the content.
+    let tabs = screen
+        .alternate_screen()
+        .then(|| tabs::TabBar::read(grid.rows[0]))
+        .flatten();
+    let pinned = usize::from(tabs.is_some());
+    let tab_controls = tabs.as_ref().map(tabs::TabBar::controls_end);
+    let full = pinned..usize::from(h);
+    let band = grid.band(&full);
+    if tabs.is_none()
+        && band.is_none()
         && grid.composer(&full, &cols) == full.end
         && !full.clone().any(|y| grid.table(y, &cols).is_some())
     {
@@ -43,10 +54,14 @@ pub(super) fn fit(
         rows: full.clone(),
         edges: vec![0, cols.end],
     });
-    let mut header = grid.flow(0..band.rows.start, cols.clone(), width);
+    let mut header: Vec<_> = tabs
+        .into_iter()
+        .map(|tabs| tabs.fit(width, grid.cursor))
+        .collect();
+    header.extend(grid.flow(full.start..band.rows.start, cols.clone(), width));
     let mut footer = grid.flow(band.rows.end..full.end, cols, width);
     // A short split must still have at least one row for the application.
-    let chrome = usize::from(height) - 1;
+    let chrome = (usize::from(height) - 1).max(pinned);
     header.truncate(header.len().min(chrome.div_ceil(2)));
     let footer_start = footer.len().saturating_sub(chrome - header.len());
     footer.drain(..footer_start);
@@ -128,6 +143,7 @@ pub(super) fn fit(
         max_offset: scroll.max_offset,
         native_offset: 0,
         scroll_body: Some(scroll.area),
+        tab_controls,
     })
 }
 
@@ -200,14 +216,14 @@ impl Grid<'_> {
         visible.append(&mut footer);
         visible
     }
-    fn band(&self) -> Option<Band> {
+    fn band(&self, rows: &Range<usize>) -> Option<Band> {
         let w = self.rows.first()?.len();
-        let h = self.rows.len();
         let mut seams = Vec::new();
         for x in 4..w.saturating_sub(3) {
-            let mut start = 0;
-            let mut longest = 0..0;
-            for (y, row) in self.rows.iter().enumerate() {
+            let mut start = rows.start;
+            let mut longest = start..start;
+            for y in rows.clone() {
+                let row = self.rows[y];
                 let edge = row[x - 1].bgcolor() != row[x].bgcolor()
                     || matches!(row[x].contents(), "│" | "┃" | "║");
                 if !edge {
@@ -216,7 +232,7 @@ impl Grid<'_> {
                     longest = start..y + 1;
                 }
             }
-            if longest.len() >= h.div_ceil(2).max(4) {
+            if longest.len() >= rows.len().div_ceil(2).max(4) {
                 seams.push((x, longest));
             }
         }

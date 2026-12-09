@@ -1454,6 +1454,85 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 }
 
 #[test]
+fn linked_full_screen_wheel_scrolls_the_mac_pane_and_reaches_the_host_at_its_edge() {
+    let temp = tempfile::tempdir().unwrap();
+    let host_profile = Profile::new(temp.path(), "workbox");
+    let viewer_profile = Profile::new(temp.path(), "mac");
+    host_profile.ok(&["init"]);
+    viewer_profile.ok(&["init"]);
+    pair(&viewer_profile, &host_profile, "Workbox", "Mac");
+    Window::seed(&host_profile, "writers", "opencode");
+    Window::seed(&viewer_profile, "reader", "shell");
+    fs::write(
+        host_profile.home.join("bin/opencode"),
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 2.0.0; exit 0 ;;
+  api) echo '{"data":[]}'; exit 0 ;;
+esac
+/bin/stty raw -echo
+set -- $(/bin/stty size)
+rows=$1
+sidebar=$(($2 - 22))
+printf '\033[?1049h\033[?1003h\033[?1006h\033]7501;state=idle\007'
+y=1
+while [ "$y" -le "$rows" ]; do
+    printf '\033[%s;%sH\033[44m\033[K\033[0m' "$y" "$sidebar"
+    if [ "$y" -le "$((rows - 4))" ]; then printf '\033[%s;2Hmessage row %02d' "$y" "$y"; fi
+    y=$((y + 1))
+done
+printf '\033[1;%sH\033[44mContext\033[0m' "$((sidebar + 1))"
+printf '\033[%s;2H┃\033[%s;2H┃ Prompt\033[%s;2H┃\033[%s;2HStatus\033[%s;10H' \
+    "$((rows - 3))" "$((rows - 2))" "$((rows - 1))" "$rows" "$((rows - 2))"
+while :; do
+    byte=$(/bin/dd bs=1 count=1 2>/dev/null) || exit
+    if [ "$byte" = M ]; then printf '\0337\033[1;2Hhost scrolled\0338'; fi
+done
+"#,
+    )
+    .unwrap();
+    let mut host = Window::open_at(&host_profile, 36, 140);
+    host.drive(b"", "message row 01");
+    let mut viewer = Window::open_at(&viewer_profile, 20, 100);
+    let title = "Workbox: writers";
+    viewer.wait_for_frame(b"", title, Duration::from_secs(10), |s| {
+        Window::top_row(s).contains(title).then_some(())
+    });
+    viewer.click_top(title);
+    let live = viewer.drive(b"", "Status");
+    assert!(!live.contains("message row 01"));
+    let wheel = b"\x1b[<64;58;7M";
+    let viewport = |s: &vt100::Screen, first: &str| {
+        let rows: Vec<_> = s.rows(0, s.size().1).collect();
+        let footer = rows.iter().position(|r| r.contains("Status"))?;
+        let top = rows.iter().find(|r| r.contains(first))?;
+        (footer == rows.len() - 1 && rows[footer - 2].contains("Prompt") && top.contains("Context"))
+            .then_some(())
+    };
+    // These are normal terminal wheel reports in an empty part of the message row.
+    // Consume the local overflow, then the next report must reach the hosted TUI.
+    let steps = || {
+        live.lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("message row ")?;
+                rest.get(..2)?.parse::<usize>().ok()
+            })
+            .unwrap()
+            .saturating_sub(1)
+            .div_ceil(3)
+    };
+    viewer.wait_for_frame(
+        &wheel.repeat(steps()),
+        "oldest visible row",
+        Duration::from_secs(5),
+        |s| viewport(s, "message row 01"),
+    );
+    viewer.wait_for_frame(wheel, "host wheel", Duration::from_secs(5), |s| {
+        viewport(s, "host scrolled")
+    });
+}
+
+#[test]
 fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");

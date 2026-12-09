@@ -1,8 +1,9 @@
 //! Fit one view of a shared terminal without changing the grid its program draws into.
 
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use std::ops::Range;
 
+mod panels;
 mod transcript;
 
 pub(super) fn recognizable_codex(screen: &vt100::Screen) -> bool {
@@ -20,6 +21,8 @@ struct Run {
 #[derive(Clone)]
 struct ViewRow {
     runs: Vec<Run>,
+    /// Adjacent regions of a two-dimensional UI keep their own wrapping and padding.
+    parts: Vec<(Range<u16>, ViewRow)>,
     width: u16,
     wrapped: bool,
     padding: bool,
@@ -39,6 +42,7 @@ impl ViewRow {
     fn new() -> Self {
         Self {
             runs: Vec::new(),
+            parts: Vec::new(),
             width: 0,
             wrapped: false,
             padding: true,
@@ -86,6 +90,9 @@ impl ViewRow {
     }
 
     fn cell(&self, column: u16) -> Option<(usize, u16)> {
+        if let Some((range, part)) = self.part(column) {
+            return part.cell(column - range.start);
+        }
         if let Some((range, cell)) = &self.stretch
             && range.contains(&column)
         {
@@ -96,6 +103,30 @@ impl ViewRow {
 
     fn first_source(&self) -> Option<usize> {
         self.source(self.text_start).map(|(row, _)| row)
+    }
+
+    fn part(&self, column: u16) -> Option<&(Range<u16>, ViewRow)> {
+        self.parts.iter().find(|(range, _)| range.contains(&column))
+    }
+
+    fn target(&self, column: u16) -> Option<(usize, u16)> {
+        if self.synthetic || column < self.text_start {
+            return None;
+        }
+        if let Some((range, part)) = self.part(column) {
+            return part.target(column - range.start);
+        }
+        self.source(column)
+    }
+
+    fn add_part(&mut self, width: u16, part: Self) {
+        if let Some(cursor) = part.cursor {
+            self.cursor = Some(self.width + cursor);
+        }
+        self.padding &= part.padding;
+        let start = self.width;
+        self.width += width;
+        self.parts.push((start..self.width, part));
     }
 }
 
@@ -111,6 +142,8 @@ pub(crate) struct FittedView {
     pub offset: usize,
     pub max_offset: usize,
     pub native_offset: usize,
+    /// The independently overflowing application content. Chrome keeps its own wheel events.
+    scroll_body: Option<Rect>,
 }
 
 impl FittedView {
@@ -124,6 +157,11 @@ impl FittedView {
         let (source_height, source_width) = screen.size();
         if width == 0 || height == 0 || (source_width == width && source_height == height) {
             return None;
+        }
+        if (screen.alternate_screen() || screen.history_rows() == 0)
+            && let Some(view) = panels::fit(screen, height, width, offset)
+        {
+            return Some(view);
         }
         let history = screen.history_rows();
         // The common case never walks historic cells during a live repaint. Only an
@@ -237,6 +275,9 @@ impl FittedView {
             offset: bottom - top,
             max_offset: bottom + if include_history { 0 } else { history },
             native_offset,
+            scroll_body: screen
+                .alternate_screen()
+                .then_some(Rect::new(0, 0, width, height)),
         })
     }
 
@@ -253,13 +294,48 @@ impl FittedView {
     /// Only real cells of the live PTY have application mouse coordinates.
     pub fn source(&self, x: u16, y: u16) -> Option<Position> {
         let displayed = self.rows.get(usize::from(y))?;
-        if displayed.synthetic || x < displayed.text_start {
-            return None;
-        }
-        let (row, column) = displayed.source(x)?;
+        let (row, column) = displayed.target(x)?;
         let row = u16::try_from(row.checked_sub(self.history)?).ok()?;
         (row < self.source_size.0 && column < self.source_size.1)
             .then_some(Position::new(column, row))
+    }
+
+    pub(super) fn scrolls_at(&self, x: u16, y: u16) -> bool {
+        self.scroll_body
+            .is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    /// Wheel events belong to a region, including its unpainted padding. Clicks still
+    /// require the exact source cell. Never cross a panel boundary looking for a target.
+    pub(super) fn wheel_source(&self, x: u16, y: u16) -> Option<Position> {
+        if let Some(pos) = self.source(x, y) {
+            return Some(pos);
+        }
+        let row = self.rows.get(usize::from(y))?;
+        let (left, right) = row
+            .part(x)
+            .map_or((0, self.screen.size().1), |(r, _)| (r.start, r.end));
+        let find = |row: &ViewRow| {
+            (left..right)
+                .filter_map(|col| row.target(col).map(|(r, c)| (x.abs_diff(col), r, c)))
+                .min_by_key(|&(distance, _, _)| distance)
+                .and_then(|(_, r, c)| {
+                    Some(Position::new(
+                        c,
+                        u16::try_from(r.checked_sub(self.history)?).ok()?,
+                    ))
+                })
+        };
+        if let Some(pos) = find(row) {
+            return Some(pos);
+        }
+        let area = self
+            .scroll_body
+            .filter(|area| area.contains(Position::new(x, y)))?;
+        (area.y..area.bottom())
+            .filter_map(|r| find(self.rows.get(usize::from(r))?).map(|pos| (y.abs_diff(r), pos)))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, pos)| pos)
     }
 }
 
@@ -350,15 +426,34 @@ impl Layout {
     }
 
     fn push(&mut self, row: usize, source: &vt100::Row, previous: Option<&vt100::Row>) {
-        let cells = source.as_slice();
+        self.push_cells(
+            row,
+            source.as_slice(),
+            source.wrapped(),
+            previous.map(vt100::Row::as_slice),
+        );
+    }
+
+    fn push_cells(
+        &mut self,
+        row: usize,
+        cells: &[vt100::Cell],
+        wrapped: bool,
+        previous: Option<&[vt100::Cell]>,
+    ) {
         let cursor = self.cursor.filter(|&(y, _)| y == row).map(|(_, x)| x);
-        let end = if source.wrapped() {
+        let end = if wrapped {
             cells.len()
         } else {
             let ink = cells.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1);
-            ink.max(cursor.map_or(0, |x| usize::from(x) + 1))
+            let painted_edge = cells
+                .windows(2)
+                .rposition(|pair| pair[0].bgcolor() != pair[1].bgcolor())
+                .map_or(0, |i| i + 2);
+            ink.max(painted_edge)
+                .max(cursor.map_or(0, |x| usize::from(x) + 1))
         };
-        let cuts = if !self.continued && !source.wrapped() && end > usize::from(self.width) {
+        let cuts = if !self.continued && !wrapped && end > usize::from(self.width) {
             elastic_columns(cells, end, usize::from(self.width), cursor.map(usize::from))
         } else {
             Vec::new()
@@ -387,7 +482,7 @@ impl Layout {
             }
             x += usize::from(span);
         }
-        if !source.wrapped() {
+        if !wrapped {
             // Carry the application's trailing background and blank click targets into the view.
             let padding = (cells.len() - end).min(usize::from(self.width - self.line.width));
             self.line.append(row, end as u16..(end + padding) as u16);
@@ -411,13 +506,13 @@ impl Layout {
             // rows of the same panel can still share their vertical padding.
             if self.line.padding
                 && cells.iter().any(|c| c.bgcolor() != vt100::Color::Default)
-                && previous.is_none_or(|previous| previous.as_slice() != cells)
+                && previous != Some(cells)
             {
                 self.line.padding = false;
             }
             self.finish(false);
         }
-        self.continued = source.wrapped();
+        self.continued = wrapped;
     }
 }
 
@@ -473,7 +568,19 @@ fn elastic_runs(
         let space = blank(cell);
         let rule = matches!(
             cell.contents(),
-            "─" | "━" | "═" | "╌" | "╍" | "┄" | "┅" | "┈" | "┉"
+            "─" | "━"
+                | "═"
+                | "╌"
+                | "╍"
+                | "┄"
+                | "┅"
+                | "┈"
+                | "┉"
+                | "▀"
+                | "▄"
+                | "█"
+                | "▁"
+                | "▔"
         );
         i += 1;
         if !space && !rule {
@@ -481,7 +588,7 @@ fn elastic_runs(
         }
         while i < end
             && if space {
-                blank(&cells[i])
+                blank(&cells[i]) && cells[i].bgcolor() == cell.bgcolor()
             } else {
                 cells[i] == *cell
             }
@@ -513,6 +620,64 @@ mod tests {
     use super::*;
     use crate::selection::Selection;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn table_columns_wrap_together_beside_a_fixed_sidebar_on_small_and_large_viewers() {
+        let mut parser = vt100::Parser::new(12, 96, 0);
+        parser.process(b"\x1b[?1049h");
+        for y in 1..=12 {
+            parser.process(format!("\x1b[{y};73H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+        }
+        let description = "A long description stays inside its table cell";
+        let rule = |a, b, c| format!("  {a}{}{b}{}{c}", "─".repeat(46), "─".repeat(16));
+        for (y, row) in [
+            rule('┌', '┬', '┐'),
+            format!("  │{description:<46}│{:<16}│", "ready"),
+            rule('└', '┴', '┘'),
+        ]
+        .iter()
+        .enumerate()
+        {
+            parser.process(format!("\x1b[{};1H{row}", y + 1).as_bytes());
+        }
+        parser.process(b"\x1b[1;75H\x1b[44mContext\x1b[0m\x1b[12;1Hinput> ");
+        for width in [80, 140] {
+            let fit = FittedView::new(parser.screen(), 16, width, None, false).unwrap();
+            let sidebar = width - 24;
+            let lines: Vec<_> = fit.screen.rows(0, sidebar).collect();
+            let top = lines.iter().position(|r| r.contains('┌')).unwrap();
+            let bottom = lines.iter().position(|r| r.contains('└')).unwrap();
+            let edges = |s: &str, glyphs: &str| {
+                s.chars()
+                    .enumerate()
+                    .filter_map(|(x, c)| glyphs.contains(c).then_some(x))
+                    .collect::<Vec<_>>()
+            };
+            let walls = edges(&lines[top], "┌┬┐");
+            assert_eq!(walls.len(), 3);
+            assert_eq!(walls, edges(&lines[bottom], "└┴┘"));
+            let mut words = Vec::new();
+            for line in &lines[top + 1..bottom] {
+                assert_eq!(edges(line, "│"), walls);
+                words.extend(line.split('│').nth(1).unwrap().split_whitespace());
+            }
+            assert_eq!(words.join(" "), description);
+            let (y, _) = fit
+                .screen
+                .rows(sidebar, 24)
+                .enumerate()
+                .find(|(_, r)| r.contains("Context"))
+                .unwrap();
+            assert_eq!(
+                fit.source(sidebar + 2, y as u16),
+                Some(Position::new(74, 0))
+            );
+            assert_eq!(
+                fit.screen.cell(y as u16, width - 1).unwrap().bgcolor(),
+                vt100::Color::Idx(4)
+            );
+        }
+    }
 
     #[test]
     fn soft_wrapped_unicode_reflows_with_its_styles_links_and_copy_text() {

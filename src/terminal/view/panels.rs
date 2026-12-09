@@ -1,0 +1,656 @@
+//! Cursor-addressed screens can have several independent columns on the same physical row.
+//! Find continuous panel edges on the whole screen, then lay out text inside each region.
+
+use super::{FittedView, Layout, ViewRow, blank};
+use ratatui::layout::Rect;
+use std::ops::Range;
+
+struct Grid<'a> {
+    rows: Vec<&'a [vt100::Cell]>,
+    cursor: Option<(usize, u16)>,
+}
+
+struct Band {
+    rows: Range<usize>,
+    edges: Vec<usize>,
+}
+
+pub(super) fn fit(
+    screen: &vt100::Screen,
+    height: u16,
+    width: u16,
+    offset: Option<usize>,
+) -> Option<FittedView> {
+    let (h, w) = screen.size();
+    let grid = Grid {
+        rows: screen.visible_rows().map(vt100::Row::as_slice).collect(),
+        cursor: (!screen.hide_cursor()).then(|| {
+            let (y, x) = screen.cursor_position();
+            (usize::from(y), x.min(w - 1))
+        }),
+    };
+    let cols = 0..usize::from(w);
+    let full = 0..usize::from(h);
+    let band = grid.band();
+    if band.is_none()
+        && grid.composer(&full, &cols) == full.end
+        && !full.clone().any(|y| grid.table(y, &cols).is_some())
+    {
+        return None;
+    }
+
+    let band = band.unwrap_or_else(|| Band {
+        rows: full.clone(),
+        edges: vec![0, cols.end],
+    });
+    let mut header = grid.flow(0..band.rows.start, cols.clone(), width);
+    let mut footer = grid.flow(band.rows.end..full.end, cols, width);
+    // A short split must still have at least one row for the application.
+    let chrome = usize::from(height) - 1;
+    header.truncate(header.len().min(chrome.div_ceil(2)));
+    let footer_start = footer.len().saturating_sub(chrome - header.len());
+    footer.drain(..footer_start);
+    let space = usize::from(height) - header.len() - footer.len();
+    let sources: Vec<_> = band.edges.windows(2).map(|p| p[0]..p[1]).collect();
+    let sizes: Vec<_> = sources.iter().map(Range::len).collect();
+    let primary = sizes.iter().enumerate().max_by_key(|(_, n)| *n)?.0;
+    let mut scroll = PanelScroll::default();
+    let body = Rect::new(0, header.len() as u16, width, space as u16);
+    let min_side_by_side: usize = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &size)| size.min(if i == primary { 54 } else { 24 }))
+        .sum();
+    let mut body = if sources.len() > 1 && usize::from(width) < min_side_by_side {
+        // A phone-sized split reads stacked panels at full width. Put the active
+        // region last so its input stays visible. The other panels are in scrollback.
+        let active = grid
+            .cursor
+            .and_then(|(_, x)| sources.iter().position(|r| r.contains(&usize::from(x))))
+            .unwrap_or(primary);
+        let mut rows = Vec::new();
+        for i in (0..sources.len()).filter(|&i| i != active) {
+            let mut panel = grid.flow(band.rows.clone(), sources[i].clone(), width);
+            panel.retain(|row| !row.padding);
+            rows.extend(panel);
+        }
+        grid.main_panel(
+            &band.rows,
+            &sources[active],
+            body,
+            rows,
+            offset,
+            &mut scroll,
+        )
+    } else {
+        let widths = panel_widths(&sizes, width);
+        let mut rows: Vec<_> = (0..space).map(|_| ViewRow::new()).collect();
+        let mut x = 0;
+        for (i, (source, panel_width)) in sources.iter().zip(widths).enumerate() {
+            let region = Rect::new(x, body.y, panel_width, body.height);
+            let positioned = if i == primary {
+                grid.main_panel(&band.rows, source, region, Vec::new(), offset, &mut scroll)
+            } else {
+                let panel = grid.flow(band.rows.clone(), source.clone(), panel_width);
+                place(panel, space, None, false).0
+            };
+            for (row, part) in rows.iter_mut().zip(positioned) {
+                row.add_part(panel_width, part);
+            }
+            x += panel_width;
+        }
+        rows
+    };
+    header.append(&mut body);
+    header.append(&mut footer);
+    let rows = header;
+    let cursor = (offset.unwrap_or(0) == 0)
+        .then(|| {
+            rows.iter()
+                .zip(0..)
+                .find_map(|(row, y)| row.cursor.map(|x| (y, x)))
+        })
+        .flatten();
+    let displayed = screen.project(
+        height,
+        width,
+        cursor,
+        |y, x| rows[usize::from(y)].cell(x),
+        |y| rows[usize::from(y)].wrapped,
+    );
+    Some(FittedView {
+        screen: displayed,
+        rows,
+        source_size: (h, w),
+        history: 0,
+        requested_offset: offset,
+        offset: scroll.offset,
+        max_offset: scroll.max_offset,
+        native_offset: 0,
+        scroll_body: Some(scroll.area),
+    })
+}
+
+impl Grid<'_> {
+    /// A bottom input box has a continuous painted band around the cursor or a
+    /// vertical border in its left gutter. Only that box and its status rows
+    /// stay pinned. A cursor in an editor's document can scroll with the text.
+    fn composer(&self, rows: &Range<usize>, cols: &Range<usize>) -> usize {
+        let Some((y, x)) = self.cursor else {
+            return rows.end;
+        };
+        let x = usize::from(x);
+        if !rows.contains(&y) || !cols.contains(&x) || rows.end - y > rows.len().div_ceil(4).max(3)
+        {
+            return rows.end;
+        }
+        let cells = self.rows[y];
+        let color = cells[x].bgcolor();
+        let border = (cols.start..(cols.start + 5).min(x))
+            .find(|&c| matches!(cells[c].contents(), "┃" | "│" | "║"));
+        let boxed = |r: usize| {
+            let cells = self.rows[r];
+            border.is_some_and(|c| cells[c].contents() == self.rows[y][c].contents())
+                || (cells[x].bgcolor() == color
+                    && cells[cols.start].bgcolor() != color
+                    && cells[cols.clone()]
+                        .iter()
+                        .filter(|c| c.bgcolor() == color)
+                        .count()
+                        >= cols.len() / 2)
+        };
+        if !boxed(y) {
+            return rows.end;
+        }
+        (rows.start..y)
+            .rev()
+            .find(|&r| !boxed(r))
+            .map_or(rows.start, |r| r + 1)
+    }
+
+    fn main_panel(
+        &self,
+        rows: &Range<usize>,
+        cols: &Range<usize>,
+        area: Rect,
+        mut content: Vec<ViewRow>,
+        offset: Option<usize>,
+        scroll: &mut PanelScroll,
+    ) -> Vec<ViewRow> {
+        let input = self.composer(rows, cols);
+        let mut footer = self.flow(input..rows.end, cols.clone(), area.width);
+        let space = usize::from(area.height);
+        if footer.len() >= space {
+            // Even a very short split keeps the cursor inside the visible composer.
+            let available = space.saturating_sub(1);
+            let top = footer.len().saturating_sub(available).min(
+                footer
+                    .iter()
+                    .position(|r| r.cursor.is_some())
+                    .unwrap_or(usize::MAX),
+            );
+            footer = footer.into_iter().skip(top).take(available).collect();
+        }
+        content.extend(self.flow(rows.start..input, cols.clone(), area.width));
+        let height = space - footer.len();
+        let (mut visible, from_bottom, maximum) = place(content, height, offset, true);
+        scroll.area = Rect::new(area.x, area.y, area.width, height as u16);
+        scroll.offset = from_bottom;
+        scroll.max_offset = maximum;
+        visible.append(&mut footer);
+        visible
+    }
+    fn band(&self) -> Option<Band> {
+        let w = self.rows.first()?.len();
+        let h = self.rows.len();
+        let mut seams = Vec::new();
+        for x in 4..w.saturating_sub(3) {
+            let mut start = 0;
+            let mut longest = 0..0;
+            for (y, row) in self.rows.iter().enumerate() {
+                let edge = row[x - 1].bgcolor() != row[x].bgcolor()
+                    || matches!(row[x].contents(), "│" | "┃" | "║");
+                if !edge {
+                    start = y + 1;
+                } else if y + 1 - start > longest.len() {
+                    longest = start..y + 1;
+                }
+            }
+            if longest.len() >= h.div_ceil(2).max(4) {
+                seams.push((x, longest));
+            }
+        }
+        let (_, rows) = seams.iter().max_by_key(|(_, r)| r.len())?;
+        let rows = rows.clone();
+        let mut edges = vec![0];
+        for (x, run) in seams {
+            if run.start <= rows.start && run.end >= rows.end && x - edges.last()? >= 4 {
+                edges.push(x);
+            }
+        }
+        edges.push(w);
+        Some(Band { rows, edges })
+    }
+
+    fn flow(&self, rows: Range<usize>, cols: Range<usize>, width: u16) -> Vec<ViewRow> {
+        if cols.len() == usize::from(width) {
+            return rows
+                .map(|y| {
+                    let mut row = ViewRow::new();
+                    row.append(y, cols.start as u16..cols.end as u16);
+                    row.padding = self.rows[y][cols.clone()].iter().all(blank);
+                    row.cursor = self
+                        .cursor
+                        .filter(|&(r, x)| r == y && cols.contains(&usize::from(x)))
+                        .map(|(_, x)| x - cols.start as u16);
+                    row
+                })
+                .collect();
+        }
+        let mut result = Vec::new();
+        let mut y = rows.start;
+        while y < rows.end {
+            if let Some(edges) = self.table(y, &cols) {
+                let end = (y + 1..rows.end)
+                    .find(|&r| !self.table_row(r, &edges))
+                    .unwrap_or(rows.end);
+                self.draw_table(y..end, &cols, &edges, width, &mut result);
+                y = end;
+            } else if let Some(text) = self.prose(y, &cols) {
+                let mut lines = vec![(y, text)];
+                y += 1;
+                while y < rows.end {
+                    let Some(next) = self.prose(y, &cols) else {
+                        break;
+                    };
+                    let (_, previous) = lines.last().unwrap();
+                    let first_word = self.rows[y][next.clone()]
+                        .iter()
+                        .take_while(|c| !blank(c))
+                        .count();
+                    if next.start != previous.start
+                        || cols.end - previous.end
+                            > first_word + (next.start - cols.start).min(4) + 2
+                    {
+                        break;
+                    }
+                    lines.push((y, next));
+                    y += 1;
+                }
+                self.words(&lines, &cols, width, &mut result);
+            } else {
+                let cursor = self
+                    .cursor
+                    .filter(|(_, x)| cols.contains(&usize::from(*x)))
+                    .map(|(r, x)| (r, x - cols.start as u16));
+                let mut layout = Layout::new(width, cursor);
+                layout.push_cells(
+                    y,
+                    &self.rows[y][cols.clone()],
+                    false,
+                    y.checked_sub(1).map(|r| &self.rows[r][cols.clone()]),
+                );
+                for mut row in layout.rows {
+                    let shift = cols.start as u16;
+                    for run in &mut row.runs {
+                        run.cols = run.cols.start + shift..run.cols.end + shift;
+                    }
+                    if let Some((_, x)) = &mut row.fill {
+                        *x += shift;
+                    }
+                    if let Some((_, (_, x))) = &mut row.stretch {
+                        *x += shift;
+                    }
+                    result.push(row);
+                }
+                y += 1;
+            }
+        }
+        result
+    }
+
+    fn ink(&self, y: usize, cols: &Range<usize>) -> Option<Range<usize>> {
+        let cells = &self.rows[y][cols.clone()];
+        let first = cells.iter().position(|c| !blank(c))?;
+        let last = cells.iter().rposition(|c| !blank(c)).unwrap();
+        Some(cols.start + first..cols.start + last + 1)
+    }
+
+    fn prose(&self, y: usize, cols: &Range<usize>) -> Option<Range<usize>> {
+        let ink = self.ink(y, cols)?;
+        let cells = &self.rows[y][ink.clone()];
+        if self
+            .cursor
+            .is_some_and(|(r, c)| r == y && cols.contains(&usize::from(c)))
+            || !cells.iter().any(blank)
+            || cells.windows(2).any(|p| blank(&p[0]) && blank(&p[1]))
+            || cells.iter().any(|c| {
+                c.contents()
+                    .chars()
+                    .any(|c| ('\u{2500}'..='\u{259f}').contains(&c))
+            })
+        {
+            return None;
+        }
+        Some(ink)
+    }
+
+    fn words(
+        &self,
+        lines: &[(usize, Range<usize>)],
+        cols: &Range<usize>,
+        width: u16,
+        out: &mut Vec<ViewRow>,
+    ) {
+        let Some((first_y, first)) = lines.first() else {
+            return;
+        };
+        let left = cols.start;
+        let indent = (first.start - left).min(usize::from(width.saturating_sub(2))) as u16;
+        let make_row = |y: usize| {
+            let mut row = ViewRow::new();
+            row.padding = false;
+            row.append(y, left as u16..left as u16 + indent);
+            row.fill = blank(&self.rows[y][cols.end - 1]).then_some((y, (cols.end - 1) as u16));
+            row
+        };
+        let mut row = make_row(*first_y);
+        let mut separator = None;
+        for (y, ink) in lines {
+            let y = *y;
+            let cells = self.rows[y];
+            let mut x = ink.start;
+            while x < ink.end {
+                if blank(&cells[x]) {
+                    separator = Some((y, x));
+                    x += 1;
+                    continue;
+                }
+                let n = cells[x..ink.end]
+                    .iter()
+                    .position(blank)
+                    .unwrap_or(ink.end - x);
+                if row.width > indent && usize::from(row.width) + 1 + n > usize::from(width) {
+                    row.text_end = Some((row.width, true));
+                    row.wrapped = true;
+                    out.push(row);
+                    row = make_row(y);
+                    row.text_start = indent;
+                } else if let Some((r, c)) = separator
+                    && row.width > indent
+                {
+                    row.append(r, c as u16..c as u16 + 1);
+                }
+                separator = None;
+                let end = x + n;
+                while x < end {
+                    let span = if cells[x].is_wide() { 2 } else { 1 };
+                    if row.width + span > width && row.width > indent {
+                        row.text_end = Some((row.width, false));
+                        row.wrapped = true;
+                        out.push(row);
+                        row = make_row(y);
+                        row.text_start = indent;
+                    }
+                    if row.width + span <= width {
+                        row.append(y, x as u16..x as u16 + span);
+                    }
+                    x += usize::from(span);
+                }
+            }
+            // A space painted in the source gutter can represent a hard-wrapped word break.
+            separator = if ink.end < cols.end && blank(&cells[ink.end]) {
+                Some((y, ink.end))
+            } else {
+                cells[cols.clone()]
+                    .iter()
+                    .position(blank)
+                    .map(|i| (y, left + i))
+            };
+        }
+        out.push(row);
+    }
+
+    fn table(&self, y: usize, cols: &Range<usize>) -> Option<Vec<usize>> {
+        let cells = self.rows[y];
+        let ink = self.ink(y, cols)?;
+        if !matches!(
+            cells[ink.start].contents(),
+            "┌" | "╭" | "├" | "╔" | "╠" | "┏" | "┣"
+        ) || !matches!(
+            cells[ink.end - 1].contents(),
+            "┐" | "╮" | "┤" | "╗" | "╣" | "┓" | "┫"
+        ) {
+            return None;
+        }
+        let mut edges = vec![ink.start];
+        let interior = ink.start + 1..ink.end - 1;
+        for (x, cell) in interior.clone().zip(&cells[interior]) {
+            match cell.contents() {
+                "─" | "━" | "═" => (),
+                "┬" | "┼" | "╦" | "╬" | "┳" | "╋" => edges.push(x),
+                _ => return None,
+            }
+        }
+        edges.push(ink.end - 1);
+        (edges.len() >= 3 && edges.windows(2).all(|p| p[1] > p[0] + 1)).then_some(edges)
+    }
+
+    fn table_row(&self, y: usize, edges: &[usize]) -> bool {
+        edges.iter().all(|&x| {
+            matches!(
+                self.rows[y][x].contents(),
+                "│" | "┃"
+                    | "║"
+                    | "├"
+                    | "┼"
+                    | "┤"
+                    | "└"
+                    | "╰"
+                    | "┴"
+                    | "┘"
+                    | "╯"
+                    | "╠"
+                    | "╬"
+                    | "╣"
+                    | "╚"
+                    | "╩"
+                    | "╝"
+                    | "┣"
+                    | "╋"
+                    | "┫"
+                    | "┗"
+                    | "┻"
+                    | "┛"
+            )
+        })
+    }
+
+    fn draw_table(
+        &self,
+        rows: Range<usize>,
+        cols: &Range<usize>,
+        edges: &[usize],
+        width: u16,
+        out: &mut Vec<ViewRow>,
+    ) {
+        let fields: Vec<_> = edges.windows(2).map(|p| p[0] + 1..p[1]).collect();
+        let margin = edges[0] - cols.start;
+        let right = cols.end - edges.last().unwrap() - 1;
+        if usize::from(width) < edges.len() + fields.len() * 3 + margin + right {
+            for y in rows.filter(|&y| matches!(self.rows[y][edges[0]].contents(), "│" | "┃" | "║"))
+            {
+                for field in &fields {
+                    if let Some(ink) = self.ink(y, field) {
+                        let start = ink.start;
+                        self.words(&[(y, ink)], &(start..field.end), width, out);
+                    }
+                }
+            }
+            return;
+        }
+        let room = width - (edges.len() + margin + right) as u16;
+        let sizes: Vec<_> = fields
+            .iter()
+            .map(|f| {
+                rows.clone()
+                    .filter(|&y| matches!(self.rows[y][edges[0]].contents(), "│" | "┃" | "║"))
+                    .filter_map(|y| self.ink(y, f))
+                    .map(|r| r.len() + 2)
+                    .max()
+                    .unwrap_or(1)
+                    .min(f.len())
+            })
+            .collect();
+        let widths = panel_widths(&sizes, room);
+        for y in rows {
+            let cells = self.rows[y];
+            let border = !matches!(cells[edges[0]].contents(), "│" | "┃" | "║");
+            let mut columns = Vec::new();
+            for (field, &w) in fields.iter().zip(&widths) {
+                let mut lines = Vec::new();
+                if border {
+                    let mut rule = ViewRow::new();
+                    let x = field.start as u16;
+                    rule.append(y, x..x + 1);
+                    rule.stretch = Some((1..w, (y, x)));
+                    lines.push(rule);
+                } else if let Some(ink) = self.ink(y, field) {
+                    let left = ink.start.saturating_sub(1).max(field.start);
+                    self.words(
+                        &[(y, ink)],
+                        &(left..field.end),
+                        w.saturating_sub(1).max(1),
+                        &mut lines,
+                    );
+                }
+                columns.push(lines.into_iter());
+            }
+            let height = columns
+                .iter()
+                .map(ExactSizeIterator::len)
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            for _ in 0..height {
+                let mut line = ViewRow::new();
+                let mut gutter = ViewRow::new();
+                gutter.append(y, cols.start as u16..(edges[0] + 1) as u16);
+                line.add_part((margin + 1) as u16, gutter);
+                for ((column, &w), &edge) in columns.iter_mut().zip(&widths).zip(&edges[1..]) {
+                    let mut field = column.next().unwrap_or_else(ViewRow::new);
+                    let pad = edge - 1;
+                    if !border && blank(&cells[pad]) {
+                        field.fill = Some((y, pad as u16));
+                    }
+                    line.add_part(w, field);
+                    let mut wall = ViewRow::new();
+                    wall.append(y, edge as u16..edge as u16 + 1);
+                    line.add_part(1, wall);
+                }
+                let mut tail = ViewRow::new();
+                tail.append(y, (edges.last().unwrap() + 1) as u16..cols.end as u16);
+                line.add_part(right as u16, tail);
+                line.padding = false;
+                if let Some((r, c)) = self.cursor
+                    && r == y
+                {
+                    line.cursor = (0..width).find(|&x| line.target(x) == Some((r, c)));
+                }
+                out.push(line);
+            }
+        }
+    }
+}
+
+/// Keep a compact sidebar or numeric column at its natural width when possible.
+/// Comparable panes divide the remaining space in proportion to their source widths.
+fn panel_widths(sizes: &[usize], width: u16) -> Vec<u16> {
+    if sizes.iter().sum::<usize>() == usize::from(width) {
+        return sizes.iter().map(|&size| size as u16).collect();
+    }
+    let mut widths = vec![1; sizes.len()];
+    let mut remaining = usize::from(width);
+    let mut weight: usize = sizes.iter().sum();
+    let mut order: Vec<_> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| sizes[i]);
+    for (at, &i) in order.iter().enumerate() {
+        let count = order.len() - at;
+        let n = if count == 1 {
+            remaining
+        } else if sizes[i] * 2 <= sizes[*order.last().unwrap()] {
+            sizes[i].min(remaining / (count + 1)).max(1)
+        } else {
+            (remaining * sizes[i] / weight)
+                .max(1)
+                .min(remaining - count + 1)
+        };
+        widths[i] = n as u16;
+        remaining -= n;
+        weight -= sizes[i];
+    }
+    widths
+}
+
+#[derive(Default)]
+struct PanelScroll {
+    area: Rect,
+    offset: usize,
+    max_offset: usize,
+}
+
+fn place(
+    mut rows: Vec<ViewRow>,
+    height: usize,
+    offset: Option<usize>,
+    primary: bool,
+) -> (Vec<ViewRow>, usize, usize) {
+    // Collapse empty space inside the region before scrolling any content offscreen.
+    // Preserve individual paragraph breaks while longer gaps still have room to shrink.
+    let mut excess = rows.len().saturating_sub(height);
+    let mut before_blank = false;
+    rows.retain(|row| {
+        let blank = row.padding && row.cursor.is_none();
+        let discard = excess > 0 && blank && before_blank;
+        before_blank = blank;
+        if discard {
+            excess -= 1;
+        }
+        !discard
+    });
+    if rows.len() < height {
+        let cursor = rows.iter().position(|r| r.cursor.is_some());
+        let above_footer = cursor.filter(|&i| i >= rows.len() / 2).and_then(|i| {
+            (0..i)
+                .rev()
+                .find(|&j| rows[j].padding && rows[j].cursor.is_none())
+        });
+        let gap = above_footer.or_else(|| {
+            (1..rows.len())
+                .rev()
+                .find(|&i| rows[i - 1].padding && rows[i].padding)
+        });
+        let at = gap.unwrap_or(rows.len());
+        let mut filler = rows
+            .get(at.saturating_sub(1))
+            .filter(|r| r.padding)
+            .cloned()
+            .unwrap_or_else(ViewRow::new);
+        filler.synthetic = true;
+        rows.splice(at..at, std::iter::repeat_n(filler, height - rows.len()));
+    }
+    let bottom = rows.len().saturating_sub(height);
+    let top = match offset {
+        Some(amount) if primary || bottom > 0 => bottom.saturating_sub(amount),
+        _ if primary => rows
+            .iter()
+            .position(|r| r.cursor.is_some())
+            .map_or(bottom, |r| bottom.min(r)),
+        _ => 0,
+    };
+    (
+        rows.into_iter().skip(top).take(height).collect(),
+        bottom - top,
+        bottom,
+    )
+}

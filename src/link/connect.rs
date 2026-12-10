@@ -74,11 +74,18 @@ pub(super) fn dial(dirs: &Dirs, args: Vec<&str>) -> Result<()> {
     let mut label = None;
     let mut name = local_host_name();
     let mut grant = false;
+    let mut old_personal = None;
     while let Some(option) = args.next() {
         match option {
             "--as" => name = args.next().context("--as requires a peer label")?,
             "--label" => label = Some(args.next().context("--label requires a peer label")?),
             "--trust-work" => grant = true,
+            "--retire-personal" => {
+                old_personal = Some(
+                    args.next()
+                        .context("--retire-personal requires the old personal peer label")?,
+                )
+            }
             _ => bail!("unknown connect option {option:?}"),
         }
     }
@@ -86,9 +93,14 @@ pub(super) fn dial(dirs: &Dirs, args: Vec<&str>) -> Result<()> {
     if let Some(label) = label {
         label_valid(label)?;
     }
+    if let Some(old) = old_personal {
+        label_valid(old)?;
+        ensure!(grant, "--retire-personal requires --trust-work");
+    }
     let local = identity(dirs, name, grant)?;
+    let local_id = local.device.clone();
     let route = ssh_command(destination).map(str::to_owned);
-    let (_ssh, mut channel) = DialChild::setup(destination)?;
+    let (_ssh, mut channel) = DialChild::setup(destination, false)?;
     let peer = exchange(dirs, &mut channel, local, label, Some(&route))
         .with_context(|| format!("connecting to {destination}; check SSH key access and that the destination has the current Crit setup"))?;
     super::protocol::verify_ssh(dirs, &peer.device, grant)
@@ -101,16 +113,54 @@ pub(super) fn dial(dirs: &Dirs, args: Vec<&str>) -> Result<()> {
     if grant {
         println!("Work access is granted on both profiles.");
     }
+    if let Some(label) = old_personal {
+        let (_ssh, mut admin) = DialChild::setup(destination, true)?;
+        send(
+            &mut admin,
+            &Retirement {
+                host: peer.device,
+                replacement: local_id,
+                label: label.into(),
+            },
+        )?;
+        ensure!(
+            read::<bool, _, _>(&mut admin)?,
+            "the prior work grant was not retired"
+        );
+        println!(
+            "The personal peer {label} now has status-only Crit access on {}.",
+            peer.label
+        );
+    }
     Ok(())
 }
 
 pub(super) fn receive(dirs: &Dirs) -> Result<()> {
     let local = identity(dirs, local_host_name(), false)?;
-    let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let output = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let mut channel = Stream::new(input, output)?;
+    let mut channel = stdio()?;
     exchange(dirs, &mut channel, local, None, None)?;
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    host: DeviceId,
+    replacement: DeviceId,
+    label: String,
+}
+
+fn stdio() -> Result<Stream<std::fs::File, std::fs::File>> {
+    let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let output = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    Stream::new(input, output)
+}
+
+pub(super) fn retire(dirs: &Dirs) -> Result<()> {
+    let mut channel = stdio()?;
+    let request: Retirement = read(&mut channel)?;
+    dirs.retire_personal(&request.host, &request.replacement, &request.label)?;
+    send(&mut channel, &true)
 }
 
 fn identity(dirs: &Dirs, label: &str, grant: bool) -> Result<Endpoint> {

@@ -28,6 +28,7 @@ done
 [ "$#" = 2 ] || exit 92
 export HOME="$FIXTURES/$1" PATH=/usr/bin:/bin
 unset XDG_CONFIG_HOME XDG_STATE_HOME
+if [ -e "$HOME/break-serve" ] && [ "${2##* }" = serve ]; then exit 93; fi
 exec /bin/sh -c "$2"
 "#,
         )
@@ -174,4 +175,56 @@ fn setup_preserves_personal_settings_and_refuses_cross_profile_or_conflicting_pe
     assert!(!f.run(&air, &args).status.success());
     assert!(before == load(&host, "link.json"));
     assert!(changed == load(&air, "link.json"));
+}
+
+#[test]
+fn retire_only_the_named_personal_grant_after_the_replacement_ssh_route_works() {
+    let f = Fixture::new();
+    let host = f.profile("workbox", "work");
+    let old = f.profile("personal", "personal");
+    let new = f.profile("work", "work");
+    let invite = f.ok(&host, &["link", "invite", "MacBook"]);
+    f.ok(
+        &old,
+        &[
+            "link",
+            "pair",
+            "Workbox",
+            "--code",
+            invite.trim(),
+            "--ssh",
+            "workbox",
+        ],
+    );
+    f.ok(&host, &["link", "trust-work", "MacBook"]);
+    let old_id = load(&old, "link.json")["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let enabled = || load(&host, "work-access.json").get(&old_id).is_some();
+    let args = [
+        "link",
+        "connect",
+        "workbox",
+        "--as",
+        "MacBook Work",
+        "--trust-work",
+        "--retire-personal",
+        "MacBook",
+    ];
+    let stop = host.join("break-serve");
+    fs::write(&stop, "").unwrap();
+    assert!(!f.run(&new, &args).status.success());
+    assert!(enabled());
+    fs::remove_file(stop).unwrap();
+    let mut wrong = args;
+    wrong[7] = "MacBook Work";
+    assert!(!f.run(&new, &wrong).status.success());
+    assert!(enabled());
+    f.ok(&new, &args);
+    f.ok(&new, &args);
+    assert!(!enabled());
+    let grants = f.ok(&host, &["link", "trust-work"]);
+    assert!(grants.contains("MacBook: work access off"));
+    assert!(grants.contains("MacBook Work: trusted on both devices"));
 }

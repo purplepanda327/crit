@@ -341,6 +341,17 @@ pub(super) fn ssh_command(destination: &str) -> [&str; 7] {
 // SSH's noninteractive PATH often omits both user prefixes on macOS and Linux.
 fn ssh(destination: &str, operation: &str) -> Command {
     let mut cmd = Command::new("ssh");
+    // Apple OpenSSH can unlock this login's key from Keychain after Fast User Switching
+    // or a reboot. Other SSH builds on the Mac may not understand Apple's option.
+    #[cfg(target_os = "macos")]
+    cmd.args([
+        "-o",
+        "IgnoreUnknown=UseKeychain",
+        "-o",
+        "UseKeychain=yes",
+        "-o",
+        "AddKeysToAgent=yes",
+    ]);
     cmd.args([
         "-T",
         "-o",
@@ -388,9 +399,18 @@ impl DialChild {
         Self::spawn_command(command(argv), Stdio::null())
     }
 
-    pub(super) fn setup(destination: &str) -> Result<(Self, DialStream)> {
-        let (child, output, input) =
-            Self::spawn_command(ssh(destination, "__ssh-setup-v1"), Stdio::inherit())?;
+    pub(super) fn setup(destination: &str, retire: bool) -> Result<(Self, DialStream)> {
+        let (child, output, input) = Self::spawn_command(
+            ssh(
+                destination,
+                if retire {
+                    "__ssh-retire-v1"
+                } else {
+                    "__ssh-setup-v1"
+                },
+            ),
+            Stdio::inherit(),
+        )?;
         Ok((child, Stream::new(output, input)?))
     }
 

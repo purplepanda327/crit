@@ -770,6 +770,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
     match args.next().transpose()? {
         Some("connect") => connect::dial(&dirs()?, args.collect::<Result<Vec<_>>>()?),
         Some("__ssh-setup-v1") if args.len() == 0 => connect::receive(&dirs()?),
+        Some("__ssh-retire-v1") if args.len() == 0 => connect::retire(&dirs()?),
         Some("serve") if args.len() == 0 => {
             let input = io::stdin().as_fd().try_clone_to_owned()?;
             let output = io::stdout().as_fd().try_clone_to_owned()?;

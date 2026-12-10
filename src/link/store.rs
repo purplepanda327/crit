@@ -321,6 +321,41 @@ impl Dirs {
         self.set_work_access(peer, allow)
     }
 
+    /// Retire a legacy personal grant only after the named replacement has negotiated
+    /// mutual work access with this exact host. The personal status pairing survives.
+    pub(super) fn retire_personal(
+        &self,
+        host: &DeviceId,
+        replacement: &DeviceId,
+        label: &str,
+    ) -> Result<()> {
+        let _lock = self.config_lock()?;
+        let config = self.initialized()?;
+        ensure!(
+            config.work && config.device == *host,
+            "the destination work profile changed"
+        );
+        let successor = config
+            .peers
+            .iter()
+            .find(|p| p.device == *replacement && p.work)
+            .context("the replacement work identity is missing")?;
+        ensure!(
+            self.work_ready(successor)?,
+            "the replacement work login has not verified mutual access"
+        );
+        let old = config
+            .peers
+            .iter()
+            .find(|p| p.label == label)
+            .context("the old personal peer label was not found")?;
+        ensure!(
+            !old.work,
+            "select the old personal identity, not a work identity"
+        );
+        self.set_work_access(old, false)
+    }
+
     // Caller holds the profile lock and has checked this exact pairing.
     fn set_work_access(&self, peer: &Peer, allow: bool) -> Result<()> {
         if peer.work_trusted == allow {

@@ -137,6 +137,8 @@ LINKED ENVIRONMENTS
   From a matching login, crit link connect SSH_DEST establishes and checks a
   direct SSH connection. --trust-work grants mutual access to two work logins.
   --label names the remote peer and --as names this login on that peer.
+  --retire-personal LABEL retires an old personal grant on the destination
+  after the replacement work login verifies mutual access.
   The Mac installer in scripts/setup-mac.sh also sets up agents and SSH keys.
 
   For invite pairing, run crit link init once per profile; use --work in Workbox. Crit starts

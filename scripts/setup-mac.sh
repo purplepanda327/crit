@@ -2,7 +2,7 @@
 # Run from a checked-out Crit repository in the macOS account being set up.
 set -euo pipefail
 usage() {
-    echo 'Usage: ./scripts/setup-mac.sh personal|work [SSH_DEST] [--via DESKTOP_SSH] [--local] [--skip-agents] [--from-source]'
+    echo 'Usage: ./scripts/setup-mac.sh personal|work [SSH_DEST] [--via DESKTOP_SSH] [--retire-personal LABEL] [--local] [--skip-agents] [--from-source]'
     echo 'personal defaults to desktop. work defaults to workbox and grants access between the two work logins.'
 }
 die() { echo "crit setup: $*" >&2; exit 1; }
@@ -16,16 +16,20 @@ source_dir=$(cd "$(dirname "$0")/.." && pwd -P)
 dest=desktop
 [ "$profile" = personal ] || dest=workbox
 if [ "$#" -gt 0 ] && [[ $1 != -* ]]; then dest=$1; shift; fi
-via='' local_only=false agents=true from_source=false
+via='' retire_personal='' local_only=false agents=true from_source=false
 while [ "$#" -gt 0 ]; do
     case $1 in
         --via) [ "$#" -ge 2 ] || die '--via requires a Linux SSH login'; via=$2; shift 2 ;;
+        --retire-personal) [ "$#" -ge 2 ] && [ -n "$2" ] || die '--retire-personal requires the old Mac peer label'; retire_personal=$2; shift 2 ;;
         --local) local_only=true; shift ;;
         --skip-agents) agents=false; shift ;;
         --from-source) from_source=true; shift ;;
         *) die "Unknown option $1" ;;
     esac
 done
+if [ -n "$retire_personal" ]; then
+    [ "$profile" = work ] && ! "$local_only" || die '--retire-personal requires a connected work setup'
+fi
 if [ -n "$via" ]; then
     [ "$profile" = work ] && [ "$dest" = workbox ] && ! "$local_only" || die '--via provisions the workbox SSH alias for a work connection'
     [[ $via =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:@%-]*$ ]] || die 'Use an SSH alias or user@host for --via'
@@ -148,7 +152,7 @@ install_paths() {
         if ! grep -Fqx "$line" "$startup" 2>/dev/null; then printf '\n%s\n' "$line" >> "$startup"; fi
     fi
 }
-ssh_opts=(-T -o RemoteCommand=none -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=10)
+ssh_opts=(-T -o IgnoreUnknown=UseKeychain -o UseKeychain=yes -o AddKeysToAgent=yes -o RemoteCommand=none -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=10)
 ssh_ready() { ssh "${ssh_opts[@]}" -o BatchMode=yes "$dest" true </dev/null; }
 setup_ssh() {
     if ssh_ready 2>"$scratch/ssh-error"; then return; fi
@@ -161,7 +165,7 @@ setup_ssh() {
         if ! ssh_ready 2>/dev/null && [ -f "$HOME/.ssh/workbox" ]; then ssh-add --apple-use-keychain "$HOME/.ssh/workbox"; fi
     elif [ "$profile" = personal ]; then
         # First contact uses OpenSSH's normal interactive host-key check and the login's existing authentication.
-        ssh "${ssh_opts[@]}" -o AddKeysToAgent=yes -o UseKeychain=yes "$dest" true || die "Check the desktop SSH address and authenticate to $dest, then rerun setup."
+        ssh "${ssh_opts[@]}" "$dest" true || die "Check the desktop SSH address and authenticate to $dest, then rerun setup."
         if ! ssh_ready 2>/dev/null; then
             local key="$HOME/.ssh/id_ed25519"
             mkdir -p -m 700 "$HOME/.ssh"
@@ -188,7 +192,9 @@ if "$agents"; then install_agents; install_paths; fi
 if ! "$local_only"; then
     setup_ssh
     if [ "$profile" = work ]; then
-        "$crit" link connect "$dest" --label Workbox --as 'MacBook Work' --trust-work
+        set -- "$dest" --label Workbox --as 'MacBook Work' --trust-work
+        if [ -n "$retire_personal" ]; then set -- "$@" --retire-personal "$retire_personal"; fi
+        "$crit" link connect "$@"
     else
         "$crit" link connect "$dest" --label Linux --as MacBook
     fi

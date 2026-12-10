@@ -630,7 +630,8 @@ impl Window {
         let mut reader = pty.master.try_clone_reader().unwrap();
         let (tx, frames) = mpsc::channel();
         thread::spawn(move || {
-            let mut bytes = [0; 8192];
+            // Exercise frames split across reads, including between a job row and its footer.
+            let mut bytes = [0; 512];
             while let Ok(n) = reader.read(&mut bytes) {
                 if n == 0 || tx.send(bytes[..n].to_vec()).is_err() {
                     break;
@@ -708,15 +709,15 @@ impl Window {
 
     #[track_caller]
     fn click_text(&mut self, label: &str) {
-        let screen = self.screen.screen();
-        let (x, y) = screen
-            .rows(0, screen.size().1)
-            .enumerate()
-            .find_map(|(row, line)| {
-                line.split_once(label)
-                    .map(|(left, _)| (left.width() + 1, row + 1))
-            })
-            .unwrap_or_else(|| panic!("{label:?} absent: {}", screen.contents()));
+        let (x, y) = self.wait_for_frame(b"", label, Duration::from_secs(5), |screen| {
+            screen
+                .rows(0, screen.size().1)
+                .enumerate()
+                .find_map(|(row, line)| {
+                    line.split_once(label)
+                        .map(|(left, _)| (left.width() + 1, row + 1))
+                })
+        });
         self.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
     }
 

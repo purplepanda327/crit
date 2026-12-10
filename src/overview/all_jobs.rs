@@ -310,9 +310,9 @@ fn draw_row(frame: &mut Frame, row: Rect, job: Row<'_>, selected: bool, theme: T
     let class = if work { "work" } else { "personal" };
     let marker = if stale { " (stale)" } else { "" };
     let room = row.width.saturating_sub(2);
-    // Six separator cells and up to seven state cells in the full label.
-    let status = if usize::from(room) >= class.len() + 13 + marker.len() {
-        format!(" · {class} · {state}{marker}")
+    let full_status = format!(" · {class} · {state}{marker}");
+    let status = if usize::from(room) >= full_status.width() + 6 {
+        full_status
     } else {
         let class = if work { "W" } else { "P" };
         if stale {
@@ -321,16 +321,29 @@ fn draw_row(frame: &mut Frame, row: Rect, job: Row<'_>, selected: bool, theme: T
             format!(" {class} {state}")
         }
     };
-    let status_width = status.width() as u16;
-    let host = job.host();
-    let host_width = (room - status_width).min(host.width() as u16);
+    let status_width = room.min(status.width() as u16);
+    let available = room.saturating_sub(status_width);
+    let description = description.filter(|text| !text.is_empty());
+    // In a tiny pane the details already name the host. Give the row's only label
+    // to the chat. Elsewhere, keep a short hostname and share space with the chat.
+    let (label, description) = match description {
+        Some(name) if available <= 11 => (name, None),
+        _ => (job.host(), description),
+    };
+    let label_budget = description.map_or(available, |name| {
+        let both = available.saturating_sub(3);
+        (both / 2)
+            .max(8)
+            .max(both.saturating_sub(name.width() as u16))
+    });
+    let label_width = label_budget.min(label.width() as u16);
     let mut x = row.x + 2;
-    preview::middle(frame, Rect::new(x, row.y, host_width, 1), host, style);
-    x += host_width;
+    preview::middle(frame, Rect::new(x, row.y, label_width, 1), label, style);
+    x += label_width;
     write(frame, Rect::new(x, row.y, status_width, 1), &status, style);
     x += status_width;
-    if row.right() - x > 3
-        && let Some(description) = description.filter(|text| !text.is_empty())
+    if row.right().saturating_sub(x) > 3
+        && let Some(description) = description
     {
         write(frame, Rect::new(x, row.y, 3, 1), " · ", style);
         preview::middle(

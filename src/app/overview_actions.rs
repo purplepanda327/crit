@@ -870,6 +870,32 @@ mod tests {
     }
 
     #[test]
+    fn all_jobs_keeps_chat_names_visible_beside_a_long_device_name() {
+        let (mut app, _, _) = interaction_app();
+        let mut peers = linked_peers();
+        peers.truncate(1);
+        let host = &mut peers[0];
+        host.label = "開発用-MacBook-with-a-very-long-hostname-and-domain.example".into();
+        host.jobs[0].description = Some("One".into());
+        let mut second = host.jobs[0].clone();
+        second.id = format!("{:032x}", 2).parse().unwrap();
+        second.description = Some("Two".into());
+        host.jobs.push(second);
+        app.set_link_peers(peers);
+        let mut browser = Overview::open(&app);
+        key(&mut browser, &app, KeyCode::Char('a'));
+        for width in [24, 28, 42, 74, 160] {
+            let frame = render(&app, &browser, width, 22);
+            for name in ["One", "Two"] {
+                assert!(
+                    lines(&frame).any(|line| line.contains(name) && line.contains("running")),
+                    "missing {name} on its job row at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn work_actions_follow_the_selected_devices_current_trust_in_both_job_views() {
         let (mut app, _, _) = interaction_app();
         let peers = |trusted| {

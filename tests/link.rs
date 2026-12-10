@@ -2205,6 +2205,11 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     let (linux_checkout, mac_checkout) = linked_checkouts(&linux, &mac);
     seed_idle_claude(&linux, &linux_checkout, Some(LINUX_CHAT));
     seed_idle_claude(&mac, &mac_checkout, Some(MAC_CHAT));
+    fs::write(
+        mac.config.join("crit/device-name"),
+        "macbook-with-a-long-hostname-that-must-leave-room-for-job-names",
+    )
+    .unwrap();
     let workspace = linux.state.join("crit/workspace.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
     saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!("Draft");

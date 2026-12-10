@@ -34,6 +34,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// A new terminal can inherit Crit's environment. Only the original pane shares
+/// the POSIX session of its PTY supervisor.
+pub(crate) fn inside_crit_pane() -> bool {
+    std::env::var("CRIT_PANE_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .is_some_and(|pid| pid > 0 && pid == unsafe { libc::getsid(0) })
+}
+
 fn succeeded(output: Output, operation: &str) -> Result<Output> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

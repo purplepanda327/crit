@@ -180,6 +180,7 @@ fn persistent_workspace_cli_rejects_nested_or_malformed_launches_before_starting
             .env("PATH", profile.path())
             .env("CRIT_WINDOW_PID", "123")
             .env("CRIT_SESSION", "1")
+            .env("CRIT_PANE_PID", unsafe { libc::getsid(0) }.to_string())
             .args(args)
             .output()
             .unwrap()

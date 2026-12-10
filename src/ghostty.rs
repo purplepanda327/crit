@@ -143,7 +143,7 @@ pub(crate) fn is_outer_terminal() -> bool {
         && !term.starts_with("screen")
         && env::var_os("TMUX").is_none()
         && env::var_os("STY").is_none()
-        && env::var_os("CRIT_SESSION").is_none()
+        && !crate::terminal::inside_crit_pane()
 }
 
 pub fn install() -> Result<PathBuf> {

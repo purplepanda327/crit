@@ -736,14 +736,7 @@ fn run() -> Result<()> {
         .map(|command| command.to_str().unwrap_or_default())
     {
         None => {
-            // A fresh terminal can inherit CRIT_* from the launching shell. Only
-            // the original pane shares the session of its PTY supervisor.
-            if let Some(pane) = std::env::var("CRIT_PANE_PID")
-                .ok()
-                .and_then(|pid| pid.parse::<libc::pid_t>().ok())
-                && pane > 0
-                && unsafe { libc::getsid(0) } == pane
-            {
+            if terminal::inside_crit_pane() {
                 bail!(
                     "Crit is already open in this pane. Select a chat in the top row or press Ctrl+Shift+T to open a tab."
                 );

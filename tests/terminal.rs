@@ -1065,7 +1065,15 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     // Older workspaces inherit tmux's activity-based sizing and may have a local override.
     tmux_output(&["set-option", "-gw", "window-size", "latest"]);
     tmux_output(&["set-option", "-w", "-t", "=crit:", "window-size", "latest"]);
-    let mut smaller = Crit::start_at_size(home, home, &["attach"], &[], &env, (16, 90));
+    // A terminal opened by a Crit shell can inherit the original pane's markers.
+    let original_session = unsafe { libc::getsid(0) }.to_string();
+    let mut inherited = env.to_vec();
+    inherited.extend([
+        ("CRIT_WINDOW_PID", "123"),
+        ("CRIT_SESSION", "1"),
+        ("CRIT_PANE_PID", original_session.as_str()),
+    ]);
+    let mut smaller = Crit::start_at_size(home, home, &["attach"], &[], &inherited, (16, 90));
     smaller.drive(b"", |screen| screen.contains("pan-ready"));
     smaller.drive(b"SMALL\r", |screen| screen.contains("SMALL-LIVE-SHELL"));
     first.drive(b"", |screen| screen.contains("SMALL-LIVE-SHELL"));
@@ -1225,9 +1233,20 @@ fn ghostty_surface_colors_follow_focus_and_never_become_pane_input() {
 #[cfg(target_os = "macos")]
 #[test]
 fn ghostty_queries_only_the_direct_terminal() {
+    let original_pane = unsafe { libc::getsid(0) }.to_string();
     for (environment, direct) in [
         (
             vec![("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "ghostty")],
+            true,
+        ),
+        (
+            vec![
+                ("TERM", "xterm-ghostty"),
+                ("TERM_PROGRAM", "ghostty"),
+                ("CRIT_WINDOW_PID", "123"),
+                ("CRIT_SESSION", "1"),
+                ("CRIT_PANE_PID", original_pane.as_str()),
+            ],
             true,
         ),
         (

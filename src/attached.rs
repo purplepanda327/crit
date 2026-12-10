@@ -95,9 +95,7 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
                 _ => bail!("unknown attach option {arg:?}; use crit attach --help"),
             }
         }
-        if std::env::var_os("CRIT_WINDOW_PID").is_some()
-            && std::env::var_os("CRIT_SESSION").is_some()
-        {
+        if crate::terminal::inside_crit_pane() {
             bail!("a Crit pane is already open; run crit attach from another terminal");
         }
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {

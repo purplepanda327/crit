@@ -2882,6 +2882,35 @@ fn launching_crit_in_its_own_shell_keeps_one_workspace() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn long_runtime_and_sandbox_paths_still_open_a_shell_with_its_own_scratch() {
+    let home = tempfile::tempdir_in("/var/tmp").unwrap();
+    let deep = home.path().join("long-checkout-name-".repeat(7));
+    std::fs::create_dir(&deep).unwrap();
+    let path = deep.to_str().unwrap();
+    let mut crit = Crit::start_with_env(
+        home.path(),
+        home.path(),
+        &["--fresh", "--agent", "shell"],
+        &[],
+        &[("XDG_RUNTIME_DIR", path), ("CRIT_SANDBOX", path)],
+    );
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    let check = format!("case \"$TMPDIR\" in '{path}'/*) printf 'deep-%s\\n' scratch;; esac\r");
+    crit.drive(check.as_bytes(), |screen| screen.contains("deep-scratch"));
+    crit.writer.write_all(b"exit\r").unwrap();
+    crit.writer.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crit._child.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "Crit did not exit after the shell closed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn find_shortcut_reads_scrollback_and_escape_returns_to_the_same_live_shell() {
     let home = tempfile::tempdir().unwrap();

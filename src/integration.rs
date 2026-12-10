@@ -78,19 +78,18 @@ const ASSETS: &[(&str, &str)] = &[
 ];
 
 #[cfg(target_os = "linux")]
-const FINAL_SOCKET_BASE: Option<&str> = None;
+const FINAL_SOCKET_BASE: &str = "/var/tmp";
 #[cfg(not(target_os = "linux"))]
-const FINAL_SOCKET_BASE: Option<&str> = Some("/tmp");
+const FINAL_SOCKET_BASE: &str = "/tmp";
 
 pub fn start(tx: SyncSender<crate::event::Event>) -> Result<IntegrationServer> {
-    // An unusable XDG_RUNTIME_DIR (`su` without `-`, /run/user removed after logout) falls back
-    // to the temp dir instead of ending Crit.
+    // Pane scratch can live deep in a checkout. If neither the runtime directory nor
+    // TMPDIR fits a Unix socket, use a short base for the private integration directory.
     let bases: Vec<PathBuf> = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .into_iter()
-        .chain([std::env::temp_dir()])
-        .chain(FINAL_SOCKET_BASE.map(PathBuf::from))
+        .chain([std::env::temp_dir(), PathBuf::from(FINAL_SOCKET_BASE)])
         .collect();
     start_in(tx, &bases)
 }

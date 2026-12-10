@@ -343,9 +343,9 @@ AGENT RUNTIME
   OpenCode 2 panes use --standalone so their private server inherits Crit's
   launch-scoped plugin, checking identity and sandbox note, rather than a shared
   background service's environment. One managed package loads the server and
-  terminal plugin parts. Terminal settings stay in global cli.json and inherited
-  OPENCODE_CLI_CONFIG_CONTENT; Crit does not rewrite them. V1 tui.json(c) and
-  OPENCODE_TUI_CONFIG overlays are no longer used.
+  terminal plugin parts. Crit sets session.sidebar to hide in the OpenCode CLI
+  launch environment so the conversation and draft use the full pane. OpenCode
+  merges that setting with cli.json and other inherited terminal preferences.
 
 UPDATES
   The window owning the saved workspace (see RESTORE) checks enabled agents

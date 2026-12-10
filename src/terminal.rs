@@ -412,6 +412,15 @@ impl Session {
             builder.env("CRIT_PANE_LOW_PRIORITY", "1");
         }
         builder.env("TERM", "xterm-256color");
+        // A manually started OpenCode in a shell or another agent's terminal
+        // gets the same layout as a launched, resumed or offloaded OpenCode.
+        if kind != "remote" {
+            let inherited = std::env::var("OPENCODE_CLI_CONFIG_CONTENT").unwrap_or_default();
+            builder.env(
+                "OPENCODE_CLI_CONFIG_CONTENT",
+                integration::opencode_cli_layout(&inherited),
+            );
+        }
         builder.env("TERM_PROGRAM", "crit");
         builder.env("COLORTERM", "truecolor");
         builder.env("CRIT_WORKTREE", cwd);

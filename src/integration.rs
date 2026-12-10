@@ -464,6 +464,18 @@ fn parse_config(text: &str, source: &str) -> Result<Value> {
     Ok(value)
 }
 
+/// OpenCode merges this launch overlay with its own cli.json. It ignores malformed
+/// environment JSON; other programs opening a shell must still be able to start.
+pub(crate) fn opencode_cli_layout(inherited: &str) -> String {
+    let mut config =
+        parse_config(inherited, "OPENCODE_CLI_CONFIG_CONTENT").unwrap_or_else(|_| json!({}));
+    if !config["session"].is_object() {
+        config["session"] = json!({});
+    }
+    config["session"]["sidebar"] = json!("hide");
+    config.to_string()
+}
+
 fn add_plugin(config: &mut Value, plugin: &str) -> Result<()> {
     let plugins = config
         .as_object_mut()
@@ -2202,7 +2214,24 @@ mod tests {
     }
 
     #[test]
-    fn launch_uses_server_package_without_overriding_native_cli_settings() {
+    fn opencode_layout_overrides_only_the_sidebar() {
+        let original = r#"{ // personal or work CLI overlay
+            "theme": "nord", "tabs": {"mode":"on"},
+            "session": {"sidebar":"auto", "scrollbar":true}
+        }"#;
+        let parse =
+            |value: &str| serde_json::from_str::<Value>(&opencode_cli_layout(value)).unwrap();
+        assert_eq!(
+            parse(original),
+            json!({"theme":"nord","tabs":{"mode":"on"},"session":{"sidebar":"hide","scrollbar":true}})
+        );
+        for value in ["", "bad json", r#"{"session":null}"#] {
+            assert_eq!(parse(value), json!({"session":{"sidebar":"hide"}}));
+        }
+    }
+
+    #[test]
+    fn opencode_launch_uses_its_server_package() {
         let assets = tempfile::tempdir().unwrap();
         let (_, args, env) = launch(
             "opencode",
@@ -2227,9 +2256,7 @@ mod tests {
                 .unwrap()
                 .contains(&json!(file_url(assets.path()).unwrap()))
         );
-        assert!(!env.iter().any(
-            |(name, _)| name == "OPENCODE_TUI_CONFIG" || name == "OPENCODE_CLI_CONFIG_CONTENT"
-        ));
+        assert!(!env.iter().any(|(name, _)| name == "OPENCODE_TUI_CONFIG"));
         let manifest: Value = serde_json::from_str(
             ASSETS
                 .iter()

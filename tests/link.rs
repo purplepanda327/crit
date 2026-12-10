@@ -571,7 +571,7 @@ impl Window {
         if agent != "shell" {
             let path = bin.join(agent);
             fs::write(&path, format!(
-                "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.0; exit 0;; api) printf '%s\\n' '{{\"data\":[]}}'; exit 0;; esac\n\
+                "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.0-fixture; exit 0;; api) printf '%s\\n' '{{\"data\":[]}}'; exit 0;; esac\n\
                  printf '\\033]7501;state=working\\007{agent} pane ready\\n'\nexec /bin/sleep 30\n"
             )).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1681,7 +1681,7 @@ fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     fs::write(
         linux.home.join("bin/codex"),
         r#"#!/bin/sh
-case "$1" in --version) echo 2.0.0; exit 0;; esac
+case "$1" in --version) echo 2.0.0-fixture; exit 0;; esac
 /bin/stty -echo
 printf '\033]7501;state=idle\007'
 # Draw the initial PTY immediately, like the app. Subsequent input requests

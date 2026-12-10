@@ -330,6 +330,7 @@ pub enum Inbound {
         job: JobId,
         rows: u16,
         cols: u16,
+        viewer_dials: bool,
     },
     Close {
         request: RequestId,
@@ -630,6 +631,7 @@ impl Requests {
                         job: view.job,
                         rows: view.rows,
                         cols: view.cols,
+                        viewer_dials: view.viewer_dials,
                     },
                     Note::Close(close) => Inbound::Close {
                         request: close.request,
@@ -994,7 +996,13 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             stream::view(&dirs()?, &device.parse()?, &job.parse()?)
         }
         // Started by a window: its end of the stream that shows one of its panes elsewhere.
-        Some("stream") if (2..=4).contains(&args.len()) => {
+        Some("stream") => {
+            let mut args = args.peekable();
+            let listen = args.next_if(|arg| matches!(arg, Ok("--listen"))).is_some();
+            ensure!(
+                (2..=4).contains(&args.len()),
+                "invalid terminal stream arguments"
+            );
             let (device, stream) = (args.next().unwrap()?, args.next().unwrap()?);
             let job = args
                 .next()
@@ -1007,6 +1015,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                 &device.parse()?,
                 &stream.parse()?,
                 job.as_ref().map(|job| (job, path)),
+                listen,
             )
         }
         Some("project") => {

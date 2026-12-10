@@ -40,6 +40,9 @@ pub(super) struct View {
     pub job: JobId,
     pub rows: u16,
     pub cols: u16,
+    /// The viewer will open the transport. The host must listen even if it also has a route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer_dials: bool,
 }
 
 /// End the exact live pane that issued this attachment's token.

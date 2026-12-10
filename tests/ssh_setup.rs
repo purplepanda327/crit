@@ -28,7 +28,7 @@ done
 [ "$#" = 2 ] || exit 92
 export HOME="$FIXTURES/$1" PATH=/usr/bin:/bin
 unset XDG_CONFIG_HOME XDG_STATE_HOME
-if [ -e "$HOME/break-serve" ] && [ "${2##* }" = serve ]; then exit 93; fi
+if [ "${2##* }" = serve ] && { [ -e "$HOME/break-serve" ] || [ -e "$FIXTURES/break-serve-$1" ]; }; then exit 93; fi
 exec /bin/sh -c "$2"
 "#,
         )
@@ -123,6 +123,46 @@ fn ssh_setup_pairs_and_authenticates_both_work_logins_and_preserves_existing_key
         assert!(remote == load(&host, "link.json"));
     }
 }
+#[test]
+fn failed_route_replacement_preserves_the_working_route_and_local_grant() {
+    let f = Fixture::new();
+    let air = f.profile("mac-work", "work");
+    let host = f.profile("workbox", "work");
+    let alternate = "workbox-alternate";
+    symlink(&host, f.temp.path().join(alternate)).unwrap();
+    let stop = f.temp.path().join(format!("break-serve-{alternate}"));
+    let mut args = [
+        "link",
+        "connect",
+        "workbox",
+        "--label",
+        "Workbox",
+        "--trust-work",
+    ];
+    f.ok(&air, &args);
+    let original = load(&air, "link.json");
+    fs::write(&stop, "").unwrap();
+    args[2] = alternate;
+    for was_allowed in [true, false] {
+        if !was_allowed {
+            f.ok(&air, &["link", "trust-work", "--remove", "Workbox"]);
+        }
+        let before = f.ok(&air, &["link", "trust-work"]);
+        let failed = f.run(&air, &args);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("did not pass verification"));
+        assert!(load(&air, "link.json") == original);
+        assert_eq!(f.ok(&air, &["link", "trust-work"]), before);
+    }
+    fs::remove_file(stop).unwrap();
+    f.ok(&air, &args);
+    assert_eq!(load(&air, "link.json")["peers"][0]["command"][3], alternate);
+    assert!(
+        f.ok(&air, &["link", "trust-work"])
+            .contains("Workbox: trusted on both devices")
+    );
+}
+
 #[test]
 fn setup_preserves_personal_settings_and_refuses_cross_profile_or_conflicting_peers() {
     let f = Fixture::new();

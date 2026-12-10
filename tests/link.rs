@@ -1108,6 +1108,115 @@ fn launches(profile: &Profile) -> Vec<String> {
 }
 
 #[test]
+fn paired_devices_with_routes_in_both_directions_can_view_each_others_chats() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    pair(&mac, &linux, "Linux", "Mac");
+    // The saved routes after each login has run link connect to the other login.
+    let mut serve_on_mac = mac.argv();
+    serve_on_mac.push("serve".into());
+    let mut config = linux.config();
+    config["peers"][0]["command"] = json!(serve_on_mac);
+    fs::write(linux.config_path(), config.to_string()).unwrap();
+    let chat = "0190a7c4-3b1e-4c55-9f6a-2d1b6f0c8e11";
+    seed_idle_claude(&linux, &linux.home.join("one"), Some(chat));
+    seed_idle_claude(&mac, &mac.home.join("two"), Some(chat));
+
+    let mut owner = Window::open(&linux);
+    owner.drive(b"", "claude ready on linux");
+    let mut other = Window::open(&mac);
+    other.drive(b"", "claude ready on mac");
+    let patience = Duration::from_secs(15);
+    other.drive_within(b"", "Linux: one", patience);
+    other.click_top("Linux: one");
+    other.drive_within(b"", "claude ready on linux", patience);
+    other.drive(b"from-mac\r", "linux reply #1: from-mac");
+    owner.drive_within(b"", "Mac: two", patience);
+    owner.click_top("Mac: two");
+    owner.drive_within(b"", "claude ready on mac", patience);
+    owner.drive(b"from-linux\r", "mac reply #1: from-linux");
+    assert_eq!(launches(&linux).len(), 1);
+    assert_eq!(launches(&mac).len(), 1);
+}
+
+#[test]
+fn refusing_an_opencode_move_preserves_its_process_and_unsubmitted_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    let (source, destination) = linked_checkouts(&linux, &mac);
+    Window::seed(&linux, &source, "opencode");
+    Window::seed(&mac, &destination, "opencode");
+    let agent = linux.home.join("bin/opencode");
+    fs::write(&agent, r#"#!/bin/sh
+case "$1" in
+    --version) echo 2.0.0; exit 0 ;;
+    api) echo '{"data":[{"id":"ses_fixture","location":{"directory":"/fixture"},"time":{"updated":1}}]}'; exit 0 ;;
+esac
+echo $$ >> "$HOME/open-launches"
+printf '\033]7501;state=idle\007OpenCode ready in process %s\n' "$$"
+while IFS= read -r text; do printf 'process %s received [%s]\n' "$$" "$text"; done
+"#).unwrap();
+    let workspace = linux.state.join("crit/workspace.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+    saved["projects"][0]["workspaces"][0]["sessions"] =
+        json!([{"kind":"opencode","resume":"ses_fixture"},{"kind":"shell"}]);
+    fs::write(workspace, saved.to_string()).unwrap();
+    let mut owner = Window::open(&linux);
+    owner.drive(b"", "OpenCode ready");
+    let process = fs::read_to_string(linux.home.join("open-launches")).unwrap();
+    let mut other = Window::open(&mac);
+    other.drive(b"", "opencode pane ready");
+    await_status(&mac, "Linux · idle");
+    await_status(&linux, &format!("  Mac: {}", destination.display()));
+
+    owner.drive(b"unfinished", "unfinished");
+    owner.drive(b"\x1bOS", "Workspace overview");
+    owner.drive(b"m", "OpenCode chats cannot be moved yet");
+    owner.drive(b"\r", "Workspace overview");
+    owner.wait_for_frame(
+        b"\x1b",
+        "active OpenCode pane",
+        Duration::from_secs(5),
+        |screen| {
+            let text = screen.contents();
+            (text.contains("OpenCode ready") && !text.contains("Workspace overview")).then_some(())
+        },
+    );
+    let patience = Duration::from_secs(20);
+    other.drive(b"\x1bOS", "Workspace overview");
+    other.drive(b"]", "Linux · idle · opencode");
+    other.drive(b"j", "m moves the job here");
+    other.drive(b"m", "Move this job from Linux to this device?");
+    other.drive_within(b"y", "OpenCode chats cannot be moved yet", patience);
+    owner.drive(
+        b" draft\r",
+        &format!("process {} received [unfinished draft]", process.trim()),
+    );
+    assert_eq!(
+        fs::read_to_string(linux.home.join("open-launches")).unwrap(),
+        process
+    );
+
+    // Starting a fresh OpenCode on the peer still gives the requester an interactive view.
+    other.drive(b"\r", "opencode pane ready");
+    other.drive(b"\x1b[116;6u", "Linux · its checkout as it is");
+    other.drive(b"\x1b[A\x1b[A", "▎ Linux · its checkout as it is");
+    other.drive_within(b"\r", "OpenCode ready", patience);
+    other.drive(b"new chat\r", "received [new chat]");
+    assert_eq!(
+        fs::read_to_string(linux.home.join("open-launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn clicking_a_disconnected_viewer_retries_in_the_same_tab() {
     let temp = tempfile::tempdir().unwrap();
     let mac = Profile::new(temp.path(), "mac");

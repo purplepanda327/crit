@@ -447,7 +447,7 @@ impl Dirs {
             "the local Crit identity changed during setup"
         );
         let existing = remote.lookup(&config)?;
-        let mut peer = match existing {
+        let peer = match existing {
             Some(peer) => {
                 ensure!(
                     key.is_none_or(|k| secret_eq(k, &peer.key)),
@@ -472,13 +472,12 @@ impl Dirs {
                         Some(key) => key.to_owned(),
                         None => random_hex::<32>()?,
                     },
-                    command: None,
+                    // A new pair needs its original route to resume an interrupted key exchange.
+                    // An existing pair keeps its last route until verification succeeds.
+                    command: route.map(<[String]>::to_vec),
                 }
             }
         };
-        if let Some(route) = route {
-            peer.command = Some(route.to_vec());
-        }
         if existing != Some(&peer) {
             config.peers.retain(|p| p.device != remote.device);
             config.peers.push(peer.clone());
@@ -493,6 +492,45 @@ impl Dirs {
             self.set_work_access(&peer, true)?;
         }
         Ok(peer)
+    }
+
+    pub(super) fn confirm_ssh_route(
+        &self,
+        local: &DeviceId,
+        prior: &Peer,
+        route: &[String],
+        grant: bool,
+    ) -> Result<Peer> {
+        let _lock = self.config_lock()?;
+        let mut config = self.initialized()?;
+        ensure!(
+            config.device == *local,
+            "the local profile changed during SSH verification"
+        );
+        let peer = config
+            .peers
+            .iter_mut()
+            .find(|peer| {
+                peer.device == prior.device
+                    && peer.work == prior.work
+                    && secret_eq(&peer.key, &prior.key)
+            })
+            .context("the pairing changed during SSH verification")?;
+        ensure!(
+            peer.work_trusted == prior.work_trusted || (grant && peer.work_trusted),
+            "work access changed during SSH verification"
+        );
+        let mut confirmed = peer.clone();
+        if confirmed.command.as_deref() != Some(route) {
+            confirmed.command = Some(route.to_vec());
+            *peer = confirmed.clone();
+            write_json(&self.config_path(), &config, true)?;
+        }
+        if grant {
+            self.set_work_access(&confirmed, true)?;
+            confirmed.work_trusted = true;
+        }
+        Ok(confirmed)
     }
 
     pub fn invite(&self, label: &str, now: SystemTime) -> Result<String> {

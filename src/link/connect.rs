@@ -103,8 +103,8 @@ pub(super) fn dial(dirs: &Dirs, args: Vec<&str>) -> Result<()> {
     let (_ssh, mut channel) = DialChild::setup(destination, false)?;
     let peer = exchange(dirs, &mut channel, local, label, Some(&route))
         .with_context(|| format!("connecting to {destination}; check SSH key access and that the destination has the current Crit setup"))?;
-    super::protocol::verify_ssh(dirs, &peer.device, grant)
-        .context("the saved SSH link did not pass verification")?;
+    super::protocol::verify_ssh(dirs, &peer, &route, grant)
+        .context("the SSH route did not pass verification")?;
     println!(
         "Paired with {} ({}). Open Crit on both devices.",
         peer.label,
@@ -225,11 +225,9 @@ fn exchange<R: Read + AsRawFd, W: Write + AsRawFd>(
         route.is_none() || !remote.grant,
         "the SSH destination requested an unsolicited work grant"
     );
-    let grant = if route.is_some() {
-        local.grant
-    } else {
-        remote.grant
-    };
+    // The recipient must authorize the subsequent serving handshake. The caller
+    // commits its requested grant and any replacement route after that handshake.
+    let grant = route.is_none() && remote.grant;
     // With a complete pair both sides keep their keys. A single existing record repairs
     // an interrupted setup. Concurrent new connections elect the same key creator.
     let peer = if proof.is_some() && other.is_some() {

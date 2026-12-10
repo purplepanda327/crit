@@ -197,6 +197,10 @@ impl App {
             AgentKind::from_kind(&pane.kind).is_some_and(|agent| agent != AgentKind::Shell),
             "Only an agent's chat can move. A terminal stays on its device."
         );
+        anyhow::ensure!(
+            pane.kind != "opencode",
+            crate::chat_transfer::OPENCODE_MOVE_UNSUPPORTED
+        );
         anyhow::ensure!(live_link_pane(pane), "The session has ended");
         let state = ui::state_name(pane);
         let draining = self.link.as_ref().is_some_and(|w| w.drain.is_some());
@@ -765,8 +769,11 @@ impl App {
                     job,
                     rows,
                     cols,
+                    viewer_dials,
                 } => {
-                    if let Err(error) = self.view_for_peer(&request, &device, &job, (rows, cols)) {
+                    if let Err(error) =
+                        self.view_for_peer(&request, &device, &job, (rows, cols), viewer_dials)
+                    {
                         let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
                     }
                 }
@@ -1034,6 +1041,7 @@ impl App {
         device: &DeviceId,
         job: &JobId,
         size: (u16, u16),
+        viewer_dials: bool,
     ) -> Result<()> {
         let (slot, workspace, index, checkout) = self.authorized_hosted_pane(device, job)?;
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
@@ -1050,8 +1058,11 @@ impl App {
 
         let (socket, bridge) = UnixStream::pair()?;
         let mut cmd = Command::new(crate::platform::running_executable()?);
-        cmd.args(["link", "stream"])
-            .arg(device.to_string())
+        cmd.args(["link", "stream"]);
+        if viewer_dials {
+            cmd.arg("--listen");
+        }
+        cmd.arg(device.to_string())
             .arg(request.to_string())
             .arg(job.as_str());
         if checkout.is_absolute() {

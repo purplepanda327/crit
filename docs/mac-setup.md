@@ -33,6 +33,8 @@ It installs Crit into `~/.local/bin`, downloads the native Apple Silicon or Inte
 
 The Mac initiates SSH connections. The desktop’s SSH service must be reachable, and the destination login must have a current Crit binary and an enrolled profile. The Mac can leave Remote Login off. The installer verifies the saved SSH route with Crit’s actual protocol and, for work, checks mutual authorization. Rerunning setup preserves the pairing. Open a new Crit window in each environment and use **F4** to see its peer. `crit link status` shows connectivity while Crit is running. `crit link trust-work` shows the work grants.
 
+One SSH route supports live viewing in both directions. If you previously ran `crit link connect` from both devices, update Crit on both and open a new window on each. You can keep the existing pairing.
+
 ## Prepare another host
 
 For a Linux host with a Rust toolchain, from the same checkout run the following as the target login. Choose `work` for a dedicated work environment.

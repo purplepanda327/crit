@@ -239,6 +239,7 @@ fn join(
     config: &Config,
     pairing: &Pairing<'_>,
     stream: &RequestId,
+    dial: bool,
     mut refused: impl FnMut() -> Option<String>,
 ) -> Result<Joined> {
     let peer = pairing.peer;
@@ -249,7 +250,7 @@ fn join(
             .map(|error| error.to_string())
             .or_else(&mut refused)
     };
-    if peer.command.is_some() {
+    if dial {
         let timing = Timing {
             handshake: PATIENCE,
             ..Timing::DEFAULT
@@ -385,6 +386,7 @@ pub(super) fn bridge(
     device: &DeviceId,
     stream: &RequestId,
     job: Option<(&JobId, Option<&Path>)>,
+    listen: bool,
 ) -> Result<()> {
     let (config, peer) = control_peer(dirs, device)?;
     ensure!(
@@ -400,11 +402,17 @@ pub(super) fn bridge(
         reader,
         writer,
         _transport,
-    } = join(&config, &pairing, stream, || {
-        let mut fd = [pollfd(input.as_raw_fd(), 0)];
-        let closed = unsafe { libc::poll(fd.as_mut_ptr(), 1, 0) } > 0;
-        closed.then(|| "the pane closed".to_owned())
-    })?;
+    } = join(
+        &config,
+        &pairing,
+        stream,
+        peer.command.is_some() && !listen,
+        || {
+            let mut fd = [pollfd(input.as_raw_fd(), 0)];
+            let closed = unsafe { libc::poll(fd.as_mut_ptr(), 1, 0) } > 0;
+            closed.then(|| "the pane closed".to_owned())
+        },
+    )?;
     relay(input, writer, reader, output, &pairing)
 }
 
@@ -596,6 +604,7 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
     let pairing = Pairing::new(dirs, &peer)?;
     let stream = RequestId::random()?;
     let local_size = first_visible_size().context("this is not a terminal")?;
+    let viewer_dials = peer.command.is_some();
     println!("Connecting to {}…", peer.label);
     dirs.post(
         device,
@@ -606,6 +615,7 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             // The smallest valid request leaves a visible host at its native size.
             rows: 2,
             cols: 2,
+            viewer_dials,
         }),
         SystemTime::now(),
     )?;
@@ -620,7 +630,7 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             _ => None,
         })
     };
-    let joined = join(&config, &pairing, &stream, refused);
+    let joined = join(&config, &pairing, &stream, viewer_dials, refused);
     dirs.retract(device, &stream);
     let Joined {
         reader,

@@ -26,6 +26,7 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILES: usize = 16384;
 const INVALID: &str = "This chat package is damaged or was not made by Crit";
 const TOO_LARGE: &str = "This chat is too large to move";
+pub(crate) const OPENCODE_MOVE_UNSUPPORTED: &str = "OpenCode chats cannot be moved yet";
 
 /// Reads the chat `resume` of a `kind` pane whose agent was launched in `cwd`, for another device.
 pub fn pack(kind: &str, resume: &str, cwd: &Path) -> Result<Vec<(String, Vec<u8>)>> {
@@ -184,7 +185,7 @@ impl Store {
                     tmp: env::temp_dir(),
                 }
             }
-            "opencode" => bail!("OpenCode chats cannot be moved yet"),
+            "opencode" => bail!(OPENCODE_MOVE_UNSUPPORTED),
             _ => bail!("Chats of this agent cannot be moved"),
         })
     }

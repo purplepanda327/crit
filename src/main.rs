@@ -56,6 +56,7 @@ USAGE
   crit check exec [--repo PATH] -- PROGRAM [ARGS...]
   crit link [status]
   crit link init [--work]
+  crit link connect SSH_DEST [--label NAME] [--as NAME] [--trust-work]
   crit link invite LABEL
   crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
   crit link unpair LABEL
@@ -63,6 +64,7 @@ USAGE
   crit link project [--work|--remove] [PATH]
   crit link send LABEL [PATH]
   crit link serve
+  crit setup profile personal|work
   crit setup kitty|ghostty|agents|all
   crit keys
   crit sandbox [status|clean [--all]]
@@ -131,7 +133,13 @@ LINKED ENVIRONMENTS
   +N shows more chats. F4 shows Local and the names of directly paired
   devices. Use [ and ] to switch devices, or a to list all jobs.
 
-  Run crit link init once per profile; use --work in Workbox. Crit starts
+  Use crit setup profile personal or crit setup profile work once per OS login.
+  From a matching login, crit link connect SSH_DEST establishes and checks a
+  direct SSH connection. --trust-work grants mutual access to two work logins.
+  --label names the remote peer and --as names this login on that peer.
+  The Mac installer in scripts/setup-mac.sh also sets up agents and SSH keys.
+
+  For invite pairing, run crit link init once per profile; use --work in Workbox. Crit starts
   publishing a profile's jobs when it starts, so restart it once after init.
   On the receiving profile run crit link invite LABEL, then use its one-time
   CODE on the connecting profile. For example:
@@ -753,6 +761,9 @@ fn run() -> Result<()> {
         Some("keys") if positionals.len() == 1 => {
             print!("{}", keys::HELP);
             Ok(())
+        }
+        Some("setup") if positionals.len() == 3 && positionals[1] == "profile" => {
+            link::setup_profile(positionals[2].to_str().context("invalid profile kind")?)
         }
         Some("setup") if positionals.len() == 2 => {
             match positionals[1].to_str() {

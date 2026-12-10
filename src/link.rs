@@ -1,3 +1,4 @@
+mod connect;
 mod ownership;
 mod projects;
 mod protocol;
@@ -755,17 +756,20 @@ fn class(work: bool) -> &'static str {
     if work { "work" } else { "personal" }
 }
 
-pub fn cli(args: &[OsString]) -> Result<()> {
-    fn dirs() -> Result<Dirs> {
-        let config = crate::settings::Settings::path()?;
-        let config = config.parent().context("settings path has no parent")?;
-        Ok(Dirs::new(config, &crate::restore::state_directory()?))
-    }
+fn profile_dirs() -> Result<Dirs> {
+    let config = crate::settings::Settings::path()?;
+    let config = config.parent().context("settings path has no parent")?;
+    Ok(Dirs::new(config, &crate::restore::state_directory()?))
+}
 
+pub fn cli(args: &[OsString]) -> Result<()> {
+    use profile_dirs as dirs;
     let mut args = args
         .iter()
         .map(|arg| arg.to_str().context("link arguments must be UTF-8"));
     match args.next().transpose()? {
+        Some("connect") => connect::dial(&dirs()?, args.collect::<Result<Vec<_>>>()?),
+        Some("__ssh-setup-v1") if args.len() == 0 => connect::receive(&dirs()?),
         Some("serve") if args.len() == 0 => {
             let input = io::stdin().as_fd().try_clone_to_owned()?;
             let output = io::stdout().as_fd().try_clone_to_owned()?;
@@ -1047,6 +1051,36 @@ pub fn cli(args: &[OsString]) -> Result<()> {
         }
         _ => bail!("usage: crit link [status|init|invite|pair|unpair|trust-work|project|serve]"),
     }
+}
+
+/// Run once per OS login. A work identity and its launcher are configured together.
+pub fn setup_profile(kind: &str) -> Result<()> {
+    let work = match kind {
+        "personal" => false,
+        "work" => true,
+        _ => bail!("usage: crit setup profile personal|work"),
+    };
+    let dirs = profile_dirs()?;
+    dirs.initialize(work, hostname, true)?;
+    let path = crate::settings::Settings::path()?;
+    if work {
+        let settings = crate::settings::Settings {
+            enabled: vec![crate::intent::Agent::OpenCode],
+        };
+        if crate::settings::Settings::read_from(&path)? != settings {
+            settings.write_to(&path)?;
+        }
+    } else if !path.try_exists()? {
+        crate::settings::Settings {
+            enabled: crate::intent::Agent::ALL_AGENTS.to_vec(),
+        }
+        .write_to(&path)?;
+    }
+    println!(
+        "{} Crit profile ready. Open a new Crit window to use it.",
+        class(work)
+    );
+    Ok(())
 }
 
 fn hostname() -> Result<String> {

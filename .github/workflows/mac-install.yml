@@ -1,0 +1,57 @@
+name: Build Mac installer binaries
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked --test ssh_setup
+      - run: cargo +stable build --locked --release
+      - name: Package and smoke-test the installer in a fresh login directory
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          codesign --force --sign - target/release/crit
+          codesign --verify --strict target/release/crit
+          mkdir dist
+          asset="crit-macos-$ARCH.gz"
+          gzip -n -c target/release/crit > "dist/$asset"
+          (cd dist && shasum -a 256 "$asset" > "$asset.sha256")
+          bash tests/mac-installer.sh "$PWD/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          path: dist/*
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish binaries for this exact checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="mac-$GITHUB_SHA"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Crit for macOS (${GITHUB_SHA:0:8})" \
+            --notes "Native Apple Silicon and Intel builds for the Mac setup script in this commit." dist/*

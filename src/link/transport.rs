@@ -338,27 +338,41 @@ pub(super) fn ssh_command(destination: &str) -> [&str; 7] {
     ]
 }
 
+// SSH's noninteractive PATH often omits both user prefixes on macOS and Linux.
+fn ssh(destination: &str, operation: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "RemoteCommand=none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        destination,
+    ]);
+    // Only fixed operations from this module enter the remote shell command.
+    cmd.arg(format!(r#"/bin/sh -c 'for exe in "$HOME/.local/bin/crit" "$HOME/.cargo/bin/crit"; do if [ -x "$exe" ]; then exec "$exe" "$@"; fi; done; exec crit "$@"' crit link {operation}"#));
+    cmd
+}
+
 fn command(argv: &[String]) -> Command {
-    let mut command = Command::new(&argv[0]);
     if let Some(destination) = argv.get(3)
         && argv == ssh_command(destination)
     {
-        // Keep the binary channel intact even for an interactive SSH alias. Use an
-        // existing control socket when configured, but a disposable Crit child should
-        // never become the master for other sessions. Keepalives bound a silent outage
-        // on the terminal and file connections that outlive the status handshake.
-        command.args([
-            "-T",
-            "-o",
-            "RemoteCommand=none",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=3",
-        ]);
+        return ssh(destination, "serve");
     }
+    let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
 }
@@ -371,11 +385,24 @@ impl DialChild {
 
     /// The transport with its output and its input.
     pub fn spawn(argv: &[String]) -> Result<(Self, ChildStdout, ChildStdin)> {
+        Self::spawn_command(command(argv), Stdio::null())
+    }
+
+    pub(super) fn setup(destination: &str) -> Result<(Self, DialStream)> {
+        let (child, output, input) =
+            Self::spawn_command(ssh(destination, "__ssh-setup-v1"), Stdio::inherit())?;
+        Ok((child, Stream::new(output, input)?))
+    }
+
+    fn spawn_command(
+        mut command: Command,
+        stderr: Stdio,
+    ) -> Result<(Self, ChildStdout, ChildStdin)> {
         let mut child = Self(
-            command(argv)
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(stderr)
                 .process_group(0)
                 .spawn()
                 .context("starting link transport")?,

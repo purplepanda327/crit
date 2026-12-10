@@ -4,6 +4,8 @@ Crit is a Linux and macOS terminal workspace for coding agents and shells. Keep 
 
 ## Get started
 
+On a Mac, pull this checkout and run `./scripts/setup-mac.sh personal` in your personal login. In your separate work login, run `./scripts/setup-mac.sh work --via desktop`. The installer sets up Crit, the selected agents and an authenticated SSH link. It can also install locally while the desktop is off. [Mac setup and first-time SSH enrollment](docs/mac-setup.md)
+
 From the root of this checkout, install with a current stable Rust toolchain. Make sure Cargo’s bin directory is on your `PATH`.
 
 ```sh

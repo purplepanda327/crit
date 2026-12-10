@@ -28,6 +28,8 @@ In **F4**, **Local** opens this window’s project tree. Each directly paired pr
 
 ## Setup
 
+For matching personal or work logins, the Mac installer handles both ends of pairing. `crit link connect SSH_DEST` also works from an enrolled login and verifies the saved connection. Add `--trust-work` for mutual access between two work identities. The invite steps below also support mixed-profile pairings and custom transports. [Mac setup](mac-setup.md)
+
 1. On each profile run `crit link init` once. In Workbox, use `crit link init --work` instead. Crit starts publishing a profile’s jobs when it starts, so restart Crit once after this step.
 2. For each pairing, run `crit link invite LABEL` on the receiving profile. Use the name you want that profile to show for the connecting profile. The code works once and expires after ten minutes.
 3. Replace `CODE` with the new invite code and run the appropriate command on the connecting profile:

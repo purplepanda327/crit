@@ -447,6 +447,63 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
     }
 }
 
+/// Verify the saved dial command using the same authenticated greeting as a live window.
+pub(super) fn verify_ssh(dirs: &Dirs, id: &DeviceId, require_work: bool) -> Result<()> {
+    let config = dirs.config()?.context("link is not initialized")?;
+    let peer = config
+        .peers
+        .iter()
+        .find(|peer| peer.device == *id)
+        .context("link peer changed")?;
+    let (_child, mut stream) =
+        DialChild::start(peer.command.as_deref().context("no outgoing SSH route")?)?;
+    let control = greet(
+        dirs,
+        &config,
+        peer,
+        &mut stream,
+        Instant::now() + Duration::from_secs(20),
+        None,
+    )?;
+    ensure!(
+        !require_work || control,
+        "work access could not be verified on both profiles"
+    );
+    Ok(())
+}
+
+fn greet<R: Read + AsRawFd, W: Write + AsRawFd>(
+    dirs: &Dirs,
+    config: &Config,
+    peer: &Peer,
+    stream: &mut Stream<R, W>,
+    deadline: Instant,
+    stop: Option<&Stop>,
+) -> Result<bool> {
+    let request = encode(Outgoing::Hello {
+        version: VERSION,
+        device: &config.device,
+        key: &peer.key,
+        handoff: peer.can_control(config.work),
+        work_access: peer.work_trusted,
+    })?;
+    stream.send(&request, deadline, stop)?;
+    let response = decode(stream.receive(deadline, stop)?);
+    let Some(Incoming::Welcome {
+        device,
+        work,
+        handoff,
+        work_access,
+    }) = response
+    else {
+        bail!("link refused")
+    };
+    ensure!(device == peer.device && work == peer.work, "link refused");
+    let control = (!config.work && !peer.work) || (peer.work_trusted && work_access);
+    ownership::negotiated(dirs, peer, handoff && control)?;
+    Ok(control)
+}
+
 pub(super) fn dial(
     dirs: &Dirs,
     peer: &Peer,
@@ -460,27 +517,7 @@ pub(super) fn dial(
         ensure!(config.peers.contains(peer), "link peer changed");
         let (_child, mut stream) = DialChild::start(peer.command.as_deref().unwrap())?;
         let deadline = Instant::now() + timing.handshake;
-        let request = encode(Outgoing::Hello {
-            version: VERSION,
-            device: &config.device,
-            key: &peer.key,
-            handoff: peer.can_control(config.work),
-            work_access: peer.work_trusted,
-        })?;
-        stream.send(&request, deadline, stop)?;
-        let response = decode(stream.receive(deadline, stop)?);
-        let Some(Incoming::Welcome {
-            device,
-            work,
-            handoff,
-            work_access,
-        }) = response
-        else {
-            bail!("link refused")
-        };
-        ensure!(device == peer.device && work == peer.work, "link refused");
-        let control = (!config.work && !peer.work) || (peer.work_trusted && work_access);
-        ownership::negotiated(dirs, peer, handoff && control)?;
+        let control = greet(dirs, &config, peer, &mut stream, deadline, stop)?;
         let mut session = Session::new(dirs, peer.clone(), config.work, control, timing, now, stop);
         let result = session.exchange(&mut stream);
         seen_jobs = session.seen_jobs;

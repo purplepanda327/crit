@@ -318,6 +318,11 @@ impl Dirs {
             config.work || peer.work,
             "choose a pairing with a work profile"
         );
+        self.set_work_access(peer, allow)
+    }
+
+    // Caller holds the profile lock and has checked this exact pairing.
+    fn set_work_access(&self, peer: &Peer, allow: bool) -> Result<()> {
         if peer.work_trusted == allow {
             return Ok(());
         }
@@ -355,6 +360,15 @@ impl Dirs {
     }
 
     pub fn init(&self, work: bool, hostname: impl FnOnce() -> Result<String>) -> Result<()> {
+        self.initialize(work, hostname, false)
+    }
+
+    pub(super) fn initialize(
+        &self,
+        work: bool,
+        hostname: impl FnOnce() -> Result<String>,
+        reuse: bool,
+    ) -> Result<()> {
         if !work {
             ensure!(
                 hostname()? != "workbox",
@@ -362,7 +376,15 @@ impl Dirs {
             );
         }
         let _lock = self.config_lock()?;
-        ensure!(self.config()?.is_none(), "link is already initialized");
+        if let Some(config) = self.config()? {
+            ensure!(reuse, "link is already initialized");
+            ensure!(
+                config.work == work,
+                "this login already has a {} Crit identity; use the other OS login",
+                super::class(config.work)
+            );
+            return Ok(());
+        }
         let config = Config {
             device: DeviceId::try_from(random_hex::<16>()?)?,
             work,
@@ -371,6 +393,71 @@ impl Dirs {
             work_projects: Vec::new(),
         };
         write_json(&self.config_path(), &config, true)
+    }
+
+    /// Commit an SSH-authorized peer under the same lock as invite pairing and grants.
+    /// The endpoint that supplies the key commits first, so a retry can finish either side.
+    pub(super) fn save_ssh_peer(
+        &self,
+        local: &DeviceId,
+        remote: &super::connect::Endpoint,
+        key: Option<&str>,
+        route: Option<&[String]>,
+        grant: bool,
+    ) -> Result<Peer> {
+        let _lock = self.config_lock()?;
+        let mut config = self.initialized()?;
+        ensure!(
+            config.device == *local,
+            "the local Crit identity changed during setup"
+        );
+        let existing = remote.lookup(&config)?;
+        let mut peer = match existing {
+            Some(peer) => {
+                ensure!(
+                    key.is_none_or(|k| secret_eq(k, &peer.key)),
+                    "pairing keys disagree; review this peer with crit link status"
+                );
+                peer.clone()
+            }
+            None => {
+                let invites: Vec<Invite> = read_json(&self.invites_path())?.unwrap_or_default();
+                ensure!(
+                    !invites.iter().any(
+                        |i| i.label == remote.label && i.expires_ms > millis(SystemTime::now())
+                    ),
+                    "that peer label has an outstanding invite; choose another label or let the invite expire"
+                );
+                Peer {
+                    device: remote.device.clone(),
+                    label: remote.label.clone(),
+                    work: remote.work,
+                    work_trusted: false,
+                    key: match key {
+                        Some(key) => key.to_owned(),
+                        None => random_hex::<32>()?,
+                    },
+                    command: None,
+                }
+            }
+        };
+        if let Some(route) = route {
+            peer.command = Some(route.to_vec());
+        }
+        if existing != Some(&peer) {
+            config.peers.retain(|p| p.device != remote.device);
+            config.peers.push(peer.clone());
+            config.validate()?;
+            write_json(&self.config_path(), &config, true)?;
+        }
+        if grant {
+            ensure!(
+                config.work && peer.work,
+                "work access requires two work profiles"
+            );
+            self.set_work_access(&peer, true)?;
+        }
+        Ok(peer)
     }
 
     pub fn invite(&self, label: &str, now: SystemTime) -> Result<String> {
@@ -1238,7 +1325,7 @@ fn millis(now: SystemTime) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn hash(code: &str) -> String {
+pub(super) fn hash(code: &str) -> String {
     format!("{:x}", Sha256::digest(code.as_bytes()))
 }
 

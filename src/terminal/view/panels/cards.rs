@@ -73,7 +73,7 @@ impl Grid<'_> {
             let mut row = ViewRow::new();
             let left = self.source_row(y, cols.start..text.start);
             row.add_part(left.width, left);
-            row.add_part(room, part);
+            row.add_text_part(room, part);
             let right = self.source_row(y, text.end..cols.end);
             row.add_part(right.width, right);
             row.padding = padding;

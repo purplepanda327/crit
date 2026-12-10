@@ -10,6 +10,7 @@ mod centered;
 mod tabs;
 
 struct Grid<'a> {
+    screen: &'a vt100::Screen,
     rows: Vec<&'a [vt100::Cell]>,
     cursor: Option<(usize, u16)>,
 }
@@ -27,6 +28,7 @@ pub(super) fn fit(
 ) -> Option<FittedView> {
     let (h, w) = screen.size();
     let grid = Grid {
+        screen,
         rows: screen.visible_rows().map(vt100::Row::as_slice).collect(),
         cursor: (!screen.hide_cursor()).then(|| {
             let (y, x) = screen.cursor_position();
@@ -49,7 +51,7 @@ pub(super) fn fit(
         && band.is_none()
         && let Some((rows, scroll)) = grid.centered(height, width, offset)
     {
-        return Some(project(screen, width, rows, offset, scroll, None));
+        return Some(project(screen, width, rows, offset, scroll, None, 0..0));
     }
     if tabs.is_none()
         && band.is_none()
@@ -87,7 +89,13 @@ pub(super) fn fit(
         .enumerate()
         .map(|(i, &size)| size.min(if i == primary { 54 } else { 24 }))
         .sum();
-    let mut body = if sources.len() > 1 && usize::from(width) < min_side_by_side {
+    let side_by_side = sources.len() > 1 && usize::from(width) >= min_side_by_side;
+    let split_rows = if side_by_side {
+        body.y..body.bottom()
+    } else {
+        0..0
+    };
+    let mut body = if !side_by_side {
         // A phone-sized split reads stacked panels at full width. Put the active
         // region last so its input stays visible. The other panels are in scrollback.
         let active = grid
@@ -129,7 +137,15 @@ pub(super) fn fit(
     };
     header.append(&mut body);
     header.append(&mut footer);
-    Some(project(screen, width, header, offset, scroll, tab_controls))
+    Some(project(
+        screen,
+        width,
+        header,
+        offset,
+        scroll,
+        tab_controls,
+        split_rows,
+    ))
 }
 
 fn project(
@@ -139,6 +155,7 @@ fn project(
     offset: Option<usize>,
     scroll: PanelScroll,
     tab_controls: Option<u16>,
+    split_rows: Range<u16>,
 ) -> FittedView {
     let cursor = (offset.unwrap_or(0) == 0)
         .then(|| {
@@ -156,7 +173,7 @@ fn project(
     );
     FittedView {
         screen: displayed,
-        map: CellMap::Lines(rows),
+        map: CellMap::Lines { rows, split_rows },
         source_size: screen.size(),
         history: 0,
         requested_offset: offset,
@@ -275,6 +292,7 @@ impl Grid<'_> {
 
     fn source_row(&self, y: usize, cols: Range<usize>) -> ViewRow {
         let mut row = ViewRow::new();
+        row.wrapped = cols == (0..self.rows[y].len()) && self.screen.row_wrapped(y as u16);
         row.append(y, cols.start as u16..cols.end as u16);
         row.padding = self.rows[y][cols.clone()].iter().all(blank) || self.scrollbar_only(y, &cols);
         row.cursor = self
@@ -579,6 +597,29 @@ impl Grid<'_> {
         })
     }
 
+    /// Keep an insertion cell even when its field is empty or ends in typed spaces.
+    fn table_text(
+        &self,
+        y: usize,
+        field: &Range<usize>,
+        width: u16,
+        padding: usize,
+        out: &mut Vec<ViewRow>,
+    ) {
+        let caret = self
+            .cursor
+            .filter(|&(r, c)| r == y && field.contains(&usize::from(c)))
+            .map(|(_, c)| usize::from(c));
+        let Some(mut ink) = self.ink(y, field).or_else(|| caret.map(|c| c..c)) else {
+            return;
+        };
+        if let Some(caret) = caret {
+            ink.start = ink.start.min(caret);
+        }
+        let left = ink.start.saturating_sub(padding).max(field.start);
+        self.words(&[(y, ink)], &(left..field.end), width, self.cursor, out);
+    }
+
     fn draw_table(
         &self,
         rows: Range<usize>,
@@ -587,18 +628,44 @@ impl Grid<'_> {
         width: u16,
         out: &mut Vec<ViewRow>,
     ) {
+        // First reclaim blank terminal margins. A small table in the corner of
+        // a large PTY should keep its cells, borders and neighboring labels.
+        let mut used = edges[0]..edges.last().unwrap() + 1;
+        for y in rows.clone() {
+            if let Some(ink) = self.ink(y, cols) {
+                used.start = used.start.min(ink.start);
+                used.end = used.end.max(ink.end);
+            }
+        }
+        if let Some((y, x)) = self.cursor
+            && rows.contains(&y)
+            && cols.contains(&usize::from(x))
+        {
+            used.start = used.start.min(usize::from(x));
+            used.end = used.end.max(usize::from(x) + 1);
+        }
+        let cols = if usize::from(width) < cols.len() {
+            if used.len() <= usize::from(width) {
+                let left = used.end.saturating_sub(usize::from(width)).max(cols.start);
+                out.extend(rows.map(|y| self.source_row(y, left..left + usize::from(width))));
+                return;
+            }
+            &used
+        } else {
+            cols
+        };
         let fields: Vec<_> = edges.windows(2).map(|p| p[0] + 1..p[1]).collect();
         let margin = edges[0] - cols.start;
         let right = cols.end - edges.last().unwrap() - 1;
         if usize::from(width) < edges.len() + fields.len() * 3 + margin + right {
-            for y in rows.filter(|&y| matches!(self.rows[y][edges[0]].contents(), "│" | "┃" | "║"))
-            {
-                for field in &fields {
-                    if let Some(ink) = self.ink(y, field) {
-                        let start = ink.start;
-                        self.words(&[(y, ink)], &(start..field.end), width, None, out);
+            for y in rows {
+                self.table_text(y, &(cols.start..edges[0]), width, 0, out);
+                if matches!(self.rows[y][edges[0]].contents(), "│" | "┃" | "║") {
+                    for field in &fields {
+                        self.table_text(y, field, width, 0, out);
                     }
                 }
+                self.table_text(y, &(edges.last().unwrap() + 1..cols.end), width, 0, out);
             }
             return;
         }
@@ -628,15 +695,8 @@ impl Grid<'_> {
                     rule.append(y, x..x + 1);
                     rule.stretches.push((1..w, (y, x)));
                     lines.push(rule);
-                } else if let Some(ink) = self.ink(y, field) {
-                    let left = ink.start.saturating_sub(1).max(field.start);
-                    self.words(
-                        &[(y, ink)],
-                        &(left..field.end),
-                        w.saturating_sub(1).max(1),
-                        None,
-                        &mut lines,
-                    );
+                } else {
+                    self.table_text(y, field, w.saturating_sub(1).max(1), 1, &mut lines);
                 }
                 columns.push(lines.into_iter());
             }
@@ -760,7 +820,12 @@ fn place(
             .iter()
             .position(|r| r.cursor.is_some())
             .map_or(bottom, |r| bottom.min(r)),
-        _ => 0,
+        // An unfocused sidebar stays at the top. Reveal its own input when it
+        // has focus, moving only enough rows to bring the cursor into view.
+        _ => rows
+            .iter()
+            .position(|row| row.cursor.is_some())
+            .map_or(0, |row| (row + 1).saturating_sub(height)),
     };
     (
         rows.into_iter().skip(top).take(height).collect(),

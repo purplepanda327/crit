@@ -115,13 +115,25 @@ impl ViewRow {
     }
 
     fn target(&self, column: u16) -> Option<(usize, u16)> {
-        if self.synthetic || column < self.text_start {
+        if self.synthetic {
             return None;
         }
         if let Some((range, part)) = self.part(column) {
             return part.target(column - range.start);
         }
+        if column < self.text_start {
+            return None;
+        }
         self.source(column)
+    }
+
+    /// Decorations beside a single text region do not interrupt its logical line.
+    fn add_text_part(&mut self, width: u16, part: Self) {
+        self.wrapped = part.wrapped;
+        self.text_start = self.width + part.text_start;
+        let (end, space) = part.text_end.unwrap_or((width, false));
+        self.text_end = Some((self.width + end, space));
+        self.add_part(width, part);
     }
 
     fn add_part(&mut self, width: u16, part: Self) {
@@ -155,7 +167,11 @@ pub(crate) struct FittedView {
 }
 
 enum CellMap {
-    Lines(Vec<ViewRow>),
+    Lines {
+        rows: Vec<ViewRow>,
+        /// These rows have independently flowing side-by-side panels.
+        split_rows: Range<u16>,
+    },
     Grid(grid::GridView),
 }
 
@@ -290,7 +306,10 @@ impl FittedView {
         );
         Some(Self {
             screen: displayed,
-            map: CellMap::Lines(rows),
+            map: CellMap::Lines {
+                rows,
+                split_rows: 0..0,
+            },
             source_size: screen.size(),
             history,
             requested_offset: offset,
@@ -325,17 +344,43 @@ impl FittedView {
     }
 
     pub(super) fn selection(&self, selection: &mut crate::selection::Selection) {
-        if let CellMap::Lines(rows) = &self.map {
-            for (y, row) in rows.iter().enumerate() {
-                selection.set_text_range(y, row.text_start, row.text_end);
-            }
+        let CellMap::Lines { rows, split_rows } = &self.map else {
+            return;
+        };
+        let anchor = selection.anchor();
+        let panel = if split_rows.contains(&anchor.y) {
+            rows[usize::from(anchor.y)]
+                .part(anchor.x)
+                .map(|(range, _)| {
+                    Rect::new(
+                        range.start,
+                        split_rows.start,
+                        range.end - range.start,
+                        split_rows.end - split_rows.start,
+                    )
+                })
+        } else {
+            None
+        };
+        selection.set_panel(panel);
+        for (y, row) in rows.iter().enumerate() {
+            let (left, width, text) = if let Some(panel) = panel
+                && split_rows.contains(&(y as u16))
+                && let Some((_, part)) = row.part(panel.x)
+            {
+                (panel.x, panel.width, part)
+            } else {
+                (0, self.screen.size().1, row)
+            };
+            let (end, space) = text.text_end.unwrap_or((width, false));
+            selection.set_text_range(y, left + text.text_start, left + end, space, text.wrapped);
         }
     }
 
     /// Only real cells of the live PTY have application mouse coordinates.
     pub fn source(&self, x: u16, y: u16) -> Option<Position> {
         let (row, column) = match &self.map {
-            CellMap::Lines(rows) => rows.get(usize::from(y))?.target(x)?,
+            CellMap::Lines { rows, .. } => rows.get(usize::from(y))?.target(x)?,
             CellMap::Grid(grid) => grid.source(x, y)?,
         };
         let row = u16::try_from(row.checked_sub(self.history)?).ok()?;
@@ -362,7 +407,7 @@ impl FittedView {
         if let Some(pos) = self.source(x, y) {
             return Some(pos);
         }
-        let CellMap::Lines(rows) = &self.map else {
+        let CellMap::Lines { rows, .. } = &self.map else {
             return None;
         };
         let row = rows.get(usize::from(y))?;
@@ -904,6 +949,8 @@ mod tests {
             let parser = screen(sidebar);
             let fit = FittedView::new(parser.screen(), 28, width, None, None, false).unwrap();
             let mut lines = Vec::new();
+            let mut start = None;
+            let mut end = None;
             for (y, line) in fit.screen.rows(0, width).enumerate() {
                 if !line.starts_with("  ┃") {
                     continue;
@@ -925,8 +972,12 @@ mod tests {
                 if !text.is_empty() {
                     lines.push(text.to_string());
                 }
+                if let Some(x) = line.find("A shaded") {
+                    start = Some((line[..x].chars().count() as u16, y));
+                }
                 if let Some(x) = line.find("pane.") {
                     let x = line[..x].chars().count() as u16;
+                    end = Some((x + 4, y));
                     assert_eq!(fit.source(x, y), Some(Position::new(5, 7)));
                     let cell = fit.screen.cell(y, x).unwrap();
                     assert!(cell.bold());
@@ -938,6 +989,15 @@ mod tests {
                 format!("{first} pane. A separate paragraph.")
             );
             assert_eq!(lines.last().unwrap(), "A separate paragraph.");
+            if width != parser.screen().size().1 {
+                let (x, y) = start.unwrap();
+                let mut selection =
+                    Selection::new(1, Rect::new(0, 0, width, 28), &fit.screen, x, y);
+                fit.selection(&mut selection);
+                let (x, y) = end.unwrap();
+                selection.update(x, y);
+                assert_eq!(selection.text(), format!("{first} pane."));
+            }
             if width == 179 {
                 assert_eq!(lines[0], format!("{first} pane."));
             }
@@ -998,6 +1058,154 @@ mod tests {
             assert_eq!(
                 fit.screen.cell(y as u16, width - 1).unwrap().bgcolor(),
                 vt100::Color::Idx(4)
+            );
+        }
+    }
+
+    #[test]
+    fn tables_reclaim_empty_margins_and_keep_editable_fields_when_they_stack() {
+        for annotated in [false, true] {
+            let mut parser = vt100::Parser::new(16, 110, 0);
+            parser.process(b"\x1b[?1049h");
+            for (y, row) in [
+                format!("  ┌{}┬{}┐", "─".repeat(21), "─".repeat(10)),
+                format!("  │{:<21}│{:<10}│", " field value", " done"),
+                format!("  │{:<21}│{:<10}│", " flags", ""),
+                format!("  └{}┴{}┘", "─".repeat(21), "─".repeat(10)),
+            ]
+            .iter()
+            .enumerate()
+            {
+                parser.process(format!("\x1b[{};1H{row}", y + 1).as_bytes());
+            }
+            if annotated {
+                parser.process(b"\x1b[2;48HNOTE");
+            }
+            // The last two caret positions are in trailing spaces and an empty field.
+            for (native_y, native_x) in [(1, 6), (1, 18), (2, 28)] {
+                parser.process(format!("\x1b[{};{}H", native_y + 1, native_x + 1).as_bytes());
+                for width in [100, 80, 23, 7] {
+                    let fit =
+                        FittedView::new(parser.screen(), 16, width, None, None, false).unwrap();
+                    assert!(
+                        !fit.screen.hide_cursor(),
+                        "width {width}, caret ({native_x},{native_y})"
+                    );
+                    let (y, x) = fit.screen.cursor_position();
+                    assert_eq!(fit.source(x, y), Some(Position::new(native_x, native_y)));
+                    let lines: Vec<_> = fit.screen.rows(0, width).collect();
+                    if width >= 80 {
+                        assert_eq!(
+                            lines[..4],
+                            parser.screen().rows(0, width).take(4).collect::<Vec<_>>()
+                        );
+                    } else if width == 7 {
+                        assert!(lines.iter().all(|row| !row.contains('┌')));
+                    } else if !annotated {
+                        assert!(lines.iter().any(|row| row.contains('┌')));
+                    }
+                    if annotated {
+                        let (row, line) = lines
+                            .iter()
+                            .enumerate()
+                            .find(|(_, line)| line.contains("NOTE"))
+                            .unwrap();
+                        let column = line[..line.find("NOTE").unwrap()].chars().count();
+                        assert_eq!(
+                            fit.source(column as u16, row as u16),
+                            Some(Position::new(47, 1))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_panel_selection_copies_complete_words_and_plain_urls() {
+        let sentence = "please copy these words from the linked terminal";
+        let url =
+            "https://example.org/docs/reading-this-linked-terminal/across-two-different-viewports";
+        for side in [false, true] {
+            let source_width = if side { 142 } else { 110 };
+            let width = if side { 78 } else { 25 };
+            let body = Rect::new(0, 0, width, 20);
+            let mut parser = vt100::Parser::new(14, source_width, 0);
+            parser.process(b"\x1b[?1049h\x1b[?25l\x1b[44m   Chat   \x1b[0m +");
+            parser.process(format!("\x1b[4;3H{sentence}\x1b[6;3HVisit {url}").as_bytes());
+            if side {
+                for y in 2..=14 {
+                    parser.process(
+                        format!("\x1b[{y};111H\x1b[44m\x1b[K sidebar-item\x1b[0m").as_bytes(),
+                    );
+                }
+            }
+            let fit =
+                FittedView::new(parser.screen(), body.height, width, None, None, false).unwrap();
+            let lines: Vec<_> = fit.screen.rows(0, width).collect();
+            let find = |word: &str| {
+                lines
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, line)| {
+                        let x = line.find(word)?;
+                        Some((line[..x].chars().count() as u16, y as u16))
+                    })
+                    .unwrap()
+            };
+            let select = |x, y| {
+                let mut selection = Selection::new(1, body, &fit.screen, x, y);
+                fit.selection(&mut selection);
+                selection
+            };
+            let (x, y) = find("please");
+            let (end, last) = find("terminal");
+            let mut selection = select(x, y);
+            selection.update(end + 7, last);
+            assert_eq!(selection.text(), sentence);
+            let (x, y) = find("https");
+            let (end, last) = find("ports");
+            assert!(last > y);
+            let mut selection = select(end + 4, last);
+            assert_eq!(selection.link().as_deref(), Some(url));
+            selection.update(x, y);
+            assert_eq!(selection.text(), url);
+            if side {
+                for (_, highlight) in selection.rows() {
+                    assert!(highlight.end <= width - 24);
+                }
+                let (sidebar, y) = find("sidebar-item");
+                let mut across = select(x, y);
+                across.update(sidebar + 6, y);
+                assert!(across.text().ends_with("sidebar"));
+            }
+        }
+    }
+
+    #[test]
+    fn side_by_side_panels_reveal_the_focused_cursor_without_shifting_an_unfocused_sidebar() {
+        let mut parser = vt100::Parser::new(36, 120, 0);
+        parser.process(b"\x1b[?1049h");
+        for y in 1..=36 {
+            parser.process(
+                format!(
+                    "\x1b[{y};1Htranscript #{y}\x1b[{y};87H\x1b[44m\x1b[K sidebar item {y}\x1b[0m"
+                )
+                .as_bytes(),
+            );
+        }
+        for (native_y, native_x, first_item) in [(31, 90, 19), (4, 90, 1), (31, 4, 1)] {
+            parser.process(format!("\x1b[{};{}H", native_y + 1, native_x + 1).as_bytes());
+            let fit = FittedView::new(parser.screen(), 14, 88, None, None, false).unwrap();
+            assert!(!fit.screen.hide_cursor());
+            let (y, x) = fit.screen.cursor_position();
+            assert_eq!(fit.source(x, y), Some(Position::new(native_x, native_y)));
+            assert!(
+                fit.screen
+                    .rows(0, 88)
+                    .next()
+                    .unwrap()
+                    .ends_with(&format!("sidebar item {first_item}"))
             );
         }
     }

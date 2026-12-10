@@ -1,4 +1,4 @@
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use std::ops::Range;
 
 /// A frozen visible pane, not a copy of the session's scrollback. Output keeps
@@ -13,8 +13,16 @@ pub struct Selection {
     cols: u16,
     rows: u16,
     cells: Vec<vt100::Cell>,
-    ends: Vec<RowEnd>,
-    text_ranges: Vec<(u16, u16, bool)>,
+    lines: Vec<TextLine>,
+    panel: Option<Rect>,
+}
+
+#[derive(Clone, Copy)]
+struct TextLine {
+    start: u16,
+    end: u16,
+    space: bool,
+    ending: RowEnd,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,14 +42,14 @@ impl Selection {
         let rows = rows.min(body.height);
         let cols = cols.min(body.width);
         let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
-        let mut ends = Vec::with_capacity(usize::from(rows));
+        let mut lines = Vec::with_capacity(usize::from(rows));
         // vt100 gives every visible row at least the screen's width in cells.
         for row in screen.visible_rows().take(usize::from(rows)) {
             let mut source = row.cells();
             cells.extend(source.by_ref().take(usize::from(cols)).cloned());
             // Narrowed history retains its original width. The next visible
             // row cannot continue this one across a section that was hidden.
-            ends.push(match source.next() {
+            let ending = match source.next() {
                 Some(next)
                     if next.is_wide_continuation()
                         || next
@@ -54,6 +62,12 @@ impl Selection {
                 }
                 None if row.wrapped() => RowEnd::Wrapped,
                 _ => RowEnd::Line,
+            };
+            lines.push(TextLine {
+                start: 0,
+                end: cols,
+                space: false,
+                ending,
             });
         }
         let point = (
@@ -70,18 +84,63 @@ impl Selection {
             cols,
             rows,
             cells,
-            ends,
-            text_ranges: vec![(0, cols, false); usize::from(rows)],
+            lines,
+            panel: None,
         }
+    }
+
+    pub(crate) fn anchor(&self) -> Position {
+        Position::new(self.start.1, self.start.0)
+    }
+
+    pub(crate) fn set_panel(&mut self, panel: Option<Rect>) {
+        self.panel = panel.map(|area| area.intersection(Rect::new(0, 0, self.cols, self.rows)));
     }
 
     /// A fitted transcript paints its gutter and background at the viewer's
     /// width. Copy and link detection operate on the words inside those cells.
-    pub(crate) fn set_text_range(&mut self, row: usize, start: u16, end: Option<(u16, bool)>) {
-        if let Some(range) = self.text_ranges.get_mut(row) {
-            let (end, space) = end.unwrap_or((self.cols, false));
-            *range = (start, end, space);
+    pub(crate) fn set_text_range(
+        &mut self,
+        row: usize,
+        start: u16,
+        end: u16,
+        space: bool,
+        wrapped: bool,
+    ) {
+        if let Some(line) = self.lines.get_mut(row) {
+            line.start = start.min(self.cols);
+            line.end = end.min(self.cols);
+            line.space = space;
+            if line.ending != RowEnd::ClippedToken {
+                line.ending = if wrapped {
+                    RowEnd::Wrapped
+                } else {
+                    RowEnd::Line
+                };
+            }
         }
+    }
+
+    fn area(&self) -> Rect {
+        self.panel
+            .filter(|area| area.contains(Position::new(self.end.1, self.end.0)))
+            .unwrap_or(Rect::new(0, 0, self.cols, self.rows))
+    }
+
+    fn text_line(&self, row: u16) -> TextLine {
+        // A deliberate drag into a different panel selects physical screen rows.
+        if let Some(panel) = self.panel
+            && (panel.y..panel.bottom()).contains(&row)
+            && !panel.contains(Position::new(self.end.1, self.end.0))
+        {
+            return TextLine {
+                start: 0,
+                end: self.cols,
+                space: false,
+                ending: RowEnd::Line,
+            };
+        }
+        self.lines[usize::from(row)]
     }
 
     pub fn update(&mut self, x: u16, y: u16) {
@@ -106,10 +165,9 @@ impl Selection {
             })
     }
 
-    fn displayed_text(&self, row: u16, col: u16) -> &str {
-        let (start, end, space) = self.text_ranges[usize::from(row)];
-        if col < start || col >= end {
-            return if space && col == end { " " } else { "" };
+    fn displayed_text(&self, row: u16, col: u16, line: TextLine) -> &str {
+        if col < line.start || col >= line.end {
+            return "";
         }
         match self.cell(row, col) {
             Some(cell) if cell.is_wide_continuation() => "",
@@ -117,9 +175,11 @@ impl Selection {
             // A wide glyph wraps one cell early when it cannot fit across the edge.
             // That unused cell is not part of the text or a link carried to the next row.
             Some(_)
-                if col + 1 == self.cols
-                    && self.ends[usize::from(row)] == RowEnd::Wrapped
-                    && self.cell(row + 1, 0).is_some_and(vt100::Cell::is_wide) =>
+                if line.ending == RowEnd::Wrapped
+                    && col + 1 == self.area().right()
+                    && self
+                        .cell(row + 1, self.area().x)
+                        .is_some_and(vt100::Cell::is_wide) =>
             {
                 ""
             }
@@ -150,14 +210,19 @@ impl Selection {
     pub fn rows(&self) -> impl Iterator<Item = (&[vt100::Cell], Range<u16>)> {
         let ((top, left), (bottom, right)) = self.range();
         let (moved, cols) = (self.moved, self.cols);
+        let area = self.area();
         // `chunks` rejects a size of zero, and a snapshot without columns has no cells.
         self.cells
             .chunks(usize::from(cols).max(1))
             .zip(0..self.rows)
             .map(move |(cells, row)| {
                 let highlight = if moved && (top..=bottom).contains(&row) {
-                    let first = if row == top { left } else { 0 };
-                    let end = if row == bottom { right + 1 } else { cols };
+                    let first = if row == top { left } else { area.x };
+                    let end = if row == bottom {
+                        right + 1
+                    } else {
+                        area.right()
+                    };
                     first..end
                 } else {
                     0..0
@@ -172,13 +237,23 @@ impl Selection {
         if self.rows == 0 || self.cols == 0 {
             return text;
         }
+        let area = self.area();
         for row in start.0..=end.0 {
-            let first = if row == start.0 { start.1 } else { 0 };
-            let last = if row == end.0 { end.1 } else { self.cols - 1 };
+            let line = self.text_line(row);
+            let first = if row == start.0 { start.1 } else { area.x };
+            let last = if row == end.0 {
+                end.1
+            } else {
+                area.right() - 1
+            };
             for col in first..=last {
-                text.push_str(self.displayed_text(row, col));
+                text.push_str(self.displayed_text(row, col, line));
             }
-            if self.ends[usize::from(row)] != RowEnd::Wrapped || row == end.0 {
+            if line.ending == RowEnd::Wrapped && row != end.0 {
+                if line.space {
+                    text.push(' ');
+                }
+            } else {
                 text.truncate(text.trim_end_matches(' ').len());
                 if row != end.0 {
                     text.push('\n');
@@ -197,22 +272,31 @@ impl Selection {
         if let Some(uri) = self.cell(row, col)?.hyperlink() {
             return Some(uri.to_owned());
         }
+        let clicked = self.text_line(row);
+        if !(clicked.start..clicked.end).contains(&col) {
+            return None;
+        }
+        let area = self.area();
         let mut first = row;
-        while first > 0 && self.ends[usize::from(first - 1)] == RowEnd::Wrapped {
+        while first > area.y && self.text_line(first - 1).ending == RowEnd::Wrapped {
             first -= 1;
         }
         let mut last = row;
-        while last + 1 < self.rows && self.ends[usize::from(last)] == RowEnd::Wrapped {
+        while last + 1 < area.bottom() && self.text_line(last).ending == RowEnd::Wrapped {
             last += 1;
         }
         let mut line = String::new();
         let mut position = 0;
         for r in first..=last {
-            for c in 0..self.cols {
+            let text = self.text_line(r);
+            for c in area.x..area.right() {
                 if (r, c) == (row, col) {
                     position = line.len();
                 }
-                line.push_str(self.displayed_text(r, c));
+                line.push_str(self.displayed_text(r, c, text));
+            }
+            if text.space && r < last {
+                line.push(' ');
             }
         }
         let start = line[..position]
@@ -221,7 +305,7 @@ impl Selection {
         let end = line[position..]
             .find(link_separator)
             .map_or(line.len(), |i| position + i);
-        if end == line.len() && self.ends[usize::from(last)] == RowEnd::ClippedToken {
+        if end == line.len() && self.text_line(last).ending == RowEnd::ClippedToken {
             return None;
         }
         let token = &line[start..end];

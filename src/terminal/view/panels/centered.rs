@@ -68,7 +68,7 @@ impl Grid<'_> {
             let mut row = ViewRow::new();
             row.fill = margin.fill;
             row.add_part(left, margin.clone());
-            row.add_part(inner, part);
+            row.add_text_part(inner, part);
             header.push(row);
         }
         header.extend(std::iter::repeat_n(margin, free - top));

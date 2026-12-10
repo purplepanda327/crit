@@ -12,12 +12,29 @@ use std::{
 pub struct Settings {
     /// Picker order. The first enabled agent is also the default launch choice.
     pub enabled: Vec<Agent>,
+    #[serde(default, skip_serializing_if = "LinkedCodexView::is_native")]
+    pub linked_codex_view: LinkedCodexView,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkedCodexView {
+    #[default]
+    Native,
+    Mirror,
+}
+
+impl LinkedCodexView {
+    pub fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: vec![Agent::Omp, Agent::OpenCode],
+            linked_codex_view: LinkedCodexView::Native,
         }
     }
 }
@@ -125,6 +142,7 @@ mod tests {
 
         let work_settings = Settings {
             enabled: vec![Agent::OpenCode],
+            linked_codex_view: LinkedCodexView::Mirror,
         };
         work_settings.write_to(&work).unwrap();
         let settings = Settings::read_from(&work).unwrap();
@@ -133,7 +151,12 @@ mod tests {
         assert!(!settings.allows(Agent::Omp));
         assert!(settings.allows(Agent::Shell));
 
-        Settings { enabled: vec![] }.write_to(&host).unwrap();
+        Settings {
+            enabled: vec![],
+            ..Settings::default()
+        }
+        .write_to(&host)
+        .unwrap();
         assert_eq!(
             Settings::read_from(&host).unwrap().default_agent(),
             Agent::Shell
@@ -158,7 +181,8 @@ mod tests {
         Settings::default().write_to(&path).unwrap();
         assert!(
             Settings {
-                enabled: vec![Agent::Shell]
+                enabled: vec![Agent::Shell],
+                ..Settings::default()
             }
             .write_to(&path)
             .is_err()

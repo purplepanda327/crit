@@ -169,9 +169,10 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
         }
         let mut child = Command::new(&command[0]);
         #[cfg(target_os = "macos")]
-        crate::codex_chat::prepare_direct_pane(&mut child);
+        crate::codex_chat::prepare_direct_pane(&mut child, &command[1..]);
+        #[cfg(not(target_os = "macos"))]
+        child.args(&command[1..]);
         let error = child
-            .args(&command[1..])
             .env("CRIT_AGENT_PID", std::process::id().to_string())
             .env("CRIT_PANE_PID", pane)
             .env("CRIT_BIN", executable)

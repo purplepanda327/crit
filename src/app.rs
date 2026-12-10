@@ -11549,6 +11549,7 @@ mod tests {
         ] {
             Settings {
                 enabled: enabled.clone(),
+                ..Settings::default()
             }
             .write_to(&app.settings_path)
             .unwrap();

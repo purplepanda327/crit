@@ -40,6 +40,9 @@ pub(super) struct View {
     pub job: JobId,
     pub rows: u16,
     pub cols: u16,
+    /// Space for a private frontend. Legacy hosts still receive the minimum shared grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_size: Option<(u16, u16)>,
     /// The viewer will open the transport. The host must listen even if it also has a route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewer_dials: bool,
@@ -111,7 +114,12 @@ impl Note {
                         .is_none_or(|resume| !resume.is_empty() && text(resume, MAX_RESUME))
             }
             Self::Move(_) | Self::Close(_) => true,
-            Self::View(view) => (2..=1000).contains(&view.rows) && (2..=1000).contains(&view.cols),
+            Self::View(view) => {
+                super::stream::valid_size(view.rows, view.cols)
+                    && view
+                        .native_size
+                        .is_none_or(|(r, c)| super::stream::valid_size(r, c))
+            }
             Self::Result(answer) => text(&answer.text, MAX_TEXT),
         }
     }

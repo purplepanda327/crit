@@ -283,6 +283,8 @@ pub struct Session {
     pub program_unread: bool,
     pub message: Option<String>,
     pub resume: Option<String>,
+    /// The directory lives exactly as long as this dedicated pane. Its socket is host-local.
+    codex_backend: Option<tempfile::TempDir>,
     pub parser: Arc<Mutex<Parser>>,
     pub dirty: Arc<AtomicBool>,
     pub alive: Arc<AtomicBool>,
@@ -334,6 +336,9 @@ impl Session {
         // Every pane keeps its scratch in its workspace's directory in the sandbox. One that
         // cannot be made is no reason to refuse the pane: it then uses Crit's own temp folder.
         let scratch = sandbox.and_then(|sandbox| sandbox.workspace(cwd).ok());
+        let codex_backend = (kind == "codex" && command.is_none())
+            .then(|| codex_chat::viewport::directory().ok())
+            .flatten();
         let (program, args, extra_env) = if let Some((program, args)) = command {
             (program, args, Vec::new())
         } else if kind == "shell" {
@@ -442,6 +447,12 @@ impl Session {
         for (key, value) in extra_env {
             builder.env(key, value);
         }
+        if let Some(dir) = &codex_backend {
+            builder.env(
+                codex_chat::viewport::SOCKET_ENV,
+                codex_chat::viewport::socket(dir),
+            );
+        }
         builder.env("CRIT_WINDOW_PID", window.to_string());
         builder.env("CRIT_SESSION", id.to_string());
         builder.env("CRIT_BIN", executable);
@@ -476,7 +487,7 @@ impl Session {
         let wait_supervisor = supervisor.clone();
         let (input, queue) = std::sync::mpsc::sync_channel(INPUT_QUEUE);
         let mut responses = Responses::new(input.clone());
-        responses.track_codex = kind == "codex";
+        responses.track_codex = matches!(kind, "codex" | "codex-view");
         // Terminal queries and clipboard writes belong to the device running the program.
         responses.muted = kind == "remote";
         // Only Linux adopts agents from a shell. A shell title on other platforms
@@ -643,6 +654,7 @@ impl Session {
             program_unread: false,
             message: None,
             resume: initial_resume,
+            codex_backend,
             parser,
             dirty,
             alive,
@@ -679,18 +691,66 @@ impl Session {
         }
     }
 
-    /// Mirrors this pane to a viewer on another device, whose terminal has `size` rows and
-    /// columns. The socket carries the screen as it is and then what the program prints, and
-    /// brings back input to the program, each as the frames of
-    /// `link::stream`. Only the host's pane can resize the underlying program.
-    pub fn mirror(
+    pub(crate) fn view_on_peer(
+        &mut self,
+        device: &DeviceId,
+        size: (u16, u16),
+        native_size: Option<(u16, u16)>,
+        socket: UnixStream,
+        tx: SyncSender<Event>,
+    ) -> Result<()> {
+        ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
+        ensure!(!self.handoff_input_paused, "that job is moving");
+        ensure!(
+            native_size.is_none_or(|(r, c)| crate::link::stream::valid_size(r, c)),
+            "invalid native viewport size"
+        );
+        let native = if let Some((rows, cols)) = native_size
+            && let Some(backend) = self
+                .codex_backend
+                .as_ref()
+                .map(codex_chat::viewport::socket)
+            && codex_chat::viewport::listening(&backend)
+            && let Some(id) = self
+                .codex_identity()
+                .filter(|id| crate::native_chat::is_uuid(id))
+            && codex_chat::viewport::can_resume(&self.launch_cwd, &id)
+        {
+            let mut args = codex_chat::viewport::client_options(&backend);
+            args.extend(["resume".into(), id.clone()]);
+            // This transient frontend has no app tab, inventory entry, or workspace restore state.
+            let (events, _) = std::sync::mpsc::sync_channel(0);
+            Some(Session::spawn(
+                self.id,
+                "codex-view",
+                Some(Resume::Chat(&id)),
+                &self.launch_cwd,
+                Path::new(""),
+                events,
+                rows,
+                cols,
+                Some(("codex".into(), args)),
+                false,
+                None,
+            )?)
+        } else {
+            None
+        };
+        self.mirror(device, size, socket, tx, native)
+    }
+
+    /// A native client owns its PTY and resize stream. A cell mirror uses the owner's PTY.
+    fn mirror(
         &mut self,
         device: &DeviceId,
         size: (u16, u16),
         socket: UnixStream,
         tx: SyncSender<Event>,
+        mut native: Option<Session>,
     ) -> Result<()> {
-        use crate::link::stream::{DATA, RESIZE, read_frame, valid_size, write_frame};
+        use crate::link::stream::{
+            DATA, NATIVE_VIEW, RESIZE, frame_size, read_frame, valid_size, write_frame,
+        };
         ensure!(valid_size(size.0, size.1), "invalid viewer size");
         ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
         ensure!(!self.handoff_input_paused, "that job is moving");
@@ -700,6 +760,8 @@ impl Session {
         let connection = Arc::new(MirrorConnection {
             socket,
             closed: AtomicBool::new(false),
+            closing_job: AtomicBool::new(false),
+            thread: native.as_ref().and_then(|session| session.resume.clone()),
         });
         let write_connection = connection.clone();
         let write_tx = tx.clone();
@@ -713,7 +775,12 @@ impl Session {
                 }
                 write_connection.end(id, &write_tx);
             })?;
-        let input = self.input.clone();
+        let independent = native.is_some();
+        let surface = native.as_ref().unwrap_or(self);
+        let input = surface.input.clone();
+        let surface_parser = surface.parser.clone();
+        let surface_alive = surface.alive.clone();
+        let surface_size = surface.size;
         let read_connection = connection.clone();
         std::thread::Builder::new()
             .name(format!("pty-viewer-{id}"))
@@ -724,8 +791,13 @@ impl Session {
                         DATA if !payload.is_empty() => input
                             .try_send(Input::Bytes(std::mem::take(&mut payload)))
                             .is_ok(),
-                        // Older clients advertise their window size and release it when hidden.
-                        DATA | RESIZE => true,
+                        RESIZE => match (native.as_mut(), frame_size(&payload)) {
+                            (Some(surface), Some((rows, cols))) => {
+                                surface.resize(rows, cols).is_ok()
+                            }
+                            _ => true,
+                        },
+                        DATA => true,
                         _ => unreachable!("read_frame validated the frame kind"),
                     };
                     if !sent {
@@ -734,14 +806,31 @@ impl Session {
                 }
                 read_connection.end(id, &tx);
             })?;
-        let parser = self.parser.clone();
-        let mut parser = parser.lock();
-        ensure!(self.alive.load(Ordering::Acquire), "that job has ended");
+        let mut parser = surface_parser.lock();
+        ensure!(
+            self.alive.load(Ordering::Acquire) && surface_alive.load(Ordering::Acquire),
+            "that job has ended"
+        );
         ensure!(
             !connection.closed.load(Ordering::Acquire),
             "viewer disconnected"
         );
-        let mut shown = grid_marker(self.size);
+        ensure!(
+            connection.still_viewing(parser.callbacks()),
+            "the chat changed during attachment"
+        );
+        let mut owner = independent.then(|| self.parser.lock());
+        if let Some(owner) = &owner {
+            ensure!(
+                self.alive.load(Ordering::Acquire) && connection.still_viewing(owner.callbacks()),
+                "the hosted chat changed during attachment"
+            );
+        }
+        let mut shown = Vec::new();
+        if independent {
+            shown.extend_from_slice(NATIVE_VIEW);
+        }
+        shown.extend(grid_marker(surface_size));
         // Only this authenticated attachment receives its token, before any agent output.
         // An older viewer ignores the private OSC.
         write!(shown, "\x1b]7502;view;{close_token}\x07")?;
@@ -764,11 +853,25 @@ impl Session {
         }
         // Under the lock of the reader, so that the viewer misses no byte and gets none twice.
         let _ = output.try_send(shown.into());
+        if let Some(owner) = &mut owner {
+            owner.callbacks_mut().mirrors.push(Mirror {
+                device: device.clone(),
+                close_token: close_token.clone(),
+                output: output.clone(),
+                connection: connection.clone(),
+                role: MirrorRole::NativeOwner,
+            });
+        }
         parser.callbacks_mut().mirrors.push(Mirror {
             device: device.clone(),
             close_token,
             output,
             connection,
+            role: if independent {
+                MirrorRole::NativeClient
+            } else {
+                MirrorRole::Shared
+            },
         });
         Ok(())
     }
@@ -785,7 +888,9 @@ impl Session {
                 && &mirror.close_token == token
                 && !mirror.connection.closed.load(Ordering::Acquire)
         })?;
-        Some(ClosingView(mirrors.swap_remove(at)))
+        let mirror = mirrors.swap_remove(at);
+        mirror.connection.closing_job.store(true, Ordering::Release);
+        Some(ClosingView(mirror))
     }
 
     /// Available only after this viewer received its first frame from a supporting host.
@@ -2034,11 +2139,11 @@ impl Responses {
     /// The PTY reader and resizes share this queue under the parser lock. A slow viewer is
     /// disconnected rather than blocking either; an unmirrored pane never copies its output.
     fn mirror_output(&mut self, bytes: impl FnOnce() -> Arc<[u8]>) {
-        if !self.mirrors.is_empty() {
-            let bytes = bytes();
-            self.mirrors
-                .retain(|m| m.output.try_send(bytes.clone()).is_ok());
-        }
+        let bytes = std::cell::LazyCell::new(bytes);
+        self.mirrors.retain(|mirror| {
+            mirror.role == MirrorRole::NativeOwner
+                || mirror.output.try_send(Arc::clone(&bytes)).is_ok()
+        });
     }
 
     fn keyboard_flags(&self, alternate_screen: bool) -> u16 {
@@ -2054,9 +2159,18 @@ fn grid_marker((rows, cols): (u16, u16)) -> Vec<u8> {
 struct MirrorConnection {
     socket: UnixStream,
     closed: AtomicBool,
+    closing_job: AtomicBool,
+    thread: Option<String>,
 }
 
 impl MirrorConnection {
+    fn still_viewing(&self, responses: &Responses) -> bool {
+        self.thread
+            .as_ref()
+            .zip(responses.codex_title.as_ref())
+            .is_none_or(|(id, (title, _))| title.names(id))
+    }
+
     fn end(&self, session: u64, tx: &SyncSender<Event>) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             let _ = self.socket.shutdown(Shutdown::Both);
@@ -2070,6 +2184,14 @@ struct Mirror {
     close_token: RequestId,
     output: SyncSender<Arc<[u8]>>,
     connection: Arc<MirrorConnection>,
+    role: MirrorRole,
+}
+
+#[derive(PartialEq, Eq)]
+enum MirrorRole {
+    Shared,
+    NativeOwner,
+    NativeClient,
 }
 
 /// Keeps the requester's stream alive while the host removes the actual pane.
@@ -2100,7 +2222,11 @@ impl ClosingView {
 
 impl Drop for Mirror {
     fn drop(&mut self) {
-        let _ = self.connection.socket.shutdown(Shutdown::Both);
+        if self.role != MirrorRole::NativeClient
+            || !self.connection.closing_job.load(Ordering::Acquire)
+        {
+            let _ = self.connection.socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -2160,6 +2286,9 @@ impl vt100::Callbacks for Responses {
         let Some(hint) = codex_chat::Title::parse(bytes) else {
             return;
         };
+        // Reconnect to the newly selected thread after /new or /resume in either frontend.
+        self.mirrors
+            .retain(|m| m.connection.thread.as_ref().is_none_or(|id| hint.names(id)));
         let group = self
             .shell_pty
             .as_ref()
@@ -2813,7 +2942,9 @@ mod tests {
             let (socket, peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(timeout)).unwrap();
             let device = "1".repeat(32).parse().unwrap();
-            session.mirror(&device, size, socket, tx.clone()).unwrap();
+            session
+                .mirror(&device, size, socket, tx.clone(), None)
+                .unwrap();
             peer
         };
         let data = |peer: &UnixStream| {
@@ -2865,6 +2996,73 @@ mod tests {
     }
 
     #[test]
+    fn native_view_input_and_resizes_reach_only_its_frontend_and_detach_keeps_the_owner() {
+        use crate::link::stream::{
+            DATA, NATIVE_VIEW, RESIZE, read_frame, resize_frame, write_frame,
+        };
+        let (events, incoming) = std::sync::mpsc::sync_channel(32);
+        let mut owner = spawn_program("/bin/cat", &[], events.clone());
+        let (silent, _) = std::sync::mpsc::sync_channel(0);
+        let mut client = spawn_program(
+            "/bin/sh",
+            &["-c", "read -r line; stty size; exec sleep 30"],
+            silent,
+        );
+        client.resize(18, 52).unwrap();
+        let client_alive = client.alive.clone();
+        let (local, peer) = UnixStream::pair().unwrap();
+        let device = "1".repeat(32).parse().unwrap();
+        let timeout = Duration::from_secs(5);
+        peer.set_read_timeout(Some(timeout)).unwrap();
+        owner
+            .mirror(&device, (2, 2), local, events, Some(client))
+            .unwrap();
+        let mut frame = Vec::new();
+        assert_eq!(read_frame(&peer, &mut frame).unwrap(), Some(DATA));
+        assert!(
+            frame
+                .strip_prefix(NATIVE_VIEW)
+                .unwrap()
+                .starts_with(b"\x1b]7502;grid;18;52\x07")
+        );
+        owner.resize(40, 165).unwrap();
+        write_frame(&peer, RESIZE, &resize_frame(25, 64)).unwrap();
+        write_frame(&peer, DATA, b"typed-on-viewer\n").unwrap();
+        let mut received = Vec::new();
+        while !received.windows(5).any(|text| text == b"25 64") {
+            assert_eq!(read_frame(&peer, &mut frame).unwrap(), Some(DATA));
+            received.extend_from_slice(&frame);
+        }
+        assert!(!received.windows(6).any(|text| text == b"40;165"));
+        assert!(
+            !owner
+                .parser
+                .lock()
+                .screen()
+                .contents()
+                .contains("typed-on-viewer")
+        );
+        let size = owner.master.get_size().unwrap();
+        assert_eq!((size.rows, size.cols), (40, 165));
+        drop(peer);
+        loop {
+            if matches!(
+                incoming.recv_timeout(timeout).unwrap(),
+                Event::ViewClosed(1)
+            ) {
+                break;
+            }
+        }
+        owner.viewer_left();
+        let deadline = Instant::now() + timeout;
+        while client_alive.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "detached frontend survived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(owner.alive.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn attaching_mid_dialog_replays_both_buffers_scroll_regions_and_keyboard_stacks() {
         let (tx, _events) = std::sync::mpsc::sync_channel(32);
         let mut session = spawn_program("/bin/sleep", &["30"], tx.clone());
@@ -2877,7 +3075,7 @@ mod tests {
         let (socket, peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         session
-            .mirror(&"1".repeat(32).parse().unwrap(), (5, 18), socket, tx)
+            .mirror(&"1".repeat(32).parse().unwrap(), (5, 18), socket, tx, None)
             .unwrap();
         let mut snapshot = Vec::new();
         assert_eq!(
@@ -3321,7 +3519,7 @@ mod tests {
             let (socket, client) = UnixStream::pair().unwrap();
             client.set_read_timeout(Some(timeout)).unwrap();
             session
-                .mirror(&owner, (24, 80), socket, tx.clone())
+                .mirror(&owner, (24, 80), socket, tx.clone(), None)
                 .unwrap();
             let mut bytes = Vec::new();
             assert_eq!(read_frame(&client, &mut bytes).unwrap(), Some(DATA));

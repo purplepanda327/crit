@@ -769,11 +769,17 @@ impl App {
                     job,
                     rows,
                     cols,
+                    native_size,
                     viewer_dials,
                 } => {
-                    if let Err(error) =
-                        self.view_for_peer(&request, &device, &job, (rows, cols), viewer_dials)
-                    {
+                    if let Err(error) = self.view_for_peer(
+                        &request,
+                        &device,
+                        &job,
+                        (rows, cols),
+                        native_size,
+                        viewer_dials,
+                    ) {
                         let _ = requests.answer(&device, &request, false, &format!("{error:#}"));
                     }
                 }
@@ -1041,6 +1047,7 @@ impl App {
         device: &DeviceId,
         job: &JobId,
         size: (u16, u16),
+        native_size: Option<(u16, u16)>,
         viewer_dials: bool,
     ) -> Result<()> {
         let (slot, workspace, index, checkout) = self.authorized_hosted_pane(device, job)?;
@@ -1085,8 +1092,13 @@ impl App {
                 let _ = requests.answer(&peer, &request, false, &error);
             })?;
         let tx = self.tx.clone();
-        self.project_mut(slot).workspaces[workspace].sessions[index]
-            .mirror(device, size, socket, tx)
+        self.project_mut(slot).workspaces[workspace].sessions[index].view_on_peer(
+            device,
+            size,
+            native_size,
+            socket,
+            tx,
+        )
     }
 
     fn close_for_peer(

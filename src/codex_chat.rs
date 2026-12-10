@@ -1,6 +1,7 @@
 use crate::{integration::Launch, native_chat::is_uuid};
 mod checkpoint;
 mod turn;
+pub(crate) mod viewport;
 use anyhow::{Context, Result, ensure};
 pub(crate) use checkpoint::prepare_checkpoint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -63,12 +64,22 @@ pub fn run(args: &[OsString]) -> Result<()> {
         .iter()
         .map(|arg| arg.to_str().context("invalid Codex argument"))
         .collect::<Result<Vec<_>>>()?;
+    let mut command = Command::new(&binary);
     let options = if crate::link::portable_checkout(&env::current_dir()?) {
-        managed_local_options(&binary, &parsed)
+        if let Some(endpoint) = viewport::start(&binary, &parsed) {
+            viewport::client_options(&endpoint)
+        } else {
+            managed_local_options(&binary, &parsed)
+        }
     } else {
         shell_args(&binary, &parsed)
     };
-    Err(Command::new(&binary).args(options).args(args).exec().into())
+    Err(command
+        .env_remove(viewport::SOCKET_ENV)
+        .args(options)
+        .args(args)
+        .exec()
+        .into())
 }
 
 fn managed_local_options(binary: &Path, args: &[&str]) -> Vec<String> {
@@ -82,10 +93,15 @@ fn managed_local_options(binary: &Path, args: &[&str]) -> Vec<String> {
 }
 
 fn supports_no_daemon(binary: &Path) -> bool {
+    supports_option(binary, b"--no-daemon")
+}
+
+fn supports_option(binary: &Path, option: &[u8]) -> bool {
     let help = crate::terminal::output_within(
         Command::new(binary)
             .arg("--help")
-            .env_remove(DIRECT_CODEX_PANE),
+            .env_remove(DIRECT_CODEX_PANE)
+            .env_remove(viewport::SOCKET_ENV),
         "check Codex local backend",
         Duration::from_secs(2),
     );
@@ -94,18 +110,39 @@ fn supports_no_daemon(binary: &Path) -> bool {
             && output
                 .stdout
                 .split(|b| b.is_ascii_whitespace())
-                .any(|word| word == b"--no-daemon")
+                .any(|word| word == option)
     })
 }
 
 /// Called in the supervised pane child, before appending its original native arguments.
 /// Project discovery and the bounded CLI probe both run outside the window's UI thread.
-#[cfg(target_os = "macos")]
-pub(crate) fn prepare_direct_pane(command: &mut Command) {
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn prepare_direct_pane(command: &mut Command, args: &[OsString]) {
     let dedicated = env::var_os(DIRECT_CODEX_PANE).is_some_and(|value| value == "1");
-    prepare_direct_options(command, dedicated, || {
-        env::current_dir().is_ok_and(|cwd| crate::link::portable_checkout(&cwd))
-    });
+    let portable =
+        dedicated && env::current_dir().is_ok_and(|cwd| crate::link::portable_checkout(&cwd));
+    let defaults = local_options(false, &[]);
+    if portable
+        && args
+            .iter()
+            .zip(&defaults)
+            .all(|(a, b)| a == std::ffi::OsStr::new(b))
+        && let Some(native_args) = args.get(defaults.len()..)
+        && let Some(parsed) = native_args
+            .iter()
+            .map(|a| a.to_str())
+            .collect::<Option<Vec<_>>>()
+        && let Some(endpoint) = viewport::start(Path::new(command.get_program()), &parsed)
+    {
+        command
+            .env_remove(DIRECT_CODEX_PANE)
+            .env_remove(viewport::SOCKET_ENV)
+            .args(viewport::client_options(&endpoint))
+            .args(native_args);
+        return;
+    }
+    prepare_direct_options(command, dedicated, || portable);
+    command.env_remove(viewport::SOCKET_ENV).args(args);
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -381,6 +418,13 @@ pub enum Title {
 }
 
 impl Title {
+    pub(crate) fn names(&self, thread: &str) -> bool {
+        match self {
+            Self::Exact(id) => thread == id,
+            Self::Prefix(prefix) => thread.starts_with(prefix),
+        }
+    }
+
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let id = std::str::from_utf8(bytes).ok()?.strip_prefix("codex | ")?;
         if is_uuid(id) {
@@ -482,6 +526,23 @@ fn open_index(home: &Path, cwd: &Path) -> Result<Option<Connection>> {
     .with_context(|| format!("opening Codex index {}", path.display()))?;
     db.busy_timeout(Duration::from_millis(50))?;
     Ok(Some(db))
+}
+
+fn stored_rollout_path(home: &Path, cwd: &Path, thread: &str) -> Option<PathBuf> {
+    let db = open_index(home, cwd).ok()??;
+    let path: String = db
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id = ?1 AND archived = 0",
+            [thread],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let path = PathBuf::from(path).canonicalize().ok()?;
+    if !path.starts_with(home.join("sessions").canonicalize().ok()?) || path.extension()? != "jsonl"
+    {
+        return None;
+    }
+    Some(path)
 }
 
 fn resolve_prefix(db: &Connection, prefix: &str) -> Result<Option<String>> {
@@ -675,6 +736,9 @@ echo '  --no-daemon  Use embedded backend'
         prepare_direct_options(&mut plain, true, || false);
         assert_eq!(plain.get_args().count(), 0);
         assert!(!probe.exists());
+        let mut direct = Command::new(&binary);
+        prepare_direct_pane(&mut direct, &["--version".into()]);
+        assert!(direct.get_args().eq(["--version"]));
 
         let mut linked = Command::new(&binary);
         prepare_direct_options(&mut linked, true, || true);

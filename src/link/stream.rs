@@ -36,6 +36,8 @@ use std::{
 pub(crate) const DATA: u8 = 0;
 /// The viewer's size: rows, then columns, each as two bytes.
 pub(crate) const RESIZE: u8 = 1;
+/// First bytes of a snapshot backed by a PTY dedicated to this viewer.
+pub(crate) const NATIVE_VIEW: &[u8] = b"\x1b]7502;native\x07";
 const MAX_FRAME: usize = 64 * 1024;
 /// How long one end waits for the other to arrive.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -451,12 +453,13 @@ impl<'a> RelayIo<'a> {
         })
     }
 
-    fn ready(&self, event: libc::c_short) -> io::Result<()> {
+    fn ready(&self, event: libc::c_short, wake: Option<RawFd>) -> io::Result<bool> {
         let mut fds = [
             pollfd(self.file.as_raw_fd(), event),
             pollfd(self.stop.as_raw_fd(), libc::POLLIN),
             pollfd(self.pairing.watch.fd(), libc::POLLIN),
             pollfd(self.source, 0),
+            pollfd(wake.unwrap_or(-1), libc::POLLIN),
         ];
         loop {
             match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } {
@@ -467,8 +470,11 @@ impl<'a> RelayIo<'a> {
                     if fds[2].revents != 0 {
                         self.pairing.notified().map_err(io::Error::other)?;
                     }
+                    if fds[4].revents != 0 {
+                        return Ok(false);
+                    }
                     if fds[0].revents != 0 {
-                        return Ok(());
+                        return Ok(true);
                     }
                     if fds[3].revents != 0 {
                         return Err(io::ErrorKind::BrokenPipe.into());
@@ -490,7 +496,7 @@ impl<'a> RelayIo<'a> {
         mut io: impl FnMut(&mut File) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
-            self.ready(event)?;
+            self.ready(event, None)?;
             match io(&mut self.file) {
                 Err(error)
                     if matches!(
@@ -604,6 +610,9 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
     let pairing = Pairing::new(dirs, &peer)?;
     let stream = RequestId::random()?;
     let local_size = first_visible_size().context("this is not a terminal")?;
+    let native_view = crate::settings::Settings::load()?
+        .linked_codex_view
+        .is_native();
     let viewer_dials = peer.command.is_some();
     println!("Connecting to {}…", peer.label);
     dirs.post(
@@ -615,6 +624,7 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             // The smallest valid request leaves a visible host at its native size.
             rows: 2,
             cols: 2,
+            native_size: native_view.then_some(local_size),
             viewer_dials,
         }),
         SystemTime::now(),
@@ -660,7 +670,19 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
         Some(DATA) => (),
         _ => anyhow::bail!("invalid terminal snapshot"),
     }
-    release_view_size(&mut writer, &snapshot, local_size)?;
+    let native = snapshot.starts_with(NATIVE_VIEW);
+    let resize_watch = if native {
+        let (resized, mut wake) = UnixStream::pair()?;
+        // Check again after installing the handler. The window may have changed during attach.
+        wake.write_all(b"x")?;
+        Some((
+            resized,
+            signal_hook::low_level::pipe::register(libc::SIGWINCH, wake)?,
+        ))
+    } else {
+        release_view_size(&mut writer, &snapshot, local_size)?;
+        None
+    };
     output.write_all(&snapshot)?;
     output.flush()?;
     let viewed = thread::scope(|scope| -> io::Result<()> {
@@ -669,7 +691,10 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             let _ = cancel.shutdown(Shutdown::Write);
             result
         })?;
-        let typed = type_in(&mut input, &mut writer);
+        let typed = match &resize_watch {
+            Some((resized, _)) => native_input(&mut input, &mut writer, resized),
+            None => type_in(&mut input, &mut writer),
+        };
         let _ = cancel.shutdown(Shutdown::Write);
         let displayed = displayed.join().unwrap();
         if typed
@@ -681,6 +706,9 @@ pub(super) fn view(dirs: &Dirs, device: &DeviceId, job: &JobId) -> Result<()> {
             typed
         }
     });
+    if let Some((_, signal)) = resize_watch {
+        signal_hook::low_level::unregister(signal);
+    }
     // An EOF can also be a dropped transport. The host's inventory tells the UI
     // whether to remove the tab. Keep transport messages out of the mirrored screen.
     viewed.context("view linked terminal")
@@ -711,6 +739,39 @@ fn display(mut reader: impl Read, mut output: impl Write) -> io::Result<()> {
         output.flush()?;
     }
     Ok(())
+}
+
+fn native_input(
+    input: &mut RelayIo<'_>,
+    writer: &mut RelayIo<'_>,
+    mut resized: &UnixStream,
+) -> io::Result<()> {
+    let mut bytes = [0; 8192];
+    loop {
+        if !input.ready(libc::POLLIN, Some(resized.as_raw_fd()))? {
+            match resized.read(&mut [0; 256]) {
+                Ok(0) => return Ok(()),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            // Hidden native frontends keep their last usable size.
+            if let Some((rows, cols)) = terminal_size()? {
+                write_frame(&mut *writer, RESIZE, &resize_frame(rows, cols))?;
+            }
+            continue;
+        }
+        match input.file.read(&mut bytes) {
+            Ok(0) => return Ok(()),
+            Ok(count) => write_frame(&mut *writer, DATA, &bytes[..count])?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn type_in(mut input: impl Read, mut writer: impl Write) -> io::Result<()> {

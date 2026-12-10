@@ -330,6 +330,7 @@ pub enum Inbound {
         job: JobId,
         rows: u16,
         cols: u16,
+        native_size: Option<(u16, u16)>,
         viewer_dials: bool,
     },
     Close {
@@ -631,6 +632,7 @@ impl Requests {
                         job: view.job,
                         rows: view.rows,
                         cols: view.cols,
+                        native_size: view.native_size,
                         viewer_dials: view.viewer_dials,
                     },
                     Note::Close(close) => Inbound::Close {
@@ -1074,15 +1076,15 @@ pub fn setup_profile(kind: &str) -> Result<()> {
     dirs.initialize(work, hostname, true)?;
     let path = crate::settings::Settings::path()?;
     if work {
-        let settings = crate::settings::Settings {
-            enabled: vec![crate::intent::Agent::OpenCode],
-        };
-        if crate::settings::Settings::read_from(&path)? != settings {
+        let mut settings = crate::settings::Settings::read_from(&path)?;
+        if settings.enabled != [crate::intent::Agent::OpenCode] {
+            settings.enabled = vec![crate::intent::Agent::OpenCode];
             settings.write_to(&path)?;
         }
     } else if !path.try_exists()? {
         crate::settings::Settings {
             enabled: crate::intent::Agent::ALL_AGENTS.to_vec(),
+            ..crate::settings::Settings::default()
         }
         .write_to(&path)?;
     }

@@ -1,28 +1,16 @@
 //! Read only the lifecycle records needed to decide whether a managed local
 //! thread was working. No prompt, command output or model text leaves this read.
-use super::{is_uuid, open_index};
+use super::is_uuid;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const WINDOW: u64 = 256 * 1024;
 
 fn rollout(home: &Path, thread: &str) -> Option<File> {
-    let db = open_index(home, &std::env::current_dir().ok()?).ok()??;
-    let path: String = db
-        .query_row(
-            "SELECT rollout_path FROM threads WHERE id = ?1 AND archived = 0",
-            [thread],
-            |row| row.get(0),
-        )
-        .ok()?;
-    let path = PathBuf::from(path).canonicalize().ok()?;
-    if !path.starts_with(home.join("sessions").canonicalize().ok()?) || path.extension()? != "jsonl"
-    {
-        return None;
-    }
+    let path = super::stored_rollout_path(home, &std::env::current_dir().ok()?, thread)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

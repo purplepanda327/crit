@@ -276,7 +276,7 @@ impl Grid<'_> {
     fn source_row(&self, y: usize, cols: Range<usize>) -> ViewRow {
         let mut row = ViewRow::new();
         row.append(y, cols.start as u16..cols.end as u16);
-        row.padding = self.rows[y][cols.clone()].iter().all(blank);
+        row.padding = self.rows[y][cols.clone()].iter().all(blank) || self.scrollbar_only(y, &cols);
         row.cursor = self
             .cursor
             .filter(|&(r, x)| r == y && cols.contains(&usize::from(x)))
@@ -356,7 +356,9 @@ impl Grid<'_> {
                     false,
                     y.checked_sub(1).map(|r| &self.rows[r][cols.clone()]),
                 );
+                let scrollbar_only = self.scrollbar_only(y, &cols);
                 for mut row in layout.rows {
+                    row.padding |= scrollbar_only;
                     let shift = cols.start as u16;
                     for run in &mut row.runs {
                         run.cols = run.cols.start + shift..run.cols.end + shift;
@@ -373,6 +375,26 @@ impl Grid<'_> {
             }
         }
         result
+    }
+
+    // A TUI can paint its scroll thumb on every otherwise empty transcript row.
+    // Those rows still share vertical space. Keep the track on the rows we draw.
+    fn scrollbar_only(&self, y: usize, cols: &Range<usize>) -> bool {
+        fn thumb(cell: &vt100::Cell) -> bool {
+            matches!(cell.contents(), "█" | "▐" | "▌")
+        }
+        let cells = &self.rows[y][cols.clone()];
+        let Some(x) = (cells.len().saturating_sub(3)..cells.len()).find(|&x| thumb(&cells[x]))
+        else {
+            return false;
+        };
+        let track = cols.start + x;
+        cells[..x].iter().all(blank)
+            && cells[x + 1..].iter().all(blank)
+            && (y
+                .checked_sub(1)
+                .is_some_and(|prev| thumb(&self.rows[prev][track]))
+                || self.rows.get(y + 1).is_some_and(|next| thumb(&next[track])))
     }
 
     fn ink(&self, y: usize, cols: &Range<usize>) -> Option<Range<usize>> {

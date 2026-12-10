@@ -672,6 +672,33 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
+    fn a_scroll_thumb_keeps_the_transcript_visible_above_a_full_width_composer() {
+        let mut parser = vt100::Parser::new(44, 210, 0);
+        parser.process(b"\x1b[?1049h\x1b[3;4HThe first message\x1b[5;4HThe reply");
+        for y in 2..39 {
+            parser.process(format!("\x1b[{y};208H█").as_bytes());
+        }
+        for (y, line) in (39..).zip(["", "a live draft", "", "Build"]) {
+            parser.process(format!("\x1b[{y};3H┃\x1b[48;5;237m  {line:<201}  \x1b[0m").as_bytes());
+        }
+        parser.process(b"\x1b[44;2HStatus\x1b[40;18H");
+        for width in [210, 116, 70] {
+            let view = FittedView::new(parser.screen(), 17, width, None, None, false).unwrap();
+            let rows: Vec<_> = view.screen.rows(0, width).collect();
+            for message in ["The first message", "The reply", "a live draft"] {
+                assert!(
+                    rows.iter().any(|r| r.contains(message)),
+                    "width {width}: {rows:?}"
+                );
+            }
+            assert!(rows.last().unwrap().contains("Status"));
+            assert!(rows.iter().any(|r| r.contains('█')));
+            let (y, x) = view.screen.cursor_position();
+            assert_eq!(view.source(x, y), Some(Position::new(17, 39)));
+        }
+    }
+
+    #[test]
     fn a_centered_composer_keeps_its_natural_width_and_reflows_below_it() {
         let mut parser = vt100::Parser::new(40, 140, 0);
         parser.process(b"\x1b[?1049h\x1b[13;61HLOGO  LOGO\x1b[38;133H1.0");

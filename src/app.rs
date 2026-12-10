@@ -795,6 +795,7 @@ pub struct WorkspaceView {
     pub title: String,
     pub short_title: Option<String>,
     pub suffix_start: Option<usize>,
+    pub show_suffix_only: bool,
     pub title_width: usize,
 }
 
@@ -807,8 +808,19 @@ impl WorkspaceView {
         self.suffix_start.map(|start| &self.title[start..])
     }
 
+    pub fn caption(&self) -> &str {
+        if self.show_suffix_only
+            && let Some(suffix) = self.suffix()
+        {
+            return suffix;
+        }
+        &self.title
+    }
+
     pub fn label(&self) -> &str {
-        self.short_title.as_deref().unwrap_or(&self.title)
+        self.short_title
+            .as_deref()
+            .unwrap_or_else(|| self.caption())
     }
 }
 
@@ -13338,6 +13350,13 @@ mod tests {
                         .collect::<Vec<_>>(),
                     ["crit · omp", "crit · codex #2", "crit · codex #3"]
                 );
+                assert_eq!(
+                    app.tab_views
+                        .iter()
+                        .map(WorkspaceView::caption)
+                        .collect::<Vec<_>>(),
+                    ["omp", "codex #2", "codex #3"]
+                );
                 assert_eq!(app.tab_hits.iter().filter(|hit| hit.active).count(), 1);
                 for _ in 0..3 {
                     let hit = app
@@ -13406,6 +13425,31 @@ mod tests {
                 .all(|label| screen_row(&term, 0).contains(*label))
         );
         assert!(labels.iter().any(|label| label.ends_with("codex #3")));
+
+        let mut second = Project::terminal(directory.path()).unwrap();
+        second.order = 1;
+        second.name = "topic".into();
+        for (id, kind) in [(4, "omp"), (5, "claude")] {
+            let mut session = sleeping_session(&app, directory.path(), id);
+            session.kind = kind.into();
+            second.workspaces[0].sessions.push(session);
+        }
+        app.saved_projects.push(second);
+        app.workspace_changed();
+        draw_frame(&mut app, &mut term);
+        assert_eq!(
+            app.tab_views
+                .iter()
+                .map(WorkspaceView::caption)
+                .collect::<Vec<_>>(),
+            [
+                "a-very-long-path-to-the-crit-project · omp",
+                "codex #2",
+                "codex #3",
+                "topic · omp",
+                "claude"
+            ]
+        );
     }
 
     #[test]

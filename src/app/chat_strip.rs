@@ -91,28 +91,37 @@ fn name_host_chats(chips: &mut [ChatChip], names: &[(Cow<'_, str>, Option<&str>)
     for (name, _) in names {
         *totals.entry(name.as_ref()).or_insert(0) += 1;
     }
-    // Only ambiguous captions need an agent qualifier or a sequence number.
+    // A project identifies a lone chat. Its agent is more useful when the same
+    // project has several chats on this host.
+    let preferred: Vec<_> = names
+        .iter()
+        .map(|(name, agent)| {
+            if totals[name.as_ref()] > 1
+                && let Some(agent) = agent
+            {
+                *agent
+            } else {
+                name.as_ref()
+            }
+        })
+        .collect();
+    let mut captions = HashMap::new();
     let mut variants = HashMap::new();
-    for (name, agent) in names {
-        if totals[name.as_ref()] > 1 {
-            variants.entry((name.as_ref(), *agent)).or_insert((0, 0)).0 += 1;
-        }
+    for ((name, agent), &caption) in names.iter().zip(&preferred) {
+        *captions.entry(caption).or_insert(0) += 1;
+        variants.entry((name.as_ref(), *agent)).or_insert((0, 0)).0 += 1;
     }
-    for (chip, (name, agent)) in chips.iter_mut().zip(names) {
-        let collisions = variants.get_mut(&(name.as_ref(), *agent));
-        if agent.is_some() || collisions.is_some() {
-            let mut caption = format!("{}{name}", &chip.title[..chip.name_start]);
-            if let Some((count, seen)) = collisions {
-                if totals[name.as_ref()] > *count
-                    && let Some(agent) = agent
-                {
-                    caption.push_str(" · ");
-                    caption.push_str(agent);
-                }
-                if *count > 1 {
-                    *seen += 1;
-                    write!(caption, " #{seen}").unwrap();
-                }
+    for ((chip, (name, agent)), preferred) in chips.iter_mut().zip(names).zip(preferred) {
+        let (count, seen) = variants.get_mut(&(name.as_ref(), *agent)).unwrap();
+        if agent.is_some() || *count > 1 {
+            let mut caption = chip.title[..chip.name_start].to_owned();
+            if agent.is_some() && totals[name.as_ref()] > 1 && captions[preferred] > *count {
+                write!(caption, "{name} · ").unwrap();
+            }
+            caption.push_str(preferred);
+            if *count > 1 {
+                *seen += 1;
+                write!(caption, " #{seen}").unwrap();
             }
             chip.compact = Some(caption);
         }

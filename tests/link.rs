@@ -1445,6 +1445,7 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     let top = Window::top_row(viewer.screen.screen());
     assert!(!top.contains(remote_title), "{top}");
     assert_eq!(top.matches("Build API @ Linux").count(), 1, "{top}");
+    assert!(!top.contains("project · "), "{top}");
     viewer.click_top("Local Build");
     viewer.drive(b"", "claude ready on mac");
     viewer.click_top("Build API @ Linux");

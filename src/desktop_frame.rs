@@ -524,7 +524,7 @@ impl Publisher {
             {
                 view.label()
             } else {
-                &view.title
+                view.caption()
             };
             Some(Tab {
                 target: tab_target(work, view)?,

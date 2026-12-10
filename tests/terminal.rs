@@ -1361,7 +1361,7 @@ fn trackpad_operates_the_command_split_and_settings_pickers() {
 }
 
 #[test]
-fn selected_tab_emphasizes_the_complete_project_and_agent_label() {
+fn selected_tab_emphasizes_the_complete_session_label() {
     use unicode_width::UnicodeWidthStr;
 
     for no_color in ["", "1"] {
@@ -1385,7 +1385,7 @@ fn selected_tab_emphasizes_the_complete_project_and_agent_label() {
                     "focus_secondary": false, "layout": "full",
                     "workspaces": [{
                         "path": project, "selected": 0,
-                        "sessions": [{"kind": "omp"}, {"kind": "codex"}]
+                        "sessions": [{"kind": "omp", "label": "界 omp"}, {"kind": "codex"}]
                     }]
                 }]
             }))
@@ -1412,10 +1412,7 @@ exec /bin/sleep 30
             ],
         );
         crit.drive(b"", |screen| screen.contains("pane ready"));
-        for (input, active) in [
-            (b"".as_slice(), "crit界 · omp"),
-            (b"\x1b[9;5u", "crit界 · codex"),
-        ] {
+        for (input, active) in [(b"".as_slice(), "界 omp"), (b"\x1b[9;5u", "codex")] {
             drive_screen_until(
                 &mut crit.writer,
                 &crit.rx,
@@ -1425,7 +1422,8 @@ exec /bin/sleep 30
             );
             let screen = crit.screen.screen();
             let row = screen.rows(0, screen.size().1).next().unwrap();
-            for title in ["crit界 · omp", "crit界 · codex"] {
+            assert!(!row.contains("crit界 · "), "{row}");
+            for title in ["界 omp", "codex"] {
                 let (before, _) = row.split_once(title).expect(&row);
                 let start = before.width();
                 for column in start..start + title.width() {
@@ -2218,7 +2216,12 @@ fn restore_checks_every_opencode_chat_with_one_api_page() {
         log.display()
     );
     let mut crit = Crit::start(&home_path, &home_path, &[], &[("opencode", &opencode)]);
-    crit.drive(b"", |screen| screen.contains("restored-chats"));
+    crit.drive(b"", |screen| {
+        screen
+            .lines()
+            .next()
+            .is_some_and(|tabs| tabs.matches("opencode #").count() == chats.len())
+    });
     let queries = std::fs::read_to_string(&log).unwrap();
     assert_eq!(queries.lines().count(), 1, "{queries}");
     assert!(

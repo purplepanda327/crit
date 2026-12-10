@@ -1313,7 +1313,7 @@ fn tab_caption(view: &WorkspaceView, limit: usize, abbreviated: bool) -> (&str, 
     {
         return (short, short.width());
     }
-    (&view.title, view.title_width)
+    (view.caption(), view.title_width)
 }
 
 fn view_label(
@@ -1327,18 +1327,23 @@ fn view_label(
     if columns <= width {
         return (Cow::Borrowed(label), None);
     }
-    if scroll && view.short_title.is_none() && view.suffix_start.is_none() {
-        return ticker(&view.title, width, clock);
+    if scroll
+        && view.short_title.is_none()
+        && (view.suffix_start.is_none() || view.show_suffix_only)
+    {
+        return ticker(view.caption(), width, clock);
     }
     (Cow::Owned(middle_ellipsis(label, width)), None)
+}
+
+fn uses_project_name(work: &Workspace) -> bool {
+    work.custom_name.is_none() && matches!(work.tree.label(), "main" | "master" | "terminal")
 }
 
 /// Only ambiguous names need additional context. Cache the catalog across PTY redraws.
 fn workspace_titles(project: &Project, saved: &[Project]) -> HashMap<(u64, usize), String> {
     fn name<'a>(project: &'a Project, workspace: &'a Workspace) -> &'a str {
-        if workspace.custom_name.is_none()
-            && matches!(workspace.label(), "main" | "master" | "terminal")
-        {
+        if uses_project_name(workspace) {
             &project.name
         } else {
             workspace.label()
@@ -1404,6 +1409,18 @@ fn viewer_hosts(work: &Workspace, visible: &[usize]) -> Option<String> {
     (!hosts.is_empty()).then_some(hosts)
 }
 
+fn session_tab_name(session: &crate::terminal::Session) -> Cow<'_, str> {
+    let name = session.label.as_deref().unwrap_or(&session.kind);
+    if let Some(host) = &session.remote_host
+        && !name
+            .strip_suffix(host.label.as_str())
+            .is_some_and(|s| s.ends_with(" @ "))
+    {
+        return Cow::Owned(format!("{name} @ {}", host.label));
+    }
+    Cow::Borrowed(name)
+}
+
 /// A paired split is a single view even when it is parked behind another session.
 fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> Vec<WorkspaceView> {
     let names = workspace_titles(project, saved);
@@ -1420,7 +1437,7 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
                 continue;
             }
             let base = &names[&(open.order, index)];
-            let mut add = |session, peer, suffix: Option<String>| {
+            let mut add = |session, peer, suffix: Option<String>, show_suffix_only| {
                 let mut title = base.clone();
                 let suffix_start = suffix.map(|suffix| {
                     title.push_str(" · ");
@@ -1434,14 +1451,27 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
                     workspace: index,
                     session,
                     peer,
-                    title_width: title.width(),
+                    title_width: 0,
                     title,
                     short_title: None,
                     suffix_start,
+                    show_suffix_only,
                 });
             };
             if open.tiled || work.sessions.len() < 2 {
-                add(None, None, viewer_hosts(work, &available));
+                if let [at] = available.as_slice()
+                    && work.custom_name.is_none()
+                    && work.sessions[*at].remote_host.is_some()
+                {
+                    add(
+                        None,
+                        None,
+                        Some(session_tab_name(&work.sessions[*at]).into_owned()),
+                        true,
+                    );
+                } else {
+                    add(None, None, viewer_hosts(work, &available), false);
+                }
                 continue;
             }
             let positions: HashMap<_, _> = available
@@ -1467,21 +1497,21 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
                 }
             }
             if work.sessions.len() - pairs == 1 {
-                add(None, None, viewer_hosts(work, &available));
+                add(None, None, viewer_hosts(work, &available), false);
                 continue;
             }
-            let name = |at: usize| {
-                work.sessions[at]
-                    .label
-                    .as_deref()
-                    .unwrap_or(&work.sessions[at].kind)
-            };
+            let session_names: Vec<_> = work.sessions.iter().map(session_tab_name).collect();
+            let mut local = available
+                .iter()
+                .copied()
+                .filter(|&i| work.sessions[i].remote_host.is_none());
+            let only_local = local.next().filter(|_| local.next().is_none());
             let mut occurrences = HashMap::new();
             for &at in &available {
-                *occurrences.entry(name(at)).or_insert(0) += 1;
+                *occurrences.entry(session_names[at].as_ref()).or_insert(0) += 1;
             }
             let display = |at: usize| {
-                let label = name(at);
+                let label = session_names[at].as_ref();
                 if occurrences[label] > 1 {
                     format!("{label} #{}", work.sessions[at].id)
                 } else {
@@ -1493,27 +1523,50 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
                 if peer.is_some_and(|p| p < at) {
                     continue;
                 }
+                if peer.is_none() && only_local == Some(at) && work.sessions[at].label.is_none() {
+                    add(Some(at), None, None, false);
+                    continue;
+                }
                 let mut suffix = display(at);
                 if let Some(p) = peer {
                     suffix.push_str(" + ");
                     suffix.push_str(&display(p));
                 }
-                add(Some(at), peer, Some(suffix));
+                let viewer = work.sessions[at].remote_host.is_some()
+                    && peer.is_none_or(|p| work.sessions[p].remote_host.is_some());
+                add(
+                    Some(at),
+                    peer,
+                    Some(suffix),
+                    uses_project_name(work) || (viewer && work.custom_name.is_none()),
+                );
             }
         }
+    }
+    // A session name usually identifies the tab by itself. Include its checkout
+    // when another visible tab would otherwise have the same caption.
+    let mut captions = HashMap::new();
+    for view in &views {
+        *captions.entry(view.caption().to_owned()).or_insert(0) += 1;
+    }
+    for view in &mut views {
+        if captions[view.caption()] > 1 {
+            view.show_suffix_only = false;
+        }
+        view.title_width = view.caption().width();
     }
     // Long siblings can have exactly the same first 18 cells. Keep their
     // distinguishing end in sight as soon as the terminal opens or loses focus.
     let mut prefixes = HashMap::new();
     for view in views.iter().filter(|v| v.title_width > LABEL_WIDTH) {
-        let (prefix, _) = ticker(&view.title, LABEL_WIDTH, Duration::ZERO);
+        let (prefix, _) = ticker(view.caption(), LABEL_WIDTH, Duration::ZERO);
         *prefixes.entry(prefix.into_owned()).or_insert(0) += 1;
     }
     let mut compact_counts = HashMap::new();
     for view in views.iter_mut().filter(|v| v.title_width > LABEL_WIDTH) {
-        let (prefix, _) = ticker(&view.title, LABEL_WIDTH, Duration::ZERO);
+        let (prefix, _) = ticker(view.caption(), LABEL_WIDTH, Duration::ZERO);
         if prefixes[prefix.as_ref()] > 1 {
-            let short = middle_ellipsis(&view.title, LABEL_WIDTH);
+            let short = middle_ellipsis(view.caption(), LABEL_WIDTH);
             *compact_counts.entry(short.clone()).or_insert(0) += 1;
             view.short_title = Some(short);
         }
@@ -1524,7 +1577,7 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
         {
             let number = format!(" · {}", index + 1);
             view.short_title =
-                Some(middle_ellipsis(&view.title, LABEL_WIDTH - number.width()) + &number);
+                Some(middle_ellipsis(view.caption(), LABEL_WIDTH - number.width()) + &number);
         }
     }
     views
@@ -5851,11 +5904,36 @@ mod tests {
             captions,
             [
                 "Linux: workbox",
-                "crit · codex #1",
-                "crit · claude",
-                "crit · codex #2",
+                "codex #1",
+                "claude",
+                "codex #2",
                 "crit (fix/ui)",
                 "Notes / API"
+            ]
+        );
+        app.remote_jobs.push(crate::overview::RemoteJob {
+            id: format!("{:032x}", 8),
+            description: Some("opencode · workbox / main".into()),
+            ..job
+        });
+        app.tab_views.clear();
+        render_chat_strip(&mut app, 160, false);
+        let labels: Vec<_> = app
+            .chat_strip
+            .chips
+            .iter()
+            .map(|chip| chip.label())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Linux: workbox · codex",
+                "crit · codex #1",
+                "claude",
+                "crit · codex #2",
+                "crit (fix/ui)",
+                "Notes / API",
+                "opencode",
             ]
         );
     }
@@ -5901,6 +5979,13 @@ mod tests {
             let hit = app.tab_hits.iter().find(|h| h.active).unwrap();
             assert!(row_text(&buffer, hit.area, 0).contains("review · @京都"));
         }
+        app.project.workspaces[0].custom_name = None;
+        for label in ["fairy", "fairy @ 京都"] {
+            app.project.workspaces[0].sessions[0].label = Some(label.into());
+            app.tab_views.clear();
+            render_chat_strip(&mut app, 80, false);
+            assert_eq!(app.tab_views[0].caption(), "fairy @ 京都");
+        }
     }
 
     #[test]
@@ -5917,6 +6002,7 @@ mod tests {
                     title_width: title.width(),
                     title,
                     suffix_start: Some(8),
+                    show_suffix_only: false,
                     short_title: None,
                 }
             })

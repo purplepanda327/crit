@@ -2,7 +2,7 @@ use portable_pty::{CommandBuilder, PtySize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
@@ -627,13 +627,21 @@ impl Window {
         let child = pty.slave.spawn_command(command).unwrap();
         drop(pty.slave);
         let writer = pty.master.take_writer().unwrap();
-        let mut reader = pty.master.try_clone_reader().unwrap();
+        let reader = pty.master.try_clone_reader().unwrap();
         let (tx, frames) = mpsc::channel();
         thread::spawn(move || {
-            // Exercise frames split across reads, including between a job row and its footer.
-            let mut bytes = [0; 512];
-            while let Ok(n) = reader.read(&mut bytes) {
-                if n == 0 || tx.send(bytes[..n].to_vec()).is_err() {
+            // Crit wraps each screen update in DEC mode 2026. A real terminal presents
+            // it at the closing marker, even when the PTY splits a menu across reads.
+            let mut reader = BufReader::with_capacity(512, reader);
+            let mut frame = Vec::new();
+            while let Ok(n) = reader.read_until(b'l', &mut frame) {
+                if n == 0 {
+                    if !frame.is_empty() {
+                        let _ = tx.send(frame);
+                    }
+                    break;
+                }
+                if frame.ends_with(b"\x1b[?2026l") && tx.send(std::mem::take(&mut frame)).is_err() {
                     break;
                 }
             }

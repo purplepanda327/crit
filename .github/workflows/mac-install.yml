@@ -16,7 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: TMPDIR=/tmp cargo +stable test --locked --test ssh_setup --test link
+      # Each link test starts several Crit processes and terminal emulators.
+      - run: TMPDIR=/tmp cargo +stable test --locked --test ssh_setup --test link -- --test-threads=2
       - run: cargo +stable build --locked --release
       - name: Package and smoke-test the installer in a fresh login directory
         env:

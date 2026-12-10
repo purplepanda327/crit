@@ -1683,8 +1683,13 @@ fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
         r#"#!/bin/sh
 case "$1" in --version) echo 2.0.0; exit 0;; esac
 /bin/stty -echo
-printf '\033]7501;state=idle\007grid chat ready'
-while read -r stage wanted_rows wanted_cols; do
+printf '\033]7501;state=idle\007'
+# Draw the initial PTY immediately, like the app. Subsequent input requests
+# a named frame once its host has reached the indicated size.
+stage=initial
+wanted_rows=34
+wanted_cols=184
+while :; do
     previous=
     while :; do
         size=$(/bin/stty size) || exit
@@ -1710,6 +1715,7 @@ while read -r stage wanted_rows wanted_cols; do
         [ "$1 $2" = "$wanted_rows $wanted_cols" ] && break
         /bin/sleep 0.02
     done
+    read -r stage wanted_rows wanted_cols || exit 0
 done
 "#
         .replace("__PARAGRAPH__", paragraph),
@@ -1789,11 +1795,7 @@ done
     };
 
     let mut host = Window::open_at(&linux, 36, 184);
-    host.drive(b"", "grid chat ready");
-    assert_eq!(
-        prompt(&mut host, b"initial 34 184\r", "initial", (34, 184)),
-        35
-    );
+    assert_eq!(prompt(&mut host, b"", "initial", (34, 184)), 35);
 
     let mut viewer = Window::open_at(&mac, 23, 110);
     let title = "Linux: workbox";

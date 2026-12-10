@@ -1074,6 +1074,18 @@ fn apply_check_budget(
             }
         }
         service.insert("mem_limit".into(), Value::from(*cap));
+        // Docker refuses to create a container whose memory reservation exceeds
+        // its hard limit. Both Compose spellings may occur in the resolved model.
+        let clamp_reservation = |field: Option<&mut Value>| -> Result<()> {
+            if let Some(field) = field
+                && memory_bytes(field)? > *cap
+            {
+                *field = Value::String(cap.to_string());
+            }
+            Ok(())
+        };
+        clamp_reservation(service.get_mut("mem_reservation"))?;
+        clamp_reservation(service["deploy"].pointer_mut("/resources/reservations/memory"))?;
     }
     let resources = object_mut(&mut service["deploy"], "deploy")?
         .entry("resources")
@@ -2746,6 +2758,48 @@ mod tests {
             assert_eq!(
                 db["deploy"]["resources"]["reservations"]["memory"],
                 "33554432"
+            );
+        }
+    }
+
+    #[test]
+    fn checking_memory_cap_keeps_service_reservations_within_the_effective_limit() {
+        let (_directory, source, _target) = local_fixture();
+        for (flat, deploy) in [(true, false), (false, true), (true, true)] {
+            let mut db = json!({"image": "db", "mem_limit": "128m"});
+            if flat {
+                db["mem_reservation"] = json!("96m");
+            }
+            if deploy {
+                db["deploy"] =
+                    json!({"resources": {"reservations": {"memory": "96m", "cpus": 0.5}}});
+            }
+            let mut config = json!({"services": {"db": db, "web": {"image": "web"}}});
+            govern(
+                &mut config,
+                &source,
+                Budget {
+                    memory_mib: Some(96),
+                    cpus: None,
+                },
+            )
+            .unwrap();
+            let db = &config["services"]["db"];
+            let cap = 48 * BYTES_PER_MIB;
+            assert_eq!(db["mem_limit"], cap);
+            for (field, set) in [
+                (db.get("mem_reservation"), flat),
+                (db.pointer("/deploy/resources/reservations/memory"), deploy),
+            ] {
+                assert_eq!(
+                    field.map(|value| memory_bytes(value).unwrap()),
+                    set.then_some(cap)
+                );
+            }
+            assert_eq!(
+                db.pointer("/deploy/resources/reservations/cpus")
+                    .and_then(Value::as_f64),
+                deploy.then_some(0.5)
             );
         }
     }

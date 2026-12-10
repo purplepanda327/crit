@@ -64,6 +64,10 @@ impl Agent {
             Self::Shell => "shell",
         }
     }
+
+    pub(crate) fn can_move_chat(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Gemini | Self::Omp)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

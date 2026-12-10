@@ -69,6 +69,26 @@ impl Modal {
 }
 
 impl App {
+    /// Cheap availability checks for the selected job. The handoff revalidates the saved
+    /// conversation, linked checkout and destination before stopping the agent.
+    pub(crate) fn offload_target(&self, session: u64, work: bool) -> Option<Target> {
+        let (slot, workspace, index) = self.find_session(session)?;
+        let pane = &self.project_at(slot).workspaces[workspace].sessions[index];
+        let has_peer = self
+            .chat_strip
+            .peers
+            .iter()
+            .any(|peer| peer.reachable && peer.allows_job(self.link_is_work(), work));
+        (has_peer
+            && live_link_pane(pane)
+            && AgentKind::from_kind(&pane.kind).is_some_and(AgentKind::can_move_chat))
+        .then_some(Target {
+            slot,
+            workspace,
+            session: Some(index),
+        })
+    }
+
     pub(super) fn reconcile_overview_jobs(&mut self) {
         if !matches!(self.modal, Some(Modal::Overview(_))) {
             return;
@@ -267,13 +287,16 @@ impl App {
                 return Ok(false);
             }
             OpenProject => {
+                self.refresh_settings()?;
                 let path = self.overview_project(target).workspaces[target.workspace]
                     .tree
                     .path
                     .clone();
                 let request = self.new_request();
                 self.modal = Some(Modal::OpenProject(ProjectPicker::new(
-                    path, &self.jobs, request,
+                    self.settings.project_root(&path),
+                    &self.jobs,
+                    request,
                 )?));
                 return Ok(false);
             }
@@ -417,6 +440,7 @@ impl App {
                     job: job.id.parse()?,
                     owner: job.owner.clone(),
                     description: job.description.clone().unwrap_or_default(),
+                    pointer: Default::default(),
                 }));
             }
             A::Close(column, target) => {
@@ -874,11 +898,20 @@ mod tests {
         );
         key(&mut browser, &app, KeyCode::Char('a'));
         key(&mut browser, &app, KeyCode::End);
+        for width in [18, 42, 160] {
+            let frame = render(&app, &browser, width, 22);
+            let (x, y) = locate(&frame, "m Offload here");
+            assert_eq!(
+                click(&mut browser, &app, x + 3, y),
+                Action::Fetch(workbox.clone(), job.clone())
+            );
+        }
         assert_eq!(
             key(&mut browser, &app, KeyCode::Enter),
             Action::View(workbox, job)
         );
         app.set_link_peers(peers(false));
+        assert!(!lines(&render(&app, &browser, 42, 22)).any(|row| row.contains("Offload")));
         assert_eq!(key(&mut browser, &app, KeyCode::Enter), Action::None);
         assert_eq!(key(&mut browser, &app, KeyCode::Char('m')), Action::None);
         app.set_link_peers(peers(true));

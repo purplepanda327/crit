@@ -3408,7 +3408,10 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     .to_mut()
                     .push_str("\nm  Hand off eligible chats and quit");
             }
-            draw_confirmation(frame, panel, &message, &ink);
+            let actions = draw_confirmation(frame, panel, &message, &ink);
+            if let Confirm::Fetch { pointer, .. } = confirm {
+                register_choices(pointer, Rect::default(), 0..0, actions);
+            }
         }
         Modal::Removal { tree, error, .. } => {
             let tab = app
@@ -3633,7 +3636,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             let rows = job.hosts.len().min(6) as u16;
             let panel = dialog(
                 frame,
-                "Move session",
+                "Offload chat",
                 76,
                 rows + 12 + 2 * u16::from(job.error.is_some()),
                 rows + 4,
@@ -3677,14 +3680,12 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 draw_message(frame, error, take_top(&mut body, rows), &ink);
             }
             if moving {
-                footer(frame, panel.footer, "Move continues", "", "Esc hide", &ink);
+                let actions = footer(frame, panel.footer, "Move continues", "", "Esc hide", &ink);
+                register_choices(&job.pointer, body, 0..0, actions);
             } else {
-                menu_list(
+                let visible = choice_list(
                     frame,
-                    Panel {
-                        content: body,
-                        ..panel
-                    },
+                    body,
                     &job.hosts,
                     job.selected,
                     |host| {
@@ -3695,6 +3696,15 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     },
                     &ink,
                 );
+                let actions = footer(
+                    frame,
+                    panel.footer,
+                    "↑↓ device",
+                    "Enter offload",
+                    "Esc cancel",
+                    &ink,
+                );
+                register_choices(&job.pointer, body, visible, actions);
             }
         }
     }
@@ -3876,7 +3886,7 @@ fn input_line(frame: &mut Frame, area: Rect, input: &str, show_cursor: bool) {
     }
 }
 
-fn draw_confirmation(frame: &mut Frame, panel: Panel, message: &str, ink: &Ink) {
+fn draw_confirmation(frame: &mut Frame, panel: Panel, message: &str, ink: &Ink) -> picker::Actions {
     frame.render_widget(
         Paragraph::new(message).wrap(Wrap { trim: false }),
         panel.content,
@@ -3892,7 +3902,7 @@ fn draw_confirmation(frame: &mut Frame, panel: Panel, message: &str, ink: &Ink) 
             "Esc/n cancel"
         },
         ink,
-    );
+    )
 }
 
 /// Split off only as many rows as the content actually has, not the requested

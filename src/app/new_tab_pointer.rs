@@ -64,7 +64,7 @@ impl NewTabPointer {
         })
     }
 
-    fn mouse_key(
+    pub(super) fn mouse_key(
         &self,
         mouse: MouseEvent,
         mut select: impl FnMut(usize) -> Option<KeyCode>,

@@ -30,6 +30,8 @@ jobs:
           cargo +stable test --locked --bin crit terminal::tests::native_view_
           cargo +stable test --locked --bin crit codex_chat::viewport::
           cargo +stable test --locked --bin crit selection::
+          cargo +stable test --locked --bin crit settings::tests::project_search_uses_the_login_folder
+          cargo +stable test --locked --test terminal profile_projects_dir_scopes_startup_and_new_tab_pickers
           cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace
           cargo +stable test --locked --test terminal attach_detach_keeps_the_live_shell_and_its_environment
           cargo +stable test --locked --test terminal ghostty_queries_only_the_direct_terminal

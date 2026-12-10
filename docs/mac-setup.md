@@ -2,6 +2,8 @@
 
 Use the personal macOS login for personal projects and the work login for company projects. Each login has its own Crit identity, agent settings, chat history and SSH keys. Perform setup once in each login you use.
 
+Keep projects under `~/code` in each login. Crit looks there for Git checkouts, including ones already in subfolders. To choose a different folder for this login, run `crit settings projects-dir PATH`.
+
 ## Personal login
 
 Run these commands from the Crit checkout in your **personal** Mac terminal.

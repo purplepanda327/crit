@@ -2,9 +2,17 @@ use crate::intent::Agent;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+};
+
+const DEFAULT_PROJECTS_DIR: &str = if cfg!(target_os = "macos") {
+    "code"
+} else {
+    "development"
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -14,6 +22,9 @@ pub struct Settings {
     pub enabled: Vec<Agent>,
     #[serde(default, skip_serializing_if = "LinkedCodexView::is_native")]
     pub linked_codex_view: LinkedCodexView,
+    /// Base for project discovery and relative paths in this profile's folder pickers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -35,6 +46,7 @@ impl Default for Settings {
         Self {
             enabled: vec![Agent::Omp, Agent::OpenCode],
             linked_codex_view: LinkedCodexView::Native,
+            projects_dir: None,
         }
     }
 }
@@ -58,7 +70,54 @@ impl Settings {
         agent == Agent::Shell || self.enabled.contains(&agent)
     }
 
+    /// A missing projects folder stays selected, including on a fresh login.
+    pub(crate) fn project_root(&self, fallback: &Path) -> PathBuf {
+        let home = env::var_os("HOME").map(PathBuf::from);
+        self.project_root_in(fallback, home.as_deref().filter(|path| path.is_absolute()))
+    }
+
+    fn project_root_in(&self, fallback: &Path, home: Option<&Path>) -> PathBuf {
+        let folder = self
+            .projects_dir
+            .as_deref()
+            .unwrap_or(Path::new(DEFAULT_PROJECTS_DIR));
+        if folder.is_absolute() {
+            folder.to_owned()
+        } else {
+            home.map(|home| home.join(folder.strip_prefix("~").unwrap_or(folder)))
+                .unwrap_or_else(|| fallback.to_owned())
+        }
+    }
+
+    /// Read and change only the chosen preference, including when another Crit window
+    /// saves a different preference concurrently. Keep the directory lock through rename.
+    pub(crate) fn edit(path: &Path, change: impl FnOnce(&mut Self, bool)) -> Result<Self> {
+        let dir = path.parent().context("settings path has no parent")?;
+        fs::create_dir_all(dir)?;
+        let lock = fs::File::open(dir)?;
+        lock.lock().context("locking profile settings")?;
+        let exists = path.try_exists()?;
+        let previous = Self::read_from(path)?;
+        let mut next = previous.clone();
+        change(&mut next, exists);
+        if !exists || next != previous {
+            next.write_to(path)?;
+        }
+        Ok(next)
+    }
+
     fn validate(&self) -> Result<()> {
+        if let Some(folder) = &self.projects_dir {
+            ensure!(
+                !folder.as_os_str().is_empty(),
+                "projects_dir must name a folder"
+            );
+            ensure!(
+                folder.is_absolute()
+                    || env::var_os("HOME").is_some_and(|home| Path::new(&home).is_absolute()),
+                "a home-relative projects_dir requires an absolute HOME"
+            );
+        }
         for (index, agent) in self.enabled.iter().enumerate() {
             ensure!(*agent != Agent::Shell, "the shell is always available");
             ensure!(
@@ -102,6 +161,32 @@ impl Settings {
     }
 }
 
+pub(crate) fn projects_dir_cli(args: &[OsString]) -> Result<()> {
+    const USAGE: &str = "usage: crit settings projects-dir [PATH|--reset]";
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let path = Settings::path()?;
+    let settings = match args {
+        [] => Settings::read_from(&path)?,
+        [flag] if flag == "--reset" && !path.try_exists()? => Settings::default(),
+        [folder] if folder == "--reset" || !folder.as_encoded_bytes().starts_with(b"-") => {
+            Settings::edit(&path, |settings, _| {
+                settings.projects_dir = (folder != "--reset").then(|| PathBuf::from(folder));
+            })?
+        }
+        _ => anyhow::bail!(USAGE),
+    };
+    let directory = settings.project_root(&env::current_dir().unwrap_or_default());
+    ensure!(
+        directory.is_absolute(),
+        "unable to resolve the projects folder"
+    );
+    println!("{}", directory.display());
+    Ok(())
+}
+
 fn settings_path(config: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
     if let Some(root) = config.filter(|p| p.is_absolute()) {
         return Ok(root.join("crit/settings.json"));
@@ -115,6 +200,35 @@ fn settings_path(config: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_search_uses_the_login_folder_and_scopes_explicit_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("launch");
+        let settings = Settings::default();
+        for login in ["personal", "work"] {
+            let home = dir.path().join(login);
+            let root = home.join(DEFAULT_PROJECTS_DIR);
+            assert_eq!(settings.project_root_in(&fallback, Some(&home)), root);
+            fs::create_dir_all(&root).unwrap();
+            assert_eq!(settings.project_root_in(&fallback, Some(&home)), root);
+            for configured in ["my repos", "~/my repos"] {
+                let custom = Settings {
+                    projects_dir: Some(configured.into()),
+                    ..Settings::default()
+                };
+                assert_eq!(
+                    custom.project_root_in(&fallback, Some(&home)),
+                    home.join("my repos")
+                );
+            }
+        }
+        let external = Settings {
+            projects_dir: Some(fallback.clone()),
+            ..Settings::default()
+        };
+        assert_eq!(external.project_root_in(dir.path(), None), fallback);
+    }
 
     #[test]
     fn paths_follow_the_active_profile() {
@@ -143,6 +257,7 @@ mod tests {
         let work_settings = Settings {
             enabled: vec![Agent::OpenCode],
             linked_codex_view: LinkedCodexView::Mirror,
+            projects_dir: Some("~/code".into()),
         };
         work_settings.write_to(&work).unwrap();
         let settings = Settings::read_from(&work).unwrap();
@@ -172,6 +287,7 @@ mod tests {
             r#"{"enabled":["opencode","opencode"]}"#,
             r#"{"enabled":["shell"]}"#,
             r#"{"enabled":["unknown"]}"#,
+            r#"{"enabled":[],"projects_dir":""}"#,
             "{}",
         ] {
             fs::write(&path, data).unwrap();

@@ -164,88 +164,70 @@ fn checkout_root(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 // A one-shot, bounded search keeps the launcher responsive without indexing
-// dependency trees or following directory symlinks outside the chosen roots.
-pub fn projects(start: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let start = fs::canonicalize(start).ok();
-    let home = home.and_then(|path| fs::canonicalize(path).ok());
-    let current = start
-        .as_deref()
-        .and_then(|path| checkout_root(path).ok().flatten());
-    let mut found: Vec<_> = current.iter().cloned().collect();
-    let roots = [
-        start.as_deref(),
-        home.as_deref()
-            .filter(|home| Some(*home) != start.as_deref()),
-    ];
-    for root in roots.into_iter().flatten() {
-        let mut pending = VecDeque::from([(root.to_owned(), 0)]);
-        let mut queued = 1;
-        let mut entries_seen = 0;
-        'scan: while let Some((directory, depth)) = pending.pop_front() {
-            if Some(&directory) == current.as_ref() {
-                continue;
+// dependency trees or following directory symlinks outside this profile's projects folder.
+pub fn projects(root: &Path, _home: Option<&Path>) -> Vec<PathBuf> {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    #[cfg(target_os = "macos")]
+    let home = _home.and_then(|path| fs::canonicalize(path).ok());
+    let mut found = Vec::new();
+    let mut pending = VecDeque::from([(root, 0)]);
+    let mut queued = 1;
+    let mut entries_seen = 0;
+    'scan: while let Some((directory, depth)) = pending.pop_front() {
+        // A stale .git marker must not hide every project beneath this folder.
+        if directory.join(".git").exists()
+            && git(&directory)
+                .args(["rev-parse", "--show-toplevel"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            found.push(directory);
+            continue;
+        }
+        if depth == 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            entries_seen += 1;
+            if entries_seen > 32_768 {
+                break 'scan;
             }
-            // A stale .git marker must not hide every project beneath this folder.
-            if directory.join(".git").exists()
-                && git(&directory)
-                    .args(["rev-parse", "--show-toplevel"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
+            let name = entry.file_name();
+            if name.as_bytes().starts_with(b".")
+                || matches!(
+                    name.to_str(),
+                    Some("node_modules" | "target" | "vendor" | "dist" | "build")
+                )
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
             {
-                found.push(directory);
                 continue;
             }
-            if depth == 4 {
+            let path = entry.path();
+            // Don't spend the Mac home search budget on application data and bundles.
+            // Explicitly opening a folder inside either still starts a scan there.
+            #[cfg(target_os = "macos")]
+            if (home.as_ref() == Some(&directory) && name == "Library")
+                || (path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                    && path.join("Contents/Info.plist").is_file())
+            {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                entries_seen += 1;
-                if entries_seen > 32_768 {
-                    break 'scan;
-                }
-                let name = entry.file_name();
-                if name.as_bytes().starts_with(b".")
-                    || matches!(
-                        name.to_str(),
-                        Some("node_modules" | "target" | "vendor" | "dist" | "build")
-                    )
-                    || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
-                    continue;
-                }
-                let path = entry.path();
-                // Don't spend the Mac home search budget on application data and bundles.
-                // Explicitly opening a folder inside either still starts a scan there.
-                #[cfg(target_os = "macos")]
-                if (home.as_ref() == Some(&directory) && name == "Library")
-                    || (path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-                        && path.join("Contents/Info.plist").is_file())
-                {
-                    continue;
-                }
-                if roots
-                    .into_iter()
-                    .flatten()
-                    .any(|other| other != root && other == path)
-                {
-                    continue;
-                }
-                if queued < 2_048 {
-                    pending.push_back((path, depth + 1));
-                    queued += 1;
-                }
+            if queued < 2_048 {
+                pending.push_back((path, depth + 1));
+                queued += 1;
             }
         }
     }
     found.sort();
-    found.dedup();
     found
 }
 
@@ -1106,9 +1088,13 @@ mod tests {
         let nested = linked.join("nested");
         fs::create_dir(&nested).unwrap();
         let linked = fs::canonicalize(linked).unwrap();
-        assert_eq!(projects(&nested, None), vec![linked.clone()]);
+        assert!(projects(&nested, None).is_empty());
         assert_eq!(
-            projects(&repository.root, Some(directory.path())),
+            projects(&repository.root, Some(directory.path())).as_slice(),
+            std::slice::from_ref(&repository.root)
+        );
+        assert_eq!(
+            projects(directory.path(), Some(directory.path())),
             vec![linked, repository.root],
         );
     }

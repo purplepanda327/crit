@@ -43,6 +43,7 @@ const HELP: &str = "crit — worktree-first terminals for coding agents
 USAGE
   crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty]
   crit settings
+  crit settings projects-dir [PATH|--reset]
   crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME]
   crit attach [--fresh] [--repo PATH] [--agent NAME]
   crit detach
@@ -125,13 +126,16 @@ AGENT SETTINGS
   are disabled. Crit uses the CLI already installed on the profile's PATH.
   Preferences live in $XDG_CONFIG_HOME/crit/settings.json, falling back to
   ~/.config/crit/settings.json. Workbox uses its own copy in its work home.
+  Run crit settings projects-dir to show the project picker's base folder.
+  Supply a path to set it for this profile, or --reset for the platform default.
 
 LINKED ENVIRONMENTS
   The top row starts on All devices. Click its device selector or run “Filter
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
   Click a chat to use it on its host. Work pairings default to job status.
   +N shows more chats. F4 shows Local and the names of directly paired
-  devices. Use [ and ] to switch devices, or a to list all jobs.
+  devices. Use [ and ] to switch devices, or a to list all jobs. Select a chat
+  and click Offload to choose its next host, or Offload here to bring it here.
 
   Use crit setup profile personal or crit setup profile work once per OS login.
   From a matching login, crit link connect SSH_DEST establishes and checks a
@@ -400,7 +404,9 @@ PROJECTS
   session. Choose a different program to use that program in the checkout.
   Crit passes --allow-home to OMP so a home-folder workspace stays in home,
   rather than being automatically relocated to /tmp.
-  The picker finds Git projects near the launch folder and under your home.
+  Project pickers search ~/development on Linux and ~/code on macOS. Set
+  projects_dir to use another folder. An empty or missing projects folder
+  offers no suggested repositories. You can still open an explicit path.
   Use Up/Down and Enter; no manual cd needed.
   Typing or pasting filters project names and paths, ignoring case.
   Up/Down keeps the filter; Enter opens the highlighted match. Ctrl+U clears
@@ -646,6 +652,9 @@ fn run() -> Result<()> {
             return checks::cli(&raw[1..], &std::env::current_dir().unwrap_or_default());
         }
         Some("link") => return link::cli(&raw[1..]),
+        Some("settings" | "setting") if raw.get(1).is_some_and(|arg| arg == "projects-dir") => {
+            return settings::projects_dir_cli(&raw[2..]);
+        }
         _ => {}
     }
     let mut args = std::env::args_os().skip(1);

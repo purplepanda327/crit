@@ -1075,19 +1075,13 @@ pub fn setup_profile(kind: &str) -> Result<()> {
     let dirs = profile_dirs()?;
     dirs.initialize(work, hostname, true)?;
     let path = crate::settings::Settings::path()?;
-    if work {
-        let mut settings = crate::settings::Settings::read_from(&path)?;
-        if settings.enabled != [crate::intent::Agent::OpenCode] {
+    crate::settings::Settings::edit(&path, |settings, exists| {
+        if work {
             settings.enabled = vec![crate::intent::Agent::OpenCode];
-            settings.write_to(&path)?;
+        } else if !exists {
+            settings.enabled = crate::intent::Agent::ALL_AGENTS.to_vec();
         }
-    } else if !path.try_exists()? {
-        crate::settings::Settings {
-            enabled: crate::intent::Agent::ALL_AGENTS.to_vec(),
-            ..crate::settings::Settings::default()
-        }
-        .write_to(&path)?;
-    }
+    })?;
     println!(
         "{} Crit profile ready. Open a new Crit window to use it.",
         class(work)

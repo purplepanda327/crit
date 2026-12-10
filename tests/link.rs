@@ -707,6 +707,20 @@ impl Window {
     }
 
     #[track_caller]
+    fn click_text(&mut self, label: &str) {
+        let screen = self.screen.screen();
+        let (x, y) = screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.split_once(label)
+                    .map(|(left, _)| (left.width() + 1, row + 1))
+            })
+            .unwrap_or_else(|| panic!("{label:?} absent: {}", screen.contents()));
+        self.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    }
+
+    #[track_caller]
     fn click_chat_menu(&mut self, title: &str) {
         let screen = self.screen.screen();
         let (row, x) = screen
@@ -2191,6 +2205,10 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     let (linux_checkout, mac_checkout) = linked_checkouts(&linux, &mac);
     seed_idle_claude(&linux, &linux_checkout, Some(LINUX_CHAT));
     seed_idle_claude(&mac, &mac_checkout, Some(MAC_CHAT));
+    let workspace = linux.state.join("crit/workspace.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&workspace).unwrap()).unwrap();
+    saved["projects"][0]["workspaces"][0]["sessions"][0]["label"] = json!("Draft");
+    fs::write(workspace, saved.to_string()).unwrap();
     let resumes = |profile: &Profile, chat: &str| {
         let resumed = format!("resume {chat}");
         launches(profile)
@@ -2207,12 +2225,16 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
     await_status(&mac, "Linux · idle");
 
-    // F4, Linux, the job, m: Linux sends the job, and the Mac fetches it and its chat.
+    // Bring the selected Linux chat here from All jobs, including the confirmation by mouse.
     mac_window.drive(b"\x1bOS", "Workspace overview");
-    mac_window.drive(b"]", "Linux · idle · claude");
-    mac_window.drive(b"j", "m moves the job here");
-    mac_window.drive(b"m", "Move this job from Linux to this device?");
-    mac_window.drive_within(b"y", "Linux is moving the job here", patience);
+    mac_window.drive(b"a", "All jobs ·");
+    mac_window.drive_within(b"", "Draft", patience);
+    mac_window.click_text("Draft");
+    mac_window.drive(b"", "m Offload here");
+    mac_window.click_text("m Offload here");
+    mac_window.drive(b"", "Move this job from Linux to this device?");
+    mac_window.click_text("y confirm");
+    mac_window.drive_within(b"", "Linux is moving the job here", patience);
     eventually("the Linux job did not open on the Mac", || {
         resumes(&mac, LINUX_CHAT) == 1
     });
@@ -2228,18 +2250,38 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     });
     linux_window.drive(b"", "LOCAL_SHELL>");
 
-    // F4, then m: the Mac's focused session goes to Linux with the checkout's uncommitted
-    // change. That session holds the chat that came from Linux, which so returns there.
+    // Send the same chat back, selecting its row and destination in the UI.
     fs::write(mac_checkout.join("note.txt"), "uncommitted\n").unwrap();
+    fs::write(mac_checkout.join("draft.txt"), "new file\n").unwrap();
+    fs::write(mac_checkout.join(".gitignore"), "build-cache\n").unwrap();
+    fs::write(mac_checkout.join("build-cache"), "local cache\n").unwrap();
     mac_window.drive(b"\r\x1bOS", "Workspace overview");
-    mac_window.drive(b"m", "to which device?");
-    mac_window.drive_within(b"\r", "claude ready on linux", patience);
+    mac_window.drive(b"a", "All jobs ·");
+    mac_window.drive_within(b"", "Draft (inherited)", patience);
+    mac_window.click_text("Draft (inherited)");
+    mac_window.wait_for_frame(b"", "selected inherited chat", patience, |screen| {
+        screen
+            .rows(0, screen.size().1)
+            .any(|row| row.trim_start().starts_with('▎') && row.contains("Draft (inherited)"))
+            .then_some(())
+    });
+    mac_window.click_text("m Offload…");
+    mac_window.drive(b"", "Move Draft (inherited) to which device?");
+    mac_window.click_text("▎ Linux");
+    mac_window.drive(b"", "Enter offload");
+    mac_window.click_text("Enter offload");
+    mac_window.drive_within(b"", "claude ready on linux", patience);
     mac_window.drive(b"moved-chat\r", "linux reply #1: moved-chat");
     assert_eq!(resumes(&linux, LINUX_CHAT), 2, "{:?}", launches(&linux));
     assert_eq!(
         fs::read_to_string(linux_checkout.join("note.txt")).unwrap(),
         "uncommitted\n"
     );
+    assert_eq!(
+        fs::read_to_string(linux_checkout.join("draft.txt")).unwrap(),
+        "new file\n"
+    );
+    assert!(!linux_checkout.join("build-cache").exists());
     let turn = claude_turn(&linux, &linux_checkout, LINUX_CHAT);
     assert_eq!(turn["cwd"], json!(linux_checkout));
     assert_eq!(

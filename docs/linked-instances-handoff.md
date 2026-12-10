@@ -67,6 +67,8 @@ To return a pairing to status only for work, run `crit link trust-work --remove 
 
 Link a project so that paired devices know which checkout holds it on each of them. The checkouts may be in different folders and use different remote URLs.
 
+The profile's projects folder is a starting point for the picker. For example, Linux can use `~/development` and each Mac login can use its own `~/code`. A nested checkout such as `~/code/personal/crit` can stay linked at that path. Link each project explicitly. The direct pairing between profiles controls who can use it.
+
 1. On each device, run `crit link project` inside the project, or `crit link project PATH`. From any folder or worktree of the project, Crit links its main checkout.
 2. Run `crit link status` to see the local checkout and the checkouts reported by peers with access to the project.
 
@@ -145,12 +147,12 @@ Open the chat in each device’s own Crit window. The host pane sets the termina
 
 ## Move a job
 
-Moving a job sends its checkout and saved conversation to the receiving device. Crit stops the source agent, stages both on the receiver, and records which device now owns the original job ID. The receiving tab shows **(inherited)**. A work job retains its work classification on the Air.
+Moving a job sends its checkout and saved conversation to the receiving device. Over the paired SSH connection, Git fetches the objects needed for a snapshot of the current branch into the receiver's linked checkout. The snapshot includes tracked edits, deletions, and new files that Git does not ignore. The saved conversation travels with that snapshot. Crit stops the source agent and resumes the same job ID on the receiver. The receiving tab shows **(inherited)**. A work job retains its work classification on the Air.
 
 | To move | Do this |
 | --- | --- |
-| A session of this window to a paired device | In F4, select the session and press **m**, or run **Move session to another device** from the command palette. Choose the device and press **Enter**. |
-| A paired device's job to this device | In **F4**, choose the device running the job, select the job, press **m**, and confirm. The job opens here in its project's tab. |
+| A session of this window to a paired device | In **F4 → a (All jobs)**, select the chat and click **Offload…** or press **m**. Select the destination and click **Enter offload** or press **Enter**. This also works from **F4 → Local** with **m**. |
+| A paired device's job to this device | In **All jobs** or the device's tab, select the job, click **Offload here** or press **m**, and confirm. The job opens here in its project's tab. |
 
 The checkout lands as a sent checkout does. The chat is installed for the folder the checkout lands in, with the old checkout's path rewritten to the new one, and the agent resumes it there. Chats of Claude Code, Codex CLI, Gemini CLI, and OMP move.
 

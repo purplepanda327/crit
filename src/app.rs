@@ -91,6 +91,7 @@ pub enum Confirm {
         job: link::JobId,
         owner: String,
         description: String,
+        pointer: std::rc::Rc<NewTabPointer>,
     },
 }
 
@@ -327,8 +328,13 @@ impl SettingsDialog {
                 self.draft.enabled.retain(|&item| item != agent);
                 self.draft.enabled.insert(0, agent);
             }
-            KeyCode::Enter => match self.draft.write_to(&self.path) {
-                Ok(()) => return true,
+            KeyCode::Enter => match Settings::edit(&self.path, |settings, _| {
+                settings.enabled.clone_from(&self.draft.enabled);
+            }) {
+                Ok(updated) => {
+                    self.draft = updated;
+                    return true;
+                }
                 Err(error) => self.error = Some(format!("{error:#}")),
             },
             _ => {}
@@ -600,6 +606,8 @@ impl Modal {
             Self::Split { pointer, .. } => Some(pointer),
             Self::Settings(dialog) => Some(&dialog.pointer),
             Self::Commands(palette) => Some(&palette.pointer),
+            Self::MoveJob(job) => Some(&job.pointer),
+            Self::Confirm(Confirm::Fetch { pointer, .. }) => Some(pointer),
             _ => None,
         }
     }
@@ -612,6 +620,16 @@ impl Modal {
                 pointer, selected, ..
             } => pointer.list_key(mouse, selected, 2, KeyCode::Enter),
             Self::Settings(dialog) => dialog.mouse_key(mouse),
+            Self::MoveJob(job) => {
+                job.pointer
+                    .list_key(mouse, &mut job.selected, job.hosts.len(), KeyCode::Null)
+            }
+            Self::Confirm(Confirm::Fetch { pointer, .. }) => {
+                pointer.mouse_key(mouse, |_| None).map(|key| match key {
+                    KeyCode::Enter => KeyCode::Char('y'),
+                    other => other,
+                })
+            }
             Self::Commands(palette) => palette.pointer.list_key(
                 mouse,
                 &mut palette.selected,
@@ -3622,7 +3640,7 @@ impl App {
             self.jobs
                 .try_send(Job::IntentTargets {
                     request,
-                    base: self.focused().tree.path.clone(),
+                    base: self.settings.project_root(&self.focused().tree.path),
                     repository,
                     known_projects,
                 })
@@ -3825,9 +3843,10 @@ impl App {
                 )));
             }
             OpenProject => {
+                self.refresh_settings()?;
                 let request = self.new_request();
                 self.modal = Some(Modal::OpenProject(ProjectPicker::new(
-                    self.focused().tree.path.clone(),
+                    self.settings.project_root(&self.focused().tree.path),
                     &self.jobs,
                     request,
                 )?));
@@ -6453,6 +6472,7 @@ fn choose_project(
     tx: &SyncSender<Event>,
     jobs: &SyncSender<Job>,
     path: &Path,
+    settings: &Settings,
     startup_error: Option<&str>,
     unsaved_window: bool,
     outer_keys: &OuterKeys,
@@ -6466,7 +6486,7 @@ fn choose_project(
         launch_path.clone()
     };
     let mut error = startup_error.map(str::to_owned);
-    let mut picker = ProjectPicker::new(base, jobs, 0)?;
+    let mut picker = ProjectPicker::new(settings.project_root(&base), jobs, 0)?;
     let mut dialogs = crate::dialog_size::DialogSizes::default();
     picker.terminal_path = Some(launch_path.clone());
     let mut interaction_visible = true;
@@ -7291,6 +7311,7 @@ pub fn run(
                     &tx,
                     &jobs,
                     path,
+                    &settings,
                     (!shown.is_empty()).then_some(shown.as_str()),
                     store.is_none(),
                     &outer_keys,
@@ -11534,6 +11555,24 @@ mod tests {
             1
         );
         assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
+    fn saving_agent_choices_preserves_a_projects_folder_set_while_the_editor_was_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let mut editor = SettingsDialog::new(Settings::read_from(&path).unwrap(), path.clone());
+        let root = temp.path().join("work code");
+        Settings::edit(&path, |settings, _| {
+            settings.projects_dir = Some(root.clone())
+        })
+        .unwrap();
+        editor.draft.enabled = vec![AgentKind::OpenCode];
+        assert!(editor.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let saved = Settings::read_from(&path).unwrap();
+        assert_eq!(saved.projects_dir.as_ref(), Some(&root));
+        assert_eq!(saved.enabled, [AgentKind::OpenCode]);
+        assert_eq!(editor.draft, saved);
     }
 
     #[test]

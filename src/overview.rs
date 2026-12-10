@@ -889,11 +889,11 @@ fn linked_shortcuts(layout: &Layout, interactive: bool, mut visit: impl FnMut(Re
     let area = layout.footer;
     let mut x = area.x;
     for (key, label) in [
+        ("m", "Offload here"),
         ("a", "All jobs"),
         ("]", "device"),
         ("↑↓", "browse"),
         ("Enter", "open"),
-        ("m", "move here"),
         ("p", "preview"),
         ("v", "layout"),
         ("?", "keys"),
@@ -911,6 +911,15 @@ fn linked_shortcuts(layout: &Layout, interactive: bool, mut visit: impl FnMut(Re
 }
 
 fn draw_shortcut(frame: &mut Frame, area: Rect, key: &str, action: &str, theme: Theme) {
+    if key == "m" {
+        write(
+            frame,
+            area,
+            &format!("{key} {action}"),
+            theme.accent.bold().reversed(),
+        );
+        return;
+    }
     let width = key.width() as u16;
     write(frame, Rect { width, ..area }, key, theme.primary.bold());
     write(
@@ -1228,7 +1237,7 @@ const HELP: &[(&str, &str)] = &[
     ("x", "Close the selected item in Crit"),
     (
         "m",
-        "Move the session to a paired device, or a paired device's job here",
+        "Offload this chat to a paired device, or bring a paired device's chat here",
     ),
     ("d", "Clean worktrees in the selected project"),
     ("v", "Switch sidebar layout in wide windows"),

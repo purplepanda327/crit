@@ -204,7 +204,7 @@ impl NewTabPicker {
                         NewTabDestination::Folder => {
                             let request = app.new_request();
                             self.step = NewTabStep::Folder(Box::new(ProjectPicker::new(
-                                self.base.clone(),
+                                app.settings.project_root(&self.base),
                                 &app.jobs,
                                 request,
                             )?));

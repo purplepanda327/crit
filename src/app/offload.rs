@@ -26,6 +26,7 @@ pub struct MoveJob {
     /// The transfer, once a device is chosen.
     pub moving: Option<u64>,
     pub error: Option<String>,
+    pub(crate) pointer: NewTabPointer,
     checkout: PathBuf,
 }
 
@@ -193,12 +194,11 @@ impl App {
         let project = slot.map_or(&self.project, |slot| &self.saved_projects[slot]);
         let workspace = &project.workspaces[workspace];
         let pane = &workspace.sessions[index];
+        let agent = AgentKind::from_kind(&pane.kind)
+            .filter(|agent| *agent != AgentKind::Shell)
+            .context("Only an agent's chat can move. A terminal stays on its device.")?;
         anyhow::ensure!(
-            AgentKind::from_kind(&pane.kind).is_some_and(|agent| agent != AgentKind::Shell),
-            "Only an agent's chat can move. A terminal stays on its device."
-        );
-        anyhow::ensure!(
-            pane.kind != "opencode",
+            agent.can_move_chat(),
             crate::chat_transfer::OPENCODE_MOVE_UNSUPPORTED
         );
         anyhow::ensure!(live_link_pane(pane), "The session has ended");
@@ -244,6 +244,7 @@ impl App {
             hosts,
             moving: None,
             error: None,
+            pointer: Default::default(),
             checkout,
         }));
         Ok(())
@@ -259,6 +260,7 @@ impl App {
             match self.send_job(dialog.session, host, dialog.checkout.clone(), None) {
                 Ok(token) => {
                     dialog.moving = Some(token);
+                    dialog.pointer.invalidate();
                     dialog.error = None;
                 }
                 Err(error) => dialog.error = Some(format!("{error:#}")),

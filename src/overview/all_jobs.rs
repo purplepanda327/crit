@@ -87,8 +87,10 @@ impl<'a> Row<'a> {
 
     fn access(self, app: &App) -> Access {
         match self {
-            Self::Local(job) if app.local_job_session(&job.id).is_some() => Access::Focus,
-            Self::Local(_) => Access::OtherWindow,
+            Self::Local(job) => match app.local_job_session(&job.id) {
+                Some(session) => Access::Focus(app.offload_target(session, job.work)),
+                None => Access::OtherWindow,
+            },
             Self::Remote(job) => remote_access(job, app.allows_remote_job(&job.device, job.work)),
             Self::EmptyDevice(device) if !device.allows_job(app.link_is_work(), device.work) => {
                 Access::StatusOnly
@@ -100,7 +102,7 @@ impl<'a> Row<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
-    Focus,
+    Focus(Option<Target>),
     OtherWindow,
     OpenRemote,
     StatusOnly,
@@ -112,7 +114,10 @@ pub(super) enum Access {
 impl Access {
     pub(super) fn hint(self) -> &'static str {
         match self {
-            Self::Focus => "Enter focuses this job's pane.",
+            Self::Focus(Some(_)) => {
+                "Enter focuses this chat. Offload lets you choose its next host."
+            }
+            Self::Focus(None) => "Enter focuses this job's pane.",
             Self::OtherWindow => "Switch to the Crit window that owns this job to open it.",
             Self::OpenRemote => "Enter opens its terminal here; m moves the job here.",
             Self::StatusOnly => "Status only. Chat and terminal stay on the execution host.",
@@ -378,24 +383,29 @@ fn details(frame: &mut Frame, area: Rect, job: Row<'_>, access: Access, theme: T
 fn shortcuts(layout: &Layout, access: Option<Access>, mut visit: impl FnMut(Rect, &str, &str)) {
     let area = layout.footer;
     let mut x = area.x;
-    let enter = if access == Some(Access::Focus) {
+    let enter = if matches!(access, Some(Access::Focus(_))) {
         "focus"
     } else {
         "open"
     };
+    let offload = match access {
+        Some(Access::Focus(Some(_))) => "Offload…",
+        Some(Access::OpenRemote) => "Offload here",
+        _ => "",
+    };
     for (key, label) in [
+        ("m", offload),
         ("a", "back"),
         ("Enter", enter),
         ("↗", "other Crit window"),
-        ("m", "move here"),
         ("↑↓", "browse"),
         ("p", "details"),
         ("v", "layout"),
         ("?", "keys"),
         ("Esc", "close"),
     ] {
-        if (key == "Enter" && !matches!(access, Some(Access::Focus | Access::OpenRemote)))
-            || (key == "m" && access != Some(Access::OpenRemote))
+        if label.is_empty()
+            || (key == "Enter" && !matches!(access, Some(Access::Focus(_) | Access::OpenRemote)))
             || (key == "↗" && access != Some(Access::OtherWindow))
             || (key == "v" && !layout.can_split)
         {
@@ -442,8 +452,11 @@ impl Overview {
             KeyCode::Enter | KeyCode::Char('m') if key.kind == KeyEventKind::Press => {
                 if let Some(job) = rows.selected() {
                     return match (job, job.access(app), key.code) {
-                        (Row::Local(job), Access::Focus, KeyCode::Enter) => {
+                        (Row::Local(job), Access::Focus(_), KeyCode::Enter) => {
                             Action::OpenJob(job.id.clone())
+                        }
+                        (Row::Local(_), Access::Focus(Some(target)), KeyCode::Char('m')) => {
+                            Action::Move(target)
                         }
                         (Row::Remote(job), Access::OpenRemote, KeyCode::Enter) => job.view(),
                         (Row::Remote(job), Access::OpenRemote, _) => job.fetch(),

@@ -1310,6 +1310,53 @@ fn startup_project_chooser_opens_the_clicked_terminal() {
 }
 
 #[test]
+fn profile_projects_dir_scopes_startup_and_new_tab_pickers() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join("my projects");
+    let launch = home.path().join("elsewhere");
+    for repo in [
+        projects.join("included-repo"),
+        launch.join("unrelated-repo"),
+    ] {
+        std::fs::create_dir_all(&repo).unwrap();
+        git_output(&repo, &["init", "-q"]);
+    }
+    let folder_setting = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crit"))
+            .current_dir(&launch)
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["settings", "projects-dir"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let set = folder_setting(&["~/my projects"]);
+    assert!(set.status.success());
+    let expected = format!("{}\n", projects.display());
+    assert_eq!(set.stdout, expected.as_bytes());
+    assert_eq!(folder_setting(&[]).stdout, expected.as_bytes());
+    let mut crit = Crit::start(home.path(), &launch, &["--fresh"], &[]);
+    crit.drive(b"", |s| s.contains("included-repo"));
+    assert!(!crit.screen.screen().contents().contains("unrelated-repo"));
+    crit.drive(b"\r", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\x1b[B\r", |s| s.contains("included-repo"));
+    assert!(!crit.screen.screen().contents().contains("unrelated-repo"));
+    let reset = folder_setting(&["--reset"]);
+    assert!(reset.status.success());
+    let default = if cfg!(target_os = "macos") {
+        "code"
+    } else {
+        "development"
+    };
+    assert_eq!(
+        reset.stdout,
+        format!("{}\n", home.path().join(default).display()).as_bytes()
+    );
+}
+
+#[test]
 fn trackpad_operates_the_command_split_and_settings_pickers() {
     let home = tempfile::tempdir().unwrap();
     let mut crit = Crit::start(
@@ -1629,10 +1676,15 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
 fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
+    let projects = home.join(if cfg!(target_os = "macos") {
+        "code"
+    } else {
+        "development"
+    });
     let original = home.join("original-project");
     let absolute = home.join("chosen folder");
     let relative = home.join("relative folder");
-    for path in [&original, &absolute, &relative] {
+    for path in [&projects, &original, &absolute, &relative] {
         std::fs::create_dir(path).unwrap();
     }
     seed_snapshot(

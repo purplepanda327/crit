@@ -2394,11 +2394,6 @@ done
         &[("claude", fixture)],
     );
     crit.drive(b"", |s| s.contains("CLAUDE-READY-managed"));
-    crit.settle();
-    // The isolated PATH has no systemd CPU controller.
-    if crit.screen.screen().contents().contains("Enter dismiss") {
-        crit.drive(b"\x1b", |s| !s.contains("Enter dismiss"));
-    }
     crit.drive(b"message\r", |s| s.contains("CLAUDE-SAVED-managed"));
     let snapshot = path.join(".local/state/crit/workspace.json");
     let sessions = || -> Option<Vec<serde_json::Value>> {
@@ -2647,7 +2642,8 @@ fi
 while IFS= read -r _; do :; done
 "#;
     for kind in ["codex", "shell"] {
-        let home = tempfile::tempdir().unwrap();
+        // The real control socket must fit sun_path even when TMPDIR is deeply nested.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let root = home.path();
         let config = root.join(".config/crit");
         std::fs::create_dir_all(&config).unwrap();

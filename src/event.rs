@@ -128,9 +128,6 @@ pub enum Event {
         prepared: bool,
         result: Result<Option<View>, String>,
     },
-    /// The agent CPU limit could not be applied: an asynchronous error for a dialog.
-    #[cfg(target_os = "linux")]
-    CpuLimit(String),
     /// A pass over the sandbox ended: what it removed, or why the sandbox could not be read.
     SandboxCleaned(Result<CleanReport, String>),
     LinkedJobsChanged,

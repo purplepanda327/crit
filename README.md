@@ -20,6 +20,8 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 
 ## Open and manage sessions
 
+New agent panes use background CPU priority. They can use spare cores and yield when other programs need CPU time. Press **F3** to choose normal or background priority for the next agents you open. The OS allocates memory on demand. Managed Compose checks use only the resource limits a project specifies.
+
 Closing the terminal tab or window ends a plain `crit` session and releases its saved workspace. The next `crit` can restore it. If you open a second terminal while the first one still owns the workspace, the second shows **Unsaved** and keeps its changes separate.
 
 | Action | How |

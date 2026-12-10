@@ -17,7 +17,7 @@ pub fn run(_args: &[OsString]) -> Result<()> {
 pub fn run(args: &[OsString]) -> Result<()> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!(
-            "crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]\nOpen the Crit workspace in a native Linux window (GTK 3, VTE 2.91 and Python PyGObject)."
+            "crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME]\nOpen the Crit workspace in a native Linux window (GTK 3, VTE 2.91 and Python PyGObject)."
         );
         return Ok(());
     }

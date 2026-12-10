@@ -416,7 +416,7 @@ const prerequisites = [
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
           <p>The terminal owns the bottom row. Routine closes, F3 toggles, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
-          <p><kbd>F3</kbd><br />Toggle the agents’ shared CPU and memory limits live. On the host, Crit uses a systemd user scope; inside Workbox, it uses a child of that launch’s delegated cgroup v2 root (<code>CRIT_CGROUP_ROOT=/run/workbox-cgroup</code>), without access to the host manager or cgroup tree. Agents and their descendants share the CPU quota, low CPU weight and soft memory ceiling; shells, the GUI and the broker stay outside. Turning limits off removes the quota and memory ceiling and restores normal CPU weight. An unavailable or invalid delegation is reported explicitly as a lower-priority fallback, not as an enforced CPU share.</p>
+          <p><kbd>F3</kbd><br />Choose background or normal CPU priority for newly opened agent panes. At background priority, agents can use spare CPU and yield when other programs need it. The operating system allocates memory on demand.</p>
         </aside>
       </section>
 
@@ -541,8 +541,8 @@ API_URL = "api:8000"</code></pre>
         <aside class="fn-margin" aria-label="Notes on stacks">
           <p>Release manual turns in a finally block. Close, cancel, pane/window death and crash cleanup end abandoned turns and owned checking commands. Queue drain leaves zero managed containers, preserving code and volumes.</p>
           <p>If every coordinator is externally killed, status is blocked—not stopped. The next acquire or request reconciles owned resources under the lifecycle lock before another turn can start.</p>
-          <p><code>[checks].cpus</code>: half available CPUs by default, clamped to 1–4; overrides 0.1–64. <code>memory_mib</code>: half physical RAM, clamped to 1024–8192 MiB; overrides 128–262144.</p>
-          <p>Budgets cover aggregate running services, retaining stricter configured per-service limits. Docker’s build daemon is not capped.</p>
+          <p>Managed checks use the resources available to Docker by default. To set a project budget, specify <code>cpus</code>, <code>memory_mib</code>, or both under <code>[checks]</code>.</p>
+          <p>Crit divides each specified budget among running services and honors stricter limits in the Compose file. Docker manages its build daemon separately.</p>
         </aside>
       </section>
 

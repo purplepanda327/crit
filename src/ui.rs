@@ -1998,13 +1998,12 @@ fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         total += 1;
     });
-    let cpu = app.limiter.hint();
     let room = close.x - inner.x;
-    let summary = format!(" Resources · {projects}P {sessions}S · CPU {cpu}");
+    let summary = format!(" Resources · {projects}P {sessions}S");
     let summary = if summary.width() <= usize::from(room) {
         summary
     } else {
-        format!(" Resources · CPU {cpu}")
+        " Resources".to_owned()
     };
     put_clipped(
         buffer,
@@ -4391,7 +4390,7 @@ mod tests {
                     bodies[0].height,
                     bodies[0].width,
                     Some(("/bin/cat".into(), Vec::new())),
-                    None,
+                    false,
                     None,
                 )
                 .unwrap(),
@@ -4544,7 +4543,7 @@ mod tests {
                 body.height,
                 body.width,
                 Some(("/bin/cat".into(), Vec::new())),
-                None,
+                false,
                 None,
             )
             .unwrap(),
@@ -4698,7 +4697,7 @@ mod tests {
                     content.height,
                     content.width,
                     Some((program.into(), args.iter().map(|&arg| arg.into()).collect())),
-                    None,
+                    false,
                     None,
                 )
                 .unwrap(),

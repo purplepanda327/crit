@@ -20,13 +20,8 @@ fn equal_split(ratio: &u16) -> bool {
     *ratio == default_split_ratio()
 }
 
-/// Snapshots from before the agent CPU limit existed turn it on.
-fn default_agent_cpu_limited() -> bool {
+fn default_background_agents() -> bool {
     true
-}
-
-fn default_agent_cpu_percent() -> u8 {
-    crate::limits::DEFAULT_PERCENT
 }
 
 const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
@@ -35,7 +30,7 @@ const BACKUP_FILE: &str = "workspace.json.bak";
 const HANDOFF_FILE: &str = "workspace-native-handoff.json";
 const PRE_HANDOFF_BACKUP: &str = "workspace.pre-native-handoff.json";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub version: u32,
@@ -48,12 +43,12 @@ pub struct Snapshot {
     pub overview_sizes: crate::overview::Sizes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_width: Option<u16>,
-    /// Whether agent panes run under the CPU limit (F3).
-    #[serde(default = "default_agent_cpu_limited")]
-    pub agent_cpu_limited: bool,
-    /// Agents' share of the machine's CPU while limited, in percent (`--agent-cpu`).
-    #[serde(default = "default_agent_cpu_percent")]
-    pub agent_cpu_percent: u8,
+    // Keep the wire name readable by existing installations that reject unknown fields.
+    #[serde(default = "default_background_agents", rename = "agent_cpu_limited")]
+    pub background_agents: bool,
+    // Accept old snapshots and handoff markers while keeping obsolete percentages off disk.
+    #[serde(default, skip_serializing, rename = "agent_cpu_percent")]
+    pub legacy_cpu_percent: serde::de::IgnoredAny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,12 +200,6 @@ impl Snapshot {
         }
         valid_selection(self.active_project, self.projects.len())
             .context("invalid active project index")?;
-        if !(1..=100).contains(&self.agent_cpu_percent) {
-            bail!(
-                "agent CPU share {}% is outside 1-100%",
-                self.agent_cpu_percent
-            );
-        }
         for (project_index, project) in self.projects.iter().enumerate() {
             valid_label(project.label.as_deref())?;
             if project.split_ratio > SPLIT_RATIO_SCALE
@@ -765,8 +754,8 @@ mod tests {
             overview_sidebar: true,
             overview_sizes: Default::default(),
             resource_width: None,
-            agent_cpu_limited: false,
-            agent_cpu_percent: 30,
+            background_agents: false,
+            legacy_cpu_percent: Default::default(),
         }
     }
 
@@ -788,30 +777,37 @@ mod tests {
             overview_sidebar: false,
             overview_sizes: Default::default(),
             resource_width: None,
-            agent_cpu_limited: true,
-            agent_cpu_percent: 100,
+            background_agents: true,
+            legacy_cpu_percent: Default::default(),
         };
         reopened.save(&empty).unwrap();
         assert_eq!(reopened.load().unwrap(), Some(empty));
     }
 
     #[test]
-    fn legacy_snapshots_load_with_the_agent_cpu_limit_on_at_half() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_in(directory.path()).unwrap();
-        let mut expected = snapshot();
+    fn legacy_agent_preferences_restore_without_reinstating_a_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let expected = snapshot();
         let mut legacy = serde_json::to_value(&expected).unwrap();
-        let fields = legacy.as_object_mut().unwrap();
-        assert_eq!(fields.remove("agent_cpu_limited"), Some(false.into()));
-        assert_eq!(fields.remove("agent_cpu_percent"), Some(30.into()));
-        fs::write(
-            directory.path().join(SNAPSHOT_FILE),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
-        expected.agent_cpu_limited = true;
-        expected.agent_cpu_percent = 50;
-        assert_eq!(store.load().unwrap(), Some(expected));
+        assert_eq!(legacy["agent_cpu_limited"], false);
+        legacy["agent_cpu_percent"] = 30.into();
+        fs::write(dir.path().join(SNAPSHOT_FILE), legacy.to_string()).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded, expected);
+        store.save(&loaded).unwrap();
+        let fresh: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join(SNAPSHOT_FILE)).unwrap()).unwrap();
+        assert_eq!(fresh["agent_cpu_limited"], false);
+        assert!(fresh.get("agent_cpu_percent").is_none());
+        assert!(fresh.get("background_agents").is_none());
+        let mut old = legacy.as_object().unwrap().clone();
+        old.remove("agent_cpu_limited");
+        assert!(
+            serde_json::from_value::<Snapshot>(old.into())
+                .unwrap()
+                .background_agents
+        );
     }
 
     #[test]
@@ -1383,8 +1379,6 @@ mod tests {
             |s| s.projects[0].workspaces[0].sessions[2].resume = Some("not-a-shell-chat".into()),
             |s| s.projects[0].workspaces[0].sessions[0].resume = Some(" ".into()),
             |s| s.projects[0].workspaces[0].sessions[0].resume = Some("nul\0identity".into()),
-            |s| s.agent_cpu_percent = 0,
-            |s| s.agent_cpu_percent = 101,
         ];
         for mutate in mutations {
             store.save(&snapshot()).unwrap();

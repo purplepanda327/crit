@@ -77,14 +77,6 @@ const ASSETS: &[(&str, &str)] = &[
     ("checks.js", include_str!("../integrations/checks.js")),
 ];
 
-impl IntegrationServer {
-    /// The window's private runtime folder (`crit-<pid>-<16 hex>`), which holds the socket and
-    /// the agent CPU limit's start-up FIFOs, and whose name is unique to this run.
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-}
-
 #[cfg(target_os = "linux")]
 const FINAL_SOCKET_BASE: Option<&str> = None;
 #[cfg(not(target_os = "linux"))]

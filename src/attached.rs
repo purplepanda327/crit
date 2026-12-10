@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
+const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME]
   Open a persistent Crit workspace or reconnect to the running one.
   Startup options apply when creating the workspace. Requires tmux.
   tmux gives this workspace one screen sized to the widest and tallest attached terminals.
@@ -87,7 +87,7 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
                                 .with_context(|| format!("unsupported agent {kind:?}"))?;
                         }
                         "--agent-cpu" => {
-                            crate::agent_cpu_percent(value.clone())?;
+                            crate::validate_legacy_agent_cpu(value.clone())?;
                         }
                         _ => {}
                     }

@@ -123,11 +123,7 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
         unsafe { libc::getppid() } as u32 == parent,
         "pane parent changed before supervision"
     );
-    if std::env::var_os("CRIT_PANE_LOW_PRIORITY").is_some()
-        && let Err(error) = lower_own_priority()
-    {
-        eprintln!("crit: could not lower agent priority: {error}");
-    }
+    super::scheduling::apply_agent_priority();
     let executable = match std::env::var_os("CRIT_BIN") {
         Some(path) => path,
         None => std::env::current_exe()?.into_os_string(),
@@ -248,16 +244,6 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     let status = reap(leader)?;
     done?;
     exit_with_status(status, closing.map(|(_, signal)| signal));
-}
-
-fn lower_own_priority() -> io::Result<()> {
-    if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= 19
-        || unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } == 0
-    {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 pub(crate) fn child_exited(pid: libc::pid_t, nonblocking: bool) -> io::Result<bool> {
@@ -480,14 +466,19 @@ mod tests {
     }
 
     #[test]
-    fn agent_inherits_the_portable_priority_fallback() {
+    fn agent_inherits_background_priority() {
         let dir = tempfile::tempdir().unwrap();
         let status = fixture("priority", dir.path())
             .env("CRIT_PANE_LOW_PRIORITY", "1")
             .output()
             .unwrap()
             .status;
-        assert_eq!(status.code(), Some(19));
+        assert_eq!(
+            status.code(),
+            Some(super::super::scheduling::background_nice(unsafe {
+                libc::getpriority(libc::PRIO_PROCESS, 0)
+            }))
+        );
     }
 
     fn finish(mut stdout: std::process::ChildStdout, leader: i32) {

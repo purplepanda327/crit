@@ -124,7 +124,10 @@ const CRIT: &[Entry<'static>] = &[
     Entry::Command("Global resources", Command::Worktrees),
     Entry::Command("Ask Crit", Command::AskCrit),
     Entry::Command("Artifact locations", Command::Artifacts),
-    Entry::Command("Toggle agent limit", Command::ToggleAgentCpu),
+    Entry::Command(
+        "Toggle background priority for new agents",
+        Command::ToggleAgentPriority,
+    ),
     Entry::Command("Open project folder", Command::OpenProject),
     Entry::Command("Next pane needing attention", Command::NextAttention),
 ];
@@ -753,8 +756,12 @@ impl Tools {
             runtime_row(
                 frame,
                 line(runtime, runtime.y + 3),
-                "Agent limit",
-                app.limiter.hint(),
+                "New agents",
+                if app.background_agents {
+                    "Background priority"
+                } else {
+                    "Normal priority"
+                },
                 theme,
             );
         }

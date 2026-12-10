@@ -125,28 +125,16 @@ struct Settings {
     budget: Budget,
 }
 
-#[derive(Clone, Copy)]
+/// Only project-specified budgets are divided between managed check services.
+#[derive(Clone, Copy, Default)]
 struct Budget {
-    cpus: f64,
-    memory_mib: u64,
+    cpus: Option<f64>,
+    memory_mib: Option<u64>,
 }
 
-impl Default for Budget {
-    fn default() -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let memory = if pages > 0 && page_size > 0 {
-            (pages as u64).saturating_mul(page_size as u64) / (1024 * 1024)
-        } else {
-            4096
-        };
-        Self {
-            cpus: (cores as f64 / 2.0).clamp(1.0, 4.0),
-            memory_mib: (memory / 2).clamp(1024, 8192),
-        }
-    }
-}
+// Docker expresses quotas in signed 64-bit NanoCPUs and memory in signed 64-bit bytes.
+const NANO_CPUS_PER_CORE: f64 = 1e9;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 struct Manifest {
     project: String,
@@ -170,24 +158,25 @@ fn settings(worktree: &Worktree) -> Result<Settings> {
             .as_table()
             .context("crit.toml [checks] must be a table")?;
         if let Some(cpus) = checks.get("cpus") {
-            budget.cpus = cpus
+            let cpus = cpus
                 .as_float()
                 .or_else(|| cpus.as_integer().map(|n| n as f64))
                 .context("checks.cpus must be a number")?;
             ensure!(
-                budget.cpus.is_finite() && (0.1..=64.0).contains(&budget.cpus),
-                "checks.cpus must be between 0.1 and 64"
+                (1.0..i64::MAX as f64).contains(&(cpus * NANO_CPUS_PER_CORE)),
+                "checks.cpus must be a positive CPU count representable by Docker"
             );
+            budget.cpus = Some(cpus);
         }
         if let Some(memory) = checks.get("memory_mib") {
             let memory = memory
                 .as_integer()
                 .context("checks.memory_mib must be an integer")?;
             ensure!(
-                (128..=262144).contains(&memory),
-                "checks.memory_mib must be between 128 and 262144"
+                memory > 0 && (memory as u64) <= i64::MAX as u64 / BYTES_PER_MIB,
+                "checks.memory_mib must be a positive size representable by Docker"
             );
-            budget.memory_mib = memory as u64;
+            budget.memory_mib = Some(memory as u64);
         }
     }
     let Some(compose) = document.get("compose") else {
@@ -848,11 +837,7 @@ fn owner_path(path: &Path, checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runtime budget is set by [checks] cpus (0.1..=64) and memory_mib
-/// (128..=262144). Defaults: half the available CPUs clamped to 1..=4,
-/// and half physical RAM clamped to 1024..=8192 MiB (RAM discovery
-/// fallback: 4096 MiB, giving a 2048 MiB budget). One equal share per service, never above stricter
-/// explicit service limits. This does not budget the Docker build daemon.
+/// Establish ownership, isolate checkout-specific resources and honor explicit project budgets.
 #[cfg(any(target_os = "linux", test))]
 fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()> {
     let discovered = crate::worktree::discover(&worktree.path)?;
@@ -864,10 +849,13 @@ fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()>
         "io.crit.repository": repository.to_str().context("repository path is not UTF-8")?,
         "io.crit.worktree": checkout.to_str().context("checkout path is not UTF-8")?
     });
-    config["x-crit"] = serde_json::json!({
-        "repository": repository, "worktree": checkout,
-        "cpus": budget.cpus, "memory_mib": budget.memory_mib
-    });
+    config["x-crit"] = serde_json::json!({"repository": repository, "worktree": checkout});
+    if let Some(cpus) = budget.cpus {
+        config["x-crit"]["cpus"] = Value::from(cpus);
+    }
+    if let Some(memory) = budget.memory_mib {
+        config["x-crit"]["memory_mib"] = Value::from(memory);
+    }
     if config.get("networks").is_none() {
         config["networks"] = serde_json::json!({"default": {}});
     }
@@ -911,12 +899,20 @@ fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()>
         "services",
     )?;
     ensure!(!services.is_empty(), "checking runtime has no services");
-    let cpu_share =
-        (budget.cpus * 1_000_000_000.0 / services.len() as f64).floor() / 1_000_000_000.0;
-    let memory_share = budget.memory_mib * 1024 * 1024 / services.len() as u64;
+    let count = services.len();
+    let cpu_share = budget
+        .cpus
+        .map(|cpus| (cpus * NANO_CPUS_PER_CORE / count as f64).floor() / NANO_CPUS_PER_CORE);
+    let memory_share = budget
+        .memory_mib
+        .map(|mib| mib * BYTES_PER_MIB / count as u64);
     ensure!(
-        memory_share >= 6 * 1024 * 1024,
-        "checking memory budget is too small for all services"
+        cpu_share.is_none_or(|cpus| cpus > 0.0),
+        "checking CPU budget is too small for all services"
+    );
+    ensure!(
+        memory_share.is_none_or(|bytes| bytes >= 6 * BYTES_PER_MIB),
+        "Docker requires at least 6 MiB per service when a checking memory budget is set"
     );
     for (name, service) in services {
         let service = object_mut(service, name)?;
@@ -995,12 +991,58 @@ fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()>
                 );
             }
         }
-        let mut cpus = cpu_share;
-        let mut memory = memory_share;
-        if let Some(value) = service.get("cpus") {
+        let deploy = service
+            .entry("deploy")
+            .or_insert_with(|| serde_json::json!({}));
+        let deploy = object_mut(deploy, "deploy")?;
+        deploy.insert("replicas".into(), Value::from(1));
+        deploy.insert(
+            "restart_policy".into(),
+            serde_json::json!({"condition": "none"}),
+        );
+        apply_check_budget(service, name, cpu_share, memory_share)?;
+        let existing = service
+            .entry("labels")
+            .or_insert_with(|| serde_json::json!({}));
+        object_mut(existing, "service labels")?.extend(labels.as_object().unwrap().clone());
+    }
+    Ok(())
+}
+
+/// Without an explicit budget on an axis, pass its Compose controls through unchanged.
+/// Docker normalizes deploy memory sizes to bytes but expects a string on re-reading them.
+#[cfg(any(target_os = "linux", test))]
+fn apply_check_budget(
+    service: &mut Map<String, Value>,
+    name: &str,
+    mut cpus: Option<f64>,
+    mut memory: Option<u64>,
+) -> Result<()> {
+    let deploy = service
+        .get_mut("deploy")
+        .context("missing service deployment")?;
+    for path in ["/resources/limits/memory", "/resources/reservations/memory"] {
+        if let Some(value) = deploy.pointer_mut(path)
+            && let Some(bytes) = value.as_u64()
+        {
+            *value = Value::String(bytes.to_string());
+        }
+    }
+    if cpus.is_none() && memory.is_none() {
+        return Ok(());
+    }
+
+    if let Some(cap) = &mut cpus {
+        for value in [
+            service.get("cpus"),
+            service["deploy"].pointer("/resources/limits/cpus"),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let explicit = cpu_limit(value)?;
             if explicit > 0.0 {
-                cpus = cpus.min(explicit);
+                *cap = cap.min(explicit);
             }
         }
         if let Some(quota) = service.get("cpu_quota").and_then(Value::as_i64)
@@ -1011,57 +1053,40 @@ fn govern(config: &mut Value, worktree: &Worktree, budget: Budget) -> Result<()>
                 .and_then(Value::as_u64)
                 .unwrap_or(100_000);
             ensure!(period > 0, "service {name} has a zero CPU period");
-            cpus = cpus.min(quota as f64 / period as f64);
+            *cap = cap.min(quota as f64 / period as f64);
         }
-        // Represent the stricter effective quota once: Compose rejects quota
-        // and cpus fields when they describe different effective limits.
+        // Compose requires the quota and cpus fields to agree. Write the effective cap once.
         service.remove("cpu_quota");
         service.remove("cpu_period");
-        if let Some(value) = service.get("mem_limit") {
+        service.insert("cpus".into(), Value::from(*cap));
+    }
+    if let Some(cap) = &mut memory {
+        for value in [
+            service.get("mem_limit"),
+            service["deploy"].pointer("/resources/limits/memory"),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let explicit = memory_bytes(value)?;
             if explicit > 0 {
-                memory = memory.min(explicit);
+                *cap = (*cap).min(explicit);
             }
         }
-        let deploy = service
-            .entry("deploy")
-            .or_insert_with(|| serde_json::json!({}));
-        let deploy = object_mut(deploy, "deploy")?;
-        deploy.insert("replicas".into(), Value::from(1));
-        deploy.insert(
-            "restart_policy".into(),
-            serde_json::json!({"condition": "none"}),
-        );
-        let resources = deploy
-            .entry("resources")
-            .or_insert_with(|| serde_json::json!({}));
-        let resources = object_mut(resources, "deploy.resources")?;
-        let limits = resources
-            .entry("limits")
-            .or_insert_with(|| serde_json::json!({}));
-        let limits = object_mut(limits, "deploy.resources.limits")?;
-        if let Some(value) = limits.get("cpus") {
-            let explicit = cpu_limit(value)?;
-            if explicit > 0.0 {
-                cpus = cpus.min(explicit);
-            }
-        }
-        if let Some(value) = limits.get("memory") {
-            let explicit = memory_bytes(value)?;
-            if explicit > 0 {
-                memory = memory.min(explicit);
-            }
-        }
+        service.insert("mem_limit".into(), Value::from(*cap));
+    }
+    let resources = object_mut(&mut service["deploy"], "deploy")?
+        .entry("resources")
+        .or_insert_with(|| serde_json::json!({}));
+    let limits = object_mut(resources, "deploy.resources")?
+        .entry("limits")
+        .or_insert_with(|| serde_json::json!({}));
+    let limits = object_mut(limits, "deploy.resources.limits")?;
+    if let Some(cpus) = cpus {
         limits.insert("cpus".into(), Value::from(cpus));
-        // The Compose input schema requires a byte-value string here, even
-        // though `compose config --format json` normalizes memory to a number.
-        limits.insert("memory".into(), Value::String(memory.to_string()));
-        service.insert("cpus".into(), Value::from(cpus));
-        service.insert("mem_limit".into(), Value::from(memory));
-        let existing = service
-            .entry("labels")
-            .or_insert_with(|| serde_json::json!({}));
-        object_mut(existing, "service labels")?.extend(labels.as_object().unwrap().clone());
+    }
+    if let Some(bytes) = memory {
+        limits.insert("memory".into(), Value::String(bytes.to_string()));
     }
     Ok(())
 }
@@ -2631,8 +2656,8 @@ mod tests {
             &mut first,
             &source,
             Budget {
-                cpus: 2.0,
-                memory_mib: 512,
+                cpus: Some(2.0),
+                memory_mib: Some(512),
             },
         )
         .unwrap();
@@ -2657,8 +2682,8 @@ mod tests {
             &mut second,
             &target,
             Budget {
-                cpus: 2.0,
-                memory_mib: 512,
+                cpus: Some(2.0),
+                memory_mib: Some(512),
             },
         )
         .unwrap();
@@ -2671,6 +2696,58 @@ mod tests {
             first["volumes"]["data"]["name"],
             second["volumes"]["data"]["name"]
         );
+    }
+
+    #[test]
+    fn check_services_only_receive_budgets_on_explicitly_configured_resources() {
+        let (_directory, source, _target) = local_fixture();
+        let original = json!({"services": {
+            "web": {"image": "web"},
+            "db": {"image": "db", "cpu_quota": 15000, "cpu_period": 100000,
+                   "deploy": {"resources": {"limits": {"memory": 67108864},
+                                             "reservations": {"memory": 33554432}}}}
+        }});
+        for budget in [
+            Budget::default(),
+            Budget {
+                cpus: Some(1.0),
+                memory_mib: None,
+            },
+            Budget {
+                cpus: None,
+                memory_mib: Some(512),
+            },
+        ] {
+            let mut config = original.clone();
+            govern(&mut config, &source, budget).unwrap();
+            let web = &config["services"]["web"];
+            let db = &config["services"]["db"];
+            assert_eq!(
+                web.get("cpus").and_then(Value::as_f64),
+                budget.cpus.map(|n| n / 2.0)
+            );
+            assert_eq!(
+                web.get("mem_limit").and_then(Value::as_u64),
+                budget.memory_mib.map(|n| n * 1024 * 1024 / 2)
+            );
+            assert_eq!(
+                web.pointer("/deploy/resources/limits/cpus").is_some(),
+                budget.cpus.is_some()
+            );
+            assert_eq!(
+                web.pointer("/deploy/resources/limits/memory").is_some(),
+                budget.memory_mib.is_some()
+            );
+            if budget.cpus.is_none() {
+                assert_eq!(db["cpu_quota"], 15000);
+                assert_eq!(db["cpu_period"], 100000);
+            }
+            assert_eq!(db["deploy"]["resources"]["limits"]["memory"], "67108864");
+            assert_eq!(
+                db["deploy"]["resources"]["reservations"]["memory"],
+                "33554432"
+            );
+        }
     }
 
     #[test]
@@ -2737,23 +2814,33 @@ mod tests {
     }
 
     #[test]
-    fn checking_budget_configuration_is_bounded_and_independent_of_compose_table() {
+    fn checking_budgets_accept_representable_project_sizes_without_a_compose_table() {
         let defaults = Budget::default();
-        assert!((1.0..=4.0).contains(&defaults.cpus));
-        assert!((1024..=8192).contains(&defaults.memory_mib));
+        assert_eq!(defaults.cpus, None);
+        assert_eq!(defaults.memory_mib, None);
         let (_directory, source, _target) = local_fixture();
-        fs::write(
-            source.path.join("crit.toml"),
-            "[checks]\ncpus = 1.5\nmemory_mib = 768\n",
-        )
-        .unwrap();
-        let configured = settings(&source).unwrap();
-        assert_eq!(configured.budget.cpus, 1.5);
-        assert_eq!(configured.budget.memory_mib, 768);
-        fs::write(source.path.join("crit.toml"), "[checks]\ncpus = 65\n").unwrap();
-        assert!(settings(&source).is_err());
-        fs::write(source.path.join("crit.toml"), "[checks]\nmemory_mib = 1\n").unwrap();
-        assert!(settings(&source).is_err());
+        let path = source.path.join("crit.toml");
+        for (cpus, memory) in [(0.05, 64), (1.5, 768), (128.0, 524288)] {
+            fs::write(
+                &path,
+                format!("[checks]\ncpus = {cpus}\nmemory_mib = {memory}\n"),
+            )
+            .unwrap();
+            let budget = settings(&source).unwrap().budget;
+            assert_eq!(budget.cpus, Some(cpus));
+            assert_eq!(budget.memory_mib, Some(memory));
+        }
+        for invalid in [
+            "cpus = 0",
+            "cpus = nan",
+            "cpus = 1e-12",
+            "cpus = 1e20",
+            "memory_mib = -1",
+            "memory_mib = 9223372036854775807",
+        ] {
+            fs::write(&path, format!("[checks]\n{invalid}\n")).unwrap();
+            assert!(settings(&source).is_err(), "{invalid}");
+        }
     }
 
     #[test]

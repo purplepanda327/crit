@@ -4,7 +4,6 @@ use crate::{
     integration::{self, AgentState, Resume},
     intent::Agent,
     keys, kitty,
-    limits::Limiter,
     link::{DeviceId, RequestId},
     sandbox::Sandbox,
 };
@@ -18,6 +17,7 @@ use std::os::{fd::FromRawFd, unix::process::CommandExt};
 #[cfg(any(not(target_os = "linux"), test))]
 #[path = "terminal/posix.rs"]
 pub(crate) mod posix;
+mod scheduling;
 pub(crate) mod view;
 use std::{
     ffi::OsString,
@@ -318,7 +318,7 @@ impl Session {
         rows: u16,
         cols: u16,
         command: Option<(String, Vec<String>)>,
-        limiter: Option<&Limiter>,
+        background_agents: bool,
         sandbox: Option<&Sandbox>,
     ) -> Result<Self> {
         // Every pane keeps its scratch in its workspace's directory in the sandbox. One that
@@ -331,8 +331,6 @@ impl Session {
         } else {
             integration::command(kind, id, socket, resume, scratch.as_ref())?
         };
-        // Place the supervisor before it forks, so both it and all pane descendants inherit
-        // the scope/priority. The existing gate execs it without changing its PID.
         let window = std::process::id();
         let executable = crate::platform::executable_argument()?;
         let initial_resume = match resume {
@@ -355,7 +353,7 @@ impl Session {
         // Keep libtest's own banner out of the pane; the fixture restores the PTY
         // descriptors before starting the real supervised program.
         #[cfg(test)]
-        let (launcher, supervised) = (
+        let (program, supervised) = (
             "/bin/sh".to_owned(),
             vec![
                 "-c".into(),
@@ -368,16 +366,7 @@ impl Session {
             ],
         );
         #[cfg(not(test))]
-        let launcher = executable.clone();
-        #[cfg(not(target_os = "linux"))]
-        let (program, args) = (launcher, supervised);
-        #[cfg(target_os = "linux")]
-        let (program, args, gate) = match limiter {
-            Some(limiter) if Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell) => {
-                limiter.prepare(id, launcher.clone(), supervised, cwd)
-            }
-            _ => (launcher, supervised, None),
-        };
+        let program = executable.clone();
         let rows = rows.max(2);
         let cols = cols.max(2);
         // The link helper waits for the first layout before advertising a size.
@@ -394,7 +383,7 @@ impl Session {
             pixel_height: 0,
         })?;
         let mut builder = CommandBuilder::new(&program);
-        builder.args(&args);
+        builder.args(&supervised);
         builder.cwd(cwd);
         for (name, _) in std::env::vars_os() {
             let name_str = name.to_string_lossy();
@@ -419,10 +408,7 @@ impl Session {
                 builder.env_remove(name);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        if limiter.is_some_and(Limiter::limited)
-            && Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell)
-        {
+        if background_agents && Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell) {
             builder.env("CRIT_PANE_LOW_PRIORITY", "1");
         }
         builder.env("TERM", "xterm-256color");
@@ -449,17 +435,10 @@ impl Session {
         // cannot leave a started child behind.
         let writer = pair.master.take_writer()?;
         let mut reader = pair.master.try_clone_reader()?;
-        let spawned = {
-            // An agent started while the limit is on takes the batch class and the coarse timer
-            // slack from this thread, which has them only while the child is created.
-            #[cfg(target_os = "linux")]
-            let _batch = limiter
-                .zip(gate.as_ref())
-                .and_then(|(limiter, gate)| limiter.batch(gate));
-            pair.slave.spawn_command(builder)
-        };
-        let mut child =
-            spawned.with_context(|| format!("launching {program} in {}", cwd.display()))?;
+        let mut child = pair
+            .slave
+            .spawn_command(builder)
+            .with_context(|| format!("launching {program} in {}", cwd.display()))?;
         drop(pair.slave);
         let pid = child.process_id();
         #[cfg(target_os = "linux")]
@@ -507,8 +486,6 @@ impl Session {
         let wait_alive = alive.clone();
         let wait_parser = parser.clone();
         let wait_tx = tx.clone();
-        #[cfg(target_os = "linux")]
-        let limit_tx = tx.clone();
         // The child is running; a thread that cannot start must not leave it unreaped.
         let abandon = |error: std::io::Error| {
             kill_and_reap(pid);
@@ -630,10 +607,6 @@ impl Session {
                 });
             })
             .map_err(abandon)?;
-        #[cfg(target_os = "linux")]
-        if let (Some(limiter), Some(gate)) = (limiter, gate) {
-            limiter.start(gate, id, pid, alive.clone(), limit_tx);
-        }
         Ok(Self {
             label: None,
             remote_host: None,
@@ -1560,6 +1533,7 @@ pub fn supervise(args: &[OsString]) -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
+    scheduling::apply_agent_priority();
     let mut mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
     let mut old_mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
     unsafe {
@@ -2261,8 +2235,6 @@ impl vt100::Callbacks for Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    use crate::limits;
     // The unit-test harness has its own main thread. Relay process-directed
     // termination to the fixture thread, whose signalfd blocks and consumes it.
     #[cfg(target_os = "linux")]
@@ -2549,7 +2521,7 @@ mod tests {
             24,
             80,
             Some((program.into(), args.iter().map(|&arg| arg.into()).collect())),
-            None,
+            false,
             None,
         )
         .unwrap()
@@ -3114,7 +3086,7 @@ mod tests {
                 "/bin/sh".into(),
                 vec!["-c".into(), "IFS= read -r line".into()],
             )),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -3425,7 +3397,7 @@ mod tests {
             1,
             1,
             Some(("/bin/sleep".into(), vec!["5".into()])),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -3447,7 +3419,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn agents_started_while_limited_take_the_batch_class_and_slack_but_shells_never() {
+    fn agent_priority_is_inherited_without_a_new_cgroup_or_cpu_affinity() {
         // On a thread of its own in the normal class with the default timer slack, which it
         // hands down to the panes it starts.
         std::thread::spawn(|| {
@@ -3464,13 +3436,14 @@ mod tests {
                 eprintln!("skipped: this thread cannot take the normal scheduling class");
                 return;
             }
-            // A limit without a scope never calls systemd; agents start the same with one.
-            let limiter = Limiter::off();
-            limiter.set_limited(true);
+            let inherited_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            if inherited_nice < 10 {
+                assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) }, 0);
+            }
             let (tx, _events) = std::sync::mpsc::sync_channel(32);
             let script =
-                "read slack < /proc/self/timerslack_ns; echo \"slack $slack\"; exec sleep 30";
-            let spawn = |kind: &str| {
+                "read slack < /proc/self/timerslack_ns; echo \"pid $$ slack $slack\"; exec sleep 30";
+            let spawn = |kind: &str, background: bool| {
                 Session::spawn(
                     1,
                     kind,
@@ -3481,23 +3454,28 @@ mod tests {
                     24,
                     80,
                     Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
-                    Some(&limiter),
+                    background,
                     None,
                 )
                 .unwrap()
             };
-            let agent = spawn("omp");
-            let codex = spawn("codex");
-            let shell = spawn("shell");
-            limiter.set_limited(false);
-            let unlimited = spawn("opencode");
-            // The thread has its own class back.
+            let agent = spawn("omp", true);
+            let codex = spawn("codex", true);
+            let shell = spawn("shell", true);
+            let normal = spawn("opencode", false);
+            // The caller keeps its scheduling policy.
             assert_eq!(class(0), Some(libc::SCHED_OTHER));
+            let caller_status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            let caller_cgroup = std::fs::read_to_string("/proc/thread-self/cgroup").unwrap();
+            let caller_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            fn affinity(status: &str) -> &str {
+                status.lines().find(|line| line.starts_with("Cpus_allowed_list:")).unwrap()
+            }
             for (session, expected, slack) in [
                 (&agent, libc::SCHED_BATCH, "slack 1000000"),
                 (&codex, libc::SCHED_BATCH, "slack 1000000"),
                 (&shell, libc::SCHED_OTHER, "slack 50000"),
-                (&unlimited, libc::SCHED_OTHER, "slack 50000"),
+                (&normal, libc::SCHED_OTHER, "slack 50000"),
             ] {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !session.parser.lock().screen().contents().contains("slack ") {
@@ -3510,252 +3488,23 @@ mod tests {
                 }
                 let contents = session.parser.lock().screen().contents();
                 assert!(contents.contains(slack), "{}: {contents:?}", session.kind);
-                let pid = session.pid.unwrap() as libc::pid_t;
+                let pid: libc::pid_t =
+                    contents.split_whitespace().nth(1).unwrap().parse().unwrap();
                 assert_eq!(class(pid), Some(expected), "{}", session.kind);
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+                assert_eq!(affinity(&status), affinity(&caller_status));
+                assert_eq!(cgroup, caller_cgroup);
+                let expected_nice = if expected == libc::SCHED_BATCH {
+                    19 // The caller already had at least ten points of niceness.
+                } else {
+                    caller_nice
+                };
+                let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as _) };
+                assert_eq!(nice, expected_nice);
             }
         })
         .join()
         .unwrap();
-    }
-
-    /// The memory that `limited_pane`'s limit takes its share of: whole pages, which the kernel
-    /// keeps as they are, and far more than the panes' busy loops use.
-    #[cfg(target_os = "linux")]
-    const PANE_MEMORY: u64 = 4 << 30;
-
-    /// An OMP pane that runs `script` under a limit of `percent` of one CPU and of
-    /// `PANE_MEMORY`, on the cores that a limit of half the machine would leave the agents,
-    /// with the cgroup of the scope it runs in; `None` where no systemd user scope can hold
-    /// agents.
-    #[cfg(target_os = "linux")]
-    fn limited_pane(
-        directory: &Path,
-        percent: u8,
-        script: &str,
-    ) -> Option<(Limiter, Session, std::path::PathBuf)> {
-        let cpus = limits::agent_cpus(Path::new("/sys"), 50);
-        let limiter = Limiter::with_cores(directory, percent, 1, cpus, PANE_MEMORY, true);
-        let unit = match limiter.unit() {
-            Ok(unit) => unit.to_owned(),
-            Err(reason) => {
-                eprintln!("skipped: no systemd user scope can hold agents here: {reason}");
-                return None;
-            }
-        };
-        if limiter.memory_high().is_none() {
-            eprintln!("memory not checked: the systemd user manager cannot limit memory here");
-        }
-        if limiter.cpus().is_none() {
-            eprintln!("CPUs not checked: the scope cannot hold the agents to some CPUs here");
-        }
-        if !matches!(class(0), Some(libc::SCHED_OTHER | libc::SCHED_BATCH)) {
-            eprintln!("class not checked: the tests run in a class that agents would inherit");
-        }
-        let (tx, events) = std::sync::mpsc::sync_channel(32);
-        let session = Session::spawn(
-            1,
-            "omp",
-            None,
-            directory,
-            &directory.join("unused.sock"),
-            tx,
-            24,
-            80,
-            Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
-            Some(&limiter),
-            None,
-        )
-        .unwrap();
-        // The pane is released only once it is in the scope, but its trampoline may not have
-        // been moved yet when this first looks.
-        let pid = session.pid.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let cgroup = loop {
-            let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-            if let Some(path) = groups.lines().find_map(|line| line.strip_prefix("0::"))
-                && path.ends_with(&format!("/{unit}"))
-            {
-                break Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-            }
-            if Instant::now() >= deadline {
-                let reports: Vec<String> = events
-                    .try_iter()
-                    .filter_map(|event| match event {
-                        Event::CpuLimit(report) => Some(report),
-                        _ => None,
-                    })
-                    .collect();
-                panic!("the pane never joined {unit}: {reports:?}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        Some((limiter, session, cgroup))
-    }
-
-    /// How many CPUs the processes in `cgroup` kept busy over `window`.
-    #[cfg(target_os = "linux")]
-    fn cpu_rate(cgroup: &Path, window: Duration) -> f64 {
-        let usage = || {
-            let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).unwrap();
-            let micros: u64 = stat
-                .lines()
-                .find_map(|line| line.strip_prefix("usage_usec "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            Duration::from_micros(micros)
-        };
-        // Include both accounting reads in the interval; a busy host can delay them.
-        let (started, before) = (Instant::now(), usage());
-        std::thread::sleep(window);
-        (usage() - before).as_secs_f64() / started.elapsed().as_secs_f64()
-    }
-
-    /// Waits until the pane's shell has started its busy loops, which share its cgroup.
-    #[cfg(target_os = "linux")]
-    fn wait_for_processes(cgroup: &Path, count: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let procs = std::fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
-            if procs.lines().count() >= count {
-                return;
-            }
-            assert!(Instant::now() < deadline, "only {procs:?} run in the scope");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// The scheduling class and the CPUs of every thread in `cgroup`, leaving out any that
-    /// ends meanwhile.
-    #[cfg(target_os = "linux")]
-    fn placement(cgroup: &Path) -> Vec<(libc::c_int, Vec<u32>)> {
-        let tids = std::fs::read_to_string(cgroup.join("cgroup.threads")).unwrap();
-        tids.lines()
-            .filter_map(|tid| {
-                let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
-                let cpus = status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
-                Some((class(tid.parse().ok()?)?, limits::cpu_list(cpus).unwrap()))
-            })
-            .collect()
-    }
-
-    /// Asserts that the agents' threads in `cgroup` run as `limiter` holds them while it is
-    /// `limited`: in the batch class and on its CPUs, or else in the normal class on more
-    /// CPUs. A class that the tests' own thread could not hand down, such as the idle one, is
-    /// not checked, nor are the CPUs where the scope holds the agents to none.
-    #[cfg(target_os = "linux")]
-    fn assert_placed(cgroup: &Path, limiter: &Limiter, limited: bool) {
-        let classed = matches!(class(0), Some(libc::SCHED_OTHER | libc::SCHED_BATCH));
-        let expected = if limited {
-            libc::SCHED_BATCH
-        } else {
-            libc::SCHED_OTHER
-        };
-        let threads = placement(cgroup);
-        assert!(!threads.is_empty(), "no thread runs in the scope");
-        for (class, cpus) in threads {
-            if classed {
-                assert_eq!(class, expected, "limited: {limited}");
-            }
-            if let Some(chosen) = limiter.cpus() {
-                if limited {
-                    assert_eq!(cpus, chosen);
-                } else {
-                    assert!(
-                        cpus.len() > chosen.len() && chosen.iter().all(|cpu| cpus.contains(cpu)),
-                        "lifted, the agents still run on {cpus:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn agent_panes_run_in_their_scope_at_its_shares() {
-        let directory = tempfile::Builder::new()
-            .prefix("crit-test-")
-            .tempdir()
-            .unwrap();
-        let Some((limiter, _session, cgroup)) = limited_pane(
-            directory.path(),
-            100,
-            "yes >/dev/null & yes >/dev/null & sleep 3; kill $!",
-        ) else {
-            return;
-        };
-        let read = |name| std::fs::read_to_string(cgroup.join(name)).unwrap();
-        // All of one CPU, and other apps go first while the CPUs are contended.
-        assert_eq!(read("cpu.max"), "100000 100000\n");
-        assert_eq!(read("cpu.weight"), "20\n");
-        // All of `PANE_MEMORY` too, past which the kernel throttles and reclaims the agents
-        // rather than killing them.
-        if limiter.memory_high().is_some() {
-            assert_eq!(read("memory.high"), format!("{PANE_MEMORY}\n"));
-        }
-        // What the agent starts runs in its scope too: the shell, both loops and `sleep`, in the
-        // batch class and on the scope's cores.
-        wait_for_processes(&cgroup, 4);
-        assert_placed(&cgroup, &limiter, true);
-        // Two busy processes would keep two CPUs busy; the quota holds them to one. Other
-        // apps that contend for the CPUs can leave them less.
-        let rate = cpu_rate(&cgroup, Duration::from_secs(2));
-        assert!(rate <= 1.3, "{rate:.2} CPUs");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn retuning_lifts_and_restores_the_shares_of_running_agents() {
-        let directory = tempfile::Builder::new()
-            .prefix("crit-test-")
-            .tempdir()
-            .unwrap();
-        // All of one CPU, for three busy loops.
-        let Some((limiter, _session, cgroup)) = limited_pane(
-            directory.path(),
-            100,
-            "yes >/dev/null & yes >/dev/null & yes >/dev/null & wait",
-        ) else {
-            return;
-        };
-        let read = |name| std::fs::read_to_string(cgroup.join(name)).unwrap();
-        let memory = limiter.memory_high().is_some();
-        wait_for_processes(&cgroup, 4);
-        assert_placed(&cgroup, &limiter, true);
-        // Over a window the rate strays a little from the quota, either way.
-        let window = Duration::from_secs(2);
-        assert_eq!(read("cpu.max"), "100000 100000\n");
-        let limited = cpu_rate(&cgroup, window);
-        assert!(limited <= 1.3, "limited: {limited:.2} CPUs");
-        // As the worker does after F3: the scope has changed by the time `retune` returns.
-        limiter.set_limited(false);
-        limiter.retune().unwrap();
-        assert_eq!(
-            (read("cpu.max"), read("cpu.weight")),
-            ("max 100000\n".into(), "100\n".into())
-        );
-        // The memory share goes with the quota, back to no limit at all, and returns with it.
-        if memory {
-            assert_eq!(read("memory.high"), "max\n");
-        }
-        // The agents' threads go back to the normal class and to every core, and return.
-        assert_placed(&cgroup, &limiter, false);
-        limiter.set_limited(true);
-        limiter.retune().unwrap();
-        assert_eq!(
-            (read("cpu.max"), read("cpu.weight")),
-            ("100000 100000\n".into(), "20\n".into())
-        );
-        if memory {
-            assert_eq!(read("memory.high"), format!("{PANE_MEMORY}\n"));
-        }
-        assert_placed(&cgroup, &limiter, true);
-        // The scheduler lets the agents overrun the quota for a moment as it returns, and
-        // takes that time back right after.
-        std::thread::sleep(Duration::from_secs(1));
-        let restored = cpu_rate(&cgroup, window);
-        assert!(restored <= 1.3, "restored: {restored:.2} CPUs");
     }
 }

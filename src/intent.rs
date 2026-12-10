@@ -76,7 +76,8 @@ pub enum Command {
     NewSession,
     NewTab,
     AskCrit,
-    ToggleAgentCpu,
+    #[serde(alias = "toggle_agent_cpu")]
+    ToggleAgentPriority,
     SplitVertical,
     SplitHorizontal,
     FullWidth,

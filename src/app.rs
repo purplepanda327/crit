@@ -17,7 +17,7 @@ use crate::{
     integration::{self, AgentState},
     intent::{self, Agent as AgentKind, Command as IntentCommand, Plan},
     keys::{self, Action},
-    kitty, limits, link, restore,
+    kitty, link, restore,
     sandbox::{self, Sandbox},
     selection::Selection,
     settings::Settings,
@@ -440,8 +440,8 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("New tab", IntentCommand::NewTab),
     ("Ask Crit", IntentCommand::AskCrit),
     (
-        "Toggle agent CPU and memory limit",
-        IntentCommand::ToggleAgentCpu,
+        "Toggle background priority for new agents",
+        IntentCommand::ToggleAgentPriority,
     ),
     ("Exit Crit", IntentCommand::Quit),
 ];
@@ -1230,8 +1230,8 @@ pub struct App {
     /// Projects that open because a paired device asked for a job in them.
     link_opens: HashMap<u64, offload::Opening>,
     pub resource_width: Option<u16>,
-    /// The agent CPU limit (F3), saved with the workspace like `native_keys`.
-    pub limiter: limits::Limiter,
+    /// Prefer interactive workloads when an agent launched by this window competes for CPU.
+    pub background_agents: bool,
     pub modal: Option<Modal>,
     pub alert: Option<Alert>,
     pub panes: Vec<Pane>,
@@ -1342,6 +1342,7 @@ struct WindowLink {
     closing_view: Option<crate::terminal::ClosingView>,
     inventory: Vec<link::Published>,
     next_publish: Instant,
+    publish_pending: bool,
     next_refresh: Instant,
     next_inbox: Instant,
     owns_workspace: bool,
@@ -1388,6 +1389,7 @@ impl WindowLink {
             closing_view: None,
             inventory: Vec::new(),
             next_publish: now,
+            publish_pending: true,
             next_refresh: now,
             next_inbox: now,
             owns_workspace,
@@ -1597,9 +1599,6 @@ enum Job {
         repository: worktree::Repository,
         tree: Worktree,
     },
-    /// Apply the agent CPU limit's setting, as it is when this runs, to the running agents.
-    #[cfg(target_os = "linux")]
-    RetuneAgentCpu(limits::Limiter),
     /// One pass over the sandbox, keeping the workspaces open in this window.
     CleanSandbox {
         open: Vec<PathBuf>,
@@ -1704,6 +1703,8 @@ impl App {
         };
         let now = Instant::now();
         if now < window.next_publish {
+            // Coalesce changes from this event into one follow-up publication.
+            window.publish_pending = true;
             return Ok(false);
         }
         window.next_publish = now + WindowLink::PUBLISH_INTERVAL;
@@ -1733,6 +1734,8 @@ impl App {
         } else {
             jobs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         }
+        // A shell-only window outside a linked profile can sleep until its next event.
+        window.publish_pending = window.publisher.is_some() || !jobs.is_empty();
         let changed = window.inventory != jobs;
         if changed {
             window.inventory = jobs;
@@ -1826,7 +1829,11 @@ impl App {
                     .any(|project| project.repository.is_some())))
         .then(|| self.metadata_checked + self.metadata_interval());
         let clean = (self.sandbox.is_some() && !self.sandbox_cleaning).then_some(self.sandbox_due);
-        let publish = self.link.as_ref().map(|window| window.next_publish);
+        let publish = self
+            .link
+            .as_ref()
+            .filter(|window| window.publish_pending)
+            .map(|window| window.next_publish);
         let refresh = self
             .link
             .as_ref()
@@ -2446,8 +2453,8 @@ impl App {
             overview_sidebar: self.overview_sidebar,
             overview_sizes: self.overview_sizes,
             resource_width: self.resource_width,
-            agent_cpu_limited: self.limiter.limited(),
-            agent_cpu_percent: self.limiter.percent(),
+            background_agents: self.background_agents,
+            legacy_cpu_percent: Default::default(),
         }
     }
 
@@ -2483,6 +2490,7 @@ impl App {
                             .any(|claim| pane.id.as_ref() == Some(&claim.handoff.job))
                     });
                     window.next_publish = Instant::now();
+                    window.publish_pending = true;
                 }
             }
             *store = None;
@@ -3045,7 +3053,7 @@ impl App {
             body.height,
             body.width,
             command,
-            Some(&self.limiter),
+            self.background_agents,
             self.sandbox.as_ref(),
         )?;
         self.next_session += 1;
@@ -3783,7 +3791,7 @@ impl App {
         match command {
             NewTab => self.action(Action::NewTab)?,
             AskCrit => self.action(Action::Launcher)?,
-            ToggleAgentCpu => self.action(Action::ToggleAgentCpu)?,
+            ToggleAgentPriority => self.action(Action::ToggleAgentPriority)?,
             Overview => self.action(Action::Overview)?,
             Find => self.action(Action::Find)?,
             Zoom => self.action(Action::Zoom)?,
@@ -3948,42 +3956,6 @@ impl App {
         Ok(())
     }
 
-    /// F3: turns the agent CPU limit off or on; the top-bar hint reflects the setting.
-    fn toggle_agent_cpu(&mut self) -> Result<()> {
-        let limited = !self.limiter.limited();
-        self.limiter.set_limited(limited);
-        #[cfg(target_os = "linux")]
-        if self.limiter.uses_scope() {
-            // systemd can take a while to answer, so the worker retunes the running agents, to
-            // the setting as it is by then.
-            if self
-                .jobs
-                .try_send(Job::RetuneAgentCpu(self.limiter.clone()))
-                .is_err()
-            {
-                self.limiter.set_limited(!limited);
-                anyhow::bail!("command queue is busy; press F3 again");
-            }
-        } else if limited {
-            // Without a scope, running agents can only be given a lower priority.
-            let sessions = std::iter::once(&self.project)
-                .chain(&self.saved_projects)
-                .flat_map(|project| &project.workspaces)
-                .flat_map(|workspace| &workspace.sessions);
-            for session in sessions {
-                if AgentKind::from_kind(&session.kind)
-                    .is_some_and(|agent| agent != AgentKind::Shell)
-                    && session.alive.load(Ordering::Acquire)
-                    && let Some(pid) = session.pid()
-                {
-                    limits::lower_priority(pid);
-                }
-            }
-        }
-        self.state_dirty = true;
-        Ok(())
-    }
-
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Overview => {
@@ -4027,7 +3999,10 @@ impl App {
                 self.modal = Some(Modal::Commands(CommandPalette::new(self.new_request())));
             }
             Action::Worktrees => self.set_worktree_pane(self.worktree_pane.is_none()),
-            Action::ToggleAgentCpu => self.toggle_agent_cpu()?,
+            Action::ToggleAgentPriority => {
+                self.background_agents = !self.background_agents;
+                self.state_dirty = true;
+            }
             Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit)),
             Action::NewTab => {
                 self.modal = Some(Modal::NewTab(NewTabPicker::new(self)?));
@@ -5814,8 +5789,6 @@ impl App {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
-            Event::CpuLimit(message) => self.show_error(message),
             Event::SandboxCleaned(result) => {
                 self.sandbox_cleaning = false;
                 if let Err(error) = result {
@@ -6189,12 +6162,6 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                             },
                         }
                     }
-                    // Successful retuning is already reflected by the top-bar hint.
-                    #[cfg(target_os = "linux")]
-                    Job::RetuneAgentCpu(limiter) => match limiter.retune() {
-                        Ok(()) => continue,
-                        Err(error) => Event::CpuLimit(error),
-                    },
                     Job::CleanSandbox { open } => match &sandbox {
                         // A pass walks all the scratch there is: other jobs must not queue
                         // behind it. `App::sandbox_cleaning` keeps it to one at a time.
@@ -6641,7 +6608,7 @@ fn restore_projects(
     ownership: Option<&link::Requests>,
     settings: &Settings,
     socket: &Path,
-    limiter: &limits::Limiter,
+    background_agents: bool,
     sandbox: Option<&Sandbox>,
     tx: &SyncSender<Event>,
     size: ratatui::layout::Size,
@@ -6684,8 +6651,7 @@ fn restore_projects(
         .collect::<Vec<_>>();
     let mut opencode_chats = integration::opencode_chats(&opencode_ids, &opencode_folders)
         .map_err(|error| format!("{error:#}"));
-    // Every pane reopens as the next session, sized for the window, under the agent CPU limit,
-    // with its scratch in the sandbox.
+    // Reopened panes inherit the window size, agent scheduling preference and scratch location.
     let mut omp_store = None;
     let area = ui::terminal_area(size, 0);
     let mut spawn = |kind: &str, resume: Option<integration::Resume<'_>>, cwd: &Path| {
@@ -6720,7 +6686,7 @@ fn restore_projects(
             body.height,
             body.width,
             None,
-            Some(limiter),
+            background_agents,
             sandbox,
         )
     };
@@ -7158,7 +7124,7 @@ pub fn run(
     outer_keys: OuterKeys,
     direct_start: bool,
     fresh: bool,
-    agent_cpu: Option<u8>,
+    prefer_background: bool,
     settings: Settings,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -7227,19 +7193,15 @@ pub fn run(
             }
         }
     };
-    // `--agent-cpu` turns the limit on at its share; otherwise the saved choice stands, even
-    // once every tab was closed.
-    let (cpu_limited, cpu_percent) = match (agent_cpu, &snapshot) {
-        (Some(percent), _) => (true, percent),
-        (None, Some(saved)) => (saved.agent_cpu_limited, saved.agent_cpu_percent),
-        (None, None) => (true, limits::DEFAULT_PERCENT),
-    };
+    let background_agents = prefer_background
+        || snapshot
+            .as_ref()
+            .is_none_or(|saved| saved.background_agents);
     let mut native_keys = snapshot.as_ref().is_some_and(|saved| saved.native_keys);
     if let Err(error) = outer_keys.set_native(native_keys, &tx) {
         warnings.push(format!("{error:#}"));
     }
     let server = integration::start(tx.clone())?;
-    let limiter = limits::Limiter::new(server.directory(), cpu_percent, cpu_limited);
     let mut next_session = 1;
     let mut link_ids = LinkIds::new();
     let settings_path = Settings::path()?;
@@ -7258,7 +7220,7 @@ pub fn run(
             ownership.as_ref(),
             &settings,
             &server.socket_path,
-            &limiter,
+            background_agents,
             sandbox.as_ref(),
             &tx,
             terminal.size()?,
@@ -7373,7 +7335,7 @@ pub fn run(
         link_transfers: HashMap::new(),
         link_opens: HashMap::new(),
         resource_width: snapshot.as_ref().and_then(|s| s.resource_width),
-        limiter: limiter.clone(),
+        background_agents,
         modal: None,
         alert: None,
         panes: Vec::with_capacity(2),
@@ -7439,15 +7401,6 @@ pub fn run(
             Project::open(path).and_then(|project| app.open_project(project, None, true))
     {
         warnings.push(format!("Could not open {}: {error:#}", path.display()));
-    }
-    if (cfg!(target_os = "linux") || agent_cpu.is_some())
-        && app.all_workspaces_mut().any(|workspace| {
-            workspace.sessions.iter().any(|session| {
-                AgentKind::from_kind(&session.kind).is_some_and(|agent| agent != AgentKind::Shell)
-            })
-        })
-    {
-        warnings.extend(limiter.startup_warning());
     }
     if !warnings.is_empty() {
         app.show_alert("Startup", warnings.join("\n"));
@@ -7609,9 +7562,6 @@ pub fn run(
     drop(check_watcher);
     #[cfg(target_os = "linux")]
     checks::close_window(std::process::id()).context("checking runtime cleanup is blocked")?;
-    // Panes still starting leave FIFOs that would keep the server's folder from going.
-    #[cfg(target_os = "linux")]
-    limiter.remove_gates();
     drop(server);
     saved.and(linked).and(ui_result)
 }
@@ -7669,7 +7619,7 @@ mod tests {
                     10,
                     40,
                     Some(("/bin/cat".into(), Vec::new())),
-                    None,
+                    false,
                     None,
                 )
                 .unwrap(),
@@ -7681,6 +7631,40 @@ mod tests {
         };
         assert_eq!(app.local_job_session(&job.id), Some(1));
         assert!(job.description.as_deref().unwrap().contains("claude"));
+    }
+
+    #[test]
+    fn an_unlinked_shell_sleeps_until_a_new_job_needs_publishing() {
+        let (mut app, _jobs, _events) = interaction_app();
+        let dir = tempfile::tempdir().unwrap();
+        app.project.repository = None;
+        app.link = Some(WindowLink::open(
+            dir.path(),
+            None,
+            false,
+            &app.tx,
+            &mut Vec::new(),
+        ));
+        let shell = sleeping_session(&app, dir.path(), 1);
+        app.project.workspaces[0].sessions.push(shell);
+        assert!(!app.publish_link_jobs().unwrap());
+        assert_eq!(app.maintenance_deadline(), None);
+
+        let mut agent = sleeping_session(&app, dir.path(), 2);
+        agent.kind = "opencode".into();
+        app.project.workspaces[0].sessions.push(agent);
+        let deadline = Instant::now() + WindowLink::PUBLISH_INTERVAL;
+        app.link.as_mut().unwrap().next_publish = deadline;
+        assert!(!app.publish_link_jobs().unwrap());
+        assert_eq!(app.maintenance_deadline(), Some(deadline));
+        app.link.as_mut().unwrap().next_publish = Instant::now();
+        assert!(app.publish_link_jobs().unwrap());
+        assert_eq!(app.local_link_jobs().len(), 1);
+
+        app.project.workspaces[0].sessions.pop();
+        app.link.as_mut().unwrap().next_publish = Instant::now();
+        assert!(app.publish_link_jobs().unwrap());
+        assert_eq!(app.maintenance_deadline(), None);
     }
 
     #[test]
@@ -7749,7 +7733,7 @@ mod tests {
                 10,
                 40,
                 Some(("/bin/cat".into(), Vec::new())),
-                None,
+                false,
                 None,
             )
             .unwrap()
@@ -7792,7 +7776,7 @@ mod tests {
                 10,
                 40,
                 Some(("/bin/cat".into(), Vec::new())),
-                None,
+                false,
                 None,
             )
             .unwrap(),
@@ -8386,7 +8370,7 @@ mod tests {
                         10,
                         40,
                         Some(("/bin/sleep".into(), vec!["30".into()])),
-                        None,
+                        false,
                         None,
                     )
                     .unwrap(),
@@ -8486,7 +8470,7 @@ mod tests {
                 10,
                 40,
                 Some(("/bin/sleep".into(), vec!["30".into()])),
-                None,
+                false,
                 None,
             )
             .unwrap(),
@@ -8700,7 +8684,7 @@ mod tests {
                     10,
                     40,
                     Some(("/bin/sleep".into(), vec!["30".into()])),
-                    None,
+                    false,
                     None,
                 )
                 .unwrap(),
@@ -9000,7 +8984,7 @@ mod tests {
                 "/bin/sh".into(),
                 vec!["-c".into(), "IFS= read -r line".into()],
             )),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -9443,7 +9427,7 @@ mod tests {
                 "/bin/sh".into(),
                 vec!["-c".into(), "IFS= read -r line".into()],
             )),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -10236,8 +10220,8 @@ mod tests {
             overview_sidebar: false,
             overview_sizes: Default::default(),
             resource_width: None,
-            agent_cpu_limited: true,
-            agent_cpu_percent: limits::DEFAULT_PERCENT,
+            background_agents: true,
+            legacy_cpu_percent: Default::default(),
         };
         // The shared split's second chat cannot start, and the current project is deleted.
         let both = snapshot(
@@ -10251,7 +10235,7 @@ mod tests {
         let (tx, _events) = mpsc::sync_channel(64);
         let socket = directory.path().join("unused.sock");
         let size = ratatui::layout::Size::new(80, 24);
-        let limiter = limits::Limiter::off();
+        let background_agents = false;
         let sandbox = Sandbox::at(&directory.path().join("sandbox"), false);
         std::fs::create_dir(sandbox.root()).unwrap();
         let mut next_session = 1;
@@ -10260,7 +10244,7 @@ mod tests {
             None,
             &Settings::default(),
             &socket,
-            &limiter,
+            background_agents,
             Some(&sandbox),
             &tx,
             size,
@@ -10316,7 +10300,7 @@ mod tests {
             None,
             &Settings::default(),
             &socket,
-            &limiter,
+            background_agents,
             None,
             &tx,
             size,
@@ -10527,7 +10511,7 @@ mod tests {
                         10,
                         40,
                         Some(("/bin/sh".into(), vec!["-c".into(), "exit 0".into()])),
-                        None,
+                        false,
                         None,
                     )
                 },
@@ -10581,7 +10565,7 @@ mod tests {
                     "--test-threads=1".into(),
                 ],
             )),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -10724,8 +10708,8 @@ mod tests {
             overview_sidebar: false,
             overview_sizes: Default::default(),
             resource_width: None,
-            agent_cpu_limited: true,
-            agent_cpu_percent: limits::DEFAULT_PERCENT,
+            background_agents: true,
+            legacy_cpu_percent: Default::default(),
         };
         store.as_ref().unwrap().save(&other).unwrap();
         app.state_dirty = true;
@@ -11503,7 +11487,7 @@ mod tests {
             10,
             40,
             Some(("/bin/sleep".into(), vec!["30".into()])),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -11900,7 +11884,7 @@ mod tests {
             10,
             40,
             Some(("/bin/sleep".into(), vec!["30".into()])),
-            None,
+            false,
             None,
         )
         .unwrap()
@@ -11931,7 +11915,7 @@ mod tests {
                     output.to_string_lossy().into_owned(),
                 ],
             )),
-            None,
+            false,
             None,
         )
         .unwrap();
@@ -12025,7 +12009,7 @@ mod tests {
             link_transfers: HashMap::new(),
             link_opens: HashMap::new(),
             resource_width: None,
-            limiter: limits::Limiter::off(),
+            background_agents: false,
             modal: None,
             alert: None,
             panes: Vec::new(),
@@ -12871,7 +12855,7 @@ mod tests {
             link_transfers: HashMap::new(),
             link_opens: HashMap::new(),
             resource_width: None,
-            limiter: limits::Limiter::off(),
+            background_agents: false,
             modal: None,
             alert: None,
             panes: Vec::new(),
@@ -12950,7 +12934,7 @@ mod tests {
             link_transfers: HashMap::new(),
             link_opens: HashMap::new(),
             resource_width: None,
-            limiter: limits::Limiter::off(),
+            background_agents: false,
             modal: None,
             alert: None,
             panes: Vec::new(),
@@ -13752,7 +13736,7 @@ mod tests {
             link_transfers: HashMap::new(),
             link_opens: HashMap::new(),
             resource_width: None,
-            limiter: limits::Limiter::off(),
+            background_agents: false,
             modal: None,
             alert: None,
             panes: Vec::new(),
@@ -13970,7 +13954,7 @@ mod tests {
             link_transfers: HashMap::new(),
             link_opens: HashMap::new(),
             resource_width: None,
-            limiter: limits::Limiter::off(),
+            background_agents: false,
             modal: None,
             alert: None,
             panes: Vec::new(),
@@ -15510,107 +15494,14 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn f3_retunes_the_agent_scope_through_the_worker_and_is_saved() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut app, queued, _events) = interaction_app();
-        app.limiter =
-            limits::Limiter::scope(directory.path(), "crit-test.scope", 50, 8, 32 << 30, true);
-
+    fn f3_changes_new_agent_priority_and_saves_the_preference() {
+        let (mut app, jobs, _events) = interaction_app();
+        let was_background = app.background_agents;
         app.handle(key_event(KeyCode::F(3))).unwrap();
-        assert!(!app.limiter.limited());
-
-        // systemd is never waited for here: the worker retunes the running agents.
-        assert!(matches!(queued.try_recv(), Ok(Job::RetuneAgentCpu(_))));
-        let snapshot = app.snapshot();
-        assert_eq!(
-            (snapshot.agent_cpu_limited, snapshot.agent_cpu_percent),
-            (false, 50)
-        );
-        assert!(app.state_dirty);
-
+        assert_eq!(app.snapshot().background_agents, !was_background);
+        assert!(jobs.try_recv().is_err());
         app.handle(key_event(KeyCode::F(3))).unwrap();
-        assert!(app.limiter.limited());
-
-        assert!(matches!(queued.try_recv(), Ok(Job::RetuneAgentCpu(_))));
-
-        // A failed retune interrupts with an actionable error, not a footer.
-        let report = Event::CpuLimit("could not retune".into());
-        app.handle(report).unwrap();
-        assert!(app.alert.is_some());
-        app.handle(key_event(KeyCode::Enter)).unwrap();
-
-        // With no room for the retune, nothing changes and F3 can be pressed again.
-        app.jobs.try_send(Job::RefreshMetadata(Vec::new())).unwrap();
-        let error = format!("{:#}", app.handle(key_event(KeyCode::F(3))).unwrap_err());
-        assert!(error.contains("command queue is busy"), "{error}");
-        assert!(app.limiter.limited());
-        assert!(matches!(queued.try_recv(), Ok(Job::RefreshMetadata(_))));
-
-        // Native mode forwards F3 to the terminal, like every key but F12.
-        let output = directory.path().join("received");
-        let session = recording_session(1, directory.path(), app.tx.clone(), &output);
-        app.project.workspaces[0].sessions.push(session);
-        app.native_keys = true;
-        app.handle(key_event(KeyCode::F(3))).unwrap();
-        wait_for_file(&output, b"\x1bOR");
-        assert!(app.limiter.limited());
-        assert!(queued.try_recv().is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn f3_without_a_scope_lowers_only_running_agents_priority() {
-        let directory = tempfile::tempdir().unwrap();
-        let (mut app, queued, _events) = interaction_app();
-        assert!(!app.limiter.limited() && !app.limiter.uses_scope());
-        let nice = |pid: u32| -> i64 {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            let fields = stat.rsplit_once(") ").unwrap().1;
-            fields.split_whitespace().nth(16).unwrap().parse().unwrap()
-        };
-        let agent = Session::spawn(
-            1,
-            "omp",
-            None,
-            directory.path(),
-            &app.socket,
-            app.tx.clone(),
-            10,
-            40,
-            Some((
-                "/bin/sh".into(),
-                vec![
-                    "-c".into(),
-                    "echo $$ > agent.pid; echo ready > started; exec /bin/sleep 30".into(),
-                ],
-            )),
-            None,
-            None,
-        )
-        .unwrap();
-        let shell = sleeping_session(&app, directory.path(), 2);
-        wait_for_file(&directory.path().join("started"), b"ready\n");
-        let agent_pid: u32 = std::fs::read_to_string(directory.path().join("agent.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let supervisor = agent.pid().unwrap();
-        let shell_pid = shell.pid().unwrap();
-        let before = [nice(supervisor), nice(agent_pid), nice(shell_pid)];
-        app.project.workspaces[0].sessions.extend([agent, shell]);
-
-        app.handle(key_event(KeyCode::F(3))).unwrap();
-        assert!(app.limiter.limited());
-        assert!(queued.try_recv().is_err());
-        assert_eq!(nice(supervisor), before[0].max(10));
-        assert_eq!(nice(agent_pid), before[1].max(10));
-        assert_eq!(nice(shell_pid), before[2]);
-
-        app.handle(key_event(KeyCode::F(3))).unwrap();
-        assert!(!app.limiter.limited());
-        assert_eq!(nice(agent_pid), before[1].max(10));
+        assert_eq!(app.snapshot().background_agents, was_background);
     }
 }

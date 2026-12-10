@@ -328,12 +328,12 @@ impl App {
                 self.open_compose_output(command, target)?;
                 return Ok(false);
             }
-            Settings | ToggleAgentCpu | ToggleNative | Quit | Worktrees | NextAttention
+            Settings | ToggleAgentPriority | ToggleNative | Quit | Worktrees | NextAttention
             | SwitchProject | FilterChats => {}
             _ => self.focus_tool_target(target),
         }
         self.run_command(command)?;
-        Ok(self.modal.is_none() && (self.alert.is_some() || command == ToggleAgentCpu))
+        Ok(self.modal.is_none() && (self.alert.is_some() || command == ToggleAgentPriority))
     }
 
     /// Returns true when the browser remains open.
@@ -618,12 +618,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_dashboard_shows_priority_and_offers_only_supported_check_actions() {
-        let (app, _jobs, _events) = interaction_app();
-        app.limiter.set_limited(true);
+        let (mut app, _jobs, _events) = interaction_app();
+        app.background_agents = true;
         let mut browser = Overview::open(&app);
         let frame = render(&app, &browser, 160, 42);
         let (x, y) = locate(&frame, "Unavailable");
-        locate(&frame, "LOW");
+        locate(&frame, "Background priority");
         assert_eq!(click(&mut browser, &app, x, y), Action::None);
         let frame = render(&app, &browser, 160, 42);
         locate(&frame, "unavailable on macOS");
@@ -759,7 +759,7 @@ mod tests {
                 10,
                 40,
                 Some(("/bin/sh".into(), vec!["-c".into(), "exit 0".into()])),
-                None,
+                false,
                 None,
             )
             .unwrap(),

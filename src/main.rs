@@ -18,8 +18,6 @@ mod integration;
 mod intent;
 mod keys;
 mod kitty;
-#[cfg_attr(not(target_os = "linux"), path = "limits/macos.rs")]
-mod limits;
 mod link;
 mod native_chat;
 mod outer_keys;
@@ -44,10 +42,9 @@ const HELP: &str = "crit — worktree-first terminals for coding agents
 
 USAGE
   crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty]
-       [--agent-cpu PERCENT]
   crit settings
-  crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
-  crit attach [--fresh] [--repo PATH] [--agent NAME] [--agent-cpu PERCENT]
+  crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME]
+  crit attach [--fresh] [--repo PATH] [--agent NAME]
   crit detach
   crit worktree list [--repo PATH]
   crit worktree create BRANCH [--base REF] [--repo PATH]
@@ -117,8 +114,6 @@ F12 and quitting Crit restore the terminal's shortcuts. In Kitty, run
 MACOS
   Project-exclusive checks, automatic tracking of agents launched from a shell,
   live Claude/Gemini checkpoints and the Crit-managed Codex daemon require Linux.
-  LOW starts new agents at reduced process priority. F3 changes this setting
-  for subsequent agents. CPU percentage and memory quotas require Linux.
 
 AGENT SETTINGS
   Run crit settings to choose the agents shown in this profile and the default
@@ -224,7 +219,7 @@ APPEARANCE
   Real errors and startup recovery warnings appear in centered dialogs.
   Enter or Esc dismisses them; ordinary input is blocked until then, while
   F12 remains available. Dialogs never resize the embedded terminal.
-  Routine closes, limit toggles, cleanup and creation successes are silent.
+  Routine closes, priority changes, cleanup and creation successes are silent.
   Independent sessions in a workspace have tabs labeled with their agent or pane
   name. Paired terminals share a tab. Click a tab to return to that view.
   Ctrl+Tab cycles sessions across projects. Closing a session keeps its
@@ -232,9 +227,8 @@ APPEARANCE
   When terminal colors are available, the highlight expands from that marker.
   Narrow windows tighten the spacing. Click an arrow at either end of the
   row to bring the next hidden view into focus. F4 opens the overview.
-  The ⋯ menu opens commands and + opens a new tab. Resources shows the
-  agent CPU limit. When pane key routing is enabled, the strip shows
-  “Pane keys”. Click it or press F12 to return to Crit shortcuts.
+  The ⋯ menu opens commands and + opens a new tab. When pane key routing is
+  enabled, the strip shows “Pane keys”. Click it or press F12 to return to Crit shortcuts.
   Scroll back with the mouse wheel to review terminal history.
   Mouse-aware apps receive the wheel normally; Shift+wheel scrolls Crit's
   history instead. Typing or pasting returns to live output.
@@ -260,47 +254,13 @@ COPY, PASTE, AND LINKS
   Run crit setup kitty after upgrading to install the updated clipboard mappings;
   reload Kitty configuration with Ctrl+Shift+F5. Other Kitty windows are unaffected.
 
-AGENT CPU ON LINUX
-  Crit limits how much CPU and memory agent panes use, together
-  with everything they run (builds, tests, tools), so that a game or other
-  apps stay responsive while agents work. Shell panes are never limited. By
-  default the agent panes of a window share 50% of the machine's CPU (half of
-  its cores) and 50% of its memory; --agent-cpu PERCENT (1-100) sets both
-  shares and turns the limit on. F3 turns the limit off and on again, for
-  running agents too. Resources shows the share or OFF. The share and
-  F3's choice are saved with the workspace, like F12; --fresh starts over
-  with the default. In pane key mode F3 goes to the terminal like every
-  key except F12.
-  The agents run in a transient systemd user scope named after the window
-  (crit-<pid>-<random>.scope) that holds the CPU quota and the memory share
-  (MemoryHigh). While limited they also get a low CPU weight, so a game and
-  other apps take precedence whenever the CPUs are contended, even while the
-  agents use less than their share. A scope past its memory share is not
-  killed: it is throttled and reclaimed, its pages swapped out first, though
-  systemd-oomd may still kill it when swap runs out. F3 toggles silently;
-  the lower priority below never limits memory.
-  While limited, the scope also keeps the agents off the machine's best
-  cores (AllowedCPUs): they get its least-preferred physical cores, both
-  threads of each, as few as cover the share; at 50% of an 8-core, 16-thread
-  CPU, the 4 cores it ranks lowest. The ranking is AMD's preferred-core
-  ranking, else ACPI CPPC's highest performance, else the CPU capacity the
-  kernel reports; Intel's E-cores rank below all others, and of equal cores
-  the highest-numbered go first, so that CPU 0 stays free. The agents'
-  threads also run as SCHED_BATCH, so they never preempt a game's threads
-  when they wake up, and agents started while limited get a 1 ms timer slack,
-  which lets the kernel batch their timer wake-ups. F3 moves running agents'
-  cores and class live; their timer slack stays as it was when they started,
-  since changing another process's takes CAP_SYS_NICE. A user manager that
-  cannot hand out the cpuset controller leaves the agents on every core.
-  Threads that another tool put in SCHED_IDLE or a real-time class stay there.
-  An agent that cannot join the scope still starts, unlimited, and an error
-  dialog says so. Docker containers run under the Docker daemon, outside the limit.
-  Without cgroup v2, a systemd user session, busctl, or a user
-  manager that can limit CPU, agents run at a lower priority (nice 10) while
-  the limit is on instead, those started while it is on as SCHED_BATCH with
-  the 1 ms timer slack too. Resources shows LOW, and a startup warning
-  says why. No process can raise that priority again, so turning the limit
-  off then applies only to agents started afterwards.
+AGENT SCHEDULING
+  The OS assigns CPU time and memory as demand changes. By default new agent
+  panes run at lower CPU priority, so interactive applications get preference
+  under contention and agents can use idle cores. Linux also batches their
+  timer wakeups. Shells and linked viewers inherit normal window scheduling.
+  F3 changes the priority of future agent launches and saves the preference.
+  The old --agent-cpu PERCENT option selects background priority for compatibility.
 
 SCRATCH SPACE
   Agents leave scratch behind: clones, virtualenvs, builds, downloads. In a
@@ -609,10 +569,9 @@ CHECKING RUNTIME
     files = [\"compose.yaml\"]
     [compose.links.web]
     API_URL = \"api:8000\"
-  Default aggregate running-service budget: half available CPUs, clamped to
-  1–4 CPUs, and half physical RAM, clamped to 1024–8192 MiB. Overrides accept
-  cpus 0.1–64 and memory_mib 128–262144. Stricter service limits remain.
-  Docker build-daemon resource use is not capped by this budget.
+  Managed services use the resources available to Docker by default. Each [checks]
+  budget is optional and constrains only its own resource. Explicit limits in
+  a project's Compose file are respected.
   Links inject the dependency's http://127.0.0.1:PORT into runtime environment;
   build-time frontend URLs must be configured in the app/build separately.
 
@@ -649,13 +608,12 @@ fn utf8(option: &str, value: OsString) -> Result<String> {
         .map_err(|value| anyhow!("{option} must be UTF-8: {}", value.to_string_lossy()))
 }
 
-/// The agents' share of the CPU that `--agent-cpu` takes: a whole percentage from 1 to 100,
-/// with or without its percent sign.
-fn agent_cpu_percent(value: OsString) -> Result<u8> {
+/// Validate the retired percentage option for existing launchers.
+fn validate_legacy_agent_cpu(value: OsString) -> Result<()> {
     let value = utf8("--agent-cpu", value)?;
     match value.strip_suffix('%').unwrap_or(&value).parse::<u8>() {
-        Ok(percent @ 1..=100) => Ok(percent),
-        _ => bail!("--agent-cpu takes a whole percentage from 1 to 100, not {value:?}"),
+        Ok(1..=100) => Ok(()),
+        _ => bail!("--agent-cpu requires a whole percentage from 1 to 100, received {value:?}"),
     }
 }
 
@@ -688,7 +646,7 @@ fn run() -> Result<()> {
     let mut outer_shortcuts = true;
     let mut direct_start = false;
     let mut fresh = false;
-    let mut agent_cpu = None;
+    let mut prefer_background = false;
     let mut all = false;
     while let Some(arg) = args.next() {
         // A non-UTF-8 argument cannot be an option, so it is a positional (a path).
@@ -724,10 +682,11 @@ fn run() -> Result<()> {
                 )?)
             }
             Some("--agent-cpu") => {
-                agent_cpu = Some(agent_cpu_percent(
+                validate_legacy_agent_cpu(
                     args.next()
                         .context("--agent-cpu requires a percentage from 1 to 100")?,
-                )?)
+                )?;
+                prefer_background = true;
             }
             Some("--fresh") => fresh = true,
             Some("--all") => all = true,
@@ -749,7 +708,7 @@ fn run() -> Result<()> {
     if fresh && !positionals.is_empty() {
         bail!("--fresh is only available when opening Crit");
     }
-    if agent_cpu.is_some() && !positionals.is_empty() {
+    if prefer_background && !positionals.is_empty() {
         bail!("--agent-cpu is only available when opening Crit");
     }
     if all
@@ -786,7 +745,7 @@ fn run() -> Result<()> {
                 },
                 direct_start,
                 fresh,
-                agent_cpu,
+                prefer_background,
                 settings,
             )
         }
@@ -902,16 +861,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_cpu_takes_a_whole_percentage_from_1_to_100() {
-        for (value, percent) in [("50", 50), ("1", 1), ("100", 100), ("25%", 25)] {
-            assert_eq!(agent_cpu_percent(value.into()).unwrap(), percent);
+    fn legacy_agent_cpu_accepts_whole_percentages() {
+        for value in ["50", "1", "100", "25%"] {
+            validate_legacy_agent_cpu(value.into()).unwrap();
         }
         for value in ["0", "101", "256", "-5", "50.5", "half", "", "%", "50%%"] {
-            let error = agent_cpu_percent(value.into()).unwrap_err().to_string();
+            let error = validate_legacy_agent_cpu(value.into())
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("1 to 100"), "{value:?}: {error}");
         }
         use std::os::unix::ffi::OsStringExt;
-        let error = agent_cpu_percent(OsString::from_vec(b"5\xff".to_vec())).unwrap_err();
+        let error = validate_legacy_agent_cpu(OsString::from_vec(b"5\xff".to_vec())).unwrap_err();
         assert!(error.to_string().contains("must be UTF-8"), "{error}");
     }
 }

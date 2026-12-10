@@ -19,7 +19,7 @@ pub const HELP: &str = "Crit shortcuts
   Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
   Ctrl+Shift+P or F1, F2  Search manual controls, then Up/Down and Enter
   F2                     Toggle global resources (live sessions and checking runtimes)
-  F3                     Toggle Linux agent quotas or lower priority for new macOS agents
+  F3                     Toggle background CPU priority for new agents
   F4                     Workspace dashboard, live previews and tools
   F6                     Zoom the focused split or tiled pane, or restore the layout
   Alt+Shift+arrows       Pan a linked application screen that exceeds this pane
@@ -99,7 +99,7 @@ pub enum Action {
     Palette,
     Find,
     Worktrees,
-    ToggleAgentCpu,
+    ToggleAgentPriority,
     Quit,
     NewTab,
     CloseWorktree,
@@ -128,7 +128,7 @@ pub fn action(key: KeyEvent) -> Option<Action> {
         F(12) if key.modifiers.is_empty() => Some(ToggleNative),
         F(1) if key.modifiers.is_empty() => Some(Action::Launcher),
         F(2) if key.modifiers.is_empty() => Some(Worktrees),
-        F(3) if key.modifiers.is_empty() => Some(ToggleAgentCpu),
+        F(3) if key.modifiers.is_empty() => Some(ToggleAgentPriority),
         F(4) if key.modifiers.is_empty() => Some(Overview),
         F(6) if key.modifiers.is_empty() => Some(Zoom),
         F(10) if key.modifiers.is_empty() => Some(Quit),
@@ -314,10 +314,10 @@ mod tests {
         }
     }
     #[test]
-    fn f3_toggles_the_agent_cpu_limit_only_without_modifiers() {
+    fn f3_toggles_new_agent_priority_only_without_modifiers() {
         assert_eq!(
             action(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
-            Some(Action::ToggleAgentCpu)
+            Some(Action::ToggleAgentPriority)
         );
         for modifiers in [
             KeyModifiers::SHIFT,

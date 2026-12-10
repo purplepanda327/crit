@@ -413,5 +413,7 @@ pub(super) fn fit(
         offset: bottom - top,
         max_offset: bottom,
         native_offset: history.saturating_sub(top),
+        scroll_body: None,
+        tab_controls: None,
     }
 }

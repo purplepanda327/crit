@@ -1044,7 +1044,8 @@ impl ChatStrip {
         // Don't trade the focused name for another small chip. When there isn't
         // enough room for both, disclose the jobs with their count instead.
         let edges = 2 * (u16::from(focus > 0) + u16::from(focus + 1 < views.len()));
-        let focus_cells = views[focus].title_width.min(LABEL_WIDTH) as u16 + 2 + edges;
+        let (_, focus_title) = tab_caption(&views[focus], LABEL_WIDTH, false);
+        let focus_cells = focus_title.min(LABEL_WIDTH) as u16 + 2 + edges;
         let share = (width / 2)
             .min(width.saturating_sub(focus_cells))
             .max(more)
@@ -1189,7 +1190,8 @@ impl TabWindow {
         let fits = |padding: usize| {
             let mut occupied = 0;
             views.iter().all(|view| {
-                occupied += view.title_width.min(32) + padding;
+                let (_, columns) = tab_caption(view, 32, false);
+                occupied += columns.min(32) + padding;
                 occupied <= usize::from(width)
             })
         };
@@ -1278,13 +1280,9 @@ impl TabWindow {
         } else {
             LABEL_WIDTH as u16
         };
-        let width = if self.abbreviates(view, focused) {
-            view.suffix()
-                .map_or(view.title_width, UnicodeWidthStr::width)
-        } else {
-            view.title_width
-        };
-        width.min(usize::from(limit)) as u16 + self.chrome()
+        let limit = usize::from(limit);
+        let (_, columns) = tab_caption(view, limit, self.abbreviates(view, focused));
+        columns.min(limit) as u16 + self.chrome()
     }
 
     fn edge(&self, count: usize) -> u16 {
@@ -1304,6 +1302,20 @@ impl TabWindow {
     }
 }
 
+/// Choose the same caption for layout, pointer hits and painting. The full title's
+/// column count is cached, and only short alternate captions need measuring.
+fn tab_caption(view: &WorkspaceView, limit: usize, abbreviated: bool) -> (&str, usize) {
+    if abbreviated && let Some(suffix) = view.suffix() {
+        return (suffix, suffix.width());
+    }
+    if view.title_width > limit
+        && let Some(short) = &view.short_title
+    {
+        return (short, short.width());
+    }
+    (&view.title, view.title_width)
+}
+
 fn view_label(
     view: &WorkspaceView,
     width: usize,
@@ -1311,25 +1323,14 @@ fn view_label(
     clock: Duration,
     scroll: bool,
 ) -> (Cow<'_, str>, Option<Duration>) {
-    if abbreviated && let Some(suffix) = view.suffix() {
-        return if suffix.width() <= width {
-            (Cow::Borrowed(suffix), None)
-        } else {
-            (Cow::Owned(middle_ellipsis(suffix, width)), None)
-        };
-    }
-    if view.title_width <= width {
-        return (Cow::Borrowed(&view.title), None);
+    let (label, columns) = tab_caption(view, width, abbreviated);
+    if columns <= width {
+        return (Cow::Borrowed(label), None);
     }
     if scroll && view.short_title.is_none() && view.suffix_start.is_none() {
         return ticker(&view.title, width, clock);
     }
-    let label = view.label();
-    if label.width() <= width {
-        (Cow::Borrowed(label), None)
-    } else {
-        (Cow::Owned(middle_ellipsis(label, width)), None)
-    }
+    (Cow::Owned(middle_ellipsis(label, width)), None)
 }
 
 /// Only ambiguous names need additional context. Cache the catalog across PTY redraws.
@@ -5450,6 +5451,36 @@ mod tests {
             })
             .unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn shortened_workspace_tab_ends_next_to_its_caption_after_resize() {
+        let mut app = chat_strip_app();
+        app.remote_jobs.truncate(1);
+        let local = "workspace-name · codex";
+        app.project.workspaces[0].custom_name = Some(local.into());
+        app.project.workspaces[1].custom_name =
+            Some("workspace-name · code (feature/review) @ Workbox".into());
+        app.project.active = 1;
+
+        for width in [179, 86, 64, 179] {
+            let buffer = render_chat_strip(&mut app, width, false);
+            let area = app.tab_hits.iter().find(|hit| hit.active).unwrap().area;
+            let tab = row_text(&buffer, area, 0);
+            let caption = tab.trim_end();
+            assert!(
+                caption.contains('…') && caption.ends_with("@ Workbox"),
+                "{tab:?}"
+            );
+            assert!(
+                tab.width() - caption.width() <= 3,
+                "{width} columns: {tab:?}"
+            );
+            assert_eq!(area.right(), app.chat_strip.hits[0].0.x);
+            if width == 179 {
+                assert!(row_text(&buffer, app.tab_hits[0].area, 0).contains(local));
+            }
+        }
     }
 
     #[test]

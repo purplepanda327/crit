@@ -1,9 +1,10 @@
 //! Fit one view of a shared terminal without changing the grid its program draws into.
 
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use std::ops::Range;
 
 mod grid;
+mod panels;
 mod transcript;
 
 pub(super) fn recognizable_codex(screen: &vt100::Screen) -> bool {
@@ -21,6 +22,8 @@ struct Run {
 #[derive(Clone)]
 struct ViewRow {
     runs: Vec<Run>,
+    /// Adjacent regions of a two-dimensional UI keep their own wrapping and padding.
+    parts: Vec<(Range<u16>, ViewRow)>,
     width: u16,
     wrapped: bool,
     padding: bool,
@@ -40,6 +43,7 @@ impl ViewRow {
     fn new() -> Self {
         Self {
             runs: Vec::new(),
+            parts: Vec::new(),
             width: 0,
             wrapped: false,
             padding: true,
@@ -87,6 +91,9 @@ impl ViewRow {
     }
 
     fn cell(&self, column: u16) -> Option<(usize, u16)> {
+        if let Some((range, part)) = self.part(column) {
+            return part.cell(column - range.start);
+        }
         if let Some((range, cell)) = &self.stretch
             && range.contains(&column)
         {
@@ -97,6 +104,30 @@ impl ViewRow {
 
     fn first_source(&self) -> Option<usize> {
         self.source(self.text_start).map(|(row, _)| row)
+    }
+
+    fn part(&self, column: u16) -> Option<&(Range<u16>, ViewRow)> {
+        self.parts.iter().find(|(range, _)| range.contains(&column))
+    }
+
+    fn target(&self, column: u16) -> Option<(usize, u16)> {
+        if self.synthetic || column < self.text_start {
+            return None;
+        }
+        if let Some((range, part)) = self.part(column) {
+            return part.target(column - range.start);
+        }
+        self.source(column)
+    }
+
+    fn add_part(&mut self, width: u16, part: Self) {
+        if let Some(cursor) = part.cursor {
+            self.cursor = Some(self.width + cursor);
+        }
+        self.padding &= part.padding;
+        let start = self.width;
+        self.width += width;
+        self.parts.push((start..self.width, part));
     }
 }
 
@@ -113,6 +144,10 @@ pub(crate) struct FittedView {
     pub offset: usize,
     pub max_offset: usize,
     pub native_offset: usize,
+    /// The independently overflowing application content. Chrome keeps its own wheel events.
+    scroll_body: Option<Rect>,
+    /// End of the native header's clickable tabs and add button, when pinned.
+    tab_controls: Option<u16>,
 }
 
 enum CellMap {
@@ -133,8 +168,18 @@ impl FittedView {
         if width == 0 || height == 0 || (source_width == width && source_height == height) {
             return None;
         }
-        if !(codex && transcript::active_composer(screen)) && grid::is_grid(screen) {
-            return Some(grid::fit(screen, height, width, offset, column));
+        // A focused Codex prompt can share its screen with a boxed banner.
+        // Other TUIs can contain independently wrapping panels, or a single
+        // fixed-coordinate surface such as a picker.
+        if !(codex && transcript::active_composer(screen)) {
+            if (screen.alternate_screen() || screen.history_rows() == 0)
+                && let Some(view) = panels::fit(screen, height, width, offset)
+            {
+                return Some(view);
+            }
+            if grid::is_grid(screen) {
+                return Some(grid::fit(screen, height, width, offset, column));
+            }
         }
         let history = screen.history_rows();
         // The common case never walks historic cells during a live repaint. Only an
@@ -249,6 +294,10 @@ impl FittedView {
             offset: bottom - top,
             max_offset: bottom + if include_history { 0 } else { history },
             native_offset,
+            scroll_body: screen
+                .alternate_screen()
+                .then_some(Rect::new(0, 0, width, height)),
+            tab_controls: None,
         })
     }
 
@@ -282,18 +331,61 @@ impl FittedView {
     /// Only real cells of the live PTY have application mouse coordinates.
     pub fn source(&self, x: u16, y: u16) -> Option<Position> {
         let (row, column) = match &self.map {
-            CellMap::Lines(rows) => {
-                let displayed = rows.get(usize::from(y))?;
-                if displayed.synthetic || x < displayed.text_start {
-                    return None;
-                }
-                displayed.source(x)?
-            }
+            CellMap::Lines(rows) => rows.get(usize::from(y))?.target(x)?,
             CellMap::Grid(grid) => grid.source(x, y)?,
         };
         let row = u16::try_from(row.checked_sub(self.history)?).ok()?;
         (row < self.source_size.0 && column < self.source_size.1)
             .then_some(Position::new(column, row))
+    }
+
+    pub(super) fn scrolls_at(&self, x: u16, y: u16) -> bool {
+        self.scroll_body
+            .is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    pub(super) fn tab_at(&self, x: u16, y: u16) -> bool {
+        y == 0
+            && self.tab_controls.is_some_and(|end| {
+                self.source(x, y)
+                    .is_some_and(|pos| pos.y == 0 && pos.x < end)
+            })
+    }
+
+    /// Wheel events belong to a region, including its unpainted padding. Clicks still
+    /// require the exact source cell. Never cross a panel boundary looking for a target.
+    pub(super) fn wheel_source(&self, x: u16, y: u16) -> Option<Position> {
+        if let Some(pos) = self.source(x, y) {
+            return Some(pos);
+        }
+        let CellMap::Lines(rows) = &self.map else {
+            return None;
+        };
+        let row = rows.get(usize::from(y))?;
+        let (left, right) = row
+            .part(x)
+            .map_or((0, self.screen.size().1), |(r, _)| (r.start, r.end));
+        let find = |row: &ViewRow| {
+            (left..right)
+                .filter_map(|col| row.target(col).map(|(r, c)| (x.abs_diff(col), r, c)))
+                .min_by_key(|&(distance, _, _)| distance)
+                .and_then(|(_, r, c)| {
+                    Some(Position::new(
+                        c,
+                        u16::try_from(r.checked_sub(self.history)?).ok()?,
+                    ))
+                })
+        };
+        if let Some(pos) = find(row) {
+            return Some(pos);
+        }
+        let area = self
+            .scroll_body
+            .filter(|area| area.contains(Position::new(x, y)))?;
+        (area.y..area.bottom())
+            .filter_map(|r| find(rows.get(usize::from(r))?).map(|pos| (y.abs_diff(r), pos)))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, pos)| pos)
     }
 }
 
@@ -384,15 +476,34 @@ impl Layout {
     }
 
     fn push(&mut self, row: usize, source: &vt100::Row, previous: Option<&vt100::Row>) {
-        let cells = source.as_slice();
+        self.push_cells(
+            row,
+            source.as_slice(),
+            source.wrapped(),
+            previous.map(vt100::Row::as_slice),
+        );
+    }
+
+    fn push_cells(
+        &mut self,
+        row: usize,
+        cells: &[vt100::Cell],
+        wrapped: bool,
+        previous: Option<&[vt100::Cell]>,
+    ) {
         let cursor = self.cursor.filter(|&(y, _)| y == row).map(|(_, x)| x);
-        let end = if source.wrapped() {
+        let end = if wrapped {
             cells.len()
         } else {
             let ink = cells.iter().rposition(|c| !blank(c)).map_or(0, |i| i + 1);
-            ink.max(cursor.map_or(0, |x| usize::from(x) + 1))
+            let painted_edge = cells
+                .windows(2)
+                .rposition(|pair| pair[0].bgcolor() != pair[1].bgcolor())
+                .map_or(0, |i| i + 2);
+            ink.max(painted_edge)
+                .max(cursor.map_or(0, |x| usize::from(x) + 1))
         };
-        let cuts = if !self.continued && !source.wrapped() && end > usize::from(self.width) {
+        let cuts = if !self.continued && !wrapped && end > usize::from(self.width) {
             elastic_columns(cells, end, usize::from(self.width), cursor.map(usize::from))
         } else {
             Vec::new()
@@ -421,7 +532,7 @@ impl Layout {
             }
             x += usize::from(span);
         }
-        if !source.wrapped() {
+        if !wrapped {
             // Carry the application's trailing background and blank click targets into the view.
             let padding = (cells.len() - end).min(usize::from(self.width - self.line.width));
             self.line.append(row, end as u16..(end + padding) as u16);
@@ -445,13 +556,13 @@ impl Layout {
             // rows of the same panel can still share their vertical padding.
             if self.line.padding
                 && cells.iter().any(|c| c.bgcolor() != vt100::Color::Default)
-                && previous.is_none_or(|previous| previous.as_slice() != cells)
+                && previous != Some(cells)
             {
                 self.line.padding = false;
             }
             self.finish(false);
         }
-        self.continued = source.wrapped();
+        self.continued = wrapped;
     }
 }
 
@@ -507,7 +618,19 @@ fn elastic_runs(
         let space = blank(cell);
         let rule = matches!(
             cell.contents(),
-            "─" | "━" | "═" | "╌" | "╍" | "┄" | "┅" | "┈" | "┉"
+            "─" | "━"
+                | "═"
+                | "╌"
+                | "╍"
+                | "┄"
+                | "┅"
+                | "┈"
+                | "┉"
+                | "▀"
+                | "▄"
+                | "█"
+                | "▁"
+                | "▔"
         );
         i += 1;
         if !space && !rule {
@@ -515,7 +638,7 @@ fn elastic_runs(
         }
         while i < end
             && if space {
-                blank(&cells[i])
+                blank(&cells[i]) && cells[i].bgcolor() == cell.bgcolor()
             } else {
                 cells[i] == *cell
             }
@@ -547,6 +670,248 @@ mod tests {
     use super::*;
     use crate::selection::Selection;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn a_centered_composer_keeps_its_natural_width_and_reflows_below_it() {
+        let mut parser = vt100::Parser::new(40, 140, 0);
+        parser.process(b"\x1b[?1049h\x1b[13;61HLOGO  LOGO\x1b[38;133H1.0");
+        let draft = "A draft stays readable across the native pane and the narrow split";
+        for (y, text) in (17..).zip(["", draft, "", "Build"]) {
+            parser.process(format!("\x1b[{y};34H┃\x1b[48;5;237m  {text:<68}  \x1b[0m").as_bytes());
+        }
+        let host_x = 36 + draft.len() as u16;
+        parser.process(format!("\x1b[18;{}H", host_x + 1).as_bytes());
+        for width in [184, 116, 90, 54] {
+            let view = FittedView::new(parser.screen(), 26, width, None, None, false).unwrap();
+            let lines: Vec<_> = view.screen.rows(0, width).collect();
+            let first = lines.iter().position(|row| row.contains("┃")).unwrap();
+            let rail = lines[first].chars().position(|c| c == '┃').unwrap() as u16;
+            let end = (rail + 1..width)
+                .find(|&x| {
+                    view.screen.cell(first as u16, x).unwrap().bgcolor() != vt100::Color::Idx(237)
+                })
+                .unwrap();
+            assert!(rail.abs_diff(width - end) <= 1, "width {width}");
+            assert_eq!(end - rail, (width - 2).min(73));
+            let mut words = Vec::new();
+            for row in &lines[first..] {
+                let Some((_, text)) = row.split_once('┃') else {
+                    break;
+                };
+                if text.trim() != "Build" {
+                    words.extend(text.split_whitespace());
+                }
+            }
+            assert_eq!(words.join(" "), draft);
+            let (y, x) = view.screen.cursor_position();
+            assert!(!view.screen.hide_cursor());
+            assert_eq!(view.source(x, y), Some(Position::new(host_x, 17)));
+            if width > 75 {
+                assert!(lines.iter().any(|row| row.trim() == "LOGO  LOGO"));
+                assert!(lines.iter().any(|row| row.contains(draft)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_composer_reflows_its_draft_background_and_cursor_together() {
+        let mut parser = vt100::Parser::new(24, 138, 0);
+        parser.process(b"\x1b[?1049h");
+        for y in 1..=24 {
+            parser.process(format!("\x1b[{y};97H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+        }
+        let first =
+            "A shaded message keeps its background while the words follow the width of the current";
+        let second = "pane while you type";
+        let draft = format!("{first} {second}");
+        for (y, line) in (18..).zip(["", first, second, "", "Build · Model"]) {
+            // The compositor paints the rail on the outer background and starts
+            // the input surface in the next cell.
+            parser.process(format!("\x1b[{y};3H\x1b[35m┃\x1b[0;45m  {line:<89}\x1b[0m").as_bytes());
+        }
+        for (cy, cx) in [
+            (19, 5 + second.len() + 2),
+            (19, 7),
+            (19, 9),
+            (18, 5),
+            (18, 6),
+        ] {
+            parser.process(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+            for width in [179, 138, 112, 80, 62, 30] {
+                let fit = FittedView::new(parser.screen(), 36, width, None, None, false).unwrap();
+                let mut visible = Vec::new();
+                for (y, line) in fit.screen.rows(0, width).enumerate() {
+                    let Some(text) = line.strip_prefix("  ┃") else {
+                        continue;
+                    };
+                    let y = y as u16;
+                    let color = |x| fit.screen.cell(y, x).unwrap().bgcolor();
+                    let edge = (0..width)
+                        .find(|&x| color(x) == vt100::Color::Idx(4))
+                        .unwrap_or(width);
+                    for x in 0..edge {
+                        let expected = if (3..edge - 2).contains(&x) {
+                            vt100::Color::Idx(5)
+                        } else {
+                            vt100::Color::Default
+                        };
+                        assert_eq!(color(x), expected, "width {width}, ({x},{y})");
+                    }
+                    let text = text.trim();
+                    if !text.is_empty() && text != "Build · Model" {
+                        visible.push(text.to_owned());
+                    }
+                    if let Some(i) = line.find("pane") {
+                        assert_eq!(
+                            fit.source(line[..i].chars().count() as u16, y),
+                            Some(Position::new(5, 19))
+                        );
+                    }
+                }
+                assert_eq!(visible.join(" "), draft);
+                assert!(!fit.screen.hide_cursor());
+                let (y, x) = fit.screen.cursor_position();
+                assert_eq!(fit.source(x, y), Some(Position::new(cx as u16, cy)));
+                if width == 179 {
+                    assert_eq!(visible, [draft.as_str()]);
+                    assert_eq!(
+                        usize::from(x),
+                        cx + if cy == 19 { first.len() + 1 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shaded_messages_keep_their_edges_and_rewrap_inside_the_panel() {
+        let first =
+            "A shaded message keeps its background while the words follow the width of the current";
+        let screen = |sidebar| {
+            let mut parser = vt100::Parser::new(20, if sidebar { 138 } else { 96 }, 0);
+            parser.process(b"\x1b[?1049h\x1b[?25l");
+            if sidebar {
+                for y in 1..=20 {
+                    parser.process(format!("\x1b[{y};97H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+                }
+            }
+            for (y, text) in (6..).zip(["", first, "pane.", "A separate paragraph.", ""]) {
+                parser.process(format!("\x1b[{y};3H\x1b[45m┃  {text:<89}\x1b[0m").as_bytes());
+            }
+            parser.process(
+                b"\x1b[8;6H\x1b[45;1m\x1b]8;;https://example.org\x07pane.\x1b]8;;\x07\x1b[0m",
+            );
+            parser
+        };
+        for (sidebar, width) in [
+            (true, 179),
+            (true, 138),
+            (true, 112),
+            (true, 80),
+            (true, 62),
+            (false, 179),
+            (false, 40),
+        ] {
+            let parser = screen(sidebar);
+            let fit = FittedView::new(parser.screen(), 28, width, None, None, false).unwrap();
+            let mut lines = Vec::new();
+            for (y, line) in fit.screen.rows(0, width).enumerate() {
+                if !line.starts_with("  ┃") {
+                    continue;
+                }
+                let y = y as u16;
+                let color = |x| fit.screen.cell(y, x).unwrap().bgcolor();
+                let edge = (0..width)
+                    .find(|&x| color(x) == vt100::Color::Idx(4))
+                    .unwrap_or(width);
+                for x in 0..edge {
+                    let expected = if (2..edge - 2).contains(&x) {
+                        vt100::Color::Idx(5)
+                    } else {
+                        vt100::Color::Default
+                    };
+                    assert_eq!(color(x), expected, "width {width}, cell ({x}, {y})");
+                }
+                let text = line.trim_start_matches("  ┃").trim();
+                if !text.is_empty() {
+                    lines.push(text.to_string());
+                }
+                if let Some(x) = line.find("pane.") {
+                    let x = line[..x].chars().count() as u16;
+                    assert_eq!(fit.source(x, y), Some(Position::new(5, 7)));
+                    let cell = fit.screen.cell(y, x).unwrap();
+                    assert!(cell.bold());
+                    assert_eq!(cell.hyperlink(), Some("https://example.org"));
+                }
+            }
+            assert_eq!(
+                lines.join(" "),
+                format!("{first} pane. A separate paragraph.")
+            );
+            assert_eq!(lines.last().unwrap(), "A separate paragraph.");
+            if width == 179 {
+                assert_eq!(lines[0], format!("{first} pane."));
+            }
+        }
+    }
+
+    #[test]
+    fn table_columns_wrap_together_beside_a_fixed_sidebar_on_small_and_large_viewers() {
+        let mut parser = vt100::Parser::new(12, 96, 0);
+        parser.process(b"\x1b[?1049h");
+        for y in 1..=12 {
+            parser.process(format!("\x1b[{y};73H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+        }
+        let description = "A long description stays inside its table cell";
+        let rule = |a, b, c| format!("  {a}{}{b}{}{c}", "─".repeat(46), "─".repeat(16));
+        for (y, row) in [
+            rule('┌', '┬', '┐'),
+            format!("  │{description:<46}│{:<16}│", "ready"),
+            rule('└', '┴', '┘'),
+        ]
+        .iter()
+        .enumerate()
+        {
+            parser.process(format!("\x1b[{};1H{row}", y + 1).as_bytes());
+        }
+        parser.process(b"\x1b[1;75H\x1b[44mContext\x1b[0m\x1b[12;1Hinput> ");
+        for width in [80, 140] {
+            let fit = FittedView::new(parser.screen(), 16, width, None, None, false).unwrap();
+            let sidebar = width - 24;
+            let lines: Vec<_> = fit.screen.rows(0, sidebar).collect();
+            let top = lines.iter().position(|r| r.contains('┌')).unwrap();
+            let bottom = lines.iter().position(|r| r.contains('└')).unwrap();
+            let edges = |s: &str, glyphs: &str| {
+                s.chars()
+                    .enumerate()
+                    .filter_map(|(x, c)| glyphs.contains(c).then_some(x))
+                    .collect::<Vec<_>>()
+            };
+            let walls = edges(&lines[top], "┌┬┐");
+            assert_eq!(walls.len(), 3);
+            assert_eq!(walls, edges(&lines[bottom], "└┴┘"));
+            let mut words = Vec::new();
+            for line in &lines[top + 1..bottom] {
+                assert_eq!(edges(line, "│"), walls);
+                words.extend(line.split('│').nth(1).unwrap().split_whitespace());
+            }
+            assert_eq!(words.join(" "), description);
+            let (y, _) = fit
+                .screen
+                .rows(sidebar, 24)
+                .enumerate()
+                .find(|(_, r)| r.contains("Context"))
+                .unwrap();
+            assert_eq!(
+                fit.source(sidebar + 2, y as u16),
+                Some(Position::new(74, 0))
+            );
+            assert_eq!(
+                fit.screen.cell(y as u16, width - 1).unwrap().bgcolor(),
+                vt100::Color::Idx(4)
+            );
+        }
+    }
 
     #[test]
     fn soft_wrapped_unicode_reflows_with_its_styles_links_and_copy_text() {

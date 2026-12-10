@@ -1454,6 +1454,200 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
 }
 
 #[test]
+fn linked_full_screen_wheel_scrolls_the_mac_pane_and_reaches_the_host_at_its_edge() {
+    let temp = tempfile::tempdir().unwrap();
+    let host_profile = Profile::new(temp.path(), "workbox");
+    let viewer_profile = Profile::new(temp.path(), "mac");
+    host_profile.ok(&["init"]);
+    viewer_profile.ok(&["init"]);
+    pair(&viewer_profile, &host_profile, "Workbox", "Mac");
+    Window::seed(&host_profile, "writers", "opencode");
+    Window::seed(&viewer_profile, "reader", "shell");
+    fs::write(
+        host_profile.home.join("bin/opencode"),
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 2.0.0; exit 0 ;;
+  api) echo '{"data":[]}'; exit 0 ;;
+esac
+/bin/stty raw -echo
+set -- $(/bin/stty size)
+rows=$1
+sidebar=$(($2 - 22))
+printf '\033[?1049h\033[?1003h\033[?1006h\033]7501;state=idle\007'
+y=1
+while [ "$y" -le "$rows" ]; do
+    printf '\033[%s;%sH\033[44m\033[K\033[0m' "$y" "$sidebar"
+    if [ "$y" -ge 2 ] && [ "$y" -le "$((rows - 4))" ]; then printf '\033[%s;2Hmessage row %02d' "$y" "$((y - 1))"; fi
+    y=$((y + 1))
+done
+tabwidth=$(((sidebar - 1) / 3))
+add_col=$((3 * tabwidth + 2))
+printf '\033[1;1H\033[44m%-*s\033[1;45m%-*s\033[22;44m%-*s\033[0m +\033[K' \
+    "$tabwidth" '   First chat' "$tabwidth" '   Second chat' "$tabwidth" '   Third chat'
+printf '\033[2;%sH\033[44mContext\033[0m' "$((sidebar + 1))"
+printf '\033[%s;2H┃\033[%s;2H┃ Prompt\033[%s;2H┃\033[%s;2HStatus\033[%s;10H' \
+    "$((rows - 3))" "$((rows - 2))" "$((rows - 1))" "$rows" "$((rows - 2))"
+report=
+while :; do
+    byte=$(/bin/dd bs=1 count=1 2>/dev/null) || exit
+    report=$report$byte
+    case "$byte" in
+        M|m)
+            case "$report" in
+                *"[<64;"*M) printf '\0337\033[2;2Hhost scrolled\0338' ;;
+                *"[<0;${add_col};1M") printf '\0337\033[%s;2Hadd button clicked\0338' "$((rows - 4))" ;;
+            esac
+            report= ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    let mut host = Window::open_at(&host_profile, 36, 140);
+    host.drive(b"", "message row 01");
+    let mut viewer = Window::open_at(&viewer_profile, 20, 100);
+    let title = "Workbox: writers";
+    viewer.wait_for_frame(b"", title, Duration::from_secs(10), |s| {
+        Window::top_row(s).contains(title).then_some(())
+    });
+    viewer.click_top(title);
+    let live = viewer.drive(b"", "Status");
+    assert!(!live.contains("message row 01"));
+    let wheel = b"\x1b[<64;58;7M";
+    let viewport = |s: &vt100::Screen, first: &str| {
+        let rows: Vec<_> = s.rows(0, s.size().1).collect();
+        let footer = rows.iter().position(|r| r.contains("Status"))?;
+        let top = rows.iter().find(|r| r.contains(first))?;
+        let tab_bar = rows.iter().position(|r| r.contains("Second chat"))?;
+        (footer == rows.len() - 1
+            && rows[footer - 2].contains("Prompt")
+            && top.contains("Context")
+            && rows[tab_bar].contains("First chat")
+            && rows[tab_bar].contains("Third chat")
+            && rows[tab_bar].contains('+')
+            && rows[tab_bar + 1] == *top)
+            .then_some(())
+    };
+    // These are normal terminal wheel reports in an empty part of the message row.
+    // Consume the local overflow, then the next report must reach the hosted TUI.
+    let steps = || {
+        live.lines()
+            .find_map(|line| {
+                let (_, rest) = line.split_once("message row ")?;
+                rest.get(..2)?.parse::<usize>().ok()
+            })
+            .unwrap()
+            .saturating_sub(1)
+            .div_ceil(3)
+    };
+    viewer.wait_for_frame(
+        &wheel.repeat(steps()),
+        "oldest visible row",
+        Duration::from_secs(5),
+        |s| viewport(s, "message row 01"),
+    );
+    viewer.wait_for_frame(wheel, "host wheel", Duration::from_secs(5), |s| {
+        viewport(s, "host scrolled")
+    });
+    let (y, x) = viewer
+        .screen
+        .screen()
+        .rows(0, 100)
+        .enumerate()
+        .find_map(|(y, line)| {
+            let (left, _) = line.split_once('+')?;
+            line.contains("Third chat")
+                .then_some((y + 1, left.width() + 1))
+        })
+        .unwrap();
+    viewer.drive(
+        format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes(),
+        "add button clicked",
+    );
+}
+
+#[test]
+fn typing_on_the_host_keeps_the_linked_draft_and_cursor_inside_its_composer() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    linux.ok(&["init"]);
+    mac.ok(&["init"]);
+    pair(&mac, &linux, "Linux", "Mac");
+    Window::seed(&linux, "drafts", "opencode");
+    Window::seed(&mac, "reader", "shell");
+    fs::write(
+        linux.home.join("bin/opencode"),
+        include_bytes!("fixtures/live-composer.sh"),
+    )
+    .unwrap();
+
+    let mut host = Window::open_at(&linux, 68, 282);
+    host.drive(b"", "Conversation");
+    let mut viewer = Window::open_at(&mac, 29, 120);
+    let title = "Linux: drafts";
+    viewer.drive_within(b"", title, Duration::from_secs(10));
+    viewer.click_top(title);
+
+    let check = |window: &mut Window, draft: &str| {
+        window.wait_for_frame(
+            b"",
+            "live draft, insertion point and sidebar",
+            Duration::from_secs(5),
+            |s| {
+                let (height, width) = s.size();
+                let rows: Vec<_> = s.rows(0, width).collect();
+                let sidebar = rows.iter().find_map(|line| line.find("Context"))? - 1;
+                let (cy, cx) = s.cursor_position();
+                let draft_rows: Vec<_> = rows
+                    .iter()
+                    .filter_map(|line| line.split_once('┃').map(|(_, text)| text.trim()))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                let caret_line = &rows[usize::from(cy)];
+                let last = draft_rows.last().copied().unwrap_or("");
+                let rail = caret_line.chars().position(|c| c == '┃')?;
+                let cursor = rail + 3 + last.chars().count() + draft.len() - draft.trim_end().len();
+                (!s.hide_cursor()
+                    && cy == height - 3
+                    && usize::from(cx) == cursor
+                    && cx < sidebar as u16
+                    && rows.last()?.trim() == "Status"
+                    && draft_rows.join(" ") == draft.trim_end()
+                    && (draft.len() < width as usize || draft_rows.len() > 1))
+                    .then_some(())
+            },
+        );
+    };
+    let mut draft = String::new();
+    for chunk in [
+        "Typing",
+        " ",
+        "on Linux should keep every word inside the Mac text box while the cursor follows ",
+        "this draft across the first wrap and back again.",
+        "X",
+    ] {
+        host.send(chunk.as_bytes());
+        draft.push_str(chunk);
+        check(&mut viewer, &draft);
+    }
+    host.send(b"\x7f");
+    draft.pop();
+    check(&mut viewer, &draft);
+    viewer.resize_to(23, 94);
+    check(&mut viewer, &draft);
+    host.send(b" Now keep typing after resizing.");
+    draft.push_str(" Now keep typing after resizing.");
+    check(&mut viewer, &draft);
+    let continuation = " Keep writing across the width of the host as well so the Mac has to join the physical input rows and wrap them again.";
+    host.send(continuation.as_bytes());
+    draft.push_str(continuation);
+    check(&mut viewer, &draft);
+    check(&mut host, &draft);
+}
+
+#[test]
 fn linked_chat_fits_both_terminals_while_they_resize_and_switch_tabs() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");

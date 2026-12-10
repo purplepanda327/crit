@@ -993,7 +993,7 @@ impl Session {
         let live = parser.screen();
         let mut new_snapshot = false;
         if offset.is_some_and(|n| n > 0) {
-            if reading.as_ref().is_none_or(|old| {
+            if reading.as_ref().is_some_and(|old| {
                 old.size() != live.size() || old.alternate_screen() != live.alternate_screen()
             }) {
                 *reading = Some(Box::new(live.clone()));
@@ -1078,7 +1078,7 @@ impl Session {
         )
     }
 
-    fn set_scroll(&self, parser: &mut Parser, offset: usize) {
+    fn set_scroll(&self, parser: &mut Parser, offset: usize, freeze: bool) {
         if let Some(view) = self.fitted.borrow().as_ref() {
             // The live scrollbar estimates the length of unvisited history. A drag
             // to the top still opens its very first row at this viewer's width.
@@ -1089,13 +1089,21 @@ impl Session {
             };
             self.view_scroll.set(Some(at));
             parser.screen_mut().set_scrollback(0);
+            let mut reading = self.reading.borrow_mut();
+            if freeze && at > 0 {
+                if reading.is_none() {
+                    *reading = Some(Box::new(parser.screen().clone()));
+                }
+            } else if reading.take().is_some() {
+                self.fitted_revision.set(parser.revision().wrapping_sub(1));
+            }
         } else {
             parser.screen_mut().set_scrollback(offset);
         }
     }
 
     pub fn scroll_to(&self, offset: usize) {
-        self.set_scroll(&mut self.parser.lock(), offset);
+        self.set_scroll(&mut self.parser.lock(), offset, true);
     }
 
     pub fn mouse(&self, event: MouseEvent, column: u16, row: u16) -> Result<()> {
@@ -1109,9 +1117,11 @@ impl Session {
         {
             let (current, _) = self.scroll_range(parser.screen());
             match event.kind {
-                MouseEventKind::ScrollUp => self.set_scroll(&mut parser, current.saturating_add(3)),
+                MouseEventKind::ScrollUp => {
+                    self.set_scroll(&mut parser, current.saturating_add(3), true)
+                }
                 MouseEventKind::ScrollDown => {
-                    self.set_scroll(&mut parser, current.saturating_sub(3))
+                    self.set_scroll(&mut parser, current.saturating_sub(3), true)
                 }
                 _ => {}
             }
@@ -1119,12 +1129,70 @@ impl Session {
         }
         let mode = parser.screen().mouse_protocol_mode();
         let encoding = parser.screen().mouse_protocol_encoding();
+        if self.view_scroll.get().is_some()
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self
+                .fitted
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| view.tab_at(column, row))
+        {
+            // A newly selected chat starts live. A frozen header is safe to click
+            // only while the application still shows those same buttons there.
+            let unchanged = self.reading.borrow().as_ref().is_none_or(|held| {
+                let live = parser.screen();
+                held.size() == live.size()
+                    && held.alternate_screen() == live.alternate_screen()
+                    && held.visible_rows().next().map(vt100::Row::as_slice)
+                        == live.visible_rows().next().map(vt100::Row::as_slice)
+            });
+            if unchanged {
+                self.reading.borrow_mut().take();
+                self.view_scroll.set(None);
+            }
+        }
+        let vertical = matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        let linked_wheel = self.kind == "remote" && vertical && event.modifiers.is_empty();
+        if linked_wheel
+            && self
+                .fitted
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| view.scrolls_at(column, row))
+        {
+            let (current, maximum) = self.scroll_range(parser.screen());
+            let next = match event.kind {
+                MouseEventKind::ScrollUp => current.saturating_add(3).min(maximum),
+                _ => current.saturating_sub(3),
+            };
+            if next != current {
+                // The host cannot scroll between rows that only exist at this viewer's
+                // width. Traverse those here, then pass the wheel to the actual app.
+                self.set_scroll(&mut parser, next, false);
+                return Ok(());
+            }
+            // Keep the viewport at this edge as the app repaints older or newer history.
+            self.set_scroll(&mut parser, current, false);
+        }
         drop(parser);
         if !self.alive.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut bytes = Vec::new();
-        let Some(source) = self.view_position(column, row) else {
+        let source = if linked_wheel && self.reading.borrow().is_none() {
+            self.fitted
+                .borrow()
+                .as_ref()
+                .map_or(Some(Position::new(column, row)), |view| {
+                    view.wheel_source(column, row)
+                })
+        } else {
+            self.view_position(column, row)
+        };
+        let Some(source) = source else {
             return Ok(());
         };
         write_mouse(&mut bytes, event, source.x, source.y, mode, encoding)?;
@@ -2925,6 +2993,77 @@ mod tests {
         let mut parser = session.parser.lock();
         session.fit_screen(&mut parser, body);
         assert_eq!(session.view_position(1, 1), Some(Position::new(1, 1)));
+    }
+
+    #[test]
+    fn linked_wheel_reads_the_whole_fitted_pane_then_scrolls_the_app_through_padding() {
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        session.kind = "remote".into();
+        let (input, bytes) = std::sync::mpsc::sync_channel(8);
+        session.input = input;
+        let body = ratatui::layout::Rect::new(0, 0, 80, 12);
+        {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(24, 88);
+            parser.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+            for y in 1..=24 {
+                parser.process(format!("\x1b[{y};65H\x1b[44m\x1b[K\x1b[0m").as_bytes());
+                if y <= 20 {
+                    parser.process(format!("\x1b[{y};2Hmessage row {y:02}").as_bytes());
+                }
+            }
+            parser.process("\x1b[1;66H\x1b[44mSidebar\x1b[0m\x1b[21;2H┃\x1b[22;2H┃ Prompt\x1b[23;2H┃\x1b[24;2HStatus\x1b[22;10H".as_bytes());
+        }
+        let draw = || {
+            let mut parser = session.parser.lock();
+            session.fit_screen(&mut parser, body);
+            session.with_view_screen(parser.screen(), |s| {
+                s.rows(0, body.width).collect::<Vec<_>>()
+            })
+        };
+        let wheel = |kind, column, row| {
+            session
+                .mouse(
+                    MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    column,
+                    row,
+                )
+                .unwrap()
+        };
+        let live = draw();
+        assert!(live[0].contains("message row 13") && live[0].contains("Sidebar"));
+        assert!(live[9].contains("Prompt") && live[11].contains("Status"));
+        assert_eq!(session.view_position(50, 3), None);
+        for _ in 0..4 {
+            wheel(MouseEventKind::ScrollUp, 50, 3);
+            draw();
+        }
+        let top = draw();
+        assert!(top[0].contains("message row 01") && top[0].contains("Sidebar"));
+        assert_eq!(&top[8..], &live[8..]);
+        assert!(bytes.try_recv().is_err());
+        wheel(MouseEventKind::ScrollUp, 50, 3);
+        let Ok(Input::Bytes(report)) = bytes.try_recv() else {
+            panic!("wheel did not reach the app");
+        };
+        assert!(report.starts_with(b"\x1b[<64;") && report.ends_with(b";4M"));
+        session.parser.lock().process(b"\x1b[1;2Hearlier message");
+        assert!(draw()[0].contains("earlier message"));
+        for _ in 0..4 {
+            wheel(MouseEventKind::ScrollDown, 50, 3);
+            draw();
+        }
+        assert_eq!(draw(), live);
+        wheel(MouseEventKind::ScrollDown, 50, 3);
+        assert!(
+            matches!(bytes.try_recv(), Ok(Input::Bytes(report)) if report.starts_with(b"\x1b[<65;"))
+        );
     }
 
     #[test]

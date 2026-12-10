@@ -88,7 +88,7 @@ install_crit() {
 # distribution in this login, where a second macOS user may lack Homebrew write access.
 ensure_node() {
     if command -v node >/dev/null && command -v npm >/dev/null && node -e 'process.exit(+process.versions.node.split(".")[0] < 22)' ; then return; fi
-    local node_arch=$arch base=https://nodejs.org/dist/latest-v24.x archive actual expected node_dir extracted
+    local node_arch=$arch base=https://nodejs.org/dist/latest-v24.x archive actual expected node_dir extracted installation
     [ "$arch" != x86_64 ] || node_arch=x64
     fetch "$base/SHASUMS256.txt" "$scratch/node-sums"
     archive=$(awk -v suffix="-darwin-$node_arch.tar.gz" '$2 ~ /^node-v24\.[0-9]+\.[0-9]+-darwin-/ && substr($2, length($2)-length(suffix)+1)==suffix {print $2}' "$scratch/node-sums")
@@ -99,16 +99,22 @@ ensure_node() {
     actual=$(shasum -a 256 "$scratch/$archive"); [ "${actual%% *}" = "$expected" ] || die 'Node checksum mismatch'
     node_dir="$HOME/.local/share/crit/node"; mkdir -p "$node_dir"
     extracted="${archive%.tar.gz}"
-    if [ ! -x "$node_dir/$extracted/bin/node" ]; then
+    installation="$node_dir/$extracted"
+    if [ ! -x "$installation/bin/node" ] || [ ! -x "$installation/bin/npm" ]; then
         local node_stage
-        node_stage=$(mktemp -d "$node_dir/.install.XXXXXXXX")
+        node_stage=$(mktemp -d "$node_dir/runtime.XXXXXXXX")
         tar -xzf "$scratch/$archive" -C "$node_stage" || { rm -rf "$node_stage"; return 1; }
-        mv "$node_stage/$extracted" "$node_dir/$extracted"
-        rmdir "$node_stage"
+        if [ -e "$installation" ] || [ -L "$installation" ]; then
+            # A partial installation may still contain files the user needs.
+            installation="$node_stage/$extracted"
+        else
+            mv "$node_stage/$extracted" "$installation"
+            rmdir "$node_stage"
+        fi
     fi
     # Keep a user's preexisting node/npm commands intact. Only managed agents need this PATH.
-    printf '%s\n' "$node_dir/$extracted/bin" > "$HOME/.local/share/crit/node-path"
-    export PATH="$node_dir/$extracted/bin:$PATH"
+    printf '%s\n' "$installation/bin" > "$HOME/.local/share/crit/node-path"
+    export PATH="$installation/bin:$PATH"
 }
 install_agents() {
     if ! command -v opencode >/dev/null; then
@@ -128,31 +134,58 @@ install_agents() {
     set --
     command -v codex >/dev/null || set -- "$@" '@openai/codex'
     command -v gemini >/dev/null || set -- "$@" '@google/gemini-cli'
-    if [ "$#" -gt 0 ]; then
+    if [ "$#" -gt 0 ] || [ -d "$HOME/.local/lib/node_modules/@google/gemini-cli" ] || [ -d "$HOME/.local/lib/node_modules/@openai/codex" ]; then
         ensure_node
+    fi
+    if [ "$#" -gt 0 ]; then
         npm install --global --prefix "$HOME/.local" "$@"
     fi
     for tool in omp codex claude gemini opencode; do command -v "$tool" >/dev/null || die "$tool is missing after installation"; done
 }
 install_paths() {
-    local startup line shell_name
-    shell_name=${SHELL##*/}; case $shell_name in
+    local startup line candidate shell_name=${SHELL:-/bin/zsh}
+    local node_line='[ ! -r "$HOME/.local/share/crit/node-path" ] || export PATH="$(cat "$HOME/.local/share/crit/node-path"):$PATH"'
+    shell_name=${shell_name##*/}
+    line='export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"'
+    case $shell_name in
         zsh) startup="${ZDOTDIR:-$HOME}/.zprofile" ;;
-        bash) startup="$HOME/.bash_profile" ;;
+        bash)
+            startup="$HOME/.bash_profile"
+            for candidate in "$startup" "$HOME/.bash_login" "$HOME/.profile"; do
+                if [ -f "$candidate" ] && [ -r "$candidate" ]; then startup=$candidate; break; fi
+            done
+            # Older installers created .bash_profile even when Bash used a fallback file.
+            # Repair only the exact startup file those installers generated.
+            if [ "$startup" = "$HOME/.bash_profile" ] && [ -f "$startup" ] && [ ! -L "$startup" ] &&
+               { [ -r "$HOME/.bash_login" ] || [ -r "$HOME/.profile" ]; } &&
+               { printf '\n%s\n' "$line" | cmp -s - "$startup" || printf '\n%s\n\n%s\n' "$line" "$node_line" | cmp -s - "$startup"; }; then
+                { echo 'if [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"; elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; fi'; cat "$startup"; } > "$scratch/bash-profile"
+                cat "$scratch/bash-profile" > "$startup"
+            fi ;;
+        fish)
+            startup="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/crit-path.fish"
+            mkdir -p "${startup%/*}"
+            line='fish_add_path --path --move "$HOME/.local/bin" "$HOME/.opencode/bin"' ;;
         *) startup="$HOME/.profile" ;;
     esac
-    line='export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"'
     if ! grep -Fqx "$line" "$startup" 2>/dev/null; then printf '\n%s\n' "$line" >> "$startup"; fi
-    if [ -r "$HOME/.local/share/crit/node-path" ]; then
-        local node_path
-        IFS= read -r node_path < "$HOME/.local/share/crit/node-path"
-        [ -x "$node_path/node" ] || die 'The profile Node installation is missing'
+    local marker="$HOME/.local/share/crit/node-path" node_path=''
+    if [ -f "$marker" ]; then
+        IFS= read -r node_path < "$marker" || :
+        if [ -z "$node_path" ] || [ ! -x "$node_path/node" ] || [ ! -x "$node_path/npm" ]; then
+            rm -f "$marker"
+            return
+        fi
         export PATH="$node_path:$PATH"
-        line='[ ! -r "$HOME/.local/share/crit/node-path" ] || export PATH="$(cat "$HOME/.local/share/crit/node-path"):$PATH"'
+        if [ "$shell_name" = fish ]; then
+            line='test ! -r "$HOME/.local/share/crit/node-path"; or fish_add_path --path --move (cat "$HOME/.local/share/crit/node-path")'
+        else
+            line=$node_line
+        fi
         if ! grep -Fqx "$line" "$startup" 2>/dev/null; then printf '\n%s\n' "$line" >> "$startup"; fi
     fi
 }
-ssh_opts=(-T -o IgnoreUnknown=UseKeychain -o UseKeychain=yes -o AddKeysToAgent=yes -o RemoteCommand=none -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=10)
+ssh_opts=(-o RequestTTY=no -o IgnoreUnknown=UseKeychain -o UseKeychain=yes -o AddKeysToAgent=yes -o RemoteCommand=none -o ForwardAgent=no -o ClearAllForwardings=yes -o ConnectTimeout=10)
 ssh_ready() { ssh "${ssh_opts[@]}" -o BatchMode=yes "$dest" true </dev/null; }
 setup_ssh() {
     if ssh_ready 2>"$scratch/ssh-error"; then return; fi
@@ -173,7 +206,7 @@ setup_ssh() {
             [ -f "$key" ] && [ -f "$key.pub" ] || die 'Select an existing SSH key in ~/.ssh/config or finish creating your Ed25519 key'
             ssh-add --apple-use-keychain "$key"
             command -v ssh-copy-id >/dev/null || die "Authorize $key.pub on the desktop, then rerun setup."
-            ssh-copy-id -i "$key.pub" -o ForwardAgent=no "$dest"
+            ssh-copy-id -i "$key.pub" "${ssh_opts[@]}" "$dest"
         fi
     else
         cat "$scratch/ssh-error" >&2

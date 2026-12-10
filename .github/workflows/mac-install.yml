@@ -16,9 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
+      - name: Provide shells for the attachment and installer tests
+        run: |
+          command -v tmux >/dev/null || brew install tmux
+          command -v fish >/dev/null || brew install fish
       # Each link test starts several Crit processes and terminal emulators.
       - run: TMPDIR=/tmp cargo +stable test --locked --test ssh_setup --test link -- --test-threads=2
-      - run: TMPDIR=/tmp cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace
+      - name: Verify native terminal projection and attachment
+        env:
+          TMPDIR: /tmp
+        run: |
+          cargo +stable test --locked --bin crit terminal::view::
+          cargo +stable test --locked --bin crit selection::
+          cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace
+          cargo +stable test --locked --test terminal attach_detach_keeps_the_live_shell_and_its_environment
+          cargo +stable test --locked --test terminal ghostty_queries_only_the_direct_terminal
       - run: cargo +stable build --locked --release
       - name: Package and smoke-test the installer in a fresh login directory
         env:

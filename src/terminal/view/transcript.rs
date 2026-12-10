@@ -9,7 +9,9 @@ pub(super) struct Line<'a> {
     index: usize,
     prefix: u16,
     end: usize,
-    pub marker: bool,
+    marker: bool,
+    pub list_indent: Option<usize>,
+    right_margin: u16,
 }
 
 impl<'a> Line<'a> {
@@ -18,6 +20,7 @@ impl<'a> Line<'a> {
         row: &'a vt100::Row,
         width: u16,
         cursor: Option<(usize, u16)>,
+        previous: Option<&Self>,
     ) -> Option<Self> {
         let cells = row.as_slice();
         if width < 6
@@ -28,14 +31,29 @@ impl<'a> Line<'a> {
         {
             return None;
         }
-        let marker = matches!(cells[0].contents(), "›" | "•");
-        if !(marker || blank(&cells[0])) || !blank(&cells[1]) || blank(&cells[2]) {
+        let marker = matches!(cells[0].contents(), "›" | "•" | "?");
+        if !(marker || blank(&cells[0])) || !blank(&cells[1]) {
             return None;
         }
         let end = cells.iter().rposition(|cell| !blank(cell))? + 1;
-        let body = &cells[2..end];
-        // Leave lists, code indentation, aligned columns, borders and controls
-        // on their own physical rows. A prompt with the cursor is excluded above.
+        let list = list_marker(&cells[..end]);
+        let continued = previous.filter(|p| {
+            p.list_indent.is_some()
+                && cells
+                    .get(..usize::from(p.prefix))
+                    .is_some_and(|gutter| gutter.iter().all(blank))
+        });
+        let prefix = list
+            .as_ref()
+            .map(|marker| marker.end)
+            .or_else(|| continued.map(|p| usize::from(p.prefix)))
+            .unwrap_or(2);
+        if prefix >= end || prefix + 2 > usize::from(width) || blank(&cells[prefix]) {
+            return None;
+        }
+        let body = &cells[prefix..end];
+        // Keep code indentation, aligned columns, borders and controls on their
+        // own physical rows. A prompt with the cursor is excluded above.
         if (cells.len() - end <= 1 && body.iter().all(|c| !blank(c)))
             || !body[0]
                 .contents()
@@ -59,9 +77,17 @@ impl<'a> Line<'a> {
         Some(Self {
             row,
             index,
-            prefix: 2,
+            prefix: prefix as u16,
             end,
-            marker,
+            marker: marker || list.is_some(),
+            list_indent: list
+                .map(|marker| marker.start)
+                .or_else(|| continued.and_then(|p| p.list_indent)),
+            // The shaded user prompt reserves a right-hand cell. Markdown replies
+            // and questions may use the viewer's last column.
+            right_margin: u16::from(
+                cells[0].contents() == "›" || cells[0].bgcolor() != vt100::Color::Default,
+            ),
         })
     }
 
@@ -105,6 +131,8 @@ impl<'a> Line<'a> {
             prefix: prefix as u16,
             end,
             marker: true,
+            list_indent: None,
+            right_margin: 1,
         })
     }
 
@@ -121,21 +149,57 @@ impl<'a> Line<'a> {
         let cells = self.row.as_slice();
         let following = next.row.as_slice();
         if next.marker
+            || self.prefix != next.prefix
+            || self.list_indent != next.list_indent
             || cells.len() != following.len()
             || cells[0].bgcolor() != following[0].bgcolor()
             || cells.last().unwrap().bgcolor() != following.last().unwrap().bgcolor()
         {
             return false;
         }
-        // The formatter reserves one cell on the right. A word that would
-        // have fit before that margin starts a deliberately separate line.
-        let first_word = following[2..next.end]
+        // A word that would have fit before the right margin starts a
+        // deliberately separate line.
+        let first_word = following[usize::from(next.prefix)..next.end]
             .iter()
             .take_while(|c| !blank(c))
             .count();
         let margin = cells.len() - self.end;
-        margin > 0 && margin <= first_word + 1
+        (usize::from(self.right_margin)..=first_word + usize::from(self.right_margin))
+            .contains(&margin)
     }
+}
+
+// The first two cells are the outer chat gutter. Within it Markdown paints
+// a bullet or a numbered marker, followed by a space and the item's text.
+fn list_marker(cells: &[vt100::Cell]) -> Option<std::ops::Range<usize>> {
+    if cells.first()?.bgcolor() != vt100::Color::Default {
+        return None;
+    }
+    let at = 2 + cells.get(2..)?.iter().position(|cell| !blank(cell))?;
+    let separator = if matches!(cells[at].contents(), "•" | "◦" | "▪") {
+        at + 1
+    } else {
+        let digits = cells[at..]
+            .iter()
+            .take_while(|c| matches!(c.contents().as_bytes(), [b'0'..=b'9']))
+            .count();
+        if digits == 0 || !matches!(cells.get(at + digits)?.contents(), "." | ")") {
+            return None;
+        }
+        at + digits + 1
+    };
+    cells
+        .get(separator)
+        .is_some_and(blank)
+        .then_some(at..separator + 1)
+}
+
+pub(super) fn list_sibling(row: &vt100::Row, indent: usize) -> bool {
+    let cells = row.as_slice();
+    !row.wrapped()
+        && matches!(cells, [a, b, ..] if blank(a) && blank(b))
+        && list_marker(cells)
+            .is_some_and(|m| m.start == indent && cells.get(m.end).is_some_and(|c| !blank(c)))
 }
 
 /// Older hosts advertise only their grid. A full-bleed, decorated user
@@ -169,9 +233,52 @@ pub(super) fn active_composer(screen: &vt100::Screen) -> bool {
     })
 }
 
+/// Codex paints turn headers and tool disclosures as one dim, clickable row.
+/// Keep the visible cells tied to that control when its preview is clipped.
+pub(super) fn draw_disclosure(layout: &mut Layout, index: usize, row: &vt100::Row) -> bool {
+    if row.wrapped() || layout.cursor.is_some_and(|(y, _)| y == index) {
+        return false;
+    }
+    let cells = row.as_slice();
+    let activity_indent = (cells.len() / 4).min(4);
+    let Some(indent) = cells
+        .iter()
+        .take(activity_indent + 1)
+        .position(|c| !blank(c))
+    else {
+        return false;
+    };
+    let marker = &cells[indent];
+    if (indent != 0 && indent != activity_indent)
+        || !matches!(marker.contents(), "▸" | "▾" | "⌕")
+        || !marker.dim()
+        || !cells.get(indent + 1).is_some_and(blank)
+        || !cells[indent + 1..]
+            .iter()
+            .all(|c| c.dim() || blank(c) || c.is_wide_continuation())
+    {
+        return false;
+    }
+    let width = usize::from(layout.width);
+    let gutter = indent.min(width / 4);
+    let mut end = cells.len().min(indent + width - gutter);
+    if cells
+        .get(end)
+        .is_some_and(vt100::Cell::is_wide_continuation)
+    {
+        end -= 1;
+    }
+    layout.line.append(index, 0..gutter as u16);
+    layout.line.append(index, indent as u16..end as u16);
+    layout.line.padding = false;
+    layout.line.fill = background(index, cells);
+    layout.finish(false);
+    true
+}
+
 pub(super) fn draw(layout: &mut Layout, lines: &[Line<'_>]) {
     let first = &lines[0];
-    let width = layout.width - 1;
+    let width = layout.width - first.right_margin;
     let gutter = lines.get(1).unwrap_or(first);
     layout.line.append(first.index, 0..first.prefix);
     layout.line.padding = false;
@@ -196,7 +303,7 @@ pub(super) fn draw(layout: &mut Layout, lines: &[Line<'_>]) {
                     continue;
                 }
                 let span = if cell.is_wide() { 2 } else { 1 };
-                if layout.line.width + span > width {
+                if span > width.saturating_sub(layout.line.width) {
                     wrap(layout, line, gutter, false);
                 }
                 layout.line.append(line.index, x as u16..x as u16 + span);

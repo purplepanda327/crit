@@ -471,9 +471,29 @@ impl Layout {
     ) {
         let mut previous = None;
         let mut in_message = false;
+        let mut compacted_list = None;
         let mut rows = (first..).zip(rows).peekable();
         while let Some((row, source)) = rows.next() {
-            if codex
+            if let Some(indent) = compacted_list.take()
+                && !source.wrapped()
+                && self.cursor.is_none_or(|(y, _)| y != row)
+                && source
+                    .as_slice()
+                    .iter()
+                    .all(|c| blank(c) && c.bgcolor() == vt100::Color::Default)
+                && rows
+                    .peek()
+                    .is_some_and(|(_, next)| transcript::list_sibling(next, indent))
+            {
+                // A host-wrapped item now fits on one line. Codex omits its
+                // presentation spacer between adjacent items at the wider width.
+                previous = Some(source);
+                continue;
+            }
+            if codex && !self.continued && transcript::draw_disclosure(self, row, source) {
+                previous = Some(source);
+                in_message = false;
+            } else if codex
                 && !self.continued
                 && let Some(diff) = transcript::Line::diff(row, source, self.width, self.cursor)
             {
@@ -482,22 +502,40 @@ impl Layout {
                 in_message = false;
             } else if codex
                 && !self.continued
-                && let Some(line) = transcript::Line::new(row, source, self.width, self.cursor)
+                && let Some(line) =
+                    transcript::Line::new(row, source, self.width, self.cursor, None)
                 && (in_message || line.starts_message())
             {
                 let mut paragraph = vec![line];
                 while let Some(&(next_row, next_source)) = rows.peek()
-                    && let Some(next) =
-                        transcript::Line::new(next_row, next_source, self.width, self.cursor)
+                    && let Some(next) = transcript::Line::new(
+                        next_row,
+                        next_source,
+                        self.width,
+                        self.cursor,
+                        paragraph.last(),
+                    )
                     && paragraph.last().unwrap().continues(&next)
                 {
                     rows.next();
                     paragraph.push(next);
                 }
-                if paragraph.len() > 1 || paragraph[0].marker {
-                    transcript::draw(self, &paragraph);
-                } else {
-                    self.push(row, source, previous);
+                let before = self.rows.len();
+                transcript::draw(self, &paragraph);
+                if self.rows.len() == before + 1 && paragraph.len() > 1 {
+                    compacted_list = paragraph[0].list_indent;
+                } else if self.rows.len() - before > 1
+                    && let Some(indent) = paragraph[0].list_indent
+                    && let Some(&(next_row, next)) = rows.peek()
+                    && transcript::list_sibling(next, indent)
+                {
+                    // Codex separates a wrapped list item from its next sibling.
+                    // Anchor the blank to the next row for scrollback, without a click target.
+                    self.line.append(next_row, 1..2);
+                    self.line.synthetic = true;
+                    self.line.padding = false;
+                    self.line.text_end = Some((0, false));
+                    self.finish(false);
                 }
                 previous = Some(paragraph.last().unwrap().row);
                 in_message = true;
@@ -1474,6 +1512,114 @@ mod tests {
         );
         parser.process("\x1b[?25l\x1b[4;7H❯ Select model".as_bytes());
         assert!(fit(&parser).columns().is_some());
+    }
+
+    #[test]
+    fn codex_reflows_later_paragraphs_and_question_headings_inside_a_turn() {
+        let mut parser = vt100::Parser::new(8, 90, 0);
+        let paragraph =
+            "The second paragraph stays together even when the original fits on one line.";
+        let question = "Which projects should appear in the next report?";
+        parser.process(
+            format!("• First paragraph.\r\n\r\n  {paragraph}\r\n\r\n? {question}\r\n\x1b[8;1H› ")
+                .as_bytes(),
+        );
+        let body = Rect::new(0, 0, 27, 13);
+        let fit =
+            FittedView::new(parser.screen(), body.height, body.width, None, None, true).unwrap();
+        let rows: Vec<_> = fit.screen.rows(0, body.width).collect();
+        let y = rows
+            .iter()
+            .position(|s| s.trim() == "The second paragraph")
+            .unwrap();
+        assert_eq!(rows[y + 1].trim_end(), "  stays together even when");
+        assert_eq!(rows[y + 2].trim_end(), "  the original fits on one");
+        assert_eq!(rows[y + 3].trim_end(), "  line.");
+        assert!(
+            rows.iter()
+                .any(|s| s.trim_end() == "? Which projects should")
+        );
+        assert!(rows.iter().any(|s| s.trim_end() == "  appear in the next"));
+        let mut selection = Selection::new(1, body, &fit.screen, 2, y as u16);
+        fit.selection(&mut selection);
+        selection.update(body.width - 1, y as u16 + 3);
+        assert_eq!(selection.text(), paragraph);
+        assert_eq!(fit.source(0, y as u16 + 1), None);
+        assert_eq!(fit.source(2, y as u16 + 1), Some(Position::new(23, 2)));
+    }
+
+    #[test]
+    fn codex_disclosure_controls_keep_one_clickable_row_at_the_viewer_width() {
+        for marker in ["▸", "▾", "⌕"] {
+            let mut parser = vt100::Parser::new(6, 80, 0);
+            parser.process(format!("• A reply.\r\n\x1b[2m    {marker} 3 tool calls · search through the entire repository\x1b[0m\r\n  After the tools.\x1b[6;1H› ").as_bytes());
+            let fit = FittedView::new(parser.screen(), 6, 25, None, None, true).unwrap();
+            let rows: Vec<_> = fit.screen.rows(0, 25).collect();
+            let y = rows.iter().position(|s| s.contains(marker)).unwrap();
+            assert_eq!(
+                rows[y].trim_end(),
+                format!("    {marker} 3 tool calls · sear")
+            );
+            assert_eq!(rows[y + 1].trim(), "After the tools.");
+            assert_eq!(fit.source(4, y as u16), Some(Position::new(4, 1)));
+            assert!(fit.screen.cell(y as u16, 4).unwrap().dim());
+            assert!(!fit.screen.visible_rows().nth(y).unwrap().wrapped());
+        }
+    }
+
+    #[test]
+    fn codex_list_items_keep_their_hanging_indent_and_spacing_in_both_directions() {
+        for (marker, next) in [("•", "•"), ("9.", "10.")] {
+            let prefix = format!("  {marker} ");
+            let indent = " ".repeat(prefix.chars().count());
+            let item = format!("{prefix}First item has several words to wrap.");
+            let sibling = format!("  {next} Second item.");
+            let mut host = vt100::Parser::new(10, 64, 0);
+            host.process(format!("• Reply.\r\n{item}\r\n{sibling}\x1b[10;1H› ").as_bytes());
+            let body = Rect::new(0, 0, 22, 10);
+            let fit =
+                FittedView::new(host.screen(), body.height, body.width, None, None, true).unwrap();
+            let rows: Vec<_> = fit
+                .screen
+                .rows(0, body.width)
+                .map(|s| s.trim_end().to_owned())
+                .collect();
+            let y = rows
+                .iter()
+                .position(|s| s == &format!("{prefix}First item has"))
+                .unwrap();
+            assert_eq!(
+                &rows[y + 1..y + 5],
+                [
+                    format!("{indent}several words to"),
+                    format!("{indent}wrap."),
+                    String::new(),
+                    sibling.clone()
+                ]
+            );
+            let x = indent.len() as u16;
+            assert_eq!(fit.source(1, y as u16 + 1), None);
+            assert_eq!(fit.source(x, y as u16 + 1), Some(Position::new(x + 15, 1)));
+            assert_eq!(fit.source(0, y as u16 + 3), None);
+            let mut selection = Selection::new(1, body, &fit.screen, 2, y as u16);
+            fit.selection(&mut selection);
+            selection.update(body.width - 1, y as u16 + 2);
+            assert_eq!(selection.text(), item.trim_start());
+
+            for (gap, keeps_gap) in [("\r\n\r\n", false), ("\r\n\r\n\r\n", true)] {
+                let mut host = vt100::Parser::new(10, body.width, 0);
+                host.process(format!("• Reply.\r\n{prefix}First item has\r\n{indent}several words to\r\n{indent}wrap.{gap}{sibling}\x1b[10;1H› ").as_bytes());
+                let fit = FittedView::new(host.screen(), 10, 64, None, None, true).unwrap();
+                let rows: Vec<_> = fit
+                    .screen
+                    .rows(0, 64)
+                    .map(|s| s.trim_end().to_owned())
+                    .collect();
+                let first = rows.iter().position(|s| *s == item).unwrap();
+                let second = rows.iter().position(|s| *s == sibling).unwrap();
+                assert_eq!(second > first + 1, keeps_gap);
+            }
+        }
     }
 
     #[test]

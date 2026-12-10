@@ -2287,8 +2287,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
+        let has_tool = |request: &Value, name: &str| {
+            request["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+        };
         let worker = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(90);
+            let mut searched = false;
             while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     thread::sleep(Duration::from_millis(20));
@@ -2321,9 +2327,27 @@ mod tests {
                         }
                     }
                 };
+                // OpenCode can defer a tool's signature until the model searches its namespace.
+                let discover = !searched
+                    && has_tool(&body, "execute")
+                    && body["messages"].to_string().contains("- crit_check (");
+                let (delta, reason) = if discover {
+                    searched = true;
+                    let args =
+                        json!({"code": "return await search({namespace:'crit_check',limit:2})"});
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":"crit-search","type":"function","function":{"name":"execute","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (
+                        json!({"role":"assistant","content":"Crit V2 smoke passed"}),
+                        "stop",
+                    )
+                };
                 tx.send(body).unwrap();
-                let event = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":{"role":"assistant","content":"Crit V2 smoke passed"},"finish_reason":null}]});
-                let finish = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                let event = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                let finish = json!({"id":"crit-smoke","object":"chat.completion.chunk","created":0,"model":"smoke","choices":[{"index":0,"delta":{},"finish_reason":reason}]});
                 let body = format!("data: {event}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
@@ -2416,26 +2440,21 @@ mod tests {
                 .contains("CRIT_REAL_SMOKE_SANDBOX")),
             "sandbox note missing: {output}"
         );
-        assert!(
-            requests.iter().any(|body| {
-                let direct = body["tools"].as_array().is_some_and(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["function"]["name"] == "crit_check")
-                });
-                let code_mode = body["messages"].to_string().contains("tools.crit_check({")
-                    && body["tools"].as_array().is_some_and(|tools| {
-                        tools
-                            .iter()
-                            .any(|tool| tool["function"]["name"] == "execute")
-                    });
-                direct || code_mode
-            }),
-            "crit_check absent from direct tools and Code Mode catalog: {output}"
+        // Older versions list the signature up front. Deferred catalogs return it in
+        // the tool response to the search above. General checking instructions contain neither.
+        let offers_check = requests.iter().any(|body| {
+            has_tool(body, "crit_check")
+                || (has_tool(body, "execute")
+                    && body["messages"].to_string().contains("tools.crit_check({"))
+        });
+        assert_eq!(
+            offers_check,
+            cfg!(target_os = "linux"),
+            "unexpected availability of the Linux shared checker: {output}"
         );
         assert!(!output.contains("plugin.error"), "{output}");
         println!(
-            "Real V2 launch succeeded; captured {} model requests with sandbox note and crit_check",
+            "Real V2 launch succeeded; captured {} model requests with the sandbox note (crit_check={offers_check})",
             requests.len()
         );
     }

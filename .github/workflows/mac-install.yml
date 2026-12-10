@@ -27,7 +27,7 @@ jobs:
           TMPDIR: /tmp
         run: |
           cargo +stable test --locked --bin crit terminal::view::
-          cargo +stable test --locked --bin crit native_view_input_and_resizes
+          cargo +stable test --locked --bin crit terminal::tests::native_view_
           cargo +stable test --locked --bin crit codex_chat::viewport::
           cargo +stable test --locked --bin crit selection::
           cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace

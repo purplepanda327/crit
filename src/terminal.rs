@@ -936,16 +936,16 @@ impl Session {
             // A linked viewer's PTY reports the space available locally, but its parser
             // must keep wrapping and scrolling at the dimensions chosen by the host.
             self.size = size;
-            if parser.callbacks().host_sized {
-                // Resizing a viewer only changes its projection. Its host has no repaint
-                // to wait for, even if the chat is idle.
+            if !parser.callbacks().host_sized {
+                parser.screen_mut().set_size(size.0, size.1);
+                parser
+                    .callbacks_mut()
+                    .mirror_output(|| grid_marker(size).into());
+            } else if !parser.callbacks().native_view {
+                // A cell mirror can project immediately. A dedicated frontend is repainting.
                 self.resized.store(0, Ordering::Release);
                 return Ok(());
             }
-            parser.screen_mut().set_size(size.0, size.1);
-            parser
-                .callbacks_mut()
-                .mirror_output(|| grid_marker(size).into());
             // A pane with something on it is drawn again once its app has repainted at the new
             // size. One that has painted nothing shows a placeholder, and its first frame must
             // not wait.
@@ -1098,6 +1098,7 @@ impl Session {
         let mut fitted = self.fitted.borrow_mut();
         let (rows, cols) = parser.screen().size();
         if body.is_empty()
+            || parser.callbacks().native_view
             || (rows == body.height && cols == body.width)
             || (self.kind != "remote" && rows <= body.height && cols <= body.width)
         {
@@ -1352,6 +1353,12 @@ impl Session {
         let quiet_since = self.quiet_since.load(Ordering::Acquire);
         let since = |stamp: u64| Duration::from_millis(now.saturating_sub(stamp));
         let remaining = RESIZE_SETTLE_MAX.saturating_sub(since(resized));
+        if self.kind == "remote" && !remaining.is_zero() {
+            let parser = self.parser.lock();
+            if parser.callbacks().native_view && parser.screen().size() != self.size {
+                return remaining;
+            }
+        }
         let wait = if quiet_since == 0 {
             RESIZE_SILENT_MAX.saturating_sub(since(resized))
         } else {
@@ -2109,6 +2116,7 @@ pub struct Responses {
     muted: bool,
     /// A new host has advertised the shared grid. Older hosts use the local PTY size.
     host_sized: bool,
+    native_view: bool,
     codex_layout: bool,
     close_token: Option<RequestId>,
     /// Where the program's output goes besides the screen: see `Session::mirror`.
@@ -2130,6 +2138,7 @@ impl Responses {
             wake_on_sync_end: false,
             muted: false,
             host_sized: false,
+            native_view: false,
             codex_layout: false,
             close_token: None,
             mirrors: Vec::new(),
@@ -2408,6 +2417,10 @@ impl vt100::Callbacks for Responses {
 
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         let input = match params {
+            [b"7502", b"native"] if self.muted && !self.host_sized && self.close_token.is_none() => {
+                self.native_view = true;
+                return;
+            }
             [b"7502", b"view", token] if self.muted && self.close_token.is_none() => {
                 self.close_token = std::str::from_utf8(token).ok().and_then(|s| s.parse().ok());
                 return;
@@ -2918,6 +2931,36 @@ mod tests {
         session.resize(42, 179).unwrap();
         assert_eq!(session.parser.lock().screen().size(), (66, 282));
         assert!(session.frame_hold(false).is_zero());
+    }
+
+    #[test]
+    fn native_view_waits_for_the_actual_resize_without_rewrapping_a_stale_frame() {
+        let (tx, _) = std::sync::mpsc::sync_channel(0);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        session.kind = "remote".into();
+        {
+            let mut parser = session.parser.lock();
+            parser.callbacks_mut().muted = true;
+            parser.process(crate::link::stream::NATIVE_VIEW);
+            parser.process(&grid_marker((24, 80)));
+            parser.process(b"Original native layout");
+        }
+        session.mark_output();
+        session.resize(18, 47).unwrap();
+        let start = session.resized.load(Ordering::Acquire);
+        // Output at the old size can arrive while the resize is still crossing the link.
+        session.quiet_since.store(start + 10, Ordering::Release);
+        assert!(session.resize_hold(start + 120) > Duration::ZERO);
+        let body = ratatui::layout::Rect::new(0, 0, 47, 18);
+        {
+            let mut parser = session.parser.lock();
+            assert_eq!(parser.screen().size(), (24, 80));
+            session.fit_screen(&mut parser, body);
+            assert!(session.fitted.borrow().is_none());
+            parser.process(&grid_marker((18, 47)));
+        }
+        session.quiet_since.store(start + 140, Ordering::Release);
+        assert!(session.resize_hold(start + 180).is_zero());
     }
 
     #[test]

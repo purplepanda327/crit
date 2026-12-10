@@ -2,7 +2,7 @@
 //! contract only where every row permits it. When real cells still overflow,
 //! keep their relative positions and let the viewer pan across the remaining grid.
 
-use super::{CellMap, FittedView, blank};
+use super::{CellMap, FittedView, Layout, blank, horizontal_rule};
 use vt100::{Cell, Row, Screen};
 
 fn vertical(cell: &Cell) -> bool {
@@ -10,11 +10,7 @@ fn vertical(cell: &Cell) -> bool {
 }
 
 fn horizontal_fill(cell: &Cell) -> bool {
-    blank(cell)
-        || matches!(
-            cell.contents(),
-            "─" | "━" | "═" | "╌" | "╍" | "┄" | "┅" | "┈" | "┉" | "▀" | "▄"
-        )
+    blank(cell) || horizontal_rule(cell) || matches!(cell.contents(), "▀" | "▄")
 }
 
 fn choice(row: &Row) -> Option<usize> {
@@ -186,6 +182,42 @@ fn columns(rows: &[&Row], width: u16, cursor: Option<usize>) -> Vec<Track> {
     fit_axis(&free, usize::from(width))
 }
 
+/// A full-width labeled divider has its own horizontal layout even if the rows
+/// next to it are a fixed grid. Frame corners and table junctions stay on the grid.
+fn divider_columns(row: &Row, width: u16, cursor: Option<usize>) -> Option<Vec<Track>> {
+    let cells = row.as_slice();
+    let start = cells.iter().position(|c| !blank(c))?;
+    let rule = &cells[start];
+    if row.wrapped() || !horizontal_rule(rule) {
+        return None;
+    }
+    let end = cells
+        .iter()
+        .rposition(|c| !blank(c) && !matches!(c.contents(), "█" | "▌" | "▐"))?;
+    if cells[end].contents() != rule.contents()
+        || !cells[start..end]
+            .iter()
+            .any(|c| c.contents().chars().any(char::is_alphanumeric))
+    {
+        return None;
+    }
+    let mut layout = Layout::new(width, cursor.map(|x| (0, x as u16)));
+    layout.push(0, row, None);
+    let [line] = layout.rows.as_slice() else {
+        return None;
+    };
+    (0..width)
+        .map(|x| {
+            let source = line.source(x);
+            let (_, col) = source.or_else(|| line.cell(x))?;
+            Some(Track {
+                source: usize::from(col),
+                repeated: source.is_none(),
+            })
+        })
+        .collect()
+}
+
 fn locate(tracks: &[Track], source: usize) -> Option<usize> {
     tracks
         .iter()
@@ -252,6 +284,18 @@ fn column_maps(
             let cx = cursor.filter(|(y, _)| range.contains(y)).map(|(_, x)| x);
             cols.push(columns(&live[range.clone()], width, cx));
             first = range.end;
+        }
+    }
+    if usize::from(width) != live[0].as_slice().len() {
+        for (y, row) in live.iter().enumerate() {
+            if blank_rows[y] {
+                continue;
+            }
+            let cx = cursor.filter(|&(r, _)| r == y).map(|(_, x)| x);
+            if let Some(map) = divider_columns(row, width, cx) {
+                bands[y] = cols.len();
+                cols.push(map);
+            }
         }
     }
     (bands, cols)

@@ -366,7 +366,7 @@ impl Grid<'_> {
                     if let Some((_, x)) = &mut row.fill {
                         *x += shift;
                     }
-                    if let Some((_, (_, x))) = &mut row.stretch {
+                    for (_, (_, x)) in &mut row.stretches {
                         *x += shift;
                     }
                     result.push(row);
@@ -626,7 +626,7 @@ impl Grid<'_> {
                     let mut rule = ViewRow::new();
                     let x = field.start as u16;
                     rule.append(y, x..x + 1);
-                    rule.stretch = Some((1..w, (y, x)));
+                    rule.stretches.push((1..w, (y, x)));
                     lines.push(rule);
                 } else if let Some(ink) = self.ink(y, field) {
                     let left = ink.start.saturating_sub(1).max(field.start);

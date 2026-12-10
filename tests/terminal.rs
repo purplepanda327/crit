@@ -2849,6 +2849,21 @@ fn overview_previews_live_hidden_terminals_and_only_changes_focus_on_open() {
 }
 
 #[test]
+fn launching_crit_in_its_own_shell_keeps_one_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let mut crit = Crit::start(path, path, &["--fresh", "--agent", "shell"], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    crit.drive(b"\"$CRIT_BIN\"\r", |screen| {
+        screen.contains("Crit is already open in this pane")
+    });
+    crit.drive(
+        b"\"$CRIT_BIN\" --version && printf 'same-%s\\n' shell\r",
+        |screen| screen.contains("same-shell") && screen.contains("crit 0."),
+    );
+}
+
+#[test]
 fn find_shortcut_reads_scrollback_and_escape_returns_to_the_same_live_shell() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path();

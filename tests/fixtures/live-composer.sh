@@ -14,6 +14,12 @@ for ((y=1; y<=rows; y++)); do
     printf '\033[%d;%dH\033[48;5;235m\033[K\033[0m' "$y" "$((main + 1))"
 done
 printf '\033[1;1HConversation\033[1;%dH\033[48;5;235mContext\033[0m\033[%d;1HStatus' "$((main + 2))" "$rows"
+label=' Context compacted '
+left=$(((main - 4 - ${#label}) / 2))
+right=$((main - 4 - ${#label} - left))
+printf -v leading '%*s' "$left" ''
+printf -v trailing '%*s' "$right" ''
+printf '\033[4;3H\033[90m%s\033[1m%s\033[22m%s\033[0m' "${leading// /─}" "$label" "${trailing// /─}"
 draft=
 while :; do
     lines=()

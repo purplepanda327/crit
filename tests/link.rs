@@ -1598,7 +1598,14 @@ fn typing_on_the_host_keeps_the_linked_draft_and_cursor_inside_its_composer() {
             |s| {
                 let (height, width) = s.size();
                 let rows: Vec<_> = s.rows(0, width).collect();
-                let sidebar = rows.iter().find_map(|line| line.find("Context"))? - 1;
+                let sidebar = rows.iter().find_map(|line| {
+                    line.find("Context").filter(|_| !line.contains("compacted"))
+                })? - 1;
+                let (left, right) = rows
+                    .iter()
+                    .find_map(|line| line.split_once(" Context compacted "))?;
+                let left_arm = left.chars().filter(|&ch| ch == '─').count();
+                let right_arm = right.chars().filter(|&ch| ch == '─').count();
                 let (cy, cx) = s.cursor_position();
                 let draft_rows: Vec<_> = rows
                     .iter()
@@ -1610,6 +1617,9 @@ fn typing_on_the_host_keeps_the_linked_draft_and_cursor_inside_its_composer() {
                 let rail = caret_line.chars().position(|c| c == '┃')?;
                 let cursor = rail + 3 + last.chars().count() + draft.len() - draft.trim_end().len();
                 (!s.hide_cursor()
+                    && left_arm > 0
+                    && left_arm.abs_diff(right_arm) <= 1
+                    && rows.iter().filter(|line| line.contains("All ▾")).count() == 1
                     && cy == height - 3
                     && usize::from(cx) == cursor
                     && cx < sidebar as u16

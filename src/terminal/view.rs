@@ -32,7 +32,7 @@ struct ViewRow {
     /// A full-width application background also covers unused cells after rewrapping.
     fill: Option<(usize, u16)>,
     /// Extra display cells in an application's horizontal rule or right-aligned control.
-    stretch: Option<(Range<u16>, (usize, u16))>,
+    stretches: Vec<(Range<u16>, (usize, u16))>,
     /// The hanging indent and padding are display cells. Copied wrapped text
     /// uses the original word separator across that break.
     text_start: u16,
@@ -50,7 +50,7 @@ impl ViewRow {
             synthetic: false,
             cursor: None,
             fill: None,
-            stretch: None,
+            stretches: Vec::new(),
             text_start: 0,
             text_end: None,
         }
@@ -71,14 +71,16 @@ impl ViewRow {
         }
     }
 
-    fn source(&self, mut column: u16) -> Option<(usize, u16)> {
-        if let Some((range, _)) = &self.stretch {
-            if range.contains(&column) {
+    fn source(&self, display: u16) -> Option<(usize, u16)> {
+        let mut column = display;
+        for (range, _) in &self.stretches {
+            if display < range.start {
+                break;
+            }
+            if display < range.end {
                 return None;
             }
-            if column >= range.end {
-                column -= range.end - range.start;
-            }
+            column -= range.end - range.start;
         }
         for run in &self.runs {
             let width = run.cols.end - run.cols.start;
@@ -94,8 +96,10 @@ impl ViewRow {
         if let Some((range, part)) = self.part(column) {
             return part.cell(column - range.start);
         }
-        if let Some((range, cell)) = &self.stretch
-            && range.contains(&column)
+        if let Some((_, cell)) = self
+            .stretches
+            .iter()
+            .find(|(range, _)| range.contains(&column))
         {
             return Some(*cell);
         }
@@ -503,16 +507,19 @@ impl Layout {
             ink.max(painted_edge)
                 .max(cursor.map_or(0, |x| usize::from(x) + 1))
         };
-        let cuts = if !self.continued && !wrapped && end > usize::from(self.width) {
-            elastic_columns(cells, end, usize::from(self.width), cursor.map(usize::from))
+        let at_right = cells.len() - end <= (cells.len() / 12).max(2);
+        let width = usize::from(self.width);
+        let source = if at_right { cells.len() } else { end };
+        let cuts = if !self.continued && !wrapped && source > width {
+            elastic_changes(cells, end, at_right, cursor, width, source)
         } else {
             Vec::new()
         };
         let mut cuts = cuts.into_iter().peekable();
         let mut x = 0;
         while x < end {
-            if cuts.peek().is_some_and(|cut| cut.start == x) {
-                x = cuts.next().unwrap().end;
+            if cuts.peek().is_some_and(|(at, _)| *at == x) {
+                x += cuts.next().unwrap().1;
                 continue;
             }
             let cell = &cells[x];
@@ -537,20 +544,22 @@ impl Layout {
             let padding = (cells.len() - end).min(usize::from(self.width - self.line.width));
             self.line.append(row, end as u16..(end + padding) as u16);
             self.line.fill = background(row, cells);
-            if !self.continued
-                && cells.len() < usize::from(self.width)
-                && cells.len() - end <= (cells.len() / 12).max(2)
-                && let Some(run) = elastic_runs(cells, end, true, cursor.map(usize::from)).first()
-            {
-                let at = run.start as u16;
-                let count = self.width - cells.len() as u16;
-                self.line.stretch = Some((at..at + count, (row, at)));
-                if let Some(x) = &mut self.line.cursor
-                    && *x >= at
+            if !self.continued && cells.len() < width && at_right {
+                let mut added = 0;
+                for (source, count) in elastic_changes(cells, end, true, cursor, width, cells.len())
                 {
-                    *x += count;
+                    let x = source as u16;
+                    let start = x + added;
+                    let count = count as u16;
+                    self.line.stretches.push((start..start + count, (row, x)));
+                    if let Some(caret) = &mut self.line.cursor
+                        && *caret >= start
+                    {
+                        *caret += count;
+                    }
+                    added += count;
                 }
-                self.line.width += count;
+                self.line.width += added;
             }
             // Keep an application-painted color bar. Identical adjacent blank
             // rows of the same panel can still share their vertical padding.
@@ -580,28 +589,46 @@ fn blank(cell: &vt100::Cell) -> bool {
         && cell.hyperlink().is_none()
 }
 
-/// The long runs an application uses to place a control against the right margin,
-/// or to draw a horizontal border, can shrink. Ordinary text and soft-wrapped output
-/// keep every column. A cursor in a run keeps its own cell.
-fn elastic_columns(
+fn horizontal_rule(cell: &vt100::Cell) -> bool {
+    matches!(
+        cell.contents(),
+        "─" | "━" | "═" | "╌" | "╍" | "┄" | "┅" | "┈" | "┉"
+    )
+}
+
+/// Share a width change across the painted rules and gaps on this row. Two equal
+/// arms (including a host's odd rounding cell) keep a divider label centered.
+fn elastic_changes(
     cells: &[vt100::Cell],
     end: usize,
+    at_right: bool,
+    cursor: Option<u16>,
     width: usize,
-    cursor: Option<usize>,
-) -> Vec<Range<usize>> {
-    let margin = cells.len() - end;
-    let at_right = margin <= (cells.len() / 12).max(2);
-    let mut excess = if at_right { cells.len() } else { end } - width;
-    let mut cuts = Vec::new();
-    for run in elastic_runs(cells, end, at_right, cursor) {
-        let n = run.len().min(excess);
-        if n > 0 {
-            cuts.push(run.start..run.start + n);
-            excess -= n;
-        }
+    source: usize,
+) -> Vec<(usize, usize)> {
+    let runs = elastic_runs(cells, end, at_right, cursor.map(usize::from));
+    let total: usize = runs.iter().map(Range::len).sum();
+    if total == 0 {
+        return Vec::new();
     }
-    cuts.sort_unstable_by_key(|cut| cut.start);
-    cuts
+    let target = (total + width).saturating_sub(source);
+    let balanced = matches!(runs.as_slice(), [a, b] if a.len().abs_diff(b.len()) <= 1
+        && !blank(&cells[a.start]) && cells[a.start].contents() == cells[b.start].contents());
+    let weight = if balanced { 2 } else { total };
+    let mut remainder = if balanced {
+        usize::from(runs[0].len() >= runs[1].len())
+    } else {
+        weight / 2
+    };
+    runs.into_iter()
+        .filter_map(|run| {
+            remainder += target * if balanced { 1 } else { run.len() };
+            let fitted = remainder / weight;
+            remainder %= weight;
+            let count = fitted.abs_diff(run.len());
+            (count > 0).then_some((run.start, count))
+        })
+        .collect()
 }
 
 fn elastic_runs(
@@ -616,22 +643,7 @@ fn elastic_runs(
         let start = i;
         let cell = &cells[i];
         let space = blank(cell);
-        let rule = matches!(
-            cell.contents(),
-            "─" | "━"
-                | "═"
-                | "╌"
-                | "╍"
-                | "┄"
-                | "┅"
-                | "┈"
-                | "┉"
-                | "▀"
-                | "▄"
-                | "█"
-                | "▁"
-                | "▔"
-        );
+        let rule = horizontal_rule(cell) || matches!(cell.contents(), "▀" | "▄" | "█" | "▁" | "▔");
         i += 1;
         if !space && !rule {
             continue;
@@ -661,7 +673,7 @@ fn elastic_runs(
             elastic.push(range);
         }
     }
-    elastic.sort_unstable_by_key(|run| std::cmp::Reverse(run.len()));
+    elastic.retain(|run| !run.is_empty());
     elastic
 }
 
@@ -670,6 +682,56 @@ mod tests {
     use super::*;
     use crate::selection::Selection;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn labeled_rules_keep_their_center_style_and_hit_targets_at_each_width() {
+        use unicode_width::UnicodeWidthStr;
+        let native = 121;
+        let label = " 界 Context compacted ";
+        let arms = usize::from(native) - label.width() - 4;
+        let start = (2 + arms / 2) as u16;
+        for alternate in [false, true] {
+            let mut parser = vt100::Parser::new(8, native, 0);
+            if alternate {
+                parser.process(b"\x1b[?1049h");
+            }
+            parser.process(
+                format!(
+                    "\x1b[?25l\x1b[2;1H{}\x1b[3;3H\x1b[36m{}\x1b[1;45m{label}\x1b[22;49m{}\x1b[0m",
+                    "x".repeat(native.into()),
+                    "─".repeat(arms / 2),
+                    "─".repeat(arms.div_ceil(2))
+                )
+                .as_bytes(),
+            );
+            for width in [94, 120, 183, 282] {
+                let fit = FittedView::new(parser.screen(), 8, width, None, None, false).unwrap();
+                let (y, line) = fit
+                    .screen
+                    .rows(0, width)
+                    .enumerate()
+                    .find(|(_, row)| row.contains(label))
+                    .expect("visible label");
+                let (left, right) = line.split_once(label).unwrap();
+                let left_arm = left.chars().filter(|&c| c == '─').count();
+                let right_arm = right.chars().filter(|&c| c == '─').count();
+                assert!(
+                    left_arm.abs_diff(right_arm) <= 1,
+                    "{width}, alternate {alternate}: {line}"
+                );
+                assert_eq!(left_arm + right_arm + label.width() + 4, usize::from(width));
+                let x = left.width() as u16 + 1;
+                let y = y as u16;
+                assert!(fit.screen.cell(y, x).unwrap().bold());
+                assert!(fit.screen.cell(y, x + 1).unwrap().is_wide_continuation());
+                assert_eq!(fit.source(x, y), Some(Position::new(start + 1, 2)));
+                for arm in [2..(x - 1), (x - 1 + label.width() as u16)..width - 2] {
+                    let extra = arm.filter(|&col| fit.source(col, y).is_none()).count();
+                    assert_eq!(extra > 0, width > native, "synthetic rule at width {width}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_scroll_thumb_keeps_the_transcript_visible_above_a_full_width_composer() {

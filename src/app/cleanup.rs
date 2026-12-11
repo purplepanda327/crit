@@ -14,7 +14,6 @@ pub(crate) struct Cleanup {
     pub trees: Vec<Worktree>,
     pub selected: usize,
     pub step: CleanupStep,
-    pub back: Option<crate::overview::Overview>,
     hits: Cell<CleanupHits>,
     review_click: Option<(u16, u16, Instant)>,
 }
@@ -45,7 +44,6 @@ impl Cleanup {
             trees,
             selected,
             step: CleanupStep::Browse,
-            back: None,
             hits: Cell::default(),
             review_click: None,
         }
@@ -209,7 +207,7 @@ impl App {
         );
         anyhow::ensure!(
             self.cleanup_sessions(tree) == 0,
-            "This checkout has open panes. Return to F4 and press x on its workspace to close them first."
+            "This checkout has open panes. Close its open tabs before removing it."
         );
         let repository = project
             .repository
@@ -300,13 +298,6 @@ impl App {
     ) -> Result<()> {
         let id = tree.id.clone();
         let path = tree.path.clone();
-        anyhow::ensure!(
-            !self
-                .service_jobs
-                .iter()
-                .any(|pending| pending.starts_with(&path)),
-            "A Compose service operation is running in this checkout."
-        );
         anyhow::ensure!(
             !self.pending_removals.contains_key(&id)
                 && !self

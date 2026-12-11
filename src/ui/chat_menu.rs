@@ -4,7 +4,7 @@ use crate::app::ChatMenu;
 use ratatui::widgets::Clear;
 
 pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
-    let bounds = super::terminal_area(frame.area().as_size(), 0);
+    let bounds = super::terminal_area(frame.area().as_size());
     let natural = |label: &str, hint: &str| {
         2 + label.width() + if hint.is_empty() { 0 } else { 2 + hint.width() }
     };
@@ -13,13 +13,33 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
         .iter()
         .map(|r| natural(&r.label, r.hint))
         .collect();
-    let footer_width = "↑↓ choose  Enter select  Esc close".width();
+    let empty = if menu.is_offload() && app.chat_strip.peers.is_empty() {
+        if bounds.width < 36 {
+            "Pair a device first"
+        } else {
+            "Pair a device to offload a chat."
+        }
+    } else {
+        "No active chats"
+    };
+    let accept_label = if menu
+        .rows
+        .get(menu.selected)
+        .is_some_and(|row| row.unavailable())
+    {
+        "Enter details"
+    } else if menu.is_offload() {
+        "Enter offload"
+    } else {
+        "Enter select"
+    };
+    let footer_width = "↑↓ choose    Esc close".width() + accept_label.width();
     // Two border cells and one inset on either side of the text.
     let wanted = widths
         .iter()
         .copied()
         .max()
-        .unwrap_or(0)
+        .unwrap_or_else(|| empty.width())
         .max(menu.title.width())
         .max(footer_width)
         + 4;
@@ -45,11 +65,20 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
             .map(|(r, _)| *r)
     };
     let x = anchor.map_or(bounds.x, |r| r.x).min(bounds.right() - width);
-    let area = Rect::new(x, bounds.y, width, height);
+    let area = if menu.is_offload() {
+        Rect::new(
+            bounds.x + (bounds.width - width) / 2,
+            bounds.y + (bounds.height - height) / 2,
+            width,
+            height,
+        )
+    } else {
+        Rect::new(x, bounds.y, width, height)
+    };
     let ink = picker::Ink::for_window(app);
     frame.render_widget(Clear, area);
     frame.render_widget(ink.block(), area);
-    let row = Rect::new(x + 2, area.y + 1, inner, 1);
+    let row = Rect::new(area.x + 2, area.y + 1, inner, 1);
     picker::write(frame, row, menu.title, Style::default().bold());
     let list = Rect::new(
         row.x,
@@ -89,7 +118,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
         picker::option(
             frame,
             line,
-            &item.label,
+            &item.fit_label(usize::from(line.width.saturating_sub(2))),
             if stacked { "" } else { item.hint },
             selected,
             &ink,
@@ -109,16 +138,18 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
         ..list
     });
     if menu.rows.is_empty() {
-        picker::write(frame, list, "No active chats", ink.secondary);
+        picker::write(frame, list, empty, ink.secondary);
     }
     let clipped = first > 0 || hits.last().is_some_and(|&last| last + 1 < menu.rows.len());
-    let hint = if clipped {
+    let hint = if menu.rows.is_empty() {
+        String::new()
+    } else if clipped {
         format!("↑↓ {}/{}", menu.selected + 1, menu.rows.len())
     } else {
         "↑↓ choose".into()
     };
     let (accept, close) = if usize::from(inner) >= footer_width {
-        ("Enter select", "Esc close")
+        (accept_label, "Esc close")
     } else {
         ("Enter", "Esc")
     };

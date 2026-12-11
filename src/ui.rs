@@ -1,4 +1,5 @@
 mod chat_menu;
+mod cleanup;
 mod new_tab;
 pub(crate) mod picker;
 mod quit;
@@ -11,9 +12,8 @@ use crate::{
     app::{
         App, ChatStrip, Confirm, IntentDialog, LayoutMode, Modal, Pane, Project, ProjectPicker,
         Scrollbar, SettingsDialog, SplitDivider, TabHit, ViewerControls, Workspace, WorkspaceView,
-        WorktreeHit, WorktreeHitAction, project_slots,
+        project_slots,
     },
-    checks::{Phase, View},
     integration::AgentState,
     intent::Agent,
     keys::Action,
@@ -102,9 +102,6 @@ const TICKER_GAP: &str = "  ·  ";
 static ANIMATION: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn areas(app: &App, size: Size) -> ([Rect; 2], usize) {
-    // The worktree pane takes columns from the content, so a split that no longer
-    // fits beside it collapses.
-    let pane = app.resource_columns(size.width);
     pane_areas(
         app.project.layout,
         app.project.secondary.is_some() && !app.zoomed,
@@ -112,40 +109,19 @@ fn areas(app: &App, size: Size) -> ([Rect; 2], usize) {
             LayoutMode::Horizontal => app.project.height_ratio,
             _ => app.project.split_ratio,
         },
-        Size::new(size.width - pane, size.height),
+        size,
     )
 }
 
-/// Narrowest window that draws the worktree pane; it leaves the terminal at least 34 columns.
-const WORKTREE_PANE_MIN_WINDOW: u16 = 60;
-/// Columns of a worktree pane cell (🗑 or ×): the glyph and a space on each side.
-const WORKTREE_CELL: u16 = 3;
-
-/// Clamp the sidebar to two thirds of the window and leave at least 34 terminal columns.
-pub(crate) fn resource_columns(width: u16, preferred: Option<u16>) -> u16 {
-    if width < WORKTREE_PANE_MIN_WINDOW {
-        return 0;
-    }
-    let max = (width - 34).min((u32::from(width) * 2 / 3) as u16);
-    preferred
-        .unwrap_or_else(|| (width / 3).clamp(26, 40))
-        .clamp(26, max)
-}
-
-/// Space available for panes below the tab strip and beside the optional sidebar.
-pub(crate) fn terminal_area(size: Size, sidebar: u16) -> Rect {
+/// Space available below the tab strip.
+pub(crate) fn terminal_area(size: Size) -> Rect {
     // Short terminals fit the divider on the tab baseline instead of spending a PTY row.
     let top = 1 + u16::from(size.height >= 24);
-    Rect::new(
-        0,
-        top,
-        size.width - sidebar,
-        size.height.saturating_sub(top),
-    )
+    Rect::new(0, top, size.width, size.height.saturating_sub(top))
 }
 
 fn pane_areas(layout: LayoutMode, split: bool, split_ratio: u16, size: Size) -> ([Rect; 2], usize) {
-    let main = terminal_area(size, 0);
+    let main = terminal_area(size);
     if !split || layout == LayoutMode::Full || size.width < 60 || size.height < 16 {
         return ([main, Rect::default()], 1);
     }
@@ -364,7 +340,7 @@ impl VisiblePanes {
     fn new(app: &App, size: Size) -> Self {
         use crate::tiles::Tile;
         if app.project.tiled {
-            let area = terminal_area(size, app.resource_columns(size.width));
+            let area = terminal_area(size);
             let focus = (app.focused_index(), app.focused_session_index());
             if !app.zoomed {
                 return Self::Tiled(crate::tiles::visible(
@@ -407,7 +383,7 @@ impl VisiblePanes {
             });
             if online[0] != online[1] {
                 panes[0] = panes[usize::from(online[1])];
-                panes[0].area = terminal_area(size, app.resource_columns(size.width));
+                panes[0].area = terminal_area(size);
                 return Self::Standard { panes, count: 1 };
             }
         }
@@ -491,8 +467,6 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         menu.actions.set(Default::default());
     }
     app.chrome_hits.clear();
-    app.worktree_hits.clear();
-    app.worktree_area = None;
     app.panes.clear();
     if bounds.width < 30 || bounds.height < 10 {
         app.finish_split_drag();
@@ -503,53 +477,13 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         );
         return None;
     }
-    if let Some(modal) = &app.modal
-        && !matches!(modal, Modal::Find(_) | Modal::Overview(_))
-        && (modal.dashboard_background().is_some()
-            || app.tool_dialog.is_some()
-            || matches!(modal, Modal::Cleanup(_) | Modal::StopService(_)))
-    {
-        if let Some(browser) = modal.dashboard_background().or(app.tool_dialog.as_deref()) {
-            crate::overview::draw(frame, app, browser);
-        }
-        match modal {
-            Modal::Cleanup(cleanup) => crate::overview::draw_cleanup(frame, app, cleanup),
-            Modal::StopService(dialog) => crate::overview::draw_service_stop(frame, app, dialog),
-            _ => draw_modal(frame, app, modal),
-        }
-        if let Some(alert) = &app.alert {
-            alert_dialog(
-                frame,
-                &app.dialogs,
-                alert.title,
-                &alert.text,
-                &Ink::for_window(app),
-            );
-        }
-        return None;
-    }
-    if let Some(Modal::Overview(browser)) = &app.modal {
-        let tick = crate::overview::draw(frame, app, browser);
-        if let Some(alert) = &app.alert {
-            alert_dialog(
-                frame,
-                &app.dialogs,
-                alert.title,
-                &alert.text,
-                &Ink::for_window(app),
-            );
-            return None;
-        }
-        return tick;
-    }
     let placements = VisiblePanes::new(app, Size::new(bounds.width, bounds.height));
     let panes = placements.panes();
     for tile in panes {
         app.acknowledge_viewed(tile.workspace, tile.session);
     }
     let tick = draw_tabs(frame, app, native_palette);
-    let content = terminal_area(bounds.as_size(), app.resource_columns(bounds.width));
-    let pane_width = bounds.width - content.width;
+    let content = terminal_area(bounds.as_size());
     split_dividers(&mut app.split_dividers, content, panes);
     if let Some(drag) = app.split_drag
         && !app.split_dividers.iter().any(|d| d.cut == drag.cut)
@@ -632,13 +566,6 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             d,
             app.split_drag.is_some_and(|drag| drag.cut == d.cut),
             chrome,
-        );
-    }
-    if pane_width > 0 {
-        draw_worktree_pane(
-            frame,
-            app,
-            Rect::new(content.right(), content.y, pane_width, content.height),
         );
     }
     if let Some(alert) = &app.alert {
@@ -810,7 +737,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
     app.chat_strip.paint(frame.buffer_mut(), width, active, ink);
     let tick = layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink));
     let buffer = frame.buffer_mut();
-    if terminal_area(buffer.area.as_size(), 0).y > 1 {
+    if terminal_area(buffer.area.as_size()).y > 1 {
         let style = line.map_or_else(
             || Style::default().dim(),
             |color| Style::default().fg(color),
@@ -1828,490 +1755,6 @@ fn put_clipped(buffer: &mut Buffer, x: u16, y: u16, text: &str, width: u16, styl
     end
 }
 
-/// Which of `total` resource rows show in `capacity` lines when scrolled to `scroll`: the first
-/// row, how many follow it, and whether `↑ n more` / `↓ n more` take a line at the top / bottom.
-/// The offset is clamped so the last row can still be reached.
-fn worktree_window(total: usize, capacity: usize, scroll: usize) -> (usize, usize, bool, bool) {
-    if total <= capacity {
-        return (0, total, false, false);
-    }
-    if capacity < 3 {
-        // No room for an indicator line beside a row.
-        return (scroll.min(total - capacity), capacity, false, false);
-    }
-    // Scrolled to the end, only the `↑` line shares the list with rows.
-    let first = scroll.min(total - (capacity - 1));
-    let above = first > 0;
-    let room = capacity - usize::from(above);
-    let below = first + room < total;
-    (first, room - usize::from(below), above, below)
-}
-
-fn check_phase(phase: &Phase) -> (&'static str, Color) {
-    match phase {
-        Phase::Stopped => ("stopped", MUTED),
-        Phase::Queued => ("queued", AMBER),
-        Phase::Starting => ("starting", AMBER),
-        Phase::Active => ("active", GREEN),
-        Phase::Stopping => ("stopping", AMBER),
-        Phase::Blocked => ("blocked", AMBER),
-    }
-}
-
-type TreeCheck<'a> = (Option<&'a Phase>, Option<usize>);
-
-/// Multiple requests from the same checkout share its first FIFO position on the tree row.
-fn tree_checks(view: Option<&View>) -> HashMap<&Path, TreeCheck<'_>> {
-    let mut positions: HashMap<&Path, TreeCheck<'_>> = HashMap::new();
-    if let Some(view) = view {
-        if let Some(owner) = &view.active {
-            positions.entry(&owner.worktree).or_default().0 = Some(&view.phase);
-        }
-        for (index, entry) in view.queue.iter().enumerate() {
-            positions
-                .entry(&entry.worktree)
-                .or_default()
-                .1
-                .get_or_insert(index + 1);
-        }
-    }
-    positions
-}
-
-enum ResourceRow<'a> {
-    Project(&'a Project),
-    External(&'a View),
-    Check(Option<&'a View>),
-    Owner(&'a crate::checks::Entry),
-    Queue(usize, &'a crate::checks::Entry),
-    Blocked(&'a View),
-    Tree(&'a Project, usize, bool, TreeCheck<'a>),
-    Workspace(&'a Project, &'a Workspace, u64),
-    Session(&'a crate::terminal::Session),
-}
-
-fn visit_check_rows<'a>(view: Option<&'a View>, visit: &mut impl FnMut(ResourceRow<'a>)) {
-    visit(ResourceRow::Check(view));
-    if let Some(view) = view {
-        if let Some(owner) = &view.active {
-            visit(ResourceRow::Owner(owner));
-        }
-        for (index, entry) in view.queue.iter().enumerate() {
-            visit(ResourceRow::Queue(index + 1, entry));
-        }
-        if view.phase == Phase::Blocked {
-            visit(ResourceRow::Blocked(view));
-        }
-    }
-}
-
-fn visit_resource_rows<'a>(
-    current: &'a Project,
-    saved: &'a [Project],
-    checks: &'a [View],
-    mut visit: impl FnMut(ResourceRow<'a>),
-) {
-    let mut checks_by_project = HashMap::new();
-    for view in checks {
-        checks_by_project
-            .entry(view.project.as_path())
-            .or_insert((view, false));
-    }
-    for (_, project) in project_slots(current, saved) {
-        let check = project.repository.as_ref().and_then(|repository| {
-            checks_by_project
-                .get_mut(repository.common_dir.as_path())
-                .map(|(view, local)| {
-                    *local = true;
-                    *view
-                })
-        });
-        visit(ResourceRow::Project(project));
-        if project.repository.is_some() {
-            visit_check_rows(check, &mut visit);
-        }
-        let positions = tree_checks(check);
-        let mut workspaces: HashMap<&str, Vec<&Workspace>> = HashMap::new();
-        for workspace in &project.workspaces {
-            workspaces
-                .entry(&workspace.tree.id)
-                .or_default()
-                .push(workspace);
-        }
-        for (index, tree) in project.trees.iter().enumerate() {
-            let group = workspaces.remove(tree.id.as_str());
-            let mut sessions = group
-                .iter()
-                .flatten()
-                .flat_map(|workspace| &workspace.sessions)
-                .filter(|session| session.alive.load(Ordering::Acquire))
-                .peekable();
-            let check = positions
-                .get(tree.path.as_path())
-                .copied()
-                .unwrap_or_default();
-            if sessions.peek().is_none() && check == (None, None) {
-                continue;
-            }
-            visit(ResourceRow::Tree(project, index, group.is_some(), check));
-            for session in sessions {
-                visit(ResourceRow::Session(session));
-            }
-        }
-        // Non-Git folders and workspaces missing from refreshed checkout metadata still own PTYs.
-        if workspaces.is_empty() {
-            continue;
-        }
-        for workspace in project
-            .workspaces
-            .iter()
-            .filter(|workspace| workspaces.contains_key(workspace.tree.id.as_str()))
-        {
-            let mut live = workspace
-                .sessions
-                .iter()
-                .filter(|session| session.alive.load(Ordering::Acquire))
-                .peekable();
-            let Some(first) = live.peek() else { continue };
-            let target = workspace
-                .sessions
-                .get(workspace.selected)
-                .filter(|session| session.alive.load(Ordering::Acquire))
-                .map_or(first.id, |session| session.id);
-            visit(ResourceRow::Workspace(project, workspace, target));
-            for session in live {
-                visit(ResourceRow::Session(session));
-            }
-        }
-    }
-    for view in checks.iter().filter(|view| {
-        (view.phase != Phase::Stopped || view.active.is_some() || !view.queue.is_empty())
-            && !checks_by_project[view.project.as_path()].1
-    }) {
-        visit(ResourceRow::External(view));
-        visit_check_rows(Some(view), &mut visit);
-    }
-}
-
-/// F2's workspace-wide inventory. Every group, check and session shares the same scroll window.
-fn draw_worktree_pane(frame: &mut Frame, app: &mut App, area: Rect) {
-    let chrome = Chrome::new(app.window_colors);
-    let focused = app.focused_index();
-    let App {
-        project,
-        saved_projects,
-        checks,
-        worktree_pane,
-        worktree_hits,
-        worktree_area,
-        ..
-    } = app;
-    let Some(pane) = worktree_pane else { return };
-    let focused_path = project
-        .workspaces
-        .get(focused)
-        .map(|workspace| workspace.tree.path.as_path());
-    *worktree_area = Some(area);
-    let grip_start = area.y + area.height.saturating_sub(3) / 2;
-    let grip_color = if app.resources_drag { ACCENT } else { MUTED };
-    let inner = Rect::new(area.x + 1, area.y, area.width - 1, area.height);
-    let buffer = frame.buffer_mut();
-    for y in area.y..area.bottom() {
-        let color = if (grip_start..grip_start.saturating_add(3)).contains(&y) {
-            grip_color
-        } else {
-            BORDER
-        };
-        buffer[(area.x, y)]
-            .set_symbol("│")
-            .set_fg(chrome.color(color));
-    }
-    if inner.is_empty() {
-        return;
-    }
-    let muted = chrome.fg(MUTED);
-    let close = Rect::new(inner.right() - WORKTREE_CELL, inner.y, WORKTREE_CELL, 1);
-    worktree_hits.push(WorktreeHit {
-        area: close,
-        action: WorktreeHitAction::Close,
-    });
-    let mut total = 0;
-    let mut projects = 0;
-    let mut sessions = 0;
-    let list = Rect::new(
-        inner.x,
-        inner.y + 1,
-        inner.width,
-        inner.height.saturating_sub(1),
-    );
-    let capacity = usize::from(list.height);
-    let mut rows = VecDeque::new();
-    let mut buffered_start = 0;
-    visit_resource_rows(project, saved_projects, checks, |row| {
-        match row {
-            ResourceRow::Project(_) | ResourceRow::External(_) => projects += 1,
-            ResourceRow::Session(_) => sessions += 1,
-            _ => {}
-        }
-        // Keep a single viewport, including the last page if rows have disappeared
-        // since the previous frame. Later rows contribute only to the header and overflow count.
-        if capacity > 0 && total < pane.scroll.saturating_add(capacity) {
-            if rows.len() == capacity {
-                rows.pop_front();
-                buffered_start += 1;
-            }
-            rows.push_back(row);
-        }
-        total += 1;
-    });
-    let room = close.x - inner.x;
-    let summary = format!(" Resources · {projects}P {sessions}S");
-    let summary = if summary.width() <= usize::from(room) {
-        summary
-    } else {
-        " Resources".to_owned()
-    };
-    put_clipped(
-        buffer,
-        inner.x,
-        inner.y,
-        &summary,
-        close.x - inner.x,
-        chrome.fg(FG).bold(),
-    );
-    buffer.set_string(close.x, inner.y, " × ", muted);
-    let (first, count, above, below) = worktree_window(total, capacity, pane.scroll);
-    pane.scroll = first;
-    let max_scroll = worktree_window(total, capacity, usize::MAX).0;
-    pane.max_scroll = Some(max_scroll);
-    let mut y = list.y;
-    if above {
-        buffer.set_stringn(
-            list.x + 1,
-            y,
-            format!("↑ Previous · {first} more"),
-            usize::from(list.width - 1),
-            chrome.fg(ACCENT),
-        );
-        // The first page holds an extra resource because it has no previous-page control.
-        let previous = if first < capacity {
-            0
-        } else {
-            first - (capacity - 2)
-        };
-        worktree_hits.push(WorktreeHit {
-            area: Rect::new(list.x, y, list.width, 1),
-            action: WorktreeHitAction::ScrollTo(previous),
-        });
-        y += 1;
-    }
-    for row in rows.into_iter().skip(first - buffered_start).take(count) {
-        draw_resource_row(
-            buffer,
-            Rect::new(list.x, y, list.width, 1),
-            row,
-            focused_path,
-            worktree_hits,
-            chrome,
-        );
-        y += 1;
-    }
-    if below {
-        buffer.set_stringn(
-            list.x + 1,
-            y,
-            format!("↓ Next · {} more", total - first - count),
-            usize::from(list.width - 1),
-            chrome.fg(ACCENT),
-        );
-        worktree_hits.push(WorktreeHit {
-            area: Rect::new(list.x, y, list.width, 1),
-            action: WorktreeHitAction::ScrollTo((first + count).min(max_scroll)),
-        });
-    }
-}
-
-fn draw_resource_row(
-    buffer: &mut Buffer,
-    area: Rect,
-    row: ResourceRow<'_>,
-    focused_path: Option<&Path>,
-    hits: &mut Vec<WorktreeHit>,
-    chrome: Chrome,
-) {
-    let (text, color, action) = match row {
-        ResourceRow::Project(project) => (
-            format!(" {}", project.name),
-            ACCENT,
-            Some(WorktreeHitAction::Project(project.order)),
-        ),
-        ResourceRow::External(view) => {
-            let directory = if view.project.ends_with(".git") {
-                view.project.parent().unwrap_or(&view.project)
-            } else {
-                &view.project
-            };
-            let name = directory
-                .file_name()
-                .unwrap_or(directory.as_os_str())
-                .to_string_lossy();
-            (format!(" {name} · no local tab"), ACCENT, None)
-        }
-        ResourceRow::Check(view) => {
-            if let Some(view) = view {
-                let (phase, color) = check_phase(&view.phase);
-                (
-                    format!(" Check {phase} · Q{}", view.queue.len()),
-                    color,
-                    None,
-                )
-            } else {
-                (" Check not requested".into(), MUTED, None)
-            }
-        }
-        ResourceRow::Owner(entry) => (
-            format!(" Owner {} · session {}", entry.branch, entry.owner.session),
-            MUTED,
-            None,
-        ),
-        ResourceRow::Queue(position, entry) => (
-            format!(" Queued Q{position} {} · no container", entry.branch),
-            AMBER,
-            None,
-        ),
-        ResourceRow::Blocked(view) => (
-            format!(
-                " {}",
-                view.error
-                    .as_deref()
-                    .and_then(|error| error.lines().next())
-                    .unwrap_or("Cleanup unresolved")
-            ),
-            AMBER,
-            None,
-        ),
-        ResourceRow::Workspace(project, workspace, target) => (
-            format!(
-                "  {}",
-                if project.repository.is_none() {
-                    workspace.tree.path.to_str().unwrap_or(workspace.label())
-                } else {
-                    workspace.label()
-                }
-            ),
-            FG,
-            Some(WorktreeHitAction::Session(target)),
-        ),
-        ResourceRow::Session(session) => {
-            let state = state_name(session);
-            (
-                format!("   {} #{} · {state}", session.kind, session.id),
-                display_color(session),
-                Some(WorktreeHitAction::Session(session.id)),
-            )
-        }
-        ResourceRow::Tree(project, index, open, (owner, queued)) => {
-            let tree = &project.trees[index];
-            let text = Rect::new(area.x, area.y, area.width - WORKTREE_CELL, 1);
-            let trash = Rect::new(text.right(), area.y, WORKTREE_CELL, 1);
-            let markers = [
-                (open, " ●", GREEN),
-                (tree.is_main, " main", MUTED),
-                (tree.locked, " locked", AMBER),
-                (tree.prunable, " missing", AMBER),
-            ];
-            let owner_marker = owner.map(check_phase);
-            let queue_marker = queued.map(|position| format!(" Q{position}"));
-            let marker_width: u16 = markers
-                .iter()
-                .filter(|marker| marker.0)
-                .map(|marker| marker.1.width() as u16)
-                .sum();
-            let check_width = owner_marker.map_or(0, |(name, _)| name.width() as u16 + 1)
-                + queue_marker
-                    .as_ref()
-                    .map_or(0, |marker| marker.width() as u16);
-            let room = text.width.saturating_sub(1);
-            let mut x = put_clipped(
-                buffer,
-                text.x + 1,
-                area.y,
-                if tree.bare {
-                    "bare repository"
-                } else {
-                    tree.label()
-                },
-                room.saturating_sub(check_width)
-                    .saturating_sub(marker_width.min(room.saturating_sub(check_width + 4))),
-                chrome.fg(if focused_path == Some(tree.path.as_path()) {
-                    ACCENT
-                } else {
-                    FG
-                }),
-            );
-            if let Some((name, color)) = owner_marker {
-                x = buffer
-                    .set_stringn(
-                        x,
-                        area.y,
-                        format!(" {name}"),
-                        usize::from(text.right().saturating_sub(x)),
-                        chrome.fg(color),
-                    )
-                    .0;
-            }
-            if let Some(marker) = &queue_marker {
-                x = buffer
-                    .set_stringn(
-                        x,
-                        area.y,
-                        marker,
-                        usize::from(text.right().saturating_sub(x)),
-                        chrome.fg(AMBER),
-                    )
-                    .0;
-            }
-            for (_, marker, color) in markers.iter().filter(|marker| marker.0) {
-                x = buffer
-                    .set_stringn(
-                        x,
-                        area.y,
-                        marker,
-                        usize::from(text.right().saturating_sub(x)),
-                        chrome.fg(*color),
-                    )
-                    .0;
-            }
-            let removable = !(tree.is_main || tree.locked || tree.bare);
-            buffer.set_string(
-                trash.x,
-                area.y,
-                " 🗑 ",
-                chrome.fg(if removable { MUTED } else { BORDER }),
-            );
-            hits.push(WorktreeHit {
-                area: text,
-                action: WorktreeHitAction::Open {
-                    project: project.order,
-                    tree: index,
-                },
-            });
-            hits.push(WorktreeHit {
-                area: trash,
-                action: WorktreeHitAction::Remove {
-                    project: project.order,
-                    tree: index,
-                },
-            });
-            return;
-        }
-    };
-    put_clipped(buffer, area.x, area.y, &text, area.width, chrome.fg(color));
-    if let Some(action) = action {
-        hits.push(WorktreeHit { area, action });
-    }
-}
-
 #[derive(PartialEq, Eq)]
 enum PanePaint {
     WithCursor,
@@ -3325,9 +2768,10 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         )
     };
     match modal {
-        Modal::Overview(_) | Modal::Cleanup(_) | Modal::StopService(_) | Modal::Find(_) => {
+        Modal::Find(_) => {
             unreachable!("drawn over their own workspace")
         }
+        Modal::Cleanup(dialog) => cleanup::draw(frame, app, dialog),
         Modal::ChatMenu(menu) => chat_menu::draw(frame, app, menu),
         Modal::NewTab(picker) => new_tab::draw(frame, app, picker),
         Modal::Settings(settings) => settings_dialog(frame, &app.dialogs, settings, &ink),
@@ -3755,14 +3199,6 @@ fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
         } else {
             "Stop this folder's Docker Compose project?\nIts containers and networks are removed.\nNamed volumes and source files remain."
         },
-        Confirm::OverviewStop { compose, path, .. } => {
-            let path = middle_ellipsis(&path.to_string_lossy(), width);
-            return Cow::Owned(if *compose {
-                format!("Stop Compose here?\n{path}\nContainers/networks go\nNamed volumes stay.")
-            } else {
-                format!("Release check turn?\n{path}\nOwned checks stop.\nNext turn can start.")
-            });
-        }
         Confirm::Fetch { owner, description, .. } => {
             let description = middle_ellipsis(description, width);
             return Cow::Owned(if compact {
@@ -3773,19 +3209,11 @@ fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
                 format!("Move this job from {owner} to this device?\n{description}\nIts checkout and chat come here. It closes on {owner} once it is open here.")
             });
         }
-        Confirm::RemoveWorktree { tree } => {
-            let prompt = if let Some(tree) = tree {
-                let action = if compact { "Delete " } else { "Delete worktree " };
-                let label = middle_ellipsis(tree.label(), width.saturating_sub(action.len() + 1));
-                format!("{action}{label}?")
-            } else { "Delete this checkout?".to_owned() };
-            let consequences = if compact {
-                "Ignored files go too.\nClean idle trees only.\nBranch remains."
-            } else {
-                "Ignored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
-            };
-            return Cow::Owned(format!("{prompt}\n{consequences}"));
-        }
+        Confirm::RemoveWorktree => if compact {
+            "Delete this checkout?\nIgnored files go too.\nClean idle trees only.\nBranch remains."
+        } else {
+            "Delete this checkout?\nIgnored files go with it.\nDirty/main/locked refused.\nRelease its check turn first.\nBranch remains."
+        },
     }.into()
 }
 
@@ -4120,262 +3548,9 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn check_entry(path: &str, session: u64) -> crate::checks::Entry {
-        crate::checks::Entry {
-            owner: crate::checks::Owner {
-                window: 100,
-                session,
-                pid: 200,
-                start: 1,
-                window_start: 1,
-            },
-            worktree: path.into(),
-            branch: format!("branch-{session}"),
-            revision: "abcdef".into(),
-            automatic: true,
-            requested_at: 0,
-        }
-    }
-
-    #[test]
-    fn check_rows_track_project_owner_and_fifo_without_open_tabs() {
-        let mut view = View {
-            project: "/repo/.git".into(),
-            phase: Phase::Starting,
-            active: Some(check_entry("/repo/owner", 1)),
-            queue: vec![
-                check_entry("/repo/waiting", 2),
-                check_entry("/repo/owner", 3),
-                check_entry("/repo/waiting", 4),
-            ],
-            environment: None,
-            error: None,
-        };
-        let rows = tree_checks(Some(&view));
-        assert_eq!(
-            rows[Path::new("/repo/owner")],
-            (Some(&Phase::Starting), Some(2))
-        );
-        assert_eq!(rows[Path::new("/repo/waiting")], (None, Some(1)));
-        assert!(!rows.contains_key(Path::new("/repo/unrequested")));
-        for phase in [Phase::Active, Phase::Stopping, Phase::Blocked] {
-            view.phase = phase;
-            assert_eq!(
-                tree_checks(Some(&view))[Path::new("/repo/owner")].0,
-                Some(&view.phase)
-            );
-        }
-        assert!(tree_checks(None).is_empty());
-    }
-
-    #[test]
-    fn resource_inventory_keeps_project_order_and_external_check_owners_without_focus() {
-        let make_project = |order| Project {
-            custom_name: false,
-            repository: None,
-            name: format!("project-{order}"),
-            workspaces: vec![test_workspace()],
-            trees: Vec::new(),
-            active: 0,
-            secondary: None,
-            secondary_session: None,
-            tiled: false,
-            focus_secondary: false,
-            layout: LayoutMode::Full,
-            split_ratio: crate::restore::default_split_ratio(),
-            height_ratio: crate::restore::default_split_ratio(),
-            grid_sizes: Default::default(),
-            order,
-        };
-        let mut first = make_project(10);
-        first.repository = Some(crate::worktree::Repository {
-            root: "/repo".into(),
-            common_dir: "/repo/.git".into(),
-        });
-        first.trees.push(test_workspace().tree);
-        let second = make_project(20);
-        let local = View {
-            project: "/repo/.git".into(),
-            phase: Phase::Stopped,
-            active: None,
-            queue: Vec::new(),
-            environment: None,
-            error: None,
-        };
-        let external = View {
-            project: "/external/.git".into(),
-            phase: Phase::Blocked,
-            active: Some(check_entry("/external/owner", 71)),
-            queue: vec![check_entry("/external/queue", 72)],
-            environment: None,
-            error: Some("Cleanup unresolved".into()),
-        };
-        let mut stopped = external.clone();
-        stopped.project = "/stopped/.git".into();
-        stopped.phase = Phase::Stopped;
-        stopped.active = None;
-        stopped.queue.clear();
-        let checks = [local, external, stopped];
-        let inventory = |current: &Project, saved: &[Project]| {
-            let mut rows = Vec::new();
-            visit_resource_rows(current, saved, &checks, |row| {
-                rows.push(match row {
-                    ResourceRow::Project(project) => (0, project.order),
-                    ResourceRow::Tree(project, index, ..) => (1, project.order + index as u64),
-                    ResourceRow::Workspace(project, ..) => (2, project.order),
-                    ResourceRow::Check(Some(view)) => (3, u64::from(view.phase == Phase::Stopped)),
-                    ResourceRow::External(_) => (4, 0),
-                    ResourceRow::Owner(entry) => (5, entry.owner.session),
-                    ResourceRow::Queue(position, entry) => {
-                        (6 + position as u64, entry.owner.session)
-                    }
-                    ResourceRow::Blocked(_) => (8, 0),
-                    _ => panic!("unexpected resource row"),
-                })
-            });
-            rows
-        };
-        let before = inventory(&first, std::slice::from_ref(&second));
-        let after = inventory(&second, std::slice::from_ref(&first));
-        assert_eq!(before, after);
-        assert_eq!(
-            before,
-            [
-                (0, 10),
-                (3, 1),
-                (0, 20),
-                (4, 0),
-                (3, 0),
-                (5, 71),
-                (7, 72),
-                (8, 0)
-            ]
-        );
-        for width in [23, 37] {
-            let bounds = Rect::new(0, 0, width + 2, 3);
-            let area = Rect::new(1, 1, width, 1);
-            let mut buffer = Buffer::empty(bounds);
-            let mut hits = Vec::new();
-            draw_resource_row(
-                &mut buffer,
-                area,
-                ResourceRow::Tree(&first, 0, true, (None, None)),
-                None,
-                &mut hits,
-                Chrome::default(),
-            );
-            assert_eq!(hits.len(), 2);
-            assert!(matches!(
-                hits[0].action,
-                WorktreeHitAction::Open {
-                    project: 10,
-                    tree: 0
-                }
-            ));
-            assert!(matches!(
-                hits[1].action,
-                WorktreeHitAction::Remove {
-                    project: 10,
-                    tree: 0
-                }
-            ));
-            assert_eq!(hits[0].area.right(), hits[1].area.x);
-            assert_eq!(hits[1].area.right(), area.right());
-            assert_eq!(buffer[(0, 1)].symbol(), " ");
-            assert_eq!(buffer[(bounds.right() - 1, 1)].symbol(), " ");
-        }
-    }
-
-    #[test]
-    fn resource_checkouts_follow_check_ownership_even_without_live_panes() {
-        let mut owner = test_workspace().tree;
-        owner.path = "/repo/owner".into();
-        let mut queued = owner.clone();
-        queued.id = "queued".into();
-        queued.path = "/repo/queued".into();
-        let mut dormant = owner.clone();
-        dormant.id = "dormant".into();
-        dormant.path = "/repo/dormant".into();
-        let project = Project {
-            custom_name: false,
-            repository: Some(crate::worktree::Repository {
-                root: "/repo".into(),
-                common_dir: "/repo/.git".into(),
-            }),
-            name: "repo".into(),
-            workspaces: vec![test_workspace()],
-            trees: vec![owner, queued, dormant],
-            active: 0,
-            secondary: None,
-            secondary_session: None,
-            tiled: false,
-            focus_secondary: false,
-            layout: LayoutMode::Full,
-            split_ratio: crate::restore::default_split_ratio(),
-            height_ratio: crate::restore::default_split_ratio(),
-            grid_sizes: Default::default(),
-            order: 0,
-        };
-        let mut view = View {
-            project: "/repo/.git".into(),
-            phase: Phase::Active,
-            active: Some(check_entry("/repo/owner", 1)),
-            queue: vec![check_entry("/repo/queued", 2)],
-            environment: None,
-            error: None,
-        };
-        let visible = |view: &View| {
-            let mut paths = Vec::new();
-            visit_resource_rows(&project, &[], std::slice::from_ref(view), |row| {
-                if let ResourceRow::Tree(project, index, ..) = row {
-                    paths.push(project.trees[index].path.clone());
-                }
-            });
-            paths
-        };
-        assert_eq!(
-            visible(&view),
-            vec![Path::new("/repo/owner"), Path::new("/repo/queued")]
-        );
-        view.active = None;
-        assert_eq!(visible(&view), vec![Path::new("/repo/queued")]);
-        view.queue.clear();
-        view.phase = Phase::Stopped;
-        assert!(visible(&view).is_empty());
-    }
-
-    #[test]
-    fn resource_check_rows_clip_without_overwriting_neighbor_cells() {
-        let view = View {
-            project: "/repo/.git".into(),
-            phase: Phase::Blocked,
-            active: Some(check_entry("/repo/closed-tab", 1)),
-            queue: vec![check_entry("/repo/waiting", 2)],
-            environment: None,
-            error: Some("Conflict: 外部の環境 is still running\nfull detail".into()),
-        };
-        for width in [1, 2, 23, 37] {
-            let bounds = Rect::new(0, 0, width + 2, 3);
-            let area = Rect::new(1, 1, width, 1);
-            visit_check_rows(Some(&view), &mut |row| {
-                let mut buffer = Buffer::empty(bounds);
-                let mut hits = Vec::new();
-                draw_resource_row(&mut buffer, area, row, None, &mut hits, Chrome::default());
-                assert!(hits.is_empty());
-                for x in 0..bounds.width {
-                    assert_eq!(buffer[(x, 0)].symbol(), " ");
-                    assert_eq!(buffer[(x, 2)].symbol(), " ");
-                }
-                assert_eq!(buffer[(0, 1)].symbol(), " ");
-                assert_eq!(buffer[(bounds.right() - 1, 1)].symbol(), " ");
-            });
-        }
-    }
-
     fn test_workspace() -> Workspace {
         Workspace {
             instance: 1,
-            services: Default::default(),
             custom_name: None,
             tree: crate::worktree::Worktree {
                 id: "terminal:test".into(),
@@ -5068,7 +4243,7 @@ mod tests {
             for ratio in [0, 1, scale / 4, scale / 2, 3 * scale / 4, scale, u16::MAX] {
                 let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
                 assert_eq!(count, 2);
-                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size), panes[0]);
                 let [left, right] = panes.map(split_body);
                 assert_eq!(count, 2);
                 assert_eq!(panes[0].x, 0);
@@ -5114,7 +4289,7 @@ mod tests {
             ] {
                 let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
                 assert_eq!(count, 2);
-                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size), panes[0]);
                 let desired = u32::from(size.width) * u32::from(ratio);
                 let actual = u32::from(panes[0].width) * scale;
                 assert!(actual.abs_diff(desired) <= scale / 2);
@@ -5155,7 +4330,7 @@ mod tests {
                         assert_eq!((panes, count), baseline);
                         assert_eq!(count, 1);
                         if count == 1 {
-                            assert_eq!(panes, [terminal_area(size, 0), Rect::default()]);
+                            assert_eq!(panes, [terminal_area(size), Rect::default()]);
                         } else {
                             assert_eq!(count, 2);
                             assert_eq!(panes[0].width, size.width);
@@ -5286,8 +4461,7 @@ mod tests {
                     Size::new(76, 14),
                     6,
                 );
-                let message =
-                    confirmation_message(&Confirm::RemoveWorktree { tree: None }, panel.content);
+                let message = confirmation_message(&Confirm::RemoveWorktree, panel.content);
                 draw_confirmation(frame, panel, &message, &ink);
             })
             .unwrap();
@@ -5562,33 +4736,6 @@ mod tests {
     }
 
     #[test]
-    fn worktree_window_reserves_indicator_lines_and_clamps_the_scroll() {
-        // Everything fits: no indicators, and an offset has nothing to scroll.
-        assert_eq!(worktree_window(0, 5, 0), (0, 0, false, false));
-        assert_eq!(worktree_window(3, 5, 9), (0, 3, false, false));
-        assert_eq!(worktree_window(5, 5, 1), (0, 5, false, false));
-        // Ten rows in five lines: `↓` at the top of the list, both in the middle, `↑` at the end.
-        assert_eq!(worktree_window(10, 5, 0), (0, 4, false, true));
-        assert_eq!(worktree_window(10, 5, 3), (3, 3, true, true));
-        assert_eq!(worktree_window(10, 5, 6), (6, 4, true, false));
-        assert_eq!(worktree_window(10, 5, 99), (6, 4, true, false));
-        // Every row is reachable, and the lines always add up.
-        for total in 0..30 {
-            for capacity in 0..12 {
-                let mut seen = vec![false; total];
-                for scroll in 0..total + 2 {
-                    let (first, count, above, below) = worktree_window(total, capacity, scroll);
-                    assert!(first + count <= total);
-                    assert!(count + usize::from(above) + usize::from(below) <= capacity);
-                    seen[first..first + count].fill(true);
-                    assert_eq!(above, first > 0 && capacity >= 3 && total > capacity);
-                }
-                assert!(seen.iter().all(|&shown| shown) || capacity == 0);
-            }
-        }
-    }
-
-    #[test]
     fn tab_reveal_retargets_immediately_and_sleeps_when_settled() {
         let mut motion = TabMotion::default();
         let first = (2, 0, Some(0));
@@ -5686,7 +4833,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            app.remote_jobs.push(crate::overview::remote::RemoteJob {
+            app.remote_jobs.push(crate::app::RemoteJob {
                 device: format!("{:032x}", i + 1).parse().unwrap(),
                 id: format!("{:032x}", i + 100),
                 owner: host.into(),
@@ -5847,7 +4994,7 @@ mod tests {
         app.native_keys = true;
         let job = app.remote_jobs[0].clone();
         for id in 200..300 {
-            app.remote_jobs.push(crate::overview::remote::RemoteJob {
+            app.remote_jobs.push(crate::app::RemoteJob {
                 id: format!("{id:032x}"),
                 ..job.clone()
             });
@@ -6081,7 +5228,7 @@ mod tests {
         app.remote_jobs = ["codex · workbox / main", "codex · crit / main"]
             .into_iter()
             .enumerate()
-            .map(|(i, name)| crate::overview::RemoteJob {
+            .map(|(i, name)| crate::app::RemoteJob {
                 id: format!("{:032x}", i + 1),
                 description: Some(name.into()),
                 ..job.clone()
@@ -6102,7 +5249,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            app.remote_jobs.push(crate::overview::RemoteJob {
+            app.remote_jobs.push(crate::app::RemoteJob {
                 id: format!("{:032x}", i + 3),
                 description: Some(name.into()),
                 ..job.clone()
@@ -6127,7 +5274,7 @@ mod tests {
                 "Notes / API"
             ]
         );
-        app.remote_jobs.push(crate::overview::RemoteJob {
+        app.remote_jobs.push(crate::app::RemoteJob {
             id: format!("{:032x}", 8),
             description: Some("opencode · workbox / main".into()),
             ..job

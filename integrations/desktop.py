@@ -819,7 +819,7 @@ class Desktop:
                 count = hidden["count"]
                 if side == "chat_overflow":
                     caption = f"+{count}"
-                    destination = "chats on this device" if scope and scope["filtered"] else "All jobs"
+                    destination = "chats on this device" if scope and scope["filtered"] else "chats on all devices"
                     text = f"Open {destination} ({count} hidden)"
                 else:
                     caption = f"‹ {count}" if side == "before" else f"{count} ›"

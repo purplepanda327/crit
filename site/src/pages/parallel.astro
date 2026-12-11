@@ -93,7 +93,7 @@ const checkCommands = [
 interface LifecycleRow { event: string; keys?: string[]; command?: string; result: string }
 const lifecycle: LifecycleRow[] = [
   { event: 'Close a tab', keys: ['Ctrl+Shift+Q'], result: 'Choose Yes to close only, Yes, delete worktree to remove its checkout too, or No to cancel. No is selected by default; close-only keeps the checkout and agent chat history.' },
-  { event: 'Remove a worktree', keys: ['F1', 'F2'], result: 'Also available in the close-tab popup. Deletion refuses dirty, locked, or main worktrees and running Docker environments; the branch is kept. The popup shows progress or the refusal reason, and the tab closes only on success.' },
+  { event: 'Remove a worktree', keys: ['Ctrl+Shift+P'], result: 'Also available in the close-tab popup. Deletion refuses dirty, locked, or main worktrees and running Docker environments; the branch is kept. The popup shows progress or the refusal reason, and the tab closes only on success.' },
   { event: 'Exit Crit', keys: ['F10'], result: 'After you confirm, Crit stops its agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes stay.' },
   { event: 'Launch again', command: 'crit', result: 'Projects, worktrees, splits, focused panes and selected sessions reopen. Enabled agents resume their saved chats, including background tabs. Shells start fresh. Restoration never starts the checking runtime.' },
   { event: 'Reconnect', command: 'crit attach', result: 'Start or rejoin a persistent workspace through tmux. Ctrl+B then d detaches the terminal and keeps its processes running.' },
@@ -108,7 +108,7 @@ const steps = [
   },
   {
     title: 'Start it anywhere',
-    body: 'The first time, choose New terminal or open a folder. F4 opens your workspace dashboard. Subsequent launches restore your saved workspace.',
+    body: 'The first time, choose New terminal or open a folder. F2 opens the job offload picker. Subsequent launches restore your saved workspace.',
     command: 'crit',
   },
   {
@@ -219,7 +219,7 @@ const needs = [
             <li><h3>From the focused HEAD</h3><p>New worktrees start from the checkout in front of you, unless you name another base.</p></li>
             <li><h3>Beside the repository</h3><p>Checkouts live under <code>.crit-worktrees/</code> next to the repository, one directory per branch.</p></li>
             <li><h3>Open a new tab</h3><p>Keep the profile’s default program or change it with ←/→. Enter opens Home immediately. For a folder or worktree, choose the path or branch in the same panel. Esc goes back.</p></li>
-            <li><h3>Switching keeps things running</h3><p>F4 shows projects, workspaces and live pane previews. Use its tools to manage Compose services and checks, or press d to clean linked worktrees.</p></li>
+            <li><h3>Switching keeps things running</h3><p>Click a chat tab to return to its live terminal. Press F2 to move a chat to a paired device.</p></li>
           </ul>
           <ul class="pl-keys" aria-label="Lane shortcuts">
             {laneKeys.map(([key, action]) => <li><kbd>{key}</kbd><span>{action}</span></li>)}
@@ -262,7 +262,7 @@ const needs = [
             <p class="pl-num" aria-hidden="true">03</p>
             <p class="pl-kicker">Ask Crit</p>
             <h2 id="ask-title" class="pl-h2">Say it. Or steer it.</h2>
-            <p class="pl-lead">F1 opens Ask Crit, a small launcher that turns a sentence into one of Crit’s own actions. Press F2 inside it to pick those actions by hand; F2 alone groups live sessions, worktrees and check ownership across all this window’s projects. Nothing destructive happens without a yes.</p>
+            <p class="pl-lead">F1 opens Ask Crit, a small launcher that turns a sentence into one of Crit’s own actions. Press Ctrl+Shift+P to pick an action by hand. F2 opens the offload picker for active chats. Nothing destructive happens without a yes.</p>
           </header>
           <div class="pl-modes">
             <article class="pl-mode pl-mode-f1" aria-labelledby="f1-title">
@@ -283,9 +283,9 @@ const needs = [
               </ul>
             </article>
             <article class="pl-mode pl-mode-f2" aria-labelledby="f2-title">
-              <p class="pl-mode-key" aria-hidden="true">F2</p>
+              <p class="pl-mode-key" aria-hidden="true">Ctrl+Shift+P</p>
               <h3 id="f2-title">Manual controls</h3>
-              <p>Press Ctrl+Shift+P, or F2 inside Ask Crit, to search the command palette. Use Up/Down to select an action and Enter to run it.</p>
+              <p>Press Ctrl+Shift+P to search the command palette. Use Up/Down to select an action and Enter to run it.</p>
               <ol class="pl-menu" aria-label="Examples from the command palette">
                 {manualControls.map((item) => <li data-selected={item === 'New branch / worktree' ? '' : undefined}>{item}</li>)}
               </ol>
@@ -337,14 +337,14 @@ const needs = [
                 <dl class="pl-env">
                   {checkCommands.map(([command, meaning]) => <div><dt>{command}</dt><dd>{meaning}</dd></div>)}
                 </dl>
-                <p class="pl-env-note">F2 groups live agents, shells and checking runtimes across projects, independent of the selected tab. Idle live sessions and folders outside Git are included; exited panes are not. Click a session to focus its existing process. Live or uncertain checks without a local tab stay visible. This is an inventory, not sampled CPU/RAM usage. Manual turns stay pinned until release; native <code>crit_check</code> automatic turns release on agent completion or abort. Release manual turns in a finally block.</p>
+                <p class="pl-env-note">Choose Check environment status from the command palette to see the owner and queue. Manual turns stay pinned until release; native <code>crit_check</code> automatic turns release on agent completion or abort. Release manual turns in a finally block.</p>
               </div>
             </div>
           </div>
           <div class="pl-life-notes">
             <p>Managed checks use the resources available to Docker by default. A project can set <code>[checks].cpus</code>, <code>memory_mib</code>, or both. Crit divides each specified budget among running services and honors stricter limits in the Compose file.</p>
             <p>Checks use the owner’s mutable checkout and observe HEAD; neither observation nor acquiring a turn is an automatic check pass. Crit does not auto-merge, reset, make an extra validation worktree, or use an LLM coordinator.</p>
-            <p>F1 then F2 offers Compose start, stop, status and logs. Stop requires confirmation and retains data volumes; detached services survive closing Crit. Native Compose keeps your configuration, service users and Docker permissions unchanged. Managed checks create permitted missing bind directories as your host user, preserve <code>create_host_path: false</code>, and never change existing ownership. Retained anonymous volumes are not automatically reused; choose named volumes for persistent data.</p>
+            <p>Ctrl+Shift+P offers Compose start, stop, status and logs. Stop requires confirmation and retains data volumes; detached services survive closing Crit. Native Compose keeps your configuration, service users and Docker permissions unchanged. Managed checks create permitted missing bind directories as your host user, preserve <code>create_host_path: false</code>, and never change existing ownership. Retained anonymous volumes are not automatically reused; choose named volumes for persistent data.</p>
             <p><code>crit artifacts</code> maps temporary files, the saved workspace, check state and integrations without a disk scan. <code>crit sandbox status</code> measures usage; <code>crit sandbox clean</code> protects open and recently used workspace scratch. <code>clean --all</code> requires every window using that sandbox to close, preserves unmarked directories and reports failures. Chats, source checkouts and Docker data are not scratch-cleaned.</p>
             <p>Projects without Compose configuration use the same exclusive FIFO turn, guardian cleanup and supervised <code>crit check exec</code>, with an empty service list and no Docker dependency. Native checks still use the real project lock. Malformed configuration fails closed rather than opting into native mode; removing Compose configuration does not skip cleanup of previously managed resources.</p>
           </div>

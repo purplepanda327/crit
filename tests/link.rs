@@ -775,7 +775,7 @@ impl Drop for Window {
     }
 }
 
-fn seed_dashboard_agent(profile: &Profile, project: &str) {
+fn seed_local_chat(profile: &Profile, project: &str) {
     fs::create_dir_all(profile.config.join("crit")).unwrap();
     seed_idle_claude(
         profile,
@@ -789,38 +789,33 @@ fn seed_dashboard_agent(profile: &Profile, project: &str) {
 }
 
 #[test]
-fn all_jobs_works_without_pairing_and_focuses_the_local_agent() {
+fn offload_lists_the_local_chat_and_explains_when_no_device_is_paired() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
-    seed_dashboard_agent(&local, "local-project");
+    seed_local_chat(&local, "local-project");
     fs::write(local.config.join("crit/device-name"), "MacBook\n").unwrap();
 
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
     assert!(!Window::top_row(window.screen.screen()).contains("All ▾"));
-    let dashboard = window.drive(b"\x1bOS", "Workspace overview");
-    let tabs = dashboard
-        .lines()
-        .find(|line| line.contains("Local─"))
-        .unwrap();
-    assert_eq!(tabs.trim().trim_end_matches('─'), "Local");
-    window.drive(b"a", " · personal · idle");
-    let all = window.drive(b"\x1b[H", "Enter focus");
-    assert!(all.contains("Crit UI on MacBook"), "{all}");
-    assert_eq!(all.matches("MacBook · personal · idle").count(), 1);
-    assert!(all.contains("claude · local-project"), "{all}");
-    window.drive(b"\rprobe\r", "local reply #1: probe");
+    let picker = window.drive(b"\x1bOQ", "Pair a device");
+    assert!(
+        picker.contains("Offload jobs")
+            && picker.contains("claude · local-project / terminal · MacBook"),
+        "{picker}"
+    );
+    window.drive(b"\x1bOQprintf local-%s ready\r", "local-ready");
 }
 
 #[test]
-fn all_jobs_shows_paired_devices_without_agent_jobs() {
+fn offload_empty_state_updates_when_devices_pair_without_agent_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
     local.ok(&["init"]);
     Window::seed(&local, "local-project", "shell");
     let mut window = Window::open(&local);
     window.drive(b"", "LOCAL_SHELL>");
-    window.drive(b"\x1bOSa", "No agent jobs.");
+    window.drive(b"\x1bOQ", "Pair a device to offload a chat.");
 
     let linux = Profile::new(temp.path(), "linux");
     let workbox = Profile::new(temp.path(), "workbox");
@@ -828,16 +823,17 @@ fn all_jobs_shows_paired_devices_without_agent_jobs() {
     workbox.ok(&["init", "--work"]);
     pair(&linux, &local, "MacBook", "Linux");
     pair(&local, &workbox, "Workbox", "MacBook");
-    let all = window.drive_within(b"", "Workbox · work · no jobs", Duration::from_secs(10));
-    assert!(all.contains("Linux · personal · offline"), "{all}");
-    let selected = window.drive(b"\x1b[F", "Paired device: Workbox");
-    assert!(selected.contains("Status only."), "{selected}");
-    assert!(!selected.contains("Crit ID:"), "{selected}");
-    assert!(!selected.contains("Enter open"), "{selected}");
-    window.drive(b"\rma", "Local─Workbox─Linux");
-    window.drive(b"]", "Workbox · work · no jobs");
-    window.drive(b"]", "Linux · personal · offline");
-    window.drive(b"]", "Projects");
+    window.drive_within(b"", "No active chats", Duration::from_secs(10));
+    window.drive(b"\x1b", "LOCAL_SHELL>");
+    window.drive(
+        b"\x1b[112;6uFilter chats by device\r",
+        "Filter chats by device",
+    );
+    let peers = window.drive(b"", "Workbox");
+    assert!(
+        peers.contains("Linux") && peers.contains("offline"),
+        "{peers}"
+    );
 }
 
 #[test]
@@ -853,7 +849,7 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     pair(&mac, &workbox, "Workbox", "Mac");
     Window::seed(&linux, "linux-project", "claude");
     Window::seed(&workbox, "work-project", "opencode");
-    seed_dashboard_agent(&mac, "mac-project");
+    seed_local_chat(&mac, "mac-project");
 
     let mut linux_window = Window::open(&linux);
     linux_window.drive(b"", "claude pane ready");
@@ -863,38 +859,21 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     mac_window.drive(b"", "LOCAL_SHELL>");
     await_status(&mac, "Linux · running");
     await_status(&mac, "Workbox · running");
-    mac_window.drive(b"\x1bOS", "Workspace overview");
-    mac_window.drive(b"", "Local─Workbox─Linux");
-    let work = mac_window.drive(b"]", "Workbox · running · opencode · work-project");
-    assert!(!work.contains("Linux · running"));
-    mac_window.drive(b"[", "Projects");
-    let personal = mac_window.drive(b"[", "Linux · running · claude · linux-project");
-    assert!(!personal.contains("Workbox · running"));
-    let work = mac_window.drive(b"[", "Workbox · running · opencode · work-project");
-    assert!(!work.contains("Linux · running"));
-    let personal = mac_window.drive(b"]", "Linux · running · claude · linux-project");
-    assert!(!personal.contains("Workbox · running"));
-
-    let all = mac_window.drive(b"a", "claude · mac-project");
-    assert!(all.contains("Crit UI on "), "{all}");
-    assert!(all.contains("Linux · personal · running"), "{all}");
-    assert!(all.contains("Workbox · work · running"), "{all}");
-    let work = mac_window.drive(
-        b"\x1b[F",
-        "Status only. Chat and terminal stay on the execution host.",
+    mac_window.drive(b"\x1bOQ", "claude · mac-project");
+    let jobs = mac_window.drive(b"", "opencode · work-project / terminal · Workbox");
+    assert!(
+        jobs.contains("claude · linux-project / terminal · Linux") && jobs.contains("Offload here"),
+        "{jobs}"
     );
-    assert!(!work.contains("Enter open"), "{work}");
-    mac_window.drive(b"\rma", "Linux · running · claude · linux-project");
+    mac_window.click_text("opencode · work-project / terminal · Workbox");
+    mac_window.drive(b"", "Status only");
+    mac_window.drive(b"\r", "Offload jobs");
 
-    // A Work UI may see personal activity from its peer, but it must not attach a terminal.
     await_status(&workbox, "Mac · idle");
-    work_window.drive(b"\x1bOSa", "Mac · personal · idle");
-    let personal = work_window.drive(
-        b"\x1b[F",
-        "Status only. Chat and terminal stay on the execution host.",
-    );
-    assert!(!personal.contains("Enter open"), "{personal}");
-    work_window.drive(b"\rma", "Workspace overview");
+    work_window.drive(b"\x1bOQ", "claude · mac-project / terminal · Mac");
+    work_window.click_text("claude · mac-project / terminal · Mac");
+    work_window.drive(b"", "Status only");
+    work_window.send(b"\r\x1b");
 
     let read_linux_id = |state: &str| {
         let row = format!("Linux · {state}");
@@ -910,17 +889,22 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     };
     let id = read_linux_id("running");
     linux_window.confirm_exit(b"\x1b[21~", "Exit Crit");
-    mac_window.drive(b"", "Linux · stopped · claude · linux-project");
+    mac_window.wait_for_frame(
+        b"",
+        "stopped chat removed from offload",
+        Duration::from_secs(10),
+        |screen| {
+            (!screen
+                .contents()
+                .contains("claude · linux-project / terminal · Linux"))
+            .then_some(())
+        },
+    );
     assert_eq!(read_linux_id("stopped"), id);
     let mut linux_window = Window::open(&linux);
     linux_window.drive(b"", "claude pane ready");
-    mac_window.drive(b"", "Linux · running · claude · linux-project");
+    mac_window.drive(b"", "claude · linux-project / terminal · Linux");
     assert_eq!(read_linux_id("running"), id);
-
-    mac_window.drive(b"j", &format!("Crit ID: {id}"));
-    mac_window.drive(b"[j", "▎ Workbox · running");
-    // Work rows neither open terminals nor move jobs; the overview still takes navigation.
-    mac_window.drive(b"\rm]", "Linux · running · claude · linux-project");
     mac_window.drive(b"\x1b", "LOCAL_SHELL>");
     mac_window.drive(b"printf 'same local pane\\n'\r", "\n  same local pane");
 
@@ -1184,23 +1168,12 @@ while IFS= read -r text; do printf 'process %s received [%s]\n' "$$" "$text"; do
     await_status(&linux, &format!("  Mac: {}", destination.display()));
 
     owner.drive(b"unfinished", "unfinished");
-    owner.drive(b"\x1bOS", "Workspace overview");
-    owner.drive(b"m", "OpenCode chats cannot be moved yet");
-    owner.drive(b"\r", "Workspace overview");
-    owner.wait_for_frame(
-        b"\x1b",
-        "active OpenCode pane",
-        Duration::from_secs(5),
-        |screen| {
-            let text = screen.contents();
-            (text.contains("OpenCode ready") && !text.contains("Workspace overview")).then_some(())
-        },
-    );
+    owner.drive(b"\x1bOQ", "OpenCode chats cannot be moved yet");
+    owner.drive(b"\r", "OpenCode chats cannot be moved yet");
+    owner.send(b"\r\x1b");
     let patience = Duration::from_secs(20);
-    other.drive(b"\x1bOS", "Workspace overview");
-    other.drive(b"]", "Linux · idle · opencode");
-    other.drive(b"j", "m moves the job here");
-    other.drive(b"m", "Move this job from Linux to this device?");
+    other.drive(b"\x1bOQ", "Offload here");
+    other.drive(b"\x1b[F\r", "Move this job from Linux to this device?");
     other.drive_within(b"y", "OpenCode chats cannot be moved yet", patience);
     owner.drive(
         b" draft\r",
@@ -1496,11 +1469,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     assert_eq!(top.matches("Audit").count(), 1, "{top}");
     assert!(!top.contains("Build"), "{top}");
     viewer.click_top("Audit");
-    viewer.drive(
-        b"",
-        "Status only. Chat and terminal stay on the execution host.",
-    );
-    viewer.drive(b"\rqwork-filter\r", "linux reply #4: work-filter");
+    viewer.drive(b"", "Chat and terminal stay on the execution host");
+    viewer.drive(b"\rwork-filter\r", "linux reply #4: work-filter");
 
     viewer.click_top("Workbox ▾");
     viewer.drive(b"", "Filter chats by device");
@@ -1541,8 +1511,8 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     viewer.drive(b"", "claude ready on mac");
 
     viewer.click_top(work_title);
-    viewer.drive(b"", "All jobs");
-    viewer.drive(b"\rmqprotected\r", "mac reply #1: protected");
+    viewer.drive(b"", "Chat and terminal stay on the execution host");
+    viewer.drive(b"\rprotected\r", "mac reply #1: protected");
     work_host.drive(b"still-running\r", "workbox reply #1: still-running");
 
     viewer.resize(36);
@@ -1552,8 +1522,12 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
             ["+1", "+2"].into_iter().find(|marker| top.contains(marker))
         });
     viewer.click_top(overflow);
-    viewer.drive(b"", "All jobs");
-    viewer.drive(b"qunchanged\r", "mac reply #2: unchanged");
+    viewer.drive(b"", "Chats");
+    viewer.send(b"\x1b");
+    viewer.wait_for_frame(b"", "closed chat list", patience, |screen| {
+        (!screen.contents().contains("↑↓ choose")).then_some(())
+    });
+    viewer.drive(b"unchanged\r", "mac reply #2: unchanged");
     viewer.resize(160);
     top_with(&mut viewer, "Build API @ Linux");
     viewer.click_top("Build API @ Linux");
@@ -2108,10 +2082,11 @@ fn paired_windows_start_interactive_jobs_on_either_host_and_reopen_without_resta
     await_status(&linux, "Mac · idle");
     let mut linux_window = Window::open(&linux);
     linux_window.drive(b"", "LOCAL_SHELL>");
-    linux_window.drive(b"\x1bOS", "Workspace overview");
-    linux_window.drive(b"a", "Mac · personal · idle");
-    linux_window.drive(b"\x1b[F", "Enter opens its terminal here");
-    linux_window.drive_within(b"\r", "mac reply #1: from-linux", patience);
+    linux_window.wait_for_frame(b"", "Mac chat on the top row", patience, |screen| {
+        Window::top_row(screen).contains("Mac:").then_some(())
+    });
+    linux_window.click_top("Mac:");
+    linux_window.drive_within(b"", "mac reply #1: from-linux", patience);
     linux_window.drive(b"after-reopen\r", "mac reply #2: after-reopen");
     assert_eq!(launches(&mac), first_launch);
     assert!(launches(&linux).is_empty());
@@ -2226,13 +2201,9 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     await_status(&linux, &format!("  Mac: {}", mac_checkout.display()));
     await_status(&mac, "Linux · idle");
 
-    // Bring the selected Linux chat here from All jobs, including the confirmation by mouse.
-    mac_window.drive(b"\x1bOS", "Workspace overview");
-    mac_window.drive(b"a", "All jobs ·");
-    mac_window.drive_within(b"", "Draft", patience);
-    mac_window.click_text("Draft");
-    mac_window.drive(b"", "m Offload here");
-    mac_window.click_text("m Offload here");
+    // Request the selected Linux chat and confirm by mouse.
+    mac_window.drive(b"\x1bOQ", "Offload here");
+    mac_window.click_text("Draft · Linux");
     mac_window.drive(b"", "Move this job from Linux to this device?");
     mac_window.click_text("y confirm");
     mac_window.drive_within(b"", "Linux is moving the job here", patience);
@@ -2256,17 +2227,9 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     fs::write(mac_checkout.join("draft.txt"), "new file\n").unwrap();
     fs::write(mac_checkout.join(".gitignore"), "build-cache\n").unwrap();
     fs::write(mac_checkout.join("build-cache"), "local cache\n").unwrap();
-    mac_window.drive(b"\r\x1bOS", "Workspace overview");
-    mac_window.drive(b"a", "All jobs ·");
+    mac_window.drive(b"\r\x1bOQ", "Offload jobs");
     mac_window.drive_within(b"", "Draft (inherited)", patience);
-    mac_window.click_text("Draft (inherited)");
-    mac_window.wait_for_frame(b"", "selected inherited chat", patience, |screen| {
-        screen
-            .rows(0, screen.size().1)
-            .any(|row| row.trim_start().starts_with('▎') && row.contains("Draft (inherited)"))
-            .then_some(())
-    });
-    mac_window.click_text("m Offload…");
+    mac_window.click_text("Draft (inherited) ·");
     mac_window.drive(b"", "Move Draft (inherited) to which device?");
     mac_window.click_text("▎ Linux");
     mac_window.drive(b"", "Enter offload");

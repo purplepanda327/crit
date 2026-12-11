@@ -2,7 +2,7 @@
 /**
  * Illustrative rendering of Crit's F1 launcher. Strings follow the real
  * dialog: the heading, model line, example prompts, the `›` input line and
- * the footer. In manual mode it shows the F2 list instead.
+ * the footer. In manual mode it shows the command palette instead.
  */
 interface Props {
   mode?: 'ask' | 'manual';
@@ -29,7 +29,7 @@ const examples = [
 ];
 ---
 <div class="lx" data-mode={mode}>
-  <div class="lx-title"><span>{mode === 'ask' ? 'Ask Crit' : 'Manual controls'}</span><span class="lx-key">{mode === 'ask' ? 'F1' : 'F1 then F2'}</span></div>
+  <div class="lx-title"><span>{mode === 'ask' ? 'Ask Crit' : 'Manual controls'}</span><span class="lx-key">{mode === 'ask' ? 'F1' : 'Ctrl+Shift+P'}</span></div>
   {mode === 'ask' ? (
     <div class="lx-body">
       <p class="lx-lead">Describe what you want. Crit handles the workspace.</p>
@@ -41,7 +41,7 @@ const examples = [
       )}
       <p class="lx-input"><span class="lx-glyph" aria-hidden="true">› </span>{input}<span class="lx-cursor" aria-hidden="true" /></p>
       <p class="lx-muted">{status}</p>
-      <p class="lx-muted lx-foot">Enter send · Esc cancel · Ctrl+U clear · F2 manual controls</p>
+      <p class="lx-muted lx-foot">Enter send · Esc cancel · Ctrl+U clear · Ctrl+Shift+P manual controls</p>
     </div>
   ) : (
     <div class="lx-body">

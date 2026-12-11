@@ -1150,7 +1150,6 @@ impl App {
             sessions,
             viewers,
             name,
-            back: None,
         });
     }
 
@@ -1249,13 +1248,12 @@ impl App {
                     sessions,
                     viewers,
                     empty_tabs,
-                    back,
                     ..
                 }) if sessions.contains(&session) => {
                     sessions.retain(|&id| id != session);
                     viewers.retain(|viewer| viewer.session != session);
                     if sessions.is_empty() && empty_tabs.is_empty() {
-                        self.modal = back.take().map(Modal::Overview);
+                        self.modal = None;
                     }
                 }
                 _ => {}
@@ -1271,17 +1269,25 @@ impl App {
         &self,
         device: &DeviceId,
         job: &JobId,
-    ) -> std::result::Result<&crate::overview::RemoteJob, ViewerUnavailable> {
+    ) -> std::result::Result<&RemoteJob, ViewerUnavailable> {
+        let row = self
+            .remote_jobs
+            .iter()
+            .find(|row| row.device == *device && row.id == job.as_str());
+        self.check_viewer_access(device, row)
+    }
+
+    pub(super) fn check_viewer_access<'a>(
+        &self,
+        device: &DeviceId,
+        row: Option<&'a RemoteJob>,
+    ) -> std::result::Result<&'a RemoteJob, ViewerUnavailable> {
         let peer = self
             .chat_strip
             .peers
             .iter()
             .find(|peer| peer.id == *device)
             .ok_or(ViewerUnavailable::Unpaired)?;
-        let row = self
-            .remote_jobs
-            .iter()
-            .find(|row| row.device == *device && row.id == job.as_str());
         if !peer.reachable || row.is_some_and(|r| !r.reachable) {
             return Err(ViewerUnavailable::Offline);
         }
@@ -1345,11 +1351,10 @@ impl App {
             Some(details) => details,
             None => {
                 let Ok(listed) = available else {
-                    // Status-only rows open the device's information.
-                    self.modal = Some(Modal::Overview(crate::overview::Overview::open_all(
-                        self,
-                        Some((Some(device), job)),
-                    )));
+                    self.show_alert(
+                        "Status only",
+                        "Chat and terminal stay on the execution host for this pairing.",
+                    );
                     return Ok(());
                 };
                 (
@@ -1421,7 +1426,7 @@ impl App {
         Ok(())
     }
 
-    /// Opens the terminal of a linked job, which F4 lists by its Crit ID, in the focused tab.
+    /// Opens the terminal of a linked job, identified by its Crit ID, in the focused tab.
     pub(super) fn view_job(&mut self, device: &DeviceId, id: &str) -> Result<()> {
         self.open_view((None, self.focused_index()), device, &id.parse()?, None)
     }
@@ -1471,14 +1476,18 @@ impl App {
     }
 
     /// Asks the device that owns a linked job to move it here.
-    pub(super) fn fetch_job(&mut self, device: &DeviceId, owner: &str, job: &JobId) -> Result<()> {
+    pub(super) fn fetch_job(&mut self, device: &DeviceId, job: &JobId) -> Result<()> {
+        let row = self
+            .viewer_job(device, job)
+            .map_err(|reason| anyhow::anyhow!("{}", reason.label()))?;
+        let owner = row.owner.clone();
         let request = self.requests()?.fetch(device, job)?;
         self.link_requests.insert(
             request,
             Pending {
                 host: Host {
                     device: device.clone(),
-                    label: owner.to_owned(),
+                    label: owner,
                     reachable: true,
                     capacity: None,
                 },
@@ -1495,7 +1504,6 @@ impl App {
     fn show_remote_launch(&mut self, token: u64, program: AgentKind, host: &Host, text: &str) {
         if matches!(&self.modal, Some(Modal::NewTab(picker)) if picker.opening == Some(token)) {
             self.modal = None;
-            self.tool_dialog = None;
         }
         // The job runs there and is used from here. An older Crit names no job.
         let description = format!("{} · {}", program.as_str(), self.project.name);
@@ -1592,7 +1600,6 @@ impl App {
             || matches!(&self.modal, Some(Modal::Find(find)) if find.session == session)
         {
             self.modal = None;
-            self.tool_dialog = None;
         }
         let Some((slot, workspace, index)) = self.find_session(session) else {
             return;
@@ -1629,7 +1636,7 @@ impl App {
             self.show_alert(
                 TITLE,
                 format!(
-                    "The session now runs on {}. Select its device tab in F4.",
+                    "The session now runs on {}. Select its chat in the top row.",
                     host.label
                 ),
             );
@@ -1653,7 +1660,7 @@ impl App {
                     self.show_remote_launch(token, program, &host, job.as_str());
                 } else {
                     self.launch_failed(token, &host.label,
-                        "Start is unconfirmed. Check All jobs when the device reconnects.");
+                        "Start is unconfirmed. Check the chat list when the device reconnects.");
                 }
             }
             Purpose::Moved {

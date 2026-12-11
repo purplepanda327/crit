@@ -21,7 +21,6 @@ mod kitty;
 mod link;
 mod native_chat;
 mod outer_keys;
-mod overview;
 mod platform;
 mod program_status;
 mod restore;
@@ -87,27 +86,16 @@ Esc goes back one screen and closes the launcher from the destination list.
 In the folder picker, type to filter or enter a path. Page Up and Page Down
 move by one visible page, and Enter opens the highlighted match or explicit path.
 Click a workspace tab or choose Switch project from the ⋯ menu.
-F4 opens the dashboard. Browse projects, workspaces, and live terminal previews.
-Press t or Tab for Tools. Left and Right switch between Workspace, Services,
-Checks, and Crit. Enter runs the selected tool. Services discovers this folder's
-Docker Compose services on demand, with status, ports, logs, and start/stop
-controls. Crit → All commands opens the full searchable command list.
-In wide windows, v switches between a single sidebar and separate project and
-workspace columns. Press p to toggle the live preview or ? for dashboard help.
-Use x to close a Crit item or d to clean linked Git worktrees in the selected
-project. Esc goes back, and F4 closes the dashboard. Ctrl+Shift+P searches
-Crit commands, including Tile open panes, Rename and Next pane needing attention.
-Drag a divider to resize split and tiled panes, F4 panels, or the Resources sidebar.
-In F4, press z, Tab to a divider and use the arrow keys. 0 resets that divider.
+F2 opens Offload jobs. Select a chat on this device to choose its destination.
+Select a chat on a paired device to bring it here. Esc closes the picker.
+Ctrl+Shift+P searches commands, including Clean linked worktrees and Rename.
+Drag a divider to resize split and tiled panes.
 Resize a dialog from its lower-right corner or with Alt+Shift+arrows.
 F6 zooms or restores a pane. Ctrl+Shift+F searches its screen and scrollback.
 Run crit desktop for Crit's graphical window. In a terminal, Crit can join a local
 Rex server using Rex Rune, or keep a workspace in tmux. Closing a
 Rex Rune window or detaching tmux (Ctrl+B then d) leaves its agents running.
 Run crit resume to reconnect, or crit detach to disconnect this profile's clients.
-F2 opens global resources on the right: live sessions and checking runtimes
-grouped by project, independent of the selected tab. Click a session to focus
-it without restarting it. Only checkouts with live panes or checking ownership appear.
 Ctrl+Shift+, or . opens a split picker:
 New worktree creates a separate checkout; Split terminal opens a shell in the
 same folder. Open inactive checkouts through the existing-worktree picker.
@@ -137,9 +125,7 @@ LINKED ENVIRONMENTS
   The top row starts on All devices. Click its device selector or run “Filter
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
   Click a chat to use it on its host. Work pairings default to job status.
-  +N shows more chats. F4 shows Local and the names of directly paired
-  devices. Use [ and ] to switch devices, or a to list all jobs. Select a chat
-  and click Offload to choose its next host, or Offload here to bring it here.
+  +N shows more chats from the selected device filter. F2 opens Offload jobs.
 
   Use crit setup profile personal or crit setup profile work once per OS login.
   From a matching login, crit link connect SSH_DEST establishes and checks a
@@ -188,8 +174,8 @@ LINKED ENVIRONMENTS
   prompt and footer to that window as it resizes.
   Confirm Ctrl+Shift+W or Ctrl+Shift+Q on a live linked tab to end the chat
   on its host. Quitting the viewing window or losing SSH leaves the chat
-  running there. In F4, choose its device, select the job and press Enter.
-  In F4, select an idle chat and press m to move its checkout, results and
+  running there. Select its chat tab to reconnect. In F2, select an idle chat
+  and a destination to move its checkout and saved
   conversation. F10 then m hands eligible jobs to an awake peer before quitting.
   Crit also tries an orderly handoff on SIGTERM. An (inherited) job keeps its
   ID. If the owner disappears before releasing it, Crit waits for that owner.
@@ -198,7 +184,7 @@ LINKED ENVIRONMENTS
 ASK CRIT
   F1 opens a natural-language launcher using anthropic/claude-haiku-5-5,
   through your authenticated OMP installation when OMP is enabled. Local
-  settings and the F2 manual controls are available in every profile.
+  settings and the command palette are available in every profile.
   The natural-language launcher is separate from the
   coding agents: no tools, extensions, skills, rules, or persistent session.
   Examples: \"Start a branch for login fixes in a separate worktree\",
@@ -214,7 +200,7 @@ ASK CRIT
   Only supported Crit actions and known destinations can execute, never
   model-generated shell commands. Destructive actions still need confirmation.
   Errors remain visible without executing a guessed action or fallback model.
-  Ctrl+Shift+P or F2 inside the launcher opens the command palette.
+  Ctrl+Shift+P opens the command palette.
   Type to filter manual controls, use Up/Down to select, and press Enter.
 
 APPEARANCE
@@ -244,7 +230,7 @@ APPEARANCE
   siblings running. The active tab label turns bold as its left marker fades in.
   When terminal colors are available, the highlight expands from that marker.
   Narrow windows tighten the spacing. Click an arrow at either end of the
-  row to bring the next hidden view into focus. F4 opens the overview.
+  row to bring the next hidden view into focus.
   The ⋯ menu opens commands and + opens a new tab. When pane key routing is
   enabled, the strip shows “Pane keys”. Click it or press F12 to return to Crit shortcuts.
   Scroll back with the mouse wheel to review terminal history.
@@ -277,7 +263,6 @@ AGENT SCHEDULING
   panes run at lower CPU priority, so interactive applications get preference
   under contention and agents can use idle cores. Linux also batches their
   timer wakeups. Shells and linked viewers inherit normal window scheduling.
-  F3 changes the priority of future agent launches and saves the preference.
   The old --agent-cpu PERCENT option selects background priority for compatibility.
 
 SCRATCH SPACE
@@ -305,7 +290,7 @@ SCRATCH SPACE
   the system (systemd-tmpfiles).
   crit artifacts gives a quick map of temporary files, saved workspace,
   check state and installed integrations, without scanning their contents.
-  F1 then F2 also offers Show Crit artifact locations.
+  Ctrl+Shift+P also offers Show Crit artifact locations.
   crit sandbox status shows readable workspace paths and disk usage.
   crit sandbox clean runs a pass now; --all requires every Crit window
   using the sandbox to be closed. Unmarked workspace-like directories are
@@ -439,8 +424,8 @@ PROJECTS
   Branch labels refresh automatically after git switch, checkout, or branch rename,
   including background tabs. Detached checkouts are labeled detached HEAD.
   From an ordinary folder, use New tab → Open folder to open a Git project.
-  Git worktrees and shared check environments require a Git project. F4
-  Services can manage an ordinary folder with its own Docker Compose file.
+  Git worktrees and shared check environments require a Git project. Compose commands
+  can manage an ordinary folder with its own Docker Compose file.
   New worktrees use the focused checkout's current HEAD, not another project.
   Esc cancels pending project opens and worktree listings; late results
   cannot reopen canceled dialogs or replace newer ones. Failed worktree creation
@@ -456,47 +441,18 @@ PROJECTS
   Terminal splits stay attached to their original session pair. Ctrl+Tab and
   tab clicks never replace either peer: unrelated tabs show their own layout,
   and returning to either member restores the pair, orientation, and ratio.
-  F2 shows only checkouts with live panes or check owners/queue entries.
-  Use the existing-worktree picker for inactive checkouts; 🗑 deletes a shown checkout.
+  Use the existing-worktree picker for inactive checkouts.
   Returning a split to full width keeps the focused session and unpairs it.
   Saved terminal splits, including inactive ones, reopen both sessions in the
   same workspace; the visible split also restores its focus and ratio.
   Saved projects, worktrees, splits, focused panes and selected sessions reopen.
 
-RESOURCES AND WORKTREES (F2)
-  F2 toggles a global pane on the right, independent of the selected project
-  or tab. All live agent and shell sessions in this window are grouped by
-  project and worktree, in project opening order. Idle processes still count;
-  exited panes do not. Terminal-only folders are included.
-  Click a session to focus its existing process, a project to return to it,
-  or an active checkout to focus it. Dormant registered checkouts are omitted;
-  open them through the existing-worktree picker. Click × or press F2 to close
-  the pane. Keyboard focus stays in the terminal while it is open.
-  In pane key mode F2 goes to the terminal like every key except F12;
-  Ask Crit keeps F2 for manual controls.
-  Windows narrower than 60 columns hide the pane and give the terminal its full
-  width. Drag the pane’s left edge to adjust its width. Crit remembers this
-  width the next time you open Resources and leaves the terminal at least
-  34 columns.
-  The list is live: session changes appear with the next frame. Git metadata
-  for every open project is checked each second (every 10 seconds unfocused)
-  and refreshed when changed, with a 30-second safety refresh.
-  Each row shows the branch (detached HEAD when there is none) and markers:
-  ● a tab is open, main, locked, missing (checkout deleted outside Git; it
-  cannot be opened). The focused tab's row is highlighted. Scroll with the
-  wheel over the pane, or click Previous or Next to move a page at a time.
-  Each project's check summary names its phase, owner branch and queue count,
-  including live/uncertain check projects without a local open tab. Owner and
-  Q1/Q2 markers follow registered worktrees even without open tabs.
-  Starting/stopping are transitions; blocked means cleanup or startup needs
-  attention. Check environment status shows its error. Not requested describes
-  Crit's ownership, not the state of any external Docker stack.
-  This is a live process/runtime inventory, not sampled CPU or RAM telemetry.
-  🗑 at the end of a row asks for confirmation, then deletes the checkout under
-  the same rules as Close tab, Yes, delete worktree: it must be clean, unlocked
-  and not the main checkout, with no active/uncertain checking use. The branch
-  stays, ignored files go with the checkout, and all its instance tabs close. Dimmed 🗑
-  cells (main, locked) only explain why that checkout cannot be deleted.
+OFFLOAD JOBS (F2)
+  The picker lists active chats with their execution host. Use Up/Down and
+  Enter, or click a chat. A local chat opens the destination picker. A remote
+  chat asks for confirmation before its host sends the checkout and conversation.
+  Each pairing's work permissions apply. F2 or Esc returns to the terminal.
+  In pane key mode F2 is sent to the terminal. F12 changes key routing.
 
 RESTORE
   crit resume reconnects to the live workspace or opens the saved workspace.
@@ -545,11 +501,8 @@ PROJECT SERVICES
     crit compose exec SERVICE sh
     crit compose down
   Docker's environment, project configuration, terminal and exit status stay
-  intact. In F4, select a workspace and open Tools → Services to see individual
-  services, their state and published ports. Enter on a service offers logs,
-  start, stop and available endpoints. Dashboard actions use the Compose file
-  in the selected workspace. The command palette also offers project-wide
-  start, stop, status and logs for the focused folder.
+  intact. The command palette offers project-wide start, stop, status and logs
+  for the focused folder.
   Stop asks for confirmation; it does not add --volumes. Detached services
   remain running when Crit closes until you stop them.
   Crit does not elevate privileges, change Docker socket permissions, or

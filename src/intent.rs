@@ -80,22 +80,20 @@ pub enum Command {
     NewSession,
     NewTab,
     AskCrit,
-    #[serde(alias = "toggle_agent_cpu")]
-    ToggleAgentPriority,
     SplitVertical,
     SplitHorizontal,
     FullWidth,
     Balance,
     SwapPanes,
     NextAttention,
-    Overview,
+    OffloadJobs,
     Tile,
     Find,
     Zoom,
     Rename,
     FilterChats,
     MoveSession,
-    Worktrees,
+    CleanWorktrees,
     ComposeUp,
     ComposeDown,
     ComposeStatus,
@@ -154,7 +152,7 @@ Creating or starting a branch ALWAYS means a separate worktree in the active pro
 
 For ordinary project services use compose_up (docker compose up --detach), compose_down (confirmed docker compose down, preserving volumes), compose_status, or compose_logs. These use the focused folder's unmodified Compose configuration, work without Git, and never require a shared check turn. A request to start Docker or Compose is compose_up, not request_check. For an explicit shared-checking request, check_status reports the host's capability. Use the other shared-checking commands only if listed. artifacts shows where Crit keeps this folder's scratch, saved state, integrations and checkouts without deleting anything.
 
-For open/create_worktree, agent MUST remain null unless the user explicitly chooses a program from enabled_agents; Crit applies default_agent itself. For a new session with an explicitly chosen agent use session. For a new session without an agent choice use command new_session. Starting a coding agent is not requesting the shared check environment. Each Git project has one exclusive FIFO check turn, acquired only on request; request_check queues the focused pane/worktree, release_check releases its turn or queued request, rebuild_check rebuilds the current owner's services without losing its place, check_status shows owner/queue/errors, and check_logs shows the active owner's service logs. Preview follows the active check owner, not necessarily the focused worktree. Opening, creating, restoring, or switching a worktree never starts Docker. move_session opens the dialog that moves the focused agent session, with its checkout and chat, to a paired device; close_session closes the focused terminal session and releases its turns; close_worktree closes its workspace and processes; remove_worktree requests safe source checkout removal; worktrees shows or hides the global resource pane: live agents/shells, registered worktrees and checking ownership grouped by project across this window, independent of the selected tab. This is an inventory, not sampled CPU/RAM usage. Destructive operations still pass through Crit's existing confirmations. Never translate a request aimed at a different named checkout/session into a destructive focused command; clarify instead. Use find to search the focused pane’s scrollback. Splits, full_width, worktrees, quit, and toggle_native control the terminal UI. For multiple actions that cannot be expressed as one supported plan, ask which to do first. Never output shell commands or code in any field. Clarifications should ask only for the information actually missing, and must not claim that an action has already happened."#;
+For open/create_worktree, agent MUST remain null unless the user explicitly chooses a program from enabled_agents; Crit applies default_agent itself. For a new session with an explicitly chosen agent use session. For a new session without an agent choice use command new_session. Starting a coding agent is not requesting the shared check environment. Each Git project has one exclusive FIFO check turn, acquired only on request; request_check queues the focused pane/worktree, release_check releases its turn or queued request, rebuild_check rebuilds the current owner's services without losing its place, check_status shows owner/queue/errors, and check_logs shows the active owner's service logs. Preview follows the active check owner, not necessarily the focused worktree. Opening, creating, restoring, or switching a worktree never starts Docker. move_session opens the dialog that moves the focused agent session, with its checkout and chat, to a paired device; close_session closes the focused terminal session and releases its turns; close_worktree closes its workspace and processes; remove_worktree requests safe source checkout removal; offload_jobs lists active chats on this device and its paired devices for transfer. clean_worktrees opens the project worktree cleanup picker. Destructive operations still pass through Crit's existing confirmations. Never translate a request aimed at a different named checkout/session into a destructive focused command; clarify instead. Use find to search the focused pane’s scrollback. Splits, full_width, quit, and toggle_native control the terminal UI. For multiple actions that cannot be expressed as one supported plan, ask which to do first. Never output shell commands or code in any field. Clarifications should ask only for the information actually missing, and must not claim that an action has already happened."#;
 
 fn system_prompt() -> Result<String> {
     let commands: Vec<_> = crate::app::COMMANDS

@@ -13,7 +13,7 @@ The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (p
 | Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Local Rex Rune and tmux launch, detach and reconnect are implemented. | `src/attached.rs` and `src/attached/` |
-| Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Closing a live personal chat tab ends its hosted pane. Hardware usage and a direct stop action on dashboard rows remain open. | |
+| Job controls | **F2** offloads active chats. The top row opens live chats. Closing a live chat tab can end its hosted pane. | |
 
 Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp cargo test --locked` on Linux. The short `TMPDIR` keeps test sockets within the Unix pathname limit.
 
@@ -21,16 +21,16 @@ Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp 
 
 1. Crit is the one place to see every job on every paired device. Either personal device can host a job for the other: a job can be started on the other device, and a running job can be moved there with its code and chat. This replaces the earlier decision that a job never moves.
 2. Crit moves code between personal devices itself. Projects are linked, so a transfer lands in the checkout the receiver already has. Crit never clones. Everything travels over SSH connections that the MacBook opens; the MacBook runs no SSH server.
-3. Company job **status** can appear in the global row, **All jobs**, and the job host’s device tab. Only the explicitly trusted Workbox–Air pairing can share a live work terminal or hand off a work job. Personal Linux receives status. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
+3. Company job **status** can appear in the chat bar and **F2** picker. Only the explicitly trusted Workbox–Air pairing can share a live work terminal or hand off a work job. Personal Linux receives status. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
 4. Crit runs natively on Linux and macOS.
 5. Keeping chats running must be automatic. The owner never types a tmux command or key.
-6. There is one place to see all jobs with each machine's hardware use, and to stop any job from any device.
+6. F2 is dedicated to moving chats between devices.
 
 ## Remaining work, in order
 
 ### 1. Verify the paired Air
 
-Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show **MacBook** for the Air, **Linux**, and **Workbox** after the direct work link is paired. **F4 → All jobs** includes a row for a paired profile even when it reports no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
+Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show **MacBook** for the Air, **Linux**, and **Workbox** after the direct work link is paired. The device filter includes paired profiles even when they report no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
 
 ### 2. Automatic persistence
 
@@ -57,20 +57,7 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> 
 - macOS uses one `ps -A -o pid=,ppid=,pcpu=,rss=,comm=` per sample, total memory from `sysconf`, and the sum of resident sizes as used memory until something better is verified on a Mac. Keep this path compiled and tested on Linux too.
 - Not covered: GPU, and containers an agent starts through the Docker daemon.
 
-### 4. Jobs table
-
-- The F4 device tabs and **All jobs** gain machine usage. A machine header shows busy cores of total and memory used of total. Under it come the job rows (state, CPU, memory, process count, description) and one line with the machine's top other processes.
-- Job summaries gain optional `usage {cpu, memory, processes}`. The `jobs` message gains optional `machine {cpus, cpu, memory_total, memory_used, top[{name, cpu, memory}]}`. Validate them like every other peer field: bounded numbers, short names, drop the whole message when a known field is invalid.
-- Sample every 5 s, only while there is a consumer: the jobs views are open locally, or the window publishes to at least one paired peer.
-
-### 5. Stop from a dashboard row
-
-- A device with terminal access can already end a job by opening its live tab and confirming **Ctrl+Shift+W**. A future direct `x` action on a dashboard row would need its own confirmation and a way to identify the current hosted pane. Work rows stay status-only on an ordinary personal peer.
-- A window and the endpoint that holds the connection (dialer thread or `crit link serve` process) exchange requests through spool files in the state directory, picked up within about a second. A request not sent within 30 s is discarded, never executed late. An unknown ID is dropped.
-- The requesting row reads `stopping` until the owner's summaries omit the job, and returns to its state after 15 s if they still list it.
-- On a local row, Enter opens the pane and `x` is the existing close flow. Preview, focus, and rename still cannot target a remote row.
-
-### 6. Offloading
+### 4. Offloading
 
 New tabs offer automatic host selection. Existing chats can move with their checkout, including during orderly shutdown. The current behavior and recovery rules are in [Linked environments](linked-instances-handoff.md).
 

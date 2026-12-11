@@ -301,7 +301,6 @@ pub struct Session {
     /// The last fitted view is also the coordinate map for pointer input.
     fitted: std::cell::RefCell<Option<view::FittedView>>,
     fitted_revision: std::cell::Cell<u64>,
-    preview: std::cell::RefCell<Option<(u64, view::FittedView)>>,
     view_scroll: std::cell::Cell<Option<usize>>,
     view_column: std::cell::Cell<Option<usize>>,
     /// While reading rewrapped history, keep its rows stable through incoming repaints.
@@ -664,7 +663,6 @@ impl Session {
             pid,
             fitted: std::cell::RefCell::new(None),
             fitted_revision: std::cell::Cell::new(0),
-            preview: std::cell::RefCell::new(None),
             view_scroll: std::cell::Cell::new(None),
             view_column: std::cell::Cell::new(None),
             reading: std::cell::RefCell::new(None),
@@ -1053,32 +1051,6 @@ impl Session {
     fn codex_layout(&self, parser: &Parser, recognizable: impl FnOnce() -> bool) -> bool {
         self.kind == "codex"
             || (self.kind == "remote" && (parser.callbacks().codex_layout || recognizable()))
-    }
-
-    pub(crate) fn with_preview<T>(
-        &self,
-        parser: &Parser,
-        body: ratatui::layout::Rect,
-        read: impl FnOnce(&vt100::Screen) -> T,
-    ) -> T {
-        let (offset, column) = (self.view_scroll.get(), self.view_column.get());
-        let live = parser.screen();
-        let reading = self.reading.borrow();
-        let source = reading
-            .as_ref()
-            .filter(|held| offset.is_some_and(|n| n > 0) && held.same_grid(live))
-            .map_or(live, |held| held.screen());
-        let mut preview = self.preview.borrow_mut();
-        let revision = parser.revision();
-        if preview.as_ref().is_none_or(|(rev, view)| {
-            *rev != revision || !view.matches(body.height, body.width, offset, column)
-        }) {
-            let codex = self.codex_layout(parser, || view::recognizable_codex(source));
-            *preview =
-                view::FittedView::new(source, body.height, body.width, offset, column, codex)
-                    .map(|view| (revision, view));
-        }
-        read(preview.as_ref().map_or(source, |(_, view)| &view.screen))
     }
 
     pub(crate) fn fit_screen(&self, parser: &mut Parser, body: ratatui::layout::Rect) {
@@ -3246,11 +3218,6 @@ mod tests {
             let mut parser = session.parser.lock();
             session.fit_screen(&mut parser, body);
             assert_eq!(session.view_position(1, 1), Some(Position::new(9, 1)));
-            // The dashboard has a different size and must never replace the
-            // coordinate map for the next press in the actual pane.
-            session.with_preview(&parser, ratatui::layout::Rect::new(0, 0, 6, 2), |s| {
-                assert_eq!(s.size(), (2, 6))
-            });
         }
         session
             .mouse(

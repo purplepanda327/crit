@@ -349,10 +349,6 @@ impl App {
                 self.cancel_launch(opening);
             } else {
                 if matches!(picker.step, NewTabStep::Destinations) {
-                    self.modal = self
-                        .tool_dialog
-                        .take()
-                        .map(|browser| Modal::Overview(*browser));
                     return;
                 }
                 picker.step = NewTabStep::Destinations;
@@ -369,11 +365,9 @@ impl App {
                     picker.origin.clone(),
                     Modal::NewTab(picker),
                 ));
-                self.tool_dialog = None;
                 return;
             }
             Ok(Outcome::Opened) => {
-                self.tool_dialog = None;
                 return;
             }
             Ok(Outcome::Stay) => {}

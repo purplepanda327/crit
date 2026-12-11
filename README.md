@@ -1,6 +1,6 @@
 # Crit
 
-Crit is a Linux and macOS terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and use the dashboard to see what is running across projects. Plain folders work too.
+Crit is a Linux and macOS terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and move active chats between paired devices. Plain folders work too.
 
 ## Get started
 
@@ -28,7 +28,7 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 
 ## Open and manage sessions
 
-New agent panes use background CPU priority. They can use spare cores and yield when other programs need CPU time. Press **F3** to choose normal or background priority for the next agents you open. The OS allocates memory on demand. Managed Compose checks use only the resource limits a project specifies.
+New agent panes use background CPU priority. They can use spare cores and yield when other programs need CPU time. The OS allocates memory on demand. Managed Compose checks use only the resource limits a project specifies.
 
 Run `crit` to open your workspace. On a graphical login with Rex Rune, the `rex` CLI and a running local Rex server, Crit opens the workspace in Rex Rune. Closing that window leaves the agents running on the host. Crit uses the personal Unix socket or the local socket named by `REX_SERVER`. [Rex Rune](https://github.com/shuv1337/rex-rune) · [Rex server and CLI](https://www.superlogical.com/rex/docs/reference/cli)
 
@@ -37,11 +37,10 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 | Action | How |
 | --- | --- |
 | Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
-| See what’s running | Press **F4**. **Local** shows projects, workspaces, live pane previews, and tools. Click a paired device’s name or press `[` and `]` to browse its jobs. |
-| See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. **F4**, then **a**, lists all jobs. See [Linked environments](docs/linked-instances-handoff.md). |
-| Move a job to another device | In **F4**, press **a** for **All jobs**. Select a local chat, click **Offload…**, choose a destination, and click **Enter offload**. Select a remote chat and click **Offload here** to bring it to this device. **m** activates either action. |
+| See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. See [Linked environments](docs/linked-instances-handoff.md). |
+| Move a chat between devices | Press **F2**. Select a local chat, choose its destination, and confirm the offload. Select a remote chat and confirm to bring it here. **Esc** closes the picker. |
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
-| Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
+| Close a tab or clean worktrees | **Ctrl+Shift+Q** closes the focused tab. Find **Clean linked worktrees** in **Ctrl+Shift+P** to review checkouts for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
 | Reopen work | Run `crit resume` to join the live workspace or reopen saved tabs and supported conversations. `crit attach` explicitly joins a persistent workspace, including one already on screen. `crit detach` disconnects its viewers and keeps its agents running. **F10** quits the hosted workspace and saves it. |
 

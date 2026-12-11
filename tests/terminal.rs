@@ -450,7 +450,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &mut writer,
                 &rx,
                 &mut screen,
-                b"\x1bOP\x1bOQ\x1b[H\x1b[B\x1b[B\x1b[B\rmain\r\x1b[F\r",
+                b"\x1b[112;6u\x1b[H\x1b[B\x1b[B\x1b[B\rmain\r\x1b[F\r",
                 |contents| contents.contains("Enter dismiss"),
             );
             drive_until(&mut writer, &rx, &mut screen, b"\x1b", |contents| {
@@ -486,27 +486,12 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 format!("kept\nmain\n{original_head}\n"),
             );
 
-            // Dormant checkouts open through the picker. F2 then focuses live sessions
-            // through real mouse clicks without replacing their processes.
-            assert!(
-                !screen
-                    .screen()
-                    .contents()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .contains("feature/other"),
-                "linked checkout must be unopened before F2 is used",
-            );
-            drive_until(&mut writer, &rx, &mut screen, b"\x1bOQ", |contents| {
-                contents.contains("Resources")
-            });
-            assert!(!screen.screen().contents().contains("feature/other"));
+            // Open a dormant checkout from the picker, then switch between its live tabs.
             drive_until(
                 &mut writer,
                 &rx,
                 &mut screen,
-                b"\x1bOP\x1bOQ\x1b[H\x1b[B\r",
+                b"\x1b[112;6u\x1b[H\x1b[B\r",
                 |contents| {
                     contents.contains("Open existing worktree")
                         && contents.contains("feature/other")
@@ -536,22 +521,18 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     "printf 'linked-%s:%s\\n' session \"$LINKED_TOKEN\"\r".into(),
                 ),
             ] {
-                let row = (2..24)
-                    .find(|&row| {
-                        let label: String = (68..97)
-                            .filter_map(|column| screen.screen().cell(row, column))
-                            .map(|cell| cell.contents())
-                            .collect();
-                        label.contains(branch)
-                    })
-                    .map(|row| row + 1)
-                    .expect("registered checkout must have a mouse row in F2");
-                let click = format!("\x1b[<0;75;{row}M\x1b[<0;75;{row}m");
                 let title = if branch == "main" {
                     "project space"
                 } else {
                     branch
                 };
+                let top = screen
+                    .screen()
+                    .rows(0, screen.screen().size().1)
+                    .next()
+                    .unwrap();
+                let x = top.split_once(title).unwrap().0.chars().count() + 1;
+                let click = format!("\x1b[<0;{x};1M\x1b[<0;{x};1m");
                 drive_screen_until(&mut writer, &rx, &mut screen, click.as_bytes(), |screen| {
                     selected_workspace(screen, title)
                 });
@@ -587,9 +568,6 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 std::fs::read_to_string(linked.join("untracked.txt")).unwrap(),
                 "untracked linked contents\n",
             );
-            drive_until(&mut writer, &rx, &mut screen, b"\x1bOQ", |contents| {
-                !contents.contains("Worktrees")
-            });
             drive_until(&mut writer, &rx, &mut screen, b"\x1b[113;6u", |contents| {
                 contents.contains("Yes, delete worktree")
             });
@@ -629,7 +607,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 &mut writer,
                 &rx,
                 &mut screen,
-                b"\x1bOP\x1bOQ\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r",
+                b"\x1b[112;6u\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r",
                 |screen| {
                     selected_workspace(screen, "integration-split")
                         && !screen
@@ -649,7 +627,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     command.as_bytes(),
                     |contents| contents.contains(&previous),
                 );
-                drive_until(&mut writer, &rx, &mut screen, b"\x1bOP\x1bOQ", |contents| {
+                drive_until(&mut writer, &rx, &mut screen, b"\x1b[112;6u", |contents| {
                     contents.contains("manual controls")
                 });
                 drive_until(
@@ -1248,16 +1226,8 @@ fn ghostty_surface_colors_follow_focus_and_never_become_pane_input() {
                 Some(vt100::Color::Rgb(27, 70, 132))
             );
             crit.drive(b"\x1b", |screen| !screen.contains("Esc close"));
-            crit.drive(b"\x1bOQ", |screen| screen.contains("Resources ·"));
-            assert_eq!(
-                rgb_at_text(crit.screen.screen(), "Resources ·"),
-                Some(vt100::Color::Default)
-            );
-            assert_eq!(
-                rgb_at_text(crit.screen.screen(), " × "),
-                Some(vt100::Color::Rgb(72, 80, 88))
-            );
-            crit.drive(b"\x1bOQ", |screen| !screen.contains("Resources ·"));
+            crit.drive(b"\x1bOQ", |screen| screen.contains("Offload jobs"));
+            crit.drive(b"\x1bOQ", |screen| !screen.contains("Offload jobs"));
         }
     }
     // Genuine Option+] followed by ordinary typing and a completed bracketed
@@ -1793,7 +1763,7 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
     crit.drive(b"\x1b", new_tab_launcher);
     crit.drive(b"\x1b", terminal);
     // Directly opening a folder from the command palette still offers a program after the path.
-    crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
+    crit.drive(b"\x1b[112;6u\r", folder_picker);
     crit.drive(format!("{}\r", absolute.display()).as_bytes(), agent_picker);
     crit.drive(b"\x1b", terminal);
     crit.drive(
@@ -1815,7 +1785,7 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
         );
     };
     verify_folder(&mut crit, &absolute);
-    crit.drive(b"\x1bOP\x1bOQ\r", folder_picker);
+    crit.drive(b"\x1b[112;6u\r", folder_picker);
     crit.drive(b"../relative folder\r", agent_picker);
     crit.drive(b"\x1b[F\r", terminal);
     verify_folder(&mut crit, &relative);
@@ -2180,7 +2150,7 @@ exec /bin/sleep 30
 }
 
 #[test]
-fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
+fn offload_picker_and_tab_closure_preserve_the_terminal_viewport() {
     let home = tempfile::tempdir().unwrap();
     let home_path = home.path().canonicalize().unwrap();
     let project = home_path.join("original-project");
@@ -2229,18 +2199,20 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
                 .next()
                 .is_some_and(|body| body.starts_with("  top-content"))
     });
-    for (input, marker) in [
-        (b"".as_slice(), "initial"),
-        (b"\x1bOR".as_slice(), "f3-off"),
-        (b"\x1bOR".as_slice(), "f3-on"),
+    for (close, marker) in [
+        (None, "initial"),
+        (Some(b"\x1bOQ".as_slice()), "offload-closed"),
+        (Some(b"\x1b".as_slice()), "offload-escaped"),
     ] {
+        if let Some(close) = close {
+            crit.drive(b"\x1bOQ", |screen| screen.contains("Offload jobs"));
+            crit.drive(close, |screen| !screen.contains("Offload jobs"));
+        }
         let command = format!(
             "/bin/stty size >> '{}'; printf '\\033[999;1Hbottom-%s\\033[1;1H' '{marker}'\r",
             sizes.display()
         );
-        let mut bytes = input.to_vec();
-        bytes.extend_from_slice(command.as_bytes());
-        crit.drive(&bytes, |screen| {
+        crit.drive(command.as_bytes(), |screen| {
             screen
                 .lines()
                 .nth(23)
@@ -2248,7 +2220,7 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
         });
     }
     crit.drive(b"\x1b[116;6u\r", |screen| {
-        screen.contains("CRIT_TEST>") && !screen.contains("bottom-f3-on")
+        screen.contains("CRIT_TEST>") && !screen.contains("bottom-offload-escaped")
     });
     assert_eq!(
         std::fs::read_to_string(home_path.join("startup-sizes")).unwrap(),
@@ -2257,7 +2229,9 @@ fn bottom_row_stays_usable_without_resize_after_f3_and_tab_close() {
     crit.drive(b"\x1b[113;6u", |screen| {
         screen.contains("Yes, delete worktree")
     });
-    crit.drive(b"\x1b[H\r", |screen| screen.contains("bottom-f3-on"));
+    crit.drive(b"\x1b[H\r", |screen| {
+        screen.contains("bottom-offload-escaped")
+    });
     let command = format!(
         "/bin/stty size >> '{}'; printf '\\033[999;1Hbottom-%s\\033[1;1H' after-close\r",
         sizes.display()
@@ -3107,74 +3081,6 @@ done
 }
 
 #[test]
-fn overview_previews_live_hidden_terminals_and_only_changes_focus_on_open() {
-    let home = tempfile::tempdir().unwrap();
-    let path = home.path().canonicalize().unwrap();
-    seed_snapshot(
-        &path,
-        &serde_json::to_vec(&serde_json::json!({
-            "version": 1, "active_project": 0, "native_keys": false, "agent_cpu_limited": false,
-            "projects": [{
-                "workspaces": [{
-                    "path": path, "source": null, "selected": 0,
-                    "sessions": [{"kind":"shell"}, {"kind":"shell"}]
-                }],
-                "active": 0, "secondary": null, "focus_secondary": false, "layout": "full"
-            }]
-        }))
-        .unwrap(),
-    );
-    let mut crit = Crit::start(&path, &path, &[], &[]);
-    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
-    crit.drive(
-        b"side=first; printf '\\033[2J\\033[Hselected:%s\\n' \"$side\"\r",
-        |screen| screen.contains("selected:first"),
-    );
-    crit.drive(b"\x1b[9;5u", |screen| {
-        !screen.contains("selected:first") && screen.contains("CRIT_TEST>")
-    });
-    crit.drive(b"side=second; (for token in one two; do while [ ! -e \"$HOME/$token\" ]; do /bin/sleep .04; done; printf '\\033[2J\\033[Hbackground:%s\\n' \"$token\"; done) & printf '\\033[2J\\033[Hselected:%s\\n' \"$side\"\r", |screen| screen.contains("selected:second"));
-    crit.drive(b"\x1b[9;5u", |screen| screen.contains("selected:first"));
-    let overview =
-        |screen: &str| screen.contains("Workspace overview") && screen.contains("Live preview");
-    crit.drive(b"\x1bOS", |screen| {
-        overview(screen) && screen.contains("selected:first")
-    });
-    crit.drive(b"p", |screen| {
-        screen.contains("Workspace overview") && !screen.contains("Live preview")
-    });
-    crit.drive(b"p", |screen| {
-        overview(screen) && screen.contains("selected:first")
-    });
-    crit.drive(b"llj", |screen| {
-        overview(screen) && screen.contains("selected:second")
-    });
-    for token in ["one", "two"] {
-        std::fs::write(path.join(token), []).unwrap();
-        let marker = format!("background:{token}");
-        crit.drive(b"", |screen| overview(screen) && screen.contains(&marker));
-    }
-    crit.drive(b"?", |screen: &str| screen.contains("Keyboard shortcuts"));
-    crit.drive(b"\x1b", overview);
-    crit.drive(b"q", |screen| {
-        !overview(screen) && screen.contains("selected:first")
-    });
-    crit.drive(b"\x1bOS", |screen| {
-        overview(screen) && screen.contains("selected:first")
-    });
-    crit.drive(b"llj", |screen| {
-        overview(screen) && screen.contains("background:two")
-    });
-    crit.drive(b"\r", |screen| {
-        !overview(screen) && screen.contains("background:two")
-    });
-    crit.drive(
-        b"printf '\\033[2J\\033[Hopened:%s\\n' \"$side\"\r",
-        |screen| screen.contains("opened:second"),
-    );
-}
-
-#[test]
 fn launching_crit_in_its_own_shell_keeps_one_workspace() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path();
@@ -3418,12 +3324,6 @@ fn terminal_program_status_tracks_visible_and_unread_background_panes() {
                 .lines()
                 .nth(2)
                 .is_some_and(|row| row.contains("shell #"))
-    });
-    crit.drive(b"\x1bOS", |screen| {
-        screen.contains("Workspace overview") && screen.contains("Approve")
-    });
-    crit.drive(b"\x1b", |screen| {
-        screen.contains("awaiting-signal") && !screen.contains("Workspace overview")
     });
     crit.drive(b"\x1b[9;5u", |screen| {
         !screen.contains("awaiting-signal") && screen.contains("CRIT_TEST>")

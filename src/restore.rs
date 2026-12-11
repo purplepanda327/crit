@@ -37,12 +37,13 @@ pub struct Snapshot {
     pub projects: Vec<SavedProject>,
     pub active_project: usize,
     pub native_keys: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub overview_sidebar: bool,
-    #[serde(default, skip_serializing_if = "crate::overview::Sizes::is_default")]
-    pub overview_sizes: crate::overview::Sizes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_width: Option<u16>,
+    // Older versions persisted the dimensions of retired panels.
+    #[serde(default, skip_serializing)]
+    pub overview_sidebar: serde::de::IgnoredAny,
+    #[serde(default, skip_serializing)]
+    pub overview_sizes: serde::de::IgnoredAny,
+    #[serde(default, skip_serializing)]
+    pub resource_width: serde::de::IgnoredAny,
     // Keep the wire name readable by existing installations that reject unknown fields.
     #[serde(default = "default_background_agents", rename = "agent_cpu_limited")]
     pub background_agents: bool,
@@ -754,9 +755,9 @@ mod tests {
             ],
             active_project: 1,
             native_keys: true,
-            overview_sidebar: true,
+            overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: None,
+            resource_width: Default::default(),
             background_agents: false,
             legacy_cpu_percent: Default::default(),
         }
@@ -777,9 +778,9 @@ mod tests {
             projects: vec![],
             active_project: 0,
             native_keys: false,
-            overview_sidebar: false,
+            overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: None,
+            resource_width: Default::default(),
             background_agents: true,
             legacy_cpu_percent: Default::default(),
         };
@@ -788,13 +789,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_agent_preferences_restore_without_reinstating_a_quota() {
+    fn legacy_snapshot_restores_without_retired_panels_or_cpu_quotas() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in(dir.path()).unwrap();
         let expected = snapshot();
         let mut legacy = serde_json::to_value(&expected).unwrap();
         assert_eq!(legacy["agent_cpu_limited"], false);
         legacy["agent_cpu_percent"] = 30.into();
+        legacy["overview_sidebar"] = true.into();
+        legacy["overview_sizes"] = serde_json::json!({"sidebar": 32, "tools": 24});
+        legacy["resource_width"] = 50.into();
         fs::write(dir.path().join(SNAPSHOT_FILE), legacy.to_string()).unwrap();
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded, expected);
@@ -802,7 +806,14 @@ mod tests {
         let fresh: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join(SNAPSHOT_FILE)).unwrap()).unwrap();
         assert_eq!(fresh["agent_cpu_limited"], false);
-        assert!(fresh.get("agent_cpu_percent").is_none());
+        for retired in [
+            "overview_sidebar",
+            "overview_sizes",
+            "resource_width",
+            "agent_cpu_percent",
+        ] {
+            assert!(fresh.get(retired).is_none());
+        }
         assert!(fresh.get("background_agents").is_none());
         let mut old = legacy.as_object().unwrap().clone();
         old.remove("agent_cpu_limited");

@@ -68,22 +68,24 @@ fn only_the_mutually_trusted_work_pair_can_view_and_move_the_air_work_chat() {
     let transfer = send(&air, &here, "Linux");
     assert!(!transfer.status.success(), "{transfer:?}");
     assert!(!public.join("note.txt").exists());
-    ordinary.drive(b"\x1bOSa", "Air · work · idle");
-    ordinary.drive(b"\x1b[F", "Status only.");
-    ordinary.drive(b"\rma", "Workspace overview");
+    ordinary.drive(b"\x1bOQ", "Status only");
+    ordinary.drive(b"\r", "Status only");
+    ordinary.send(b"\r\x1b");
     assert!(launches(&personal).is_empty());
 
-    // Workbox can type into the live Air process through the same overview.
-    approved.drive(b"\x1bOSa", "Air · work · idle");
-    approved.drive(b"\x1b[F", "Enter opens its terminal here");
-    approved.drive_within(b"\r", marker, patience);
+    // Workbox can type into the live Air process through its chat tab.
+    approved.wait_for_frame(b"", "Air work chat", patience, |screen| {
+        Window::top_row(screen).contains("Air [Work]").then_some(())
+    });
+    approved.click_top("Air [Work]");
+    approved.drive_within(b"", marker, patience);
     approved.drive(b"from-workbox\r", "air reply #1: from-workbox");
     owner.drive(b"", "air reply #1: from-workbox");
     assert!(launches(&work).is_empty());
 
     // Fetching the job transfers both its checkout and its identified conversation.
-    approved.drive(b"\x1bOSa", "Air · work · idle");
-    approved.drive(b"\x1b[Fm", "Move this job from Air to this device?");
+    approved.drive(b"\x1bOQ", "Offload here");
+    approved.drive(b"\r", "Move this job from Air to this device?");
     approved.send(b"y");
     eventually("Workbox never resumed the Air conversation", || {
         launches(&work) == [format!("resume {CHAT}")]
@@ -95,18 +97,19 @@ fn only_the_mutually_trusted_work_pair_can_view_and_move_the_air_work_chat() {
 
     // The original owner can immediately open and use the job on its work peer.
     await_status(&air, "Workbox · ");
-    owner.drive(b"\x1bOS", "Workspace overview");
-    owner.drive(b"]", "Workbox · ");
-    owner.drive(b"j", "m moves the job here");
-    owner.drive_within(b"\r", "claude ready on workbox", patience);
+    owner.wait_for_frame(b"", "Workbox chat", patience, |screen| {
+        Window::top_row(screen)
+            .contains("Workbox [Work]")
+            .then_some(())
+    });
+    owner.click_top("Workbox [Work]");
+    owner.drive_within(b"", "claude ready on workbox", patience);
     owner.drive(b"from-air\r", "workbox reply #1: from-air");
     assert_eq!(launches(&air), [format!("resume {CHAT}")]);
 
     fs::write(there.join("note.txt"), "return trip").unwrap();
-    owner.drive(b"\x1bOS", "Workspace overview");
-    owner.drive(b"]", "Workbox · ");
-    owner.drive(b"j", "m moves the job here");
-    owner.drive(b"m", "Move this job from Workbox to this device?");
+    owner.drive(b"\x1bOQ", "Offload here");
+    owner.drive(b"\r", "Move this job from Workbox to this device?");
     owner.send(b"y");
     eventually("the returning work chat never resumed on the Air", || {
         launches(&air) == [format!("resume {CHAT}"), format!("resume {CHAT}")]

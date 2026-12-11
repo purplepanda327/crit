@@ -158,7 +158,7 @@ const requests: Request[] = [
       },
     ],
     note:
-      'The split picker offers New worktree for a separate checkout and Split terminal for a shell in the same folder beside whatever the pane runs. F2 groups live sessions, registered checkouts and checking ownership across all open projects: click a session to focus its existing process, a checkout to open its tab, or the trash icon to delete it. Uncreated branches are not worktrees. Ctrl+Shift+, opens the split picker by hand. Ctrl+Shift+L cycles full, vertical and horizontal layouts; returning to full width keeps the focused session.',
+      'The split picker offers New worktree for a separate checkout and Split terminal for a shell in the same folder beside whatever the pane runs. Ctrl+Shift+, opens the split picker by hand. Ctrl+Shift+L cycles full, vertical and horizontal layouts; returning to full width keeps the focused session.',
   },
   {
     id: 'logs',
@@ -197,14 +197,14 @@ const requests: Request[] = [
   },
   {
     id: 'manual',
-    label: 'the F2 list, no model involved',
+    label: 'the command palette, no model involved',
     input: '',
     mode: 'manual',
     plan: '',
     projects: [critProject('feat/login-fixes')],
     panes: [loginPane([{ kind: 'omp', state: 'working', active: true }], ompLines)],
     note:
-      'Press F2 inside the launcher and the same actions appear as a plain list: Up, Down, Enter. Nothing is sent anywhere. You can also open the command palette directly with Ctrl+Shift+P.',
+      'Press Ctrl+Shift+P to open the command palette. Choose an action with Up, Down and Enter.',
   },
 ];
 const manualItems = [
@@ -282,7 +282,7 @@ const guide = [
   },
   {
     q: 'What does Ask Crit send, and where?',
-    a: 'When OMP is enabled, F1 can use your authenticated OMP installation, currently with Haiku 5.5. Crit sends your request history plus project and worktree names and paths, never source files, with a 64 KiB cap on context plus conversation. No model runs while the launcher is idle, and each request has a 50-second local deadline. Prefer not to use a model at all? Press F1, then F2 for the same actions.',
+    a: 'When OMP is enabled, F1 can use your authenticated OMP installation, currently with Haiku 5.5. Crit sends your request history plus project and worktree names and paths, never source files, with a 64 KiB cap on context plus conversation. No model runs while the launcher is idle, and each request has a 50-second local deadline. Prefer not to use a model at all? Press Ctrl+Shift+P for the same actions.',
   },
   {
     q: 'Can Ask Crit run shell commands?',
@@ -306,7 +306,7 @@ const guide = [
   },
   {
     q: 'Where are Crit’s artifacts, and what is safe to clean?',
-    a: 'Run crit artifacts, or choose Show Crit artifact locations from F1 then F2, for the scratch, saved workspace, check-state and integration paths. This inventory does not scan file contents. crit sandbox status measures usage; crit sandbox clean removes unused scratch while protecting open and recently used workspaces. clean --all requires all windows using that sandbox to close, preserves unmarked directories, and reports failures. Agent chats and Docker data volumes are never scratch-cleaned.',
+    a: 'Run crit artifacts, or choose Show Crit artifact locations from Ctrl+Shift+P, for the scratch, saved workspace, check-state and integration paths. This inventory does not scan file contents. crit sandbox status measures usage; crit sandbox clean removes unused scratch while protecting open and recently used workspaces. clean --all requires all windows using that sandbox to close, preserves unmarked directories, and reports failures. Agent chats and Docker data volumes are never scratch-cleaned.',
   },
 ];
 
@@ -318,7 +318,7 @@ const steps = [
   },
   {
     title: 'Open a terminal and start it',
-    body: 'Run it from any folder. On first launch, choose New terminal or open a folder. Press F4 to browse the workspace.',
+    body: 'Run it from any folder. On first launch, choose New terminal or open a folder. Press F2 to offload a chat.',
     command: 'crit',
   },
   {
@@ -374,7 +374,7 @@ const prerequisites = [
           <ol class="fn-notes">
             <li><b>a.</b><span>Every branch gets a Git worktree of its own, and every worktree a tab.</span></li>
             <li><b>b.</b><span>The split menu’s Split terminal opens a shell beside the agent, which keeps running. Ctrl+D closes one tier at a time, like Kitty.</span></li>
-            <li><b>c.</b><span>F1 asks through OMP; F1 then F2 opens manual controls. F2 alone groups live sessions, worktrees and checking ownership across projects.</span></li>
+            <li><b>c.</b><span>F1 asks through OMP; Ctrl+Shift+P opens manual controls. F2 opens the offload picker.</span></li>
             <li><b>d.</b><span>Optional demand-started Compose checks: one project runtime, exclusive FIFO turns.</span></li>
           </ol>
         </aside>
@@ -411,12 +411,11 @@ const prerequisites = [
         <aside class="fn-margin" aria-label="Shortcuts for rooms">
           <p><kbd>Ctrl+Shift+T</kbd><br />Use ↑/↓ for the destination and ←/→ for the program. Enter opens Home immediately. Folder, branch and worktree details stay in the same panel. Esc goes back.</p>
           <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Split side by side, or top and bottom. Choose New worktree for a separate checkout or Split terminal for a shell in the same folder. Choose Open worktree in New tab to open a registered checkout.</p>
-          <p><kbd>F2</kbd><br />See live agents and shells across all this window’s projects, including background tabs and folders outside Git. Sessions stay grouped by project when you switch tabs; click one to focus its existing process. Idle live sessions count; exited panes do not. This is an inventory, not sampled CPU/RAM usage.</p>
-          <p><kbd>F4</kbd><br />Browse projects, workspaces and live previews. Use <kbd>t</kbd> for tools, including Compose services and checks, or <kbd>d</kbd> to select linked worktrees for cleanup. Drag the panel dividers to resize them.</p>
+          <p><kbd>F2</kbd><br />Choose a local chat to send to another device, or bring a paired device’s chat here. Each row names its current host.</p>
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
-          <p>The terminal owns the bottom row. Routine closes, F3 toggles, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
-          <p><kbd>F3</kbd><br />Choose background or normal CPU priority for newly opened agent panes. At background priority, agents can use spare CPU and yield when other programs need it. The operating system allocates memory on demand.</p>
+          <p>The terminal owns the bottom row. Routine closes, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
+          <p>New agent panes use background priority by default. Agents can use spare CPU and yield when other programs need it. The operating system allocates memory on demand.</p>
         </aside>
       </section>
 
@@ -426,7 +425,7 @@ const prerequisites = [
           <h2 id="ask-title" class="fn-h2">Say it in <em>plain words.</em></h2>
           <p class="fn-lead">Press F1 and describe what you want. Crit turns the sentence into one of its own actions: open a project, start a branch in a new worktree, show a workspace’s logs.</p>
           <div class="fn-prose">
-            <p>The launcher runs through your authenticated OMP installation and is deliberately small: no tools, no extensions, no persistent session. It can only choose from Crit’s own plans, never a shell command the model made up, and anything destructive still asks you first. Ctrl+Shift+P opens the manual command list. From Ask Crit, F2 opens it too.</p>
+            <p>The launcher runs through your authenticated OMP installation and is deliberately small: no tools, no extensions, no persistent session. It can only choose from Crit’s own plans, never a shell command the model made up, and anything destructive still asks you first. Ctrl+Shift+P opens the manual command list.</p>
           </div>
 
           <div class="fn-demo" data-ask-demo>
@@ -439,7 +438,7 @@ const prerequisites = [
                 {requests.map((request, index) => (
                   <button type="button" class="fn-request" data-request={request.id} data-label={request.label} aria-pressed={index === 0 ? 'true' : 'false'}>
                     <span class="fn-request-num">{String(index + 1).padStart(2, '0')}</span>
-                    <span class="fn-request-text">{request.mode === 'manual' ? 'Press F2 instead' : `“${request.input}”`}</span>
+                    <span class="fn-request-text">{request.mode === 'manual' ? 'Press Ctrl+Shift+P' : `“${request.input}”`}</span>
                   </button>
                 ))}
               </div>
@@ -471,7 +470,7 @@ const prerequisites = [
           <p>Crit sends your request history and project / worktree names and paths. Not source files.</p>
           <p>No model runs while idle. Each request has a 50-second local deadline; context plus conversation is capped at 64 KiB.</p>
           <p>Only five plan shapes can execute: clarify, create a worktree, open a known destination, start a session, or one listed command. Errors stay visible; nothing falls back to a guessed action.</p>
-          <p><kbd>Enter</kbd> send · <kbd>Esc</kbd> cancel · <kbd>Ctrl+U</kbd> clear · <kbd>F2</kbd> manual controls</p>
+          <p><kbd>Enter</kbd> send · <kbd>Esc</kbd> cancel · <kbd>Ctrl+U</kbd> clear · <kbd>Ctrl+Shift+P</kbd> manual controls</p>
         </aside>
       </section>
 
@@ -511,8 +510,8 @@ const prerequisites = [
           <h2 id="compose-title" class="fn-h2">One runtime. <em>Take turns.</em></h2>
           <p class="fn-lead">Coding worktrees and agent sessions stay independent. Checking uses one project-owned Compose runtime, started only on demand, with exclusive interactive ownership in FIFO order.</p>
           <div class="fn-prose">
-            <p>For ordinary project services, use <code>crit compose up -d --build</code>, <code>ps</code>, <code>logs --follow</code>, <code>exec SERVICE sh</code> and <code>down</code>. These run the project’s unmodified Docker Compose workflow, even outside Git, with no shared-check acquisition. F1 then F2 exposes start, stop, status and logs; stopping asks for confirmation and retains data volumes. Detached services remain running after Crit exits.</p>
-            <p>Creating, opening and restoring a checkout starts no runtime. Preview follows the active owner’s checkout, not the focused tab. F2 groups live sessions and check ownership across projects, with queued, starting, stopping, blocked and stopped states; live or uncertain checks without a local project tab remain visible. Manual turns stay pinned until explicit release; native <code>crit_check</code> automatic turns release on agent completion or abort.</p>
+            <p>For ordinary project services, use <code>crit compose up -d --build</code>, <code>ps</code>, <code>logs --follow</code>, <code>exec SERVICE sh</code> and <code>down</code>. These run the project’s unmodified Docker Compose workflow, even outside Git, with no shared-check acquisition. Ctrl+Shift+P exposes start, stop, status and logs; stopping asks for confirmation and retains data volumes. Detached services remain running after Crit exits.</p>
+            <p>Creating, opening and restoring a checkout starts no runtime. Preview follows the active owner’s checkout, not the focused tab. Use Check environment status in the command palette to see the owner and queue. Manual turns stay pinned until explicit release; native <code>crit_check</code> automatic turns release on agent completion or abort.</p>
             <p>Checks use the mutable owner checkout and observe HEAD; this is not an automatic check pass. There is no auto-merge, reset, extra validation worktree or LLM coordinator. Existing or manually started same-repository stacks block checking until an explicit safe handoff—never a silent stop.</p>
             <p>Bind mounts still share whatever they point at. External networks, external volumes and host networking are refused. This is local development convenience, not a security boundary.</p>
             <p>Managed checks create permitted missing bind directories as your host user, avoiding daemon-created root-owned directories. Explicit <code>create_host_path: false</code>, service users and existing ownership stay unchanged. Crit never fixes permissions by running itself with sudo or making project files world-writable. Release retains named and anonymous data volumes; use named volumes when data must be reused between turns.</p>

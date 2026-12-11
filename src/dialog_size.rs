@@ -25,10 +25,7 @@ impl Layer {
                 kind: std::mem::discriminant(m),
                 keep_prompt: matches!(
                     m,
-                    Modal::Confirm(_)
-                        | Modal::CloseGroup { .. }
-                        | Modal::StopService(_)
-                        | Modal::Removal { .. }
+                    Modal::Confirm(_) | Modal::CloseGroup { .. } | Modal::Removal { .. }
                 ) || matches!(m, Modal::Cleanup(c) if c.step != CleanupStep::Browse),
             })
         }

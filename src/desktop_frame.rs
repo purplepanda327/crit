@@ -263,7 +263,7 @@ fn portable_socket_domain_distinguishes_unix_from_inet() {
 
 #[test]
 fn native_chat_controls_use_the_drawn_hits_and_report_hidden_jobs() {
-    use crate::{link::JobState, overview::remote::RemoteJob};
+    use crate::{app::RemoteJob, link::JobState};
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::{Value, json};
 

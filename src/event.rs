@@ -110,10 +110,6 @@ pub enum Event {
         /// could not: only a warning, as the checkout itself is gone.
         scratch: Option<String>,
     },
-    Services {
-        path: PathBuf,
-        result: Result<Vec<crate::compose::Service>, String>,
-    },
     #[cfg_attr(
         all(not(target_os = "linux"), not(test)),
         expect(

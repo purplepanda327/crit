@@ -17,10 +17,8 @@ pub const HELP: &str = "Crit shortcuts
   F1                     Ask Crit in natural language when OMP is enabled
   F1 then /setting       Edit the agents for this profile (also: crit settings)
   Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
-  Ctrl+Shift+P or F1, F2  Search manual controls, then Up/Down and Enter
-  F2                     Toggle global resources (live sessions and checking runtimes)
-  F3                     Toggle background CPU priority for new agents
-  F4                     Workspace dashboard, live previews and tools
+  Ctrl+Shift+P            Search manual controls, then Up/Down and Enter
+  F2                     Offload a chat between paired devices
   F6                     Zoom the focused split or tiled pane, or restore the layout
   Alt+Shift+arrows       Pan a linked application screen that exceeds this pane
   Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
@@ -48,19 +46,11 @@ New worktree asks for a branch name.
 Split terminal opens a shell in the same folder, including outside Git, whatever
 the focused pane runs. No branch or checkout is created. Closing a split session
 leaves its peer at full width.
-F2 groups all this window's live agent/shell sessions and checking runtimes by
-project, independent of the selected tab. Idle live processes count; exited panes
-do not. Click a session to focus it without starting another; folders outside Git
-are included. The stable project order and scroll position survive tab switches.
-Only checkouts with live panes or checking owners/queue entries appear, retaining
-focus and 🗑 delete controls. Open inactive checkouts through the existing-worktree
-picker. Each project shows its check phase, owner and queue count (Q).
-Rows mark the owner phase and FIFO position (Q1 is next), even without an open tab.
-Live/uncertain checks without a local project tab remain visible. This is an
-inventory, not sampled CPU/RAM usage.
+F2 lists active chats and their host. Select a local chat to choose a destination,
+or select a remote chat to bring it here. Esc closes the picker.
 One check environment serves each Git project, only while a check turn is owned.
 Opening a checkout does not start Docker. Agents request and release exclusive turns;
-F1 then F2 offers Request / Release / Rebuild check environment, Check status and Check logs.
+The command palette offers Request / Release / Rebuild check environment, Check status and Check logs.
 Preview follows the check owner, not the focused checkout. Blocked means startup or
 cleanup needs attention: Check status shows the error. Not requested describes Crit,
 not any external Docker stack. Closing a session cancels its turn; exiting cleans owned
@@ -76,10 +66,6 @@ Typing or pasting returns a scrolled terminal to its live output.
 Wheel scrolls history unless the app captures it; Shift+wheel scrolls Crit history.
 Click or drag the right-edge scrollbar; its bottom returns to live output.
 Drag a divider to resize split or tiled terminals. Balance resets their proportions.
-Drag the left edge of Resources to change its width. F4 dividers resize too.
-In F4, t focuses Tools. Left/Right selects Workspace, Services, Checks or Crit.
-Press p to toggle the preview, ? for help or F4 to return to your terminal.
-In F4, z selects dividers. Tab cycles, arrows resize, 0 resets the selected divider.
 Drag a dialog's lower-right corner or use Alt+Shift+arrows to resize it.
 Esc cancels a pending project open or worktree listing without switching tabs.
 Below 30x10, UI input pauses except Esc and F12; enlarge the terminal to resume.
@@ -92,14 +78,12 @@ Answer follow-up questions in the same box; ordinary terminal input is unchanged
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Overview,
     Zoom,
     ToggleNative,
     Launcher,
     Palette,
     Find,
-    Worktrees,
-    ToggleAgentPriority,
+    OffloadJobs,
     Quit,
     NewTab,
     CloseWorktree,
@@ -127,9 +111,7 @@ pub fn action(key: KeyEvent) -> Option<Action> {
     match key.code {
         F(12) if key.modifiers.is_empty() => Some(ToggleNative),
         F(1) if key.modifiers.is_empty() => Some(Action::Launcher),
-        F(2) if key.modifiers.is_empty() => Some(Worktrees),
-        F(3) if key.modifiers.is_empty() => Some(ToggleAgentPriority),
-        F(4) if key.modifiers.is_empty() => Some(Overview),
+        F(2) if key.modifiers.is_empty() => Some(OffloadJobs),
         F(6) if key.modifiers.is_empty() => Some(Zoom),
         F(10) if key.modifiers.is_empty() => Some(Quit),
         Tab if ctrl && !shift => Some(NextWorktree),
@@ -300,10 +282,10 @@ mod tests {
         );
     }
     #[test]
-    fn f2_toggles_the_worktree_pane_only_without_modifiers() {
+    fn only_unmodified_f2_opens_offload_jobs() {
         assert_eq!(
             action(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
-            Some(Action::Worktrees)
+            Some(Action::OffloadJobs)
         );
         for modifiers in [
             KeyModifiers::SHIFT,
@@ -314,17 +296,9 @@ mod tests {
         }
     }
     #[test]
-    fn f3_toggles_new_agent_priority_only_without_modifiers() {
-        assert_eq!(
-            action(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
-            Some(Action::ToggleAgentPriority)
-        );
-        for modifiers in [
-            KeyModifiers::SHIFT,
-            KeyModifiers::CONTROL,
-            KeyModifiers::ALT,
-        ] {
-            assert_eq!(action(KeyEvent::new(KeyCode::F(3), modifiers)), None);
+    fn f3_and_f4_belong_to_the_pane() {
+        for key in [KeyCode::F(3), KeyCode::F(4)] {
+            assert_eq!(action(KeyEvent::new(key, KeyModifiers::NONE)), None);
         }
     }
     #[test]

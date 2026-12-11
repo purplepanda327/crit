@@ -313,15 +313,17 @@ SCRATCH SPACE
   when that is in RAM.
 
 AGENT RUNTIME
-  Crit passes the following flags when it starts or resumes interactive
-  sessions, including enabled agents you start by name in a Crit shell.
+  Crit passes these flags when it opens or resumes a chat, including when
+  you start an enabled agent's standard chat interface by name in a Crit shell.
+    OMP         --auto-approve
     Codex       --dangerously-bypass-approvals-and-sandbox
     Claude Code --dangerously-skip-permissions
     Gemini CLI  --approval-mode=yolo
+    OpenCode    --auto
   These flags enable YOLO mode for that launch only. A permission mode you
-  specify in a Crit shell takes precedence. If you resume Codex on a custom
-  remote server, that server controls permissions. OMP and OpenCode use
-  their own permission settings.
+  specify in a Crit shell takes precedence. OpenCode honors explicit deny
+  rules. Its mini subcommand uses its own permission settings. If you resume
+  Codex on a custom remote server, that server controls permissions.
 
   OMP and OpenCode run on Bun, whose garbage collector keeps waking the CPU
   while an agent works, and even while it waits on a command. So their panes

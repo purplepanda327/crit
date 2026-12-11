@@ -2598,7 +2598,6 @@ exec /bin/sleep 30
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn shell_launchers_apply_unattended_permissions_once_and_only_for_chat() {
     let home = tempfile::tempdir().unwrap();
@@ -2607,7 +2606,7 @@ fn shell_launchers_apply_unattended_permissions_once_and_only_for_chat() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("settings.json"),
-        r#"{"enabled":["codex","claude","gemini"]}"#,
+        r#"{"enabled":["omp","codex","claude","gemini","opencode"]}"#,
     )
     .unwrap();
     let fixture = r#"#!/bin/sh
@@ -2622,11 +2621,42 @@ fi
         root,
         root,
         &["--fresh", "--agent", "shell"],
-        &[("codex", fixture), ("claude", fixture), ("gemini", fixture)],
+        &[
+            ("omp", fixture),
+            ("codex", fixture),
+            ("claude", fixture),
+            ("gemini", fixture),
+            ("opencode", fixture),
+        ],
     );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
     let id = "01a2344b-ab39-7823-be7c-63d86de42a86";
     let cases = [
+        ("omp", vec![], Some("--auto-approve")),
+        ("omp", vec!["--resume", id], Some("--auto-approve")),
+        ("omp", vec!["--approval-mode", "write"], None),
+        ("omp", vec!["--approval-mode=always-ask"], None),
+        ("omp", vec!["--auto-approve"], None),
+        ("omp", vec!["--yolo"], None),
+        ("omp", vec!["usage"], None),
+        ("omp", vec!["list"], None),
+        ("omp", vec!["list", "files"], Some("--auto-approve")),
+        ("omp", vec!["--mode", "rpc"], None),
+        ("omp", vec!["--print", "hello"], None),
+        ("opencode", vec![], Some("--auto")),
+        ("opencode", vec!["--session", "ses_saved"], Some("--auto")),
+        ("opencode", vec!["--prompt", "run"], Some("--auto")),
+        ("opencode", vec!["--auto"], None),
+        ("opencode", vec!["--auto=false"], None),
+        ("opencode", vec!["--no-auto"], None),
+        ("opencode", vec!["--yolo"], None),
+        ("opencode", vec!["mini"], None),
+        (
+            "opencode",
+            vec!["--log-level", "info", "run", "hello"],
+            None,
+        ),
+        ("opencode", vec!["--help"], None),
         (
             "codex",
             vec!["resume", id],
@@ -2681,9 +2711,11 @@ fi
         assert_eq!(actual, expected, "{provider} launch {case}: {capture}");
     }
     for (case, (provider, redirect)) in [
+        ("omp", ">/dev/null"),
         ("codex", "</dev/null"),
         ("claude", ">/dev/null"),
         ("gemini", "</dev/null"),
+        ("opencode", "</dev/null"),
     ]
     .into_iter()
     .enumerate()
@@ -2695,6 +2727,36 @@ fi
         crit.drive(input.as_bytes(), |screen| screen.contains(&marker));
         let capture = std::fs::read_to_string(root.join(format!("args-io{case}"))).unwrap();
         assert_eq!(capture, "--model\nexample\n", "{provider} {redirect}");
+    }
+}
+
+#[test]
+fn shell_startup_can_prepend_agent_installations_and_keep_crits_chat_defaults() {
+    let startup =
+        "export PATH=\"$HOME/bin:$PATH\"\nexport STARTUP_LOADED=yes\nPS1='SHELL_READY> '\n";
+    let agent = "#!/bin/sh\nprintf 'startup=%s flag=%s\\n' \"$STARTUP_LOADED\" \"$1\"\n";
+    for shell in ["/bin/bash", "/bin/zsh"] {
+        if !std::path::Path::new(shell).is_file() {
+            continue;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let config = root.join("my zsh config");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join(".zshenv"), "export ZDOTDIR=\"$HOME\"\n").unwrap();
+        std::fs::write(root.join(".zshrc"), startup).unwrap();
+        std::fs::write(root.join(".bashrc"), startup).unwrap();
+        let mut crit = Crit::start_with_env(
+            root,
+            root,
+            &["--fresh", "--agent", "shell"],
+            &[("omp", agent)],
+            &[("SHELL", shell), ("ZDOTDIR", config.to_str().unwrap())],
+        );
+        crit.drive(b"", |screen| screen.contains("SHELL_READY>"));
+        crit.drive(b"omp\r", |screen| {
+            screen.contains("startup=yes flag=--auto-approve")
+        });
     }
 }
 

@@ -278,7 +278,7 @@ const guide = [
   },
   {
     q: 'Which agents run in YOLO mode?',
-    a: 'When Crit opens or resumes an interactive Codex, Claude Code or Gemini CLI session, Codex bypasses approvals and its own sandbox, Claude skips permission prompts, and Gemini automatically approves tool calls. In a Crit shell, the same launch defaults apply unless you pass a permission mode yourself. OMP and OpenCode use their own permission settings.',
+    a: 'All five. Crit opens and resumes OMP, Codex, Claude Code, Gemini CLI and OpenCode chats in their native auto-approval modes. Codex also disables its own sandbox, and OpenCode honors explicit deny rules. In a Crit shell, you can pass an explicit permission flag when you open a chat.',
   },
   {
     q: 'What does Ask Crit send, and where?',

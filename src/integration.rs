@@ -418,7 +418,7 @@ pub(crate) fn assets_directory() -> Result<PathBuf> {
     Ok(base.join("crit/integrations"))
 }
 
-fn managed_write(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn managed_write(path: &Path, content: &[u8]) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         && fs::read(path).is_ok_and(|existing| existing == content)
     {
@@ -529,6 +529,9 @@ const CONTINUE_HANDOFF: &str = "This chat moved during the previous turn. Contin
 
 /// What `command` launches: the program, its arguments, and the environment it adds.
 pub type Launch = (String, Vec<String>, Vec<(String, String)>);
+
+pub(crate) const OMP_AUTO_APPROVE: &str = "--auto-approve";
+pub(crate) const OPENCODE_AUTO: &str = "--auto";
 
 /// Return launch-scoped injection; inherited auth, profiles and plugin discovery stay intact.
 /// `resume` is passed through unchecked: callers validate it first (`validate_resume`, plus
@@ -645,6 +648,7 @@ fn launch(
     if kind == "omp" {
         // Crit has already chosen the workspace; do not relocate home to /tmp.
         args.push("--allow-home".into());
+        args.push(OMP_AUTO_APPROVE.into());
         args.push("--extension".into());
         args.push(
             directory
@@ -670,6 +674,7 @@ fn launch(
         // V2 otherwise reuses a background service that cannot inherit this pane's
         // launch-scoped plugin configuration, sandbox note or checking identity.
         args.push("--standalone".into());
+        args.push(OPENCODE_AUTO.into());
         match resume {
             Some(Resume::Chat(identity)) => args.extend(["--session".into(), identity.into()]),
             Some(Resume::Interrupted(_)) => bail!("this agent cannot continue an interrupted turn"),
@@ -1116,28 +1121,6 @@ fn sql_list(values: &[&str]) -> String {
         .join(",")
 }
 
-/// Installed V2 subcommands other than `mini`, which is also an interactive TUI.
-#[cfg(any(target_os = "linux", test))]
-const OPENCODE_COMMANDS: &[&str] = &[
-    "acp",
-    "api",
-    "auth",
-    "debug",
-    "mcp",
-    "models",
-    "pair",
-    "plugin",
-    "reload",
-    "run",
-    "serve",
-    "service",
-    "session",
-    "stats",
-    "uninstall",
-    "update",
-    "upgrade",
-];
-
 /// The interactive process currently using a pane. Its working folder can differ from
 /// the shell's original folder. Only live, process-specific evidence selects a chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1284,8 +1267,8 @@ fn read_cli_kind(path: &Path, cmdline: &mut Vec<u8>) -> Option<Option<&'static s
     Some(interactive(kind, args))
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn agent_tui(argv: &[&str]) -> Option<&'static str> {
+#[cfg(test)]
+fn agent_tui(argv: &[&str]) -> Option<&'static str> {
     let (program, args) = cli_program(argv)?;
     interactive(program, args)
 }
@@ -1327,46 +1310,70 @@ fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
 
 #[cfg(any(target_os = "linux", test))]
 fn interactive(program: &str, args: &[&str]) -> Option<&'static str> {
-    match program {
-        "opencode" | "opencode.exe" | "opencode2"
-            if !args
-                .iter()
-                .any(|arg| *arg == "--mini" || OPENCODE_COMMANDS.contains(arg)) =>
-        {
-            Some("opencode")
-        }
-        "omp" if args.iter().all(|arg| arg.starts_with('-')) => Some("omp"),
-        "codex" | "codex.exe" if native_interactive("codex", args) => Some("codex"),
-        "claude" if native_interactive("claude", args) => Some("claude"),
-        "gemini" if native_interactive("gemini", args) => Some("gemini"),
-        _ => None,
-    }
+    let agent = match program {
+        "opencode.exe" | "opencode2" => Agent::OpenCode,
+        "codex.exe" => Agent::Codex,
+        name => Agent::from_kind(name)?,
+    };
+    chat_ui(agent, args).map(|_| agent.as_str())
 }
 
-/// Recognize known interactive forms. Do not adopt a noninteractive CLI merely
-/// because an inner shell is waiting for one of its jobs.
-#[cfg(any(target_os = "linux", test))]
-fn native_interactive(kind: &str, args: &[&str]) -> bool {
-    let (commands, headless, valued) = match kind {
-        "codex" => (
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatUi {
+    Standard,
+    /// OpenCode's mini TUI can be adopted, but its command does not accept `--auto`.
+    OpenCodeMini,
+}
+
+/// Both shell launch defaults and foreground process tracking need to distinguish
+/// interactive chats from commands like `omp usage` or `opencode run`.
+pub(crate) fn chat_ui(agent: Agent, args: &[&str]) -> Option<ChatUi> {
+    // OMP handles these plugin-management diagnostics before parsing launch flags.
+    // Putting a flag first would turn a diagnostic into a prompt for the model.
+    if agent == Agent::Omp && omp_plugin_usage(args) {
+        return None;
+    }
+    let (commands, headless, valued) = match agent {
+        Agent::Omp => (
+            "__complete acp agents anonymize auth auth-broker auth-gateway bash bench browser-relay
+             cleanse clip collab commit completions compress config debug dry-balance find gallery gc
+             git grep grievances help if-bench images img install join login models mv play plugin
+             plugins predict ps q read render say search secrets session setup sh share shell
+             size-bench skill ssh stats stream tiny-models token toks ttsr update usage web-search
+             wm-bench worktree wt zsh",
+            "-p --print --export --alias --no-ui",
+            "-r --resume --restore -e --extension --session-id --session-dir --model --smol --slow
+             --plan --plan-yolo-into --prewalk-into --preset --goal --provider --api-key --system-prompt
+             --system-prompt-template --append-system-prompt --agent-name --profile --cwd --mode
+             --config --add-dir --models --tools --thinking --service-tier --hook --skills --skill
+             --only-mcp --spinner-interval --max-fps --motion --prepaint --max-time --warn-cost
+             --max-cost --approval-mode",
+        ),
+        Agent::OpenCode => (
+            "acp api auth debug help machine mcp models pair plugin reload run serve service session stats uninstall update upgrade",
+            "--completions --mini --wizard",
+            "--server -s --session -p --prompt -m --model --agent --log-level --replay-limit",
+        ),
+        Agent::Codex => (
             "agents exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply a queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help",
             "",
             "-c --config -i --image -m --model --local-provider -s --sandbox -a --ask-for-approval -C --cd --add-dir --enable --disable -p --profile --remote --remote-auth-token-env",
         ),
-        "claude" => (
+        Agent::Claude => (
             "agents attach auth auto-mode brief channels commands config doctor extensions gateway import install logs mcp plugin plugins project purge respawn rm setup-token stop kill ultrareview update upgrade help",
             "-p --print --bg --background --cloud --output-format --input-format --sdk-url --init-only --tmux",
             "-r --resume --session-id --model --settings --permission-mode --effort --agent -n --name --system-prompt --append-system-prompt",
         ),
-        "gemini" => (
+        Agent::Gemini => (
             "acp extension extensions gemma hook hooks mcp models skill skills help get-install-command",
             "-p --prompt --list-sessions --delete-session --list-extensions --list-models -l -o --output-format --acp --experimental-acp",
             "-r --resume -m --model --approval-mode --session-id --session-file --prompt-interactive -i -w --worktree -e --extensions --policy --admin-policy --include-directories --allowed-mcp-server-names --allowed-tools",
         ),
-        _ => return false,
+        Agent::Shell => return None,
     };
     let mut args = args.iter().copied().peekable();
     let mut first_positional = true;
+    let mut ui = ChatUi::Standard;
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
@@ -1378,8 +1385,11 @@ fn native_interactive(kind: &str, args: &[&str]) -> bool {
             || headless
                 .split_ascii_whitespace()
                 .any(|option| option == flag)
+            || (agent == Agent::Omp
+                && flag == "--mode"
+                && value.or(args.peek().copied()) != Some("text"))
         {
-            return false;
+            return None;
         }
         if flag.starts_with('-') {
             if value.is_none() && valued.split_ascii_whitespace().any(|option| option == flag) {
@@ -1390,12 +1400,36 @@ fn native_interactive(kind: &str, args: &[&str]) -> bool {
                 .split_ascii_whitespace()
                 .any(|command| command == arg)
             {
-                return false;
+                return None;
+            }
+            if agent == Agent::OpenCode && arg == "mini" {
+                ui = ChatUi::OpenCodeMini;
             }
             first_positional = false;
         }
     }
-    true
+    Some(ui)
+}
+
+fn omp_plugin_usage(args: &[&str]) -> bool {
+    match args {
+        [
+            "marketplace",
+            "add" | "list" | "remove" | "rm" | "update",
+            ..,
+        ] => true,
+        [
+            "discover" | "disable" | "enable" | "extensions" | "list" | "marketplace" | "remove"
+            | "uninstall" | "upgrade",
+            rest @ ..,
+        ] => {
+            rest.is_empty()
+                || rest
+                    .iter()
+                    .any(|arg| !arg.starts_with('-') && arg.contains('@'))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1413,6 +1447,44 @@ mod tests {
         }
         assert!(command("shell", 7, socket, None, None).is_err());
         assert!(command("unknown", 7, socket, None, None).is_err());
+    }
+
+    #[test]
+    fn omp_and_opencode_auto_approve_fresh_and_resumed_chats() {
+        let assets = tempfile::tempdir().unwrap();
+        let socket = assets.path().join("agent.sock");
+        let chat = "/workspace/saved chat.jsonl";
+        let check = |kind, flag, cases: &[(Option<Resume>, &[&str])]| {
+            for &(resume, selection) in cases {
+                let (_, args, _) = launch(kind, 1, &socket, resume, None, assets.path()).unwrap();
+                let args: Vec<_> = args.iter().map(String::as_str).collect();
+                assert_eq!(
+                    args.iter().filter(|&&arg| arg == flag).count(),
+                    1,
+                    "{args:?}"
+                );
+                assert!(args.ends_with(selection), "{args:?}");
+            }
+        };
+        check(
+            "omp",
+            "--auto-approve",
+            &[
+                (None, &[]),
+                (Some(Resume::Chat(chat)), &["--resume", chat]),
+                (Some(Resume::Interrupted(chat)), &["--restore", chat]),
+                (Some(Resume::Continue), &["--continue"]),
+            ],
+        );
+        check(
+            "opencode",
+            "--auto",
+            &[
+                (None, &[]),
+                (Some(Resume::Chat("ses_saved")), &["--session", "ses_saved"]),
+                (Some(Resume::Continue), &["--continue"]),
+            ],
+        );
     }
 
     fn send(socket: &Path, frame: &[u8]) -> bool {
@@ -2351,7 +2423,7 @@ mod tests {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
-        let (_, _, env) = launch(
+        let (program, args, env) = launch(
             "opencode",
             1,
             &temp.path().join("agent.sock"),
@@ -2370,11 +2442,11 @@ mod tests {
         config["model"] = json!("crit-smoke/smoke");
         config["providers"] = json!({"crit-smoke":{"name":"Crit smoke","env":["CRIT_SMOKE_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":format!("http://{address}/v1")},"models":{"smoke":{"name":"Smoke"}}}});
         let log = fs::File::create(temp.path().join("opencode.log")).unwrap();
-        let mut command = Command::new("opencode");
+        let mut command = Command::new(program);
         command
+            .arg("run")
+            .args(args)
             .args([
-                "run",
-                "--standalone",
                 "--format",
                 "json",
                 "--model",

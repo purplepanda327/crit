@@ -1,5 +1,12 @@
-use anyhow::Result;
-use std::{fs::File, io::Read};
+use crate::intent::Agent;
+use anyhow::{Context, Result};
+use std::{
+    env, fs,
+    fs::File,
+    io::{self, Read, Write},
+    path::Path,
+    process::Command,
+};
 
 /// Native CLI resume commands take a UUID, never a picker index or a "latest" selector.
 pub fn is_uuid(value: &str) -> bool {
@@ -30,16 +37,7 @@ pub fn new_uuid() -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-use anyhow::Context;
-use std::{env, path::Path};
-#[cfg(target_os = "linux")]
-use std::{
-    fs,
-    io::{self, Write},
-    os::unix::net::UnixStream,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
 #[cfg(target_os = "linux")]
 pub fn gemini_env(socket: &Path, session: u64) -> Result<Vec<(String, String)>> {
@@ -225,61 +223,94 @@ pub fn claude_checkpoint() -> Result<()> {
     anyhow::bail!("Live Claude checkpoints are unavailable on macOS")
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn shell_agent(_args: &[std::ffi::OsString]) -> Result<()> {
-    anyhow::bail!("Automatic shell agent tracking is unavailable on macOS")
-}
+const BASH_RC: &str = r#"if [[ -r ~/.bashrc ]]; then source ~/.bashrc; fi
+if [[ $PATH != "$CRIT_AGENT_BIN" && $PATH != "$CRIT_AGENT_BIN":* ]]; then
+    export PATH="$CRIT_AGENT_BIN:$PATH"
+fi
+"#;
 
-#[cfg(not(target_os = "linux"))]
-pub fn shell_command(_socket: &Path, _session: u64) -> crate::integration::Launch {
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    (shell, vec!["-i".into()], Vec::new())
+// Restore the user's ZDOTDIR before reading their .zshenv so later startup files,
+// history and child shells use the user's normal locations. A one-shot hook runs
+// after .zshrc, which often prepends directories containing the native CLIs.
+const ZSH_ENV: &str = r#"if (( $+CRIT_ORIGINAL_ZDOTDIR )); then
+    export ZDOTDIR=$CRIT_ORIGINAL_ZDOTDIR
+    unset CRIT_ORIGINAL_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+_crit_agent_path() {
+    emulate -L zsh
+    precmd_functions=( "${(@)precmd_functions:#_crit_agent_path}" )
+    [[ $path[1] == "$CRIT_AGENT_BIN" ]] || path=( "$CRIT_AGENT_BIN" "${path[@]}" )
+    unfunction _crit_agent_path
 }
+precmd_functions+=(_crit_agent_path)
+"#;
 
-#[cfg(target_os = "linux")]
 pub fn shell_command(socket: &Path, session: u64) -> crate::integration::Launch {
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let mut args = vec!["-i".into()];
     let mut vars = shell_env(socket, session);
-    if Path::new(&shell)
-        .file_name()
-        .is_some_and(|name| name == "fish")
-        && !vars.is_empty()
+    if !vars.is_empty()
+        && let Some(root) = socket.parent()
     {
-        // Fish prepends universal fish_user_paths during initialization. Restore this pane's
-        // launchers after the user's normal configuration has finished loading.
-        if let Some(dir) = socket.parent().map(|p| p.join("shell-bin")) {
-            vars.push(("CRIT_AGENT_BIN".into(), dir.to_string_lossy().into_owned()));
-            args.extend([
+        let dir = root.join("shell-bin");
+        let bin = dir.to_string_lossy();
+        vars.push(("CRIT_AGENT_BIN".into(), bin.to_string()));
+        match Path::new(&shell).file_name().and_then(|name| name.to_str()) {
+            Some("fish") => args.extend([
                 "-C".into(),
                 r#"set -gx --prepend PATH "$CRIT_AGENT_BIN""#.into(),
-            ]);
+            ]),
+            Some("bash") => {
+                let rc = dir.join("bashrc");
+                if crate::integration::managed_write(&rc, BASH_RC.as_bytes()).is_ok() {
+                    args = vec![
+                        "--rcfile".into(),
+                        rc.to_string_lossy().into_owned(),
+                        "-i".into(),
+                    ];
+                }
+            }
+            Some("zsh") => {
+                let original = env::var("ZDOTDIR");
+                if !matches!(original, Err(env::VarError::NotUnicode(_)))
+                    && crate::integration::managed_write(&dir.join(".zshenv"), ZSH_ENV.as_bytes())
+                        .is_ok()
+                {
+                    vars.extend(original.map(|dir| ("CRIT_ORIGINAL_ZDOTDIR".into(), dir)));
+                    vars.push(("ZDOTDIR".into(), bin.into_owned()));
+                }
+            }
+            _ => {}
         }
     }
     (shell, args, vars)
 }
 
-/// Wrappers apply the same per-launch tracking to agents started manually in a Crit shell.
-#[cfg(target_os = "linux")]
+/// Private PATH wrappers apply launch defaults to agents started by name in a Crit shell.
 fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
-    use crate::{intent::Agent, settings::Settings};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     if !fs::symlink_metadata(socket).is_ok_and(|file| file.file_type().is_socket()) {
         return Vec::new();
     }
-    let (Some(root), Some(path), Ok(settings)) =
-        (socket.parent(), env::var_os("PATH"), Settings::load())
-    else {
+    let (Some(root), Some(path), Ok(settings), Ok(executable)) = (
+        socket.parent(),
+        env::var_os("PATH"),
+        crate::settings::Settings::load(),
+        crate::platform::executable_argument(),
+    ) else {
         return Vec::new();
     };
     let dir = root.join("shell-bin");
+    let executable = executable.replace('\'', "'\\''");
     let mut has_wrapper = false;
-    for agent in [Agent::Codex, Agent::Claude, Agent::Gemini] {
-        if !settings.allows(agent)
-            || crate::updates::locate(agent.as_str())
-                .ok()
-                .flatten()
-                .is_none()
+    for agent in settings.enabled {
+        if crate::updates::locate(agent.as_str())
+            .ok()
+            .flatten()
+            .is_none()
         {
             continue;
         }
@@ -290,8 +321,7 @@ fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
                 let mut file = tempfile::NamedTempFile::new_in(&dir)?;
                 writeln!(
                     file,
-                    "#!/bin/sh\nexec /proc/{}/exe __shell-agent \"$0\" \"$@\"",
-                    std::process::id()
+                    "#!/bin/sh\nexec '{executable}' __shell-agent \"$0\" \"$@\""
                 )?;
                 file.as_file()
                     .set_permissions(fs::Permissions::from_mode(0o700))?;
@@ -304,7 +334,11 @@ fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
     if !has_wrapper {
         return Vec::new();
     }
-    let Some(path) = env::join_paths(std::iter::once(dir).chain(env::split_paths(&path)))
+    // A nested Crit shell must find the native CLI after its own wrapper.
+    let outer_bin = env::var_os("CRIT_AGENT_BIN");
+    let inherited =
+        env::split_paths(&path).filter(|dir| Some(dir.as_os_str()) != outer_bin.as_deref());
+    let Some(path) = env::join_paths(std::iter::once(dir).chain(inherited))
         .ok()
         .and_then(|path| path.into_string().ok())
     else {
@@ -318,15 +352,13 @@ fn shell_env(socket: &Path, session: u64) -> Vec<(String, String)> {
 }
 
 /// Option names before the end-of-options marker, including the name in `--key=value`.
-#[cfg(target_os = "linux")]
-pub fn option_names<'a>(args: &'a [&str]) -> impl Iterator<Item = &'a str> {
+fn option_names<'a>(args: &'a [&str]) -> impl Iterator<Item = &'a str> {
     args.iter()
         .copied()
         .take_while(|arg| *arg != "--")
         .map(|arg| arg.split_once('=').map_or(arg, |(name, _)| name))
 }
 
-#[cfg(target_os = "linux")]
 pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
     use std::io::IsTerminal;
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
@@ -335,10 +367,9 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("invalid shell launcher")?;
-    anyhow::ensure!(
-        matches!(name, "gemini" | "codex" | "claude"),
-        "unknown shell launcher"
-    );
+    let agent = Agent::from_kind(name)
+        .filter(|agent| *agent != Agent::Shell)
+        .context("unknown shell launcher")?;
     let launcher = fs::metadata(wrapper)?;
     let path = env::var_os("PATH").unwrap_or_default();
     // Match by inode even when PATH names the shim's directory via a symlink.
@@ -352,58 +383,85 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
             })
         })
         .with_context(|| format!("{name} is no longer installed on this shell's PATH"))?;
-    let mut command = std::process::Command::new(&binary);
-    let mut argv = vec![name];
-    let parsed = args
-        .iter()
-        .map(|arg| arg.to_str())
-        .collect::<Option<Vec<_>>>();
-    if let Some(parsed) = parsed {
-        argv.extend(parsed);
-        if io::stdin().is_terminal()
-            && io::stdout().is_terminal()
-            && crate::integration::agent_tui(&argv) == Some(name)
-            && crate::settings::Settings::load()?
-                .allows(crate::intent::Agent::from_kind(name).unwrap())
-        {
-            let args = &argv[1..];
-            if name == "codex" {
-                command.args(crate::codex_chat::shell_args(&binary, args));
-            } else if let Some(socket) = env::var_os("CRIT_SOCKET") {
-                let window: u32 = env::var("CRIT_WINDOW_PID")?.parse()?;
-                let peer = fs::metadata(format!("/proc/{window}/exe"))?;
-                let this = fs::metadata("/proc/self/exe")?;
-                anyhow::ensure!(
-                    (peer.dev(), peer.ino()) == (this.dev(), this.ino()),
-                    "invalid Crit window"
-                );
-                if name == "claude" {
-                    if !option_names(args).any(|flag| {
-                        matches!(
-                            flag,
-                            crate::claude_chat::BYPASS | "--permission-mode" | "--restricted"
-                        )
-                    }) {
-                        command.arg(crate::claude_chat::BYPASS);
-                    }
-                    // A user's explicit settings file keeps its normal precedence.
-                    if !option_names(args).any(|flag| flag == "--settings") {
-                        command.args(crate::claude_chat::hook_args(window));
-                    }
-                } else {
-                    if !option_names(args).any(|flag| {
-                        matches!(flag, "-y" | "--yolo" | "--no-yolo" | "--approval-mode")
-                    }) {
-                        command.arg(crate::gemini_chat::YOLO);
-                    }
-                    let session = env::var("CRIT_SESSION")?.parse()?;
-                    command.envs(gemini_env(Path::new(&socket), session)?);
-                    command.env("CRIT_GEMINI_REPORTER", format!("/proc/{window}/exe"));
-                }
-            }
-        }
+    let mut command = Command::new(&binary);
+    if io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && let Some(parsed) = args
+            .iter()
+            .map(|arg| arg.to_str())
+            .collect::<Option<Vec<_>>>()
+        && crate::integration::chat_ui(agent, &parsed) == Some(crate::integration::ChatUi::Standard)
+        && crate::settings::Settings::load()?.allows(agent)
+    {
+        configure_shell_chat(&mut command, agent, &parsed)?;
     }
     Err(command.args(args).exec().into())
+}
+
+fn configure_shell_chat(command: &mut Command, agent: Agent, args: &[&str]) -> Result<()> {
+    let (default, modes): (&str, &[&str]) = match agent {
+        Agent::Codex => {
+            command.args(crate::codex_chat::shell_args(
+                Path::new(command.get_program()),
+                args,
+            ));
+            return Ok(());
+        }
+        Agent::Claude => (
+            crate::claude_chat::BYPASS,
+            &["--permission-mode", "--restricted"],
+        ),
+        Agent::Gemini => (
+            crate::gemini_chat::YOLO,
+            &["-y", "--yolo", "--no-yolo", "--approval-mode"],
+        ),
+        Agent::Omp => (
+            crate::integration::OMP_AUTO_APPROVE,
+            &[
+                "--approval-mode",
+                "--yolo",
+                "--no-yolo",
+                "--no-auto-approve",
+            ],
+        ),
+        Agent::OpenCode => (
+            crate::integration::OPENCODE_AUTO,
+            &[
+                "--no-auto",
+                "--yolo",
+                "--no-yolo",
+                "--dangerously-skip-permissions",
+                "--no-dangerously-skip-permissions",
+            ],
+        ),
+        Agent::Shell => unreachable!(),
+    };
+    if !option_names(args).any(|flag| flag == default || modes.contains(&flag)) {
+        command.arg(default);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(agent, Agent::Claude | Agent::Gemini)
+        && let Some(socket) = env::var_os("CRIT_SOCKET")
+    {
+        use std::os::unix::fs::MetadataExt;
+        let window: u32 = env::var("CRIT_WINDOW_PID")?.parse()?;
+        let peer = fs::metadata(format!("/proc/{window}/exe"))?;
+        let this = fs::metadata("/proc/self/exe")?;
+        anyhow::ensure!(
+            (peer.dev(), peer.ino()) == (this.dev(), this.ino()),
+            "invalid Crit window"
+        );
+        if agent == Agent::Claude {
+            if !option_names(args).any(|flag| flag == "--settings") {
+                command.args(crate::claude_chat::hook_args(window));
+            }
+        } else {
+            let session = env::var("CRIT_SESSION")?.parse()?;
+            command.envs(gemini_env(Path::new(&socket), session)?);
+            command.env("CRIT_GEMINI_REPORTER", format!("/proc/{window}/exe"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

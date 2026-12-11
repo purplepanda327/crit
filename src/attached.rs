@@ -1,3 +1,6 @@
+mod rex;
+mod viewer;
+
 use crate::restore;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -10,11 +13,13 @@ use std::process::{Command, Stdio};
 
 const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME]
   Open a persistent Crit workspace or reconnect to the running one.
-  Startup options apply when creating the workspace. Requires tmux.
+  Uses a running local Rex server with Rex Rune in a graphical login, or tmux in a terminal.
+  Startup options apply when creating the workspace.
   tmux gives this workspace one screen sized to the widest and tallest attached terminals.
   Smaller terminals show the area around the cursor. For a chat that fits each device,
   open Crit on each paired personal device and select the chat in its top row.
-  Ctrl+B then d disconnects this terminal. F10 exits Crit and saves its workspace.
+  Close the Rex Rune window to disconnect. In tmux use Ctrl+B then d.
+  F10 exits Crit and saves its workspace.
 crit detach
   Disconnect clients from this profile's persistent workspace and keep its panes running.";
 
@@ -62,73 +67,126 @@ fn launch_line(program: &OsStr, args: &[OsString]) -> OsString {
     OsString::from_vec(command)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMode {
+    Auto,
+    Resume,
+    Attach,
+}
+
 pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!("{HELP}");
         return Ok(());
     }
     if detach {
-        if !args.is_empty() {
-            bail!("crit detach takes no arguments");
+        anyhow::ensure!(args.is_empty(), "crit detach takes no arguments");
+        let state = restore::state_directory()?;
+        if viewer::detach(&state)? {
+            return Ok(());
         }
-    } else {
-        let mut iter = args.iter();
-        while let Some(arg) = iter.next() {
-            match arg.to_str() {
-                Some("--fresh" | "--no-kitty") => {}
-                Some(option @ ("--repo" | "--agent" | "--agent-cpu")) => {
-                    let value = iter
-                        .next()
-                        .with_context(|| format!("{option} needs a value"))?;
-                    match option {
-                        "--agent" => {
-                            let kind = crate::utf8(option, value.clone())?;
-                            crate::intent::Agent::from_kind(&kind)
-                                .with_context(|| format!("unsupported agent {kind:?}"))?;
-                        }
-                        "--agent-cpu" => {
-                            crate::validate_legacy_agent_cpu(value.clone())?;
-                        }
-                        _ => {}
+        let canonical = crate::worktree::canonical_path(&state)?;
+        let (label, exists) = tmux_workspace(&state, &canonical)?;
+        anyhow::ensure!(
+            exists,
+            "there is no connected persistent Crit workspace for this profile"
+        );
+        return Err(tmux(&label).args(["detach-client", "-s", "=crit"]).exec())
+            .context("disconnecting the persistent Crit clients");
+    }
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--fresh" | "--no-kitty") => {}
+            Some(option @ ("--repo" | "--agent" | "--agent-cpu")) => {
+                let value = iter
+                    .next()
+                    .with_context(|| format!("{option} needs a value"))?;
+                match option {
+                    "--agent" => {
+                        let kind = crate::utf8(option, value.clone())?;
+                        crate::intent::Agent::from_kind(&kind)
+                            .with_context(|| format!("unsupported agent {kind:?}"))?;
                     }
+                    "--agent-cpu" => {
+                        crate::validate_legacy_agent_cpu(value.clone())?;
+                    }
+                    _ => {}
                 }
-                _ => bail!("unknown attach option {arg:?}; use crit attach --help"),
             }
+            _ => bail!("unknown attach option {arg:?}; use crit attach --help"),
         }
-        if crate::terminal::inside_crit_pane() {
-            bail!("a Crit pane is already open; run crit attach from another terminal");
+    }
+    if crate::terminal::inside_crit_pane() {
+        bail!("a Crit pane is already open; run crit attach from another terminal");
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("crit attach needs an interactive terminal");
+    }
+    crate::self_update::on_open();
+    open(OpenMode::Attach, args, false).map(|_| ())
+}
+
+fn tmux_workspace(state: &Path, canonical: &Path) -> Result<(String, bool)> {
+    let label = server_label(canonical);
+    if has_session(&label)? {
+        return Ok((label, true));
+    }
+    if state != canonical {
+        let legacy = server_label(state);
+        if has_session(&legacy)? {
+            return Ok((legacy, true));
         }
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            bail!("crit attach needs an interactive terminal");
-        }
-        crate::self_update::on_open();
+    }
+    Ok((label, false))
+}
+
+pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Result<bool> {
+    let explicit = mode == OpenMode::Attach;
+    let nested = ["TMUX", "STY", "REX_SESSION", "REX_BLOCK"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+    if !explicit && nested {
+        return Ok(false);
     }
     let state = restore::state_directory()?;
     let canonical = crate::worktree::canonical_path(&state)?;
-    let mut label = server_label(&canonical);
-    let mut exists = has_session(&label)?;
-    // Older versions named live servers from the original spelling, e.g. /tmp on macOS.
-    if !exists && state != canonical {
-        let legacy = server_label(&state);
-        if has_session(&legacy)? {
-            label = legacy;
-            exists = true;
+    let has_tmux = crate::updates::locate("tmux")?.is_some();
+    let (label, existing_tmux) = if has_tmux {
+        tmux_workspace(&state, &canonical)?
+    } else {
+        (server_label(&canonical), false)
+    };
+    if existing_tmux {
+        if mode == OpenMode::Auto {
+            let clients = tmux(&label)
+                .args([
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "=crit:",
+                    "#{session_attached}",
+                ])
+                .output()?;
+            if !clients.status.success() || clients.stdout.trim_ascii() != b"0" {
+                return Ok(false);
+            }
+        }
+    } else {
+        if !nested && let Some(rex) = rex::Rex::discover() {
+            return rex.open(&state, &server_label(&canonical), args, mode);
+        }
+        if !explicit && (!has_tmux || outer_keys) {
+            return Ok(false);
         }
     }
     let mut client = tmux(&label);
-    if detach {
-        if !exists {
-            bail!("there is no persistent Crit workspace for this profile");
-        }
-        client.args(["detach-client", "-s", "=crit"]);
-        return Err(client.exec()).context("disconnecting the persistent Crit clients");
-    }
     // Apply the policy before attaching so live workspaces created by older versions
     // also keep their full size when a smaller terminal becomes active.
     client
         .args(["start-server", ";"])
         .args(["set", "-gw", "window-size", "largest", ";"]);
-    if exists {
+    if existing_tmux {
         // resize-window can leave a window-specific override in an existing workspace.
         client
             .args(["set", "-wu", "-t", "=crit:", "window-size", ";"])
@@ -139,6 +197,9 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
         if let Err(error) = restore::Store::open()
             && !has_session(&label)?
         {
+            if !explicit && error.is::<restore::Busy>() {
+                return Ok(false);
+            }
             return Err(error.context("cannot open a persistent workspace for this profile"));
         }
         let executable = crate::self_update::frontend_executable()?;

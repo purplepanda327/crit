@@ -162,6 +162,7 @@ dependencies = [
  "mio",
  "object",
  "parking_lot",
+ "percent-encoding",
  "portable-pty",
  "ratatui",
  "rusqlite",

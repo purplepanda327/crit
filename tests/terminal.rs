@@ -896,6 +896,11 @@ impl Crit {
         command.env_remove("CRIT_SESSION");
         command.env_remove("TMUX");
         command.env_remove("STY");
+        command.env_remove("REX_SERVER");
+        command.env_remove("REX_SESSION");
+        command.env_remove("REX_BLOCK");
+        command.env_remove("SSH_TTY");
+        command.env_remove("SSH_CONNECTION");
         command.env_remove("CRIT_DESKTOP_FG");
         command.env_remove("CRIT_DESKTOP_BG");
         command.env_remove("XDG_CACHE_HOME");
@@ -3316,4 +3321,92 @@ fn terminal_program_status_tracks_visible_and_unread_background_panes() {
             .nth(2)
             .is_some_and(|row| row.contains("shell #") && !row.contains("error"))
     });
+}
+
+#[test]
+fn rex_rune_creates_one_profile_terminal_and_resumes_its_exact_block() {
+    use std::{fs, os::unix::net::UnixListener};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let home = root.path();
+    let socket = home.join("with % spaces.sock");
+    let _socket = UnixListener::bind(&socket).unwrap();
+    let repo = home.join("repo 'quoted' $literal");
+    fs::create_dir(&repo).unwrap();
+    let sock = socket.to_str().unwrap();
+    let env = [
+        ("REX_SERVER", sock),
+        ("DISPLAY", ":1"),
+        ("WAYLAND_DISPLAY", "example"),
+    ];
+    let rex = r#"#!/bin/sh
+set -eu
+[ "$1" = --server ] && [ "$2" = "$REX_SERVER" ] && [ "$3" = --autostart=false ] || exit 3
+shift 5
+case "$1 $2" in
+"session ls")
+  if [ -f "$HOME/label" ]; then printf '{"sessions":[{"session_id":"session:one","label":"%s"}]}' "$(/bin/cat "$HOME/label")"; else echo '{"sessions":[]}'; fi ;;
+"session new")
+  printf '%s' "$3" > "$HOME/label"
+  printf '%s\0' "$@" >> "$HOME/created"
+  echo '{"session_id":"session:one","initial_windows":[{"block_ids":["block:original"]}]}' ;;
+"block ls") echo '{"blocks":[{"block_id":"block:unrelated"},{"block_id":"block:original"}]}' ;;
+*) exit 4 ;;
+esac
+"#;
+    let viewer = r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/viewer-args"
+echo "RUNE VIEWER READY"
+exec /bin/sleep 60
+"#;
+    let mut first = Crit::start_with_env(
+        home,
+        home,
+        &["--repo", repo.to_str().unwrap(), "--agent", "shell"],
+        &[("rex", rex), ("rex-rune", viewer)],
+        &env,
+    );
+    first.drive(b"", |s| s.contains("RUNE VIEWER READY"));
+    let args: Vec<_> = fs::read(home.join("created"))
+        .unwrap()
+        .split(|&c| c == 0)
+        .map(|b| String::from_utf8(b.to_vec()).unwrap())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|v| v == ["--repo", repo.to_str().unwrap()])
+    );
+    assert!(args.windows(2).any(|v| v == ["__frontend", "--no-kitty"]));
+    let end = format!(
+        "--endpoint\nunix://{}/with%20%25%20spaces.sock\n--session\nsession:one\n--block\nblock:original\n",
+        home.display()
+    );
+    assert_eq!(fs::read_to_string(home.join("viewer-args")).unwrap(), end);
+    let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
+    second.drive(b"", |s| s.contains("RUNE VIEWER READY"));
+    let detach = || {
+        Command::new(env!("CARGO_BIN_EXE_crit"))
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", home.join("bin"))
+            .env("CRIT_NO_SELF_UPDATE", "1")
+            .arg("detach")
+            .output()
+            .unwrap()
+    };
+    let output = detach();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(first._child.0.wait().unwrap().success());
+    assert!(second._child.0.wait().unwrap().success());
+    let mut reopened = Crit::start_with_env(home, home, &["resume"], &[], &env);
+    reopened.drive(b"", |s| s.contains("RUNE VIEWER READY"));
+    assert_eq!(fs::read_to_string(home.join("viewer-args")).unwrap(), end);
+    assert_eq!(args.iter().filter(|s| *s == "new").count(), 1);
+    assert_eq!(
+        args.len(),
+        fs::read(home.join("created"))
+            .unwrap()
+            .split(|&c| c == 0)
+            .count()
+    );
+    assert!(detach().status.success());
 }

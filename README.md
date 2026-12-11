@@ -30,7 +30,9 @@ To start directly in the current folder with a shell, run `crit --repo . --agent
 
 New agent panes use background CPU priority. They can use spare cores and yield when other programs need CPU time. Press **F3** to choose normal or background priority for the next agents you open. The OS allocates memory on demand. Managed Compose checks use only the resource limits a project specifies.
 
-Closing the terminal tab or window ends a plain `crit` session and releases its saved workspace. The next `crit` can restore it. If you open a second terminal while the first one still owns the workspace, the second shows **Unsaved** and keeps its changes separate.
+Run `crit` to open your workspace. On a graphical login with Rex Rune, the `rex` CLI and a running local Rex server, Crit opens the workspace in Rex Rune. Closing that window leaves the agents running on the host. Crit uses the personal Unix socket or the local socket named by `REX_SERVER`. [Rex Rune](https://github.com/shuv1337/rex-rune) · [Rex server and CLI](https://www.superlogical.com/rex/docs/reference/cli)
+
+In a terminal-only login, Crit uses tmux when available. A terminal already inside a multiplexer, or using Crit’s native Kitty or Ghostty shortcuts without Rex, opens Crit directly. Closing a direct window saves supported conversations for the next launch. A second plain `crit` window can work independently and shows **Unsaved** while the first owns the workspace.
 
 | Action | How |
 | --- | --- |
@@ -41,7 +43,7 @@ Closing the terminal tab or window ends a plain `crit` session and releases its 
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a workspace or clean worktrees | In **F4**, use **x** to close the selected Crit item. Use **d** to review linked Git worktrees for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
-| Reopen work | Launch `crit` to restore saved tabs and resume supported agent conversations. For processes that need to keep running while you disconnect, start with `crit attach` (requires tmux), detach with **Ctrl+B** then **d**, and reconnect with `crit attach`. |
+| Reopen work | Run `crit resume` to join the live workspace or reopen saved tabs and supported conversations. `crit attach` explicitly joins a persistent workspace, including one already on screen. `crit detach` disconnects its viewers and keeps its agents running. **F10** quits the hosted workspace and saves it. |
 
 To view one live chat on two devices, open Crit on each paired device and select the chat in the top row. Once a dedicated Codex chat in a linked checkout has a saved turn, opening it on the second device starts a Codex frontend sized to that device’s pane. Both show the same submitted messages and streamed replies. Each frontend keeps its own unsent draft, scroll position and menus. Closing the viewing window leaves the hosted conversation running.
 

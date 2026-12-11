@@ -43,6 +43,7 @@ const HELP: &str = "crit — worktree-first terminals for coding agents
 
 USAGE
   crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty]
+  crit resume
   crit settings
   crit settings projects-dir [PATH|--reset]
   crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME]
@@ -100,9 +101,10 @@ Drag a divider to resize split and tiled panes, F4 panels, or the Resources side
 In F4, press z, Tab to a divider and use the arrow keys. 0 resets that divider.
 Resize a dialog from its lower-right corner or with Alt+Shift+arrows.
 F6 zooms or restores a pane. Ctrl+Shift+F searches its screen and scrollback.
-Run crit desktop for the graphical window. Run crit attach to keep your processes
-running between terminal connections. Ctrl+B then d detaches that client.
-Run crit attach again to reconnect, or crit detach to disconnect all its clients.
+Run crit desktop for Crit's graphical window. In a terminal, Crit can join a local
+Rex server using Rex Rune, or keep a workspace in tmux. Closing a
+Rex Rune window or detaching tmux (Ctrl+B then d) leaves its agents running.
+Run crit resume to reconnect, or crit detach to disconnect this profile's clients.
 F2 opens global resources on the right: live sessions and checking runtimes
 grouped by project, independent of the selected tab. Click a session to focus
 it without restarting it. Only checkouts with live panes or checking ownership appear.
@@ -496,6 +498,7 @@ RESOURCES AND WORKTREES (F2)
   cells (main, locked) only explain why that checkout cannot be deleted.
 
 RESTORE
+  Both crit and crit resume reopen the saved workspace.
   Crit checkpoints workspace changes and agent chat references in
   $XDG_STATE_HOME/crit/workspace.json (default ~/.local/state/crit/workspace.json).
   Metadata is owner-private; chat contents stay in the agents' own stores.
@@ -656,7 +659,7 @@ fn run() -> Result<()> {
             .is_some_and(|bin| std::env::args_os().next().as_ref() == Some(&bin));
     let frontend = first == Some(FRONTEND_ARG);
     if frontend {
-        // The tmux client already checked online. Select the cached build after
+        // The persistent workspace launcher already checked online. Select the cached build after
         // the server starts its child.
         self_update::use_frontend_cache();
     } else if !first.is_some_and(|arg| arg.starts_with("__")) && !window_check {
@@ -753,6 +756,13 @@ fn run() -> Result<()> {
             "the current folder no longer exists; cd to an existing folder or pass --repo PATH",
         ),
     };
+    let resume = matches!(positionals.as_slice(), [command] if command == "resume");
+    if resume {
+        if fresh {
+            bail!("crit resume reopens the saved workspace; use crit --fresh to start over");
+        }
+        positionals.clear();
+    }
     if fresh && !positionals.is_empty() {
         bail!("--fresh is only available when opening Crit");
     }
@@ -791,14 +801,25 @@ fn run() -> Result<()> {
                     agent.label()
                 );
             }
+            let outer = if outer_shortcuts {
+                outer_keys::OuterKeys::detect()
+            } else {
+                outer_keys::OuterKeys::None
+            };
+            if !current_build && interactive_terminal() {
+                let mode = if resume {
+                    attached::OpenMode::Resume
+                } else {
+                    attached::OpenMode::Auto
+                };
+                if attached::open(mode, raw, !matches!(outer, outer_keys::OuterKeys::None))? {
+                    return Ok(());
+                }
+            }
             app::run(
                 &repo()?,
                 agent,
-                if outer_shortcuts {
-                    outer_keys::OuterKeys::detect()
-                } else {
-                    outer_keys::OuterKeys::None
-                },
+                outer,
                 direct_start,
                 fresh,
                 prefer_background,

@@ -12,7 +12,7 @@ The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (p
 | Project links, `crit link send` | Available on Linux and macOS. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
-| Automatic persistence | Not built. Design below. | `src/attached.rs` is today's manual `crit attach` |
+| Automatic persistence | Local Rex Rune and tmux launch, detach and reconnect are implemented. | `src/attached.rs` and `src/attached/` |
 | Jobs table, usage, stop | All jobs and host-labeled chat tabs are available. Closing a live personal chat tab ends its hosted pane. Hardware usage and a direct stop action on dashboard rows remain open. | |
 
 Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp cargo test --locked` on Linux. The short `TMPDIR` keeps test sockets within the Unix pathname limit.
@@ -34,13 +34,9 @@ Use the existing Air identity and its personal Linux pairing. In a new Ghostty w
 
 ### 2. Automatic persistence
 
-Plain `crit` in an interactive terminal starts the profile's persistent workspace or rejoins it. Closing the terminal, or losing an SSH connection, leaves every pane running.
+Plain `crit` opens the profile on a running local Rex server with Rex Rune, or in a dedicated tmux workspace when available. An existing tmux workspace keeps its backend. A second ordinary window can work independently. `crit resume` and `crit attach` explicitly reconnect. Closing Rex Rune or detaching tmux keeps the hosted processes alive while that machine is running.
 
-- Mechanism: the dedicated tmux server that `crit attach` already uses, keyed by the state directory.
-- Run directly instead, as today, when tmux is not installed (say once that chats end with the window), when already inside tmux (`TMUX` is set; Workbox wraps Crit in its own), when launched by `crit desktop` (its descriptor channel cannot pass through tmux), inside a Crit pane, or with a new `--no-persist` option.
-- tmux stays invisible: no prefix key, no key bindings, no status line, no Escape delay, true color and clipboard passed through.
-- Kitty shortcuts must keep working. The launching process stays the parent of the tmux client and writes `kitty::enter` before it and `kitty::leave` after it. The F12 native-keys toggle inside needs tmux passthrough; the initial state comes from the saved workspace.
-- `crit attach` goes away. `crit detach` and F10 (quit everything) stay. The two window launches in `tests/terminal.rs` need `--no-persist`.
+Crit opens directly inside a multiplexer, for `crit desktop`, and when a new tmux workspace would hide Kitty or Ghostty’s native shortcuts. `crit detach` disconnects Crit-launched viewers. F10 exits the hosted workspace and checkpoints it.
 
 ### 3. Usage
 

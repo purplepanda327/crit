@@ -424,26 +424,7 @@ impl Store {
     /// Uses this exact directory, without reading or changing global environment.
     pub fn open_in(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-            .with_context(|| {
-                format!("creating workspace state directory {}", directory.display())
-            })?;
-        let directory_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory)
-            .with_context(|| {
-                format!("opening workspace state directory {}", directory.display())
-            })?;
-        if directory_file.metadata()?.uid() != unsafe { libc::geteuid() } {
-            bail!("workspace state directory is not owned by the current user");
-        }
-        directory_file
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .context("making workspace state directory private")?;
+        let directory_file = private_directory(directory)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -563,6 +544,27 @@ impl Store {
             .context("snapshot replaced, but syncing its directory failed")?;
         Ok(())
     }
+}
+
+/// Open the private profile directory, creating it on first use.
+pub(crate) fn private_directory(directory: &Path) -> Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("creating workspace state directory {}", directory.display()))?;
+    let directory_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory)
+        .with_context(|| format!("opening workspace state directory {}", directory.display()))?;
+    if directory_file.metadata()?.uid() != unsafe { libc::geteuid() } {
+        bail!("workspace state directory is not owned by the current user");
+    }
+    directory_file
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .context("making workspace state directory private")?;
+    Ok(directory_file)
 }
 
 /// The workspace state directory, `$XDG_STATE_HOME/crit`, else `~/.local/state/crit`.

@@ -69,8 +69,8 @@ fn only_the_mutually_trusted_work_pair_can_view_and_move_the_air_work_chat() {
     assert!(!transfer.status.success(), "{transfer:?}");
     assert!(!public.join("note.txt").exists());
     ordinary.drive(b"\x1bOQ", "Status only");
-    ordinary.drive(b"\r", "Status only");
-    ordinary.send(b"\r\x1b");
+    ordinary.offload_unavailable(b"\r", "Status only");
+    ordinary.close_offload();
     assert!(launches(&personal).is_empty());
 
     // Workbox can type into the live Air process through its chat tab.

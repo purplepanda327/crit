@@ -693,6 +693,43 @@ impl Window {
     }
 
     #[track_caller]
+    fn offload_unavailable(&mut self, input: &[u8], reason: &str) {
+        self.wait_for_frame(
+            input,
+            "offload refusal and reason",
+            Duration::from_secs(5),
+            |screen| {
+                let text = screen.contents();
+                (text.contains("Offload unavailable") && text.contains(reason)).then_some(())
+            },
+        );
+        self.wait_for_frame(
+            b"\r",
+            "return to the offload picker",
+            Duration::from_secs(5),
+            |screen| {
+                let text = screen.contents();
+                (text.contains("Offload jobs") && !text.contains("Offload unavailable"))
+                    .then_some(())
+            },
+        );
+    }
+
+    #[track_caller]
+    fn close_offload(&mut self) {
+        self.wait_for_frame(
+            b"\x1b",
+            "close the offload picker",
+            Duration::from_secs(5),
+            |screen| {
+                let text = screen.contents();
+                (!text.contains("Offload jobs") && !text.contains("Offload unavailable"))
+                    .then_some(())
+            },
+        );
+    }
+
+    #[track_caller]
     fn click_top(&mut self, title: &str) {
         let row = Self::top_row(self.screen.screen());
         let (left, _) = row
@@ -824,7 +861,7 @@ fn offload_empty_state_updates_when_devices_pair_without_agent_jobs() {
     pair(&linux, &local, "MacBook", "Linux");
     pair(&local, &workbox, "Workbox", "MacBook");
     window.drive_within(b"", "No active chats", Duration::from_secs(10));
-    window.drive(b"\x1b", "LOCAL_SHELL>");
+    window.close_offload();
     window.drive(
         b"\x1b[112;6uFilter chats by device\r",
         "Filter chats by device",
@@ -866,14 +903,13 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
         "{jobs}"
     );
     mac_window.click_text("opencode · work-project / terminal · Workbox");
-    mac_window.drive(b"", "Status only");
-    mac_window.drive(b"\r", "Offload jobs");
+    mac_window.offload_unavailable(b"", "Status only");
 
     await_status(&workbox, "Mac · idle");
     work_window.drive(b"\x1bOQ", "claude · mac-project / terminal · Mac");
     work_window.click_text("claude · mac-project / terminal · Mac");
-    work_window.drive(b"", "Status only");
-    work_window.send(b"\r\x1b");
+    work_window.offload_unavailable(b"", "Status only");
+    work_window.close_offload();
 
     let read_linux_id = |state: &str| {
         let row = format!("Linux · {state}");
@@ -894,9 +930,9 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
         "stopped chat removed from offload",
         Duration::from_secs(10),
         |screen| {
-            (!screen
-                .contents()
-                .contains("claude · linux-project / terminal · Linux"))
+            let text = screen.contents();
+            (text.contains("Offload jobs")
+                && !text.contains("claude · linux-project / terminal · Linux"))
             .then_some(())
         },
     );
@@ -905,7 +941,7 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     linux_window.drive(b"", "claude pane ready");
     mac_window.drive(b"", "claude · linux-project / terminal · Linux");
     assert_eq!(read_linux_id("running"), id);
-    mac_window.drive(b"\x1b", "LOCAL_SHELL>");
+    mac_window.close_offload();
     mac_window.drive(b"printf 'same local pane\\n'\r", "\n  same local pane");
 
     linux_window.confirm_exit(b"\x1b[119;6u", "End the focused session?");
@@ -1169,8 +1205,8 @@ while IFS= read -r text; do printf 'process %s received [%s]\n' "$$" "$text"; do
 
     owner.drive(b"unfinished", "unfinished");
     owner.drive(b"\x1bOQ", "OpenCode chats cannot be moved yet");
-    owner.drive(b"\r", "OpenCode chats cannot be moved yet");
-    owner.send(b"\r\x1b");
+    owner.offload_unavailable(b"\r", "OpenCode chats cannot be moved yet");
+    owner.close_offload();
     let patience = Duration::from_secs(20);
     other.drive(b"\x1bOQ", "Offload here");
     other.drive(b"\x1b[F\r", "Move this job from Linux to this device?");

@@ -305,7 +305,7 @@ pub struct Session {
     view_scroll: std::cell::Cell<Option<usize>>,
     view_column: std::cell::Cell<Option<usize>>,
     /// While reading rewrapped history, keep its rows stable through incoming repaints.
-    reading: std::cell::RefCell<Option<Box<vt100::Screen>>>,
+    reading: std::cell::RefCell<Option<Box<view::ReadingScreen>>>,
     /// The size actually applied to the PTY.
     size: (u16, u16),
     /// The app's open synchronized update, shared with the parser's callbacks.
@@ -1051,18 +1051,9 @@ impl Session {
         })
     }
 
-    fn projected(
-        &self,
-        parser: &Parser,
-        source: &vt100::Screen,
-        body: ratatui::layout::Rect,
-        offset: Option<usize>,
-        column: Option<usize>,
-    ) -> Option<view::FittedView> {
-        let codex = self.kind == "codex"
-            || (self.kind == "remote"
-                && (parser.callbacks().codex_layout || view::recognizable_codex(source)));
-        view::FittedView::new(source, body.height, body.width, offset, column, codex)
+    fn codex_layout(&self, parser: &Parser, recognizable: impl FnOnce() -> bool) -> bool {
+        self.kind == "codex"
+            || (self.kind == "remote" && (parser.callbacks().codex_layout || recognizable()))
     }
 
     pub(crate) fn with_preview<T>(
@@ -1075,21 +1066,18 @@ impl Session {
         let live = parser.screen();
         let reading = self.reading.borrow();
         let source = reading
-            .as_deref()
-            .filter(|old| {
-                offset.is_some_and(|n| n > 0)
-                    && old.size() == live.size()
-                    && old.alternate_screen() == live.alternate_screen()
-            })
-            .unwrap_or(live);
+            .as_ref()
+            .filter(|held| offset.is_some_and(|n| n > 0) && held.same_grid(live))
+            .map_or(live, |held| held.screen());
         let mut preview = self.preview.borrow_mut();
         let revision = parser.revision();
         if preview.as_ref().is_none_or(|(rev, view)| {
             *rev != revision || !view.matches(body.height, body.width, offset, column)
         }) {
-            *preview = self
-                .projected(parser, source, body, offset, column)
-                .map(|view| (revision, view));
+            let codex = self.codex_layout(parser, || view::recognizable_codex(source));
+            *preview =
+                view::FittedView::new(source, body.height, body.width, offset, column, codex)
+                    .map(|view| (revision, view));
         }
         read(preview.as_ref().map_or(source, |(_, view)| &view.screen))
     }
@@ -1116,27 +1104,28 @@ impl Session {
         let column = self.view_column.get();
         let mut reading = self.reading.borrow_mut();
         let live = parser.screen();
-        let mut new_snapshot = false;
-        if offset.is_some_and(|n| n > 0) {
-            if reading.as_ref().is_some_and(|old| {
-                old.size() != live.size() || old.alternate_screen() != live.alternate_screen()
-            }) {
-                *reading = Some(Box::new(live.clone()));
-                new_snapshot = true;
-            }
-        } else {
-            reading.take();
-        }
-        if !new_snapshot
-            && (reading.is_some() || self.fitted_revision.get() == parser.revision())
-            && fitted
-                .as_ref()
-                .is_some_and(|view| view.matches(body.height, body.width, offset, column))
-        {
-            return;
-        }
-        let source = reading.as_deref().unwrap_or(live);
-        *fitted = self.projected(parser, source, body, offset, column);
+        let size = (body.height, body.width);
+        let matches = fitted
+            .as_ref()
+            .is_some_and(|view| view.matches(body.height, body.width, offset, column));
+        *fitted =
+            if let (Some(at), Some(held)) = (offset.filter(|n| *n > 0), reading.as_deref_mut()) {
+                if !held.same_grid(live) {
+                    *held = view::ReadingScreen::new(live);
+                }
+                let codex = self.codex_layout(parser, || held.recognizable_codex());
+                if matches && held.matches_layout(size, codex) {
+                    return;
+                }
+                held.fit(size, at, column, codex)
+            } else {
+                reading.take();
+                if matches && self.fitted_revision.get() == parser.revision() {
+                    return;
+                }
+                let codex = self.codex_layout(parser, || view::recognizable_codex(live));
+                view::FittedView::new(live, body.height, body.width, offset, column, codex)
+            };
         if fitted
             .as_ref()
             .and_then(view::FittedView::columns)
@@ -1212,12 +1201,14 @@ impl Session {
             } else {
                 offset.min(view.max_offset)
             };
-            self.view_scroll.set(Some(at));
+            let was_scrolled = self.view_scroll.replace(Some(at)).is_some_and(|n| n > 0);
             parser.screen_mut().set_scrollback(0);
             let mut reading = self.reading.borrow_mut();
             if freeze && at > 0 {
-                if reading.is_none() {
-                    *reading = Some(Box::new(parser.screen().clone()));
+                // A key can resume live output between paints. The old frozen map
+                // still blocks mouse input until redraw, but a new scroll reads fresh rows.
+                if reading.is_none() || !was_scrolled {
+                    *reading = Some(Box::new(view::ReadingScreen::new(parser.screen())));
                 }
             } else if reading.take().is_some() {
                 self.fitted_revision.set(parser.revision().wrapping_sub(1));
@@ -1266,9 +1257,12 @@ impl Session {
             // only while the application still shows those same buttons there.
             let unchanged = self.reading.borrow().as_ref().is_none_or(|held| {
                 let live = parser.screen();
-                held.size() == live.size()
-                    && held.alternate_screen() == live.alternate_screen()
-                    && held.visible_rows().next().map(vt100::Row::as_slice)
+                held.same_grid(live)
+                    && held
+                        .screen()
+                        .visible_rows()
+                        .next()
+                        .map(vt100::Row::as_slice)
                         == live.visible_rows().next().map(vt100::Row::as_slice)
             });
             if unchanged {
@@ -3324,6 +3318,99 @@ mod tests {
         assert!(
             matches!(bytes.try_recv(), Ok(Input::Bytes(report)) if report.starts_with(b"\x1b[<65;"))
         );
+    }
+
+    #[test]
+    fn frozen_fitted_history_follows_snapshot_layout_and_thaw() {
+        use ratatui::layout::Rect;
+        let (tx, _events) = std::sync::mpsc::sync_channel(32);
+        let mut session = spawn_program("/bin/sleep", &["30"], tx);
+        session.kind = "remote".into();
+        let (input, _bytes) = std::sync::mpsc::sync_channel(2);
+        session.input = input;
+        let body = Rect::new(0, 0, 18, 4);
+        let original = {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(8, 55);
+            for i in 0..75 {
+                parser.process(
+                    format!("• Earlier row {i:02} has words that wrap at a narrow width.\r\n")
+                        .as_bytes(),
+                );
+            }
+            parser.screen().clone()
+        };
+        let draw = |source: &vt100::Screen, body: Rect, offset| {
+            let mut parser = session.parser.lock();
+            session.fit_screen(&mut parser, body);
+            let expected = view::FittedView::new(
+                source,
+                body.height,
+                body.width,
+                offset,
+                None,
+                session.codex_layout(&parser, || view::recognizable_codex(source)),
+            )
+            .unwrap();
+            let fitted = session.fitted.borrow();
+            let actual = fitted.as_ref().unwrap();
+            assert!(actual.matches(body.height, body.width, offset, None));
+            assert_eq!(actual.native_offset, expected.native_offset);
+            assert_eq!(
+                session.scroll_range(parser.screen()),
+                (expected.offset, expected.max_offset)
+            );
+            let shown = actual.screen.state_formatted();
+            assert_eq!(shown, expected.screen.state_formatted());
+            shown
+        };
+        draw(&original, body, None);
+        session.scroll_to(2);
+        draw(&original, body, Some(2));
+        assert_eq!(session.view_position(0, 0), None);
+        let updated = {
+            let mut parser = session.parser.lock();
+            for i in 0..20 {
+                parser.process(
+                    format!("• New message {i:02} with different contents and wrapping.\r\n")
+                        .as_bytes(),
+                );
+            }
+            parser.screen().clone()
+        };
+        session.scroll_to(3);
+        let plain = draw(&original, body, Some(3));
+        // A linked host can identify the Codex layout after reading started.
+        session.parser.lock().callbacks_mut().codex_layout = true;
+        assert_ne!(draw(&original, body, Some(3)), plain);
+        let resized = Rect::new(0, 0, 21, 5);
+        draw(&original, resized, Some(3));
+
+        // A key or paste and a wheel event can arrive before the next paint.
+        assert!(session.paste("x").unwrap());
+        assert!(
+            session
+                .fitted
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .source(2, 3)
+                .is_some()
+        );
+        assert_eq!(session.view_position(2, 3), None);
+        session.scroll_to(3);
+        draw(&updated, resized, Some(3));
+        let resized_source = {
+            let mut parser = session.parser.lock();
+            parser.screen_mut().set_size(7, 48);
+            parser.process(b"\r\nhost resized\r\n");
+            parser.screen().clone()
+        };
+        draw(&resized_source, resized, Some(3));
+        session.scroll_to(0);
+        draw(&resized_source, resized, Some(0));
+        assert!(session.paste("x").unwrap());
+        draw(&resized_source, resized, None);
     }
 
     #[test]

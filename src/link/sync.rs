@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::Path,
     process::{Command, Stdio},
@@ -247,18 +247,21 @@ pub(super) fn write_chat(files: &[(String, Vec<u8>)], mut output: impl Write) ->
 }
 
 /// Reads a chat that a peer sent, which names its files and their sizes as it likes.
-pub(super) fn read_chat(mut input: impl Read) -> Result<ChatFiles> {
+/// The caller's reader retains any bytes following the payload.
+pub(super) fn read_chat(input: &mut impl BufRead) -> Result<ChatFiles> {
     let mut line = Vec::new();
-    loop {
-        let mut byte = [0];
-        input
-            .read_exact(&mut byte)
-            .context("the chat did not arrive")?;
-        if byte[0] == b'\n' {
-            break;
-        }
-        ensure!(line.len() < MAX_CHAT_INDEX, "invalid chat");
-        line.push(byte[0]);
+    input
+        .by_ref()
+        .take((MAX_CHAT_INDEX + 1) as u64)
+        .read_until(b'\n', &mut line)
+        .context("the chat did not arrive")?;
+    if line.last() != Some(&b'\n') {
+        ensure!(line.len() <= MAX_CHAT_INDEX, "invalid chat");
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        ))
+        .context("the chat did not arrive");
     }
     let index: Vec<(String, u64)> = serde_json::from_slice(&line).ok().context("invalid chat")?;
     let total = index
@@ -763,7 +766,7 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
     if let Action::Report(_) = action {
         return Ok(());
     }
-    let (mut input, mut output) = stream
+    let (input, mut output) = stream
         .into_inner()
         .context("the peer sent data before the transfer")?;
     match action {
@@ -776,6 +779,7 @@ pub(super) fn accept<R: Read + AsRawFd, W: Write + AsRawFd>(
             Ok(())
         }
         Action::Install(project, _) => {
+            let mut input = BufReader::new(input);
             let staged = read_chat(&mut input).and_then(|files| {
                 ownership::stage(dirs, &peer, &snapshot, &project, checkout, files)
             });
@@ -993,7 +997,8 @@ fn fetch_chat(
     let Reply::Ready = reply else {
         bail!("the chat was withdrawn");
     };
-    let files = read_chat(&dialed.input)?;
+    let mut input = BufReader::new(&dialed.input);
+    let files = read_chat(&mut input)?;
     drop(dialed);
     ownership::stage(dirs, peer, id, project, Path::new(path), files)
 }
@@ -1314,11 +1319,16 @@ mod tests {
         ];
         let mut wire = Vec::new();
         write_chat(&files, &mut wire).unwrap();
-        // What follows a chat on its connection is left unread.
-        wire.extend_from_slice(b"{\"type\":\"next\"}\n");
-        let mut input = &wire[..];
-        assert_eq!(read_chat(&mut input).unwrap(), files);
-        assert_eq!(input, b"{\"type\":\"next\"}\n");
+        let next = b"{\"type\":\"next\"}\n";
+        wire.extend_from_slice(next);
+        for split in 0..=wire.len() {
+            let (first, second) = wire.split_at(split);
+            let mut input = BufReader::new(first.chain(second));
+            assert_eq!(read_chat(&mut input).unwrap(), files);
+            let mut following = Vec::new();
+            input.read_until(b'\n', &mut following).unwrap();
+            assert_eq!(following, next);
+        }
 
         let many: Vec<_> = (0..=MAX_CHAT_FILES)
             .map(|i| json!([format!("f{i}"), 0]))
@@ -1335,12 +1345,77 @@ mod tests {
             json!({"not": "a list"}),
         ] {
             let wire = format!("{index}\n");
-            assert!(read_chat(wire.as_bytes()).is_err(), "{index}");
+            assert!(read_chat(&mut wire.as_bytes()).is_err(), "{index}");
         }
 
-        // A stream that ends early is an error, not a shorter chat.
-        wire.truncate(wire.len() - b"{\"type\":\"next\"}\n".len() - 3);
-        assert!(read_chat(&wire[..]).is_err());
+        wire.truncate(wire.len() - next.len() - 3);
+        let error = read_chat(&mut wire.as_slice()).unwrap_err();
+        assert_eq!(error.to_string(), "the chat did not arrive");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn a_chat_index_is_bounded_at_its_newline_and_read_in_chunks() {
+        struct Counted<'a> {
+            reader: BufReader<&'a [u8]>,
+            calls: usize,
+        }
+
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.reader.read(buf)
+            }
+        }
+
+        impl BufRead for Counted<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.reader.fill_buf()
+            }
+
+            fn consume(&mut self, n: usize) {
+                self.reader.consume(n);
+            }
+        }
+
+        let mut wire = b"[]".to_vec();
+        wire.resize(MAX_CHAT_INDEX, b' ');
+        for mut truncated in [b"[]".as_slice(), wire.as_slice()] {
+            let error = read_chat(&mut truncated).unwrap_err();
+            assert_eq!(
+                format!("{error:#}"),
+                "the chat did not arrive: failed to fill whole buffer"
+            );
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+
+        wire.extend_from_slice(b"\nnext\n");
+        let capacity = 8192;
+        let mut input = Counted {
+            reader: BufReader::with_capacity(capacity, wire.as_slice()),
+            calls: 0,
+        };
+        assert!(read_chat(&mut input).unwrap().is_empty());
+        assert!(input.calls <= (MAX_CHAT_INDEX + 1).div_ceil(capacity) + 1);
+        assert_eq!(input.fill_buf().unwrap(), b"next\n");
+
+        wire[MAX_CHAT_INDEX] = b' ';
+        let mut input = wire.as_slice();
+        assert_eq!(
+            read_chat(&mut input).unwrap_err().to_string(),
+            "invalid chat"
+        );
+        assert_eq!(input, b"next\n");
     }
 
     #[test]

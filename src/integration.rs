@@ -1043,6 +1043,9 @@ fn opencode_chats_api(
             seen.insert(cursor.clone()),
             "OpenCode session list repeated a cursor"
         );
+        if folders.is_empty() && chats.existing.len() == ids.len() {
+            break;
+        }
     }
     Ok(chats)
 }
@@ -1888,28 +1891,27 @@ mod tests {
             })
         };
         let mut calls = Vec::new();
-        let chats = opencode_chats_api(
-            &["ses_saved", "ses_child", "ses_gone"],
-            &["/w/a"],
-            |cursor| {
-                calls.push(cursor.map(str::to_owned));
-                Ok(match cursor {
-                    None => serde_json::json!({
-                        "data": [
-                            row("ses_nested", "/w/a/nested", 900, None::<&str>, None::<i64>),
-                            row("ses_archived", "/w/a", 800, None, Some(1)),
-                            row("ses_child", "/w/a", 700, Some("ses_saved"), None),
-                            row("ses_saved", "/w/a", 600, None, None),
-                            row("ses_new", "/w/a", 500, None, None)
-                        ], "cursor": {"next": "page2"}
-                    }),
-                    Some("page2") => serde_json::json!({
-                        "data": [row("ses_old", "/w/a", 100, None, None)]
-                    }),
-                    _ => panic!("unexpected cursor"),
-                })
-            },
-        )
+        let chats = opencode_chats_api(&["ses_saved", "ses_child"], &["/w/a"], |cursor| {
+            calls.push(cursor.map(str::to_owned));
+            Ok(match cursor {
+                None => serde_json::json!({
+                    "data": [
+                        row("ses_nested", "/w/a/nested", 900, None::<&str>, None::<i64>),
+                        row("ses_archived", "/w/a", 800, None, Some(1)),
+                        row("ses_child", "/w/a", 700, Some("ses_saved"), None),
+                        row("ses_saved", "/w/a", 600, None, None),
+                        row("ses_new", "/w/a", 500, None, None)
+                    ], "cursor": {"next": "page2"}
+                }),
+                Some("page2") => serde_json::json!({
+                    "data": [
+                        row("ses_newest", "/w/a", 650, None, None),
+                        row("ses_old", "/w/a", 100, None, None)
+                    ]
+                }),
+                _ => panic!("unexpected cursor"),
+            })
+        })
         .unwrap();
         assert_eq!(calls, [None, Some("page2".to_owned())]);
         assert_eq!(
@@ -1918,13 +1920,84 @@ mod tests {
         );
         assert_eq!(
             chats.latest,
-            HashMap::from([("/w/a".to_owned(), "ses_new".to_owned())])
+            HashMap::from([("/w/a".to_owned(), "ses_newest".to_owned())])
         );
         let empty = opencode_chats_api(&["ses_missing"], &["/empty"], |_| {
             Ok(serde_json::json!({"data": []}))
         })
         .unwrap();
         assert!(empty.existing.is_empty() && empty.latest.is_empty());
+    }
+
+    #[test]
+    fn opencode_api_stops_on_the_last_explicit_chat_or_exhausts_missing_ids() {
+        for (ids, found, pages) in [
+            (vec!["child", "child", ""], vec!["child"], 1),
+            (
+                vec!["child", "archived", "bad\0id"],
+                vec!["child", "archived"],
+                2,
+            ),
+            (vec!["child", "missing"], vec!["child"], 3),
+        ] {
+            let mut calls = 0;
+            let chats = opencode_chats_api(&ids, &[""], |cursor| {
+                calls += 1;
+                Ok(match cursor {
+                    None => serde_json::json!({
+                        "data": [{"id": "child", "parentID": "parent"}, {"id": "child", "parentID": "parent"}],
+                        "cursor": {"next": "second"}
+                    }),
+                    Some("second") => serde_json::json!({
+                        "data": [{"id": "archived", "time": {"archived": 1}}],
+                        "cursor": {"next": "third"}
+                    }),
+                    Some("third") => serde_json::json!({"data": []}),
+                    _ => panic!("unexpected cursor"),
+                })
+            })
+            .unwrap();
+            assert_eq!(calls, pages);
+            assert_eq!(
+                chats.existing,
+                found.into_iter().map(str::to_owned).collect()
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_api_checks_the_rest_of_the_completion_page_and_its_cursor() {
+        for (page, error) in [
+            (
+                serde_json::json!({"data": [{"id": "saved"}, {}]}),
+                "no identity",
+            ),
+            (
+                serde_json::json!({"data": [{"id": "saved"}, {"id": "other"}]}),
+                "no directory",
+            ),
+            (
+                serde_json::json!({"data": [{"id": "saved"}], "cursor": {"next": 1}}),
+                "invalid cursor",
+            ),
+            (
+                serde_json::json!({"data": [{"id": "saved"}], "cursor": {"next": "second"}}),
+                "repeated a cursor",
+            ),
+        ] {
+            let mut calls = 0;
+            let failure = opencode_chats_api(&["saved"], &[], |cursor| {
+                calls += 1;
+                Ok(match cursor {
+                    None => serde_json::json!({"data": [], "cursor": {"next": "second"}}),
+                    Some("second") => page.clone(),
+                    _ => panic!("unexpected cursor"),
+                })
+            })
+            .unwrap_err();
+            assert_eq!(calls, 2);
+            assert!(failure.to_string().contains(error), "{failure}");
+        }
     }
 
     #[test]

@@ -556,13 +556,29 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         app.finish_split_drag();
     }
     let active = (app.focused_index(), app.focused_session_index());
-    for tile in panes {
+    let find_pane = match (&app.alert, &app.modal) {
+        (None, Some(Modal::Find(find))) => panes.iter().position(|tile| {
+            app.project.workspaces[tile.workspace]
+                .sessions
+                .get(tile.session)
+                .is_some_and(|session| session.id == find.session)
+        }),
+        _ => None,
+    };
+    for (slot, tile) in panes.iter().enumerate() {
         let (index, selected, secondary, area) =
             (tile.workspace, tile.session, tile.secondary, tile.area);
         let focused = if app.project.tiled {
             (index, selected) == active
         } else {
             panes.len() == 1 || secondary == app.project.focus_secondary
+        };
+        let paint = if find_pane == Some(slot) {
+            PanePaint::Find
+        } else if app.modal.is_none() && app.alert.is_none() {
+            PanePaint::WithCursor
+        } else {
+            PanePaint::WithoutCursor
         };
         let (body, scrollbar) = draw_workspace(
             frame,
@@ -571,7 +587,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             area,
             panes.len(),
             focused,
-            app.modal.is_none() && app.alert.is_none(),
+            paint,
             app.selection.as_ref(),
             chrome,
         );
@@ -633,14 +649,9 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             &Ink::for_window(app),
         );
     } else if let Some(Modal::Find(find)) = &app.modal {
-        if let Some(pane) = app.panes.iter().find(|pane| {
-            app.project.workspaces[pane.workspace]
-                .sessions
-                .get(pane.session)
-                .is_some_and(|session| session.id == find.session)
-        }) {
+        if let Some(slot) = find_pane {
             let first_visible = if native_palette { content.y } else { bounds.y };
-            draw_find(frame, find, pane.body, first_visible, chrome);
+            draw_find(frame, find, app.panes[slot].body, first_visible, chrome);
         }
     } else if let Some(modal) = &app.modal
         && !(native_palette && !app.native_keys && matches!(modal, Modal::Commands(_)))
@@ -2300,6 +2311,13 @@ fn draw_resource_row(
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PanePaint {
+    WithCursor,
+    WithoutCursor,
+    Find,
+}
+
 // One pane's frame, header and body: each parameter is one thing the frame decided about it.
 #[expect(clippy::too_many_arguments)]
 fn draw_workspace(
@@ -2309,7 +2327,7 @@ fn draw_workspace(
     area: Rect,
     pane_count: usize,
     focused: bool,
-    show_cursor: bool,
+    paint: PanePaint,
     selection: Option<&crate::selection::Selection>,
     chrome: Chrome,
 ) -> (Rect, Option<Scrollbar>) {
@@ -2336,6 +2354,7 @@ fn draw_workspace(
     if let Some(session) = session {
         let selection =
             selection.filter(|selection| selection.session == session.id && selection.body == body);
+        let paint_body = !body.is_empty() && paint != PanePaint::Find;
         let scrollbar = {
             let mut parser = session.parser.lock();
             // Clear under the lock so output parsed after this snapshot wakes us again.
@@ -2344,13 +2363,13 @@ fn draw_workspace(
                 session.fit_screen(&mut parser, body);
             }
             let screen = parser.screen();
-            if selection.is_none() && !body.is_empty() {
+            if selection.is_none() && paint_body {
                 session.with_view_screen(screen, |displayed| {
                     for (row, y) in displayed.visible_rows().zip(body.y..body.bottom()) {
                         copy_row(frame.buffer_mut(), body, y, row.cells(), 0..0);
                     }
                     if focused
-                        && show_cursor
+                        && paint == PanePaint::WithCursor
                         && session.state != AgentState::Exited
                         && !displayed.hide_cursor()
                         && displayed.scrollback() == 0
@@ -2367,7 +2386,7 @@ fn draw_workspace(
             let track_x = body.right().min(area.right() - 1);
             let bar = scrollbar(screen, body, track_x, session.scroll_range(screen));
             if let Some(bar) = bar
-                && (track_x >= body.right() || selection.is_none())
+                && (track_x >= body.right() || (paint_body && selection.is_none()))
             {
                 for y in bar.thumb.y..bar.thumb.bottom() {
                     if bar.has_space(screen, body, y, session) {
@@ -2383,13 +2402,13 @@ fn draw_workspace(
             draw_pane_header(frame, Some(session), area, focused, chrome);
         }
         // A frozen selection owns its cells. New output can be parsed as we paint them.
-        if let Some(selection) = selection.filter(|_| !body.is_empty()) {
+        if let Some(selection) = selection.filter(|_| paint_body) {
             for ((cells, highlight), y) in selection.rows().zip(body.y..body.bottom()) {
                 copy_row(frame.buffer_mut(), body, y, cells.iter(), highlight);
             }
         }
         // The copy loop blanked the body; until the program paints, say what it is waiting for.
-        if !body.is_empty() && session.alive.load(Ordering::Acquire) && !session.has_output() {
+        if paint_body && session.alive.load(Ordering::Acquire) && !session.has_output() {
             put_clipped(
                 frame.buffer_mut(),
                 body.x,
@@ -4484,7 +4503,7 @@ mod tests {
                             area,
                             2,
                             selected == focused,
-                            true,
+                            PanePaint::WithCursor,
                             None,
                             Chrome::default(),
                         );
@@ -4539,7 +4558,7 @@ mod tests {
                         area,
                         2,
                         selected == 0,
-                        true,
+                        PanePaint::WithCursor,
                         Some(&selection),
                         Chrome::default(),
                     );
@@ -4572,7 +4591,7 @@ mod tests {
                         area,
                         2,
                         selected == 1,
-                        true,
+                        PanePaint::WithCursor,
                         None,
                         Chrome::default(),
                     );
@@ -4616,6 +4635,137 @@ mod tests {
     }
 
     #[test]
+    fn find_defers_pane_cells_and_starting_line_but_keeps_fit_and_scrollbar() {
+        let directory = tempfile::tempdir().unwrap();
+        let area = Rect::new(0, 1, 35, 10);
+        let (workspace, _rx) = cat_workspace(directory.path(), Rect::new(0, 0, 48, 18));
+        let session = &workspace.sessions[0];
+        session
+            .parser
+            .lock()
+            .process(&b"under search\r\n".repeat(40));
+        let mut terminal = Terminal::new(TestBackend::new(35, 11)).unwrap();
+        for count in [1, 2] {
+            let body = pane_body(area, count, Some(session));
+            let selection = crate::selection::Selection::new(
+                session.id,
+                body,
+                session.parser.lock().screen(),
+                body.x,
+                body.y,
+            );
+            for selection in [None, Some(&selection)] {
+                session.dirty.store(true, Ordering::Release);
+                terminal
+                    .draw(|frame| {
+                        frame
+                            .buffer_mut()
+                            .set_style(body, Style::default().bg(ACCENT));
+                        let (drawn, bar) = draw_workspace(
+                            frame,
+                            &workspace,
+                            0,
+                            area,
+                            count,
+                            true,
+                            PanePaint::Find,
+                            selection,
+                            Chrome::default(),
+                        );
+                        assert_eq!(drawn, body);
+                        let buffer = frame.buffer_mut();
+                        let bar = bar.unwrap();
+                        if count == 2 {
+                            assert_eq!(bar.track.x, body.right());
+                            assert_eq!(buffer[(bar.thumb.x, bar.thumb.y)].symbol(), "┃");
+                        } else {
+                            assert_eq!(bar.track.x, body.right() - 1);
+                        }
+                        for y in body.y..body.bottom() {
+                            for x in body.x..body.right() {
+                                let cell = &buffer[(x, y)];
+                                assert_eq!((cell.symbol(), cell.bg), (" ", ACCENT));
+                            }
+                        }
+                    })
+                    .unwrap();
+                assert!(!session.dirty.load(Ordering::Acquire));
+                let fitted = session.with_view_screen(session.parser.lock().screen(), |s| s.size());
+                assert_eq!(fitted, (body.height, body.width));
+            }
+        }
+    }
+
+    #[test]
+    fn find_paints_the_first_matching_split_pane_and_alerts_keep_the_live_background() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::strip_test_app();
+        let (mut workspace, _rx) = cat_workspace(directory.path(), Rect::new(0, 0, 58, 20));
+        let session = &mut workspace.sessions[0];
+        session.kind = "remote".into();
+        session.remote_host = Some(crate::terminal::RemoteHost {
+            reconnect_error: None,
+            listed_once: true,
+            label: "Workbox".into(),
+            device: "1".repeat(32).parse().unwrap(),
+            job: "2".repeat(32).parse().unwrap(),
+        });
+        session.state = AgentState::Exited;
+        session.mark_output();
+        let parser = session.parser.clone();
+        parser.lock().process(b"snapshot");
+        let mut find = crate::find::Find::new(1, session.id, parser.lock().screen());
+        find.edit(|query| query.push_str("snapshot"));
+        parser.lock().process(b"\x1b[Hlatest output");
+        app.project.workspaces[0] = workspace;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(0);
+        app.project.layout = LayoutMode::Vertical;
+        app.modal = Some(Modal::Find(find));
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        resize_sessions(&mut app, terminal.size().unwrap()).unwrap();
+        for (search, alert) in [(true, false), (true, true), (false, false)] {
+            if !search {
+                app.modal = None;
+            }
+            app.alert = alert.then(|| crate::app::Alert {
+                title: "Test alert",
+                text: "message".into(),
+            });
+            terminal
+                .draw(|frame| {
+                    draw_window(frame, &mut app, true);
+                })
+                .unwrap();
+            let [left, right] = &app.panes[..] else {
+                panic!("expected two panes");
+            };
+            assert_eq!(left.body, Rect::new(1, 4, 58, 20));
+            assert_eq!(right.body, Rect::new(61, 4, 58, 20));
+            let buffer = terminal.backend().buffer();
+            for pane in [left, right] {
+                assert!(row_text(buffer, pane.area, pane.area.y).contains("Workbox"));
+                assert_eq!(pane.viewer_controls.unwrap().close.y, pane.body.y - 1);
+            }
+            assert!(row_text(buffer, right.body, right.body.y - 1).contains("Close"));
+            assert!(row_text(buffer, right.body, right.body.y).starts_with("latest output"));
+            assert_eq!(buffer[(right.area.x, right.body.y)].symbol(), "│");
+            let bar = row_text(buffer, left.body, left.body.y - 1);
+            let content = row_text(buffer, left.body, left.body.y);
+            if search && !alert {
+                assert!(bar.contains("Find") && bar.contains("1/1"));
+                assert!(content.starts_with("snapshot"));
+                assert_eq!(buffer[(left.body.x, left.body.y)].bg, AMBER);
+                let cursor = terminal.get_cursor_position().unwrap();
+                assert_eq!((cursor.x, cursor.y), (left.body.x + 16, left.body.y - 1));
+            } else {
+                assert!(bar.contains("Close"));
+                assert!(content.starts_with("latest output"));
+            }
+        }
+    }
+
+    #[test]
     fn vs16_emoji_keep_their_single_vt100_column() {
         let directory = tempfile::tempdir().unwrap();
         let area = Rect::new(0, 1, 40, 6);
@@ -4636,7 +4786,7 @@ mod tests {
                     area,
                     2,
                     true,
-                    true,
+                    PanePaint::WithCursor,
                     None,
                     Chrome::default(),
                 );
@@ -4676,7 +4826,7 @@ mod tests {
                     area,
                     2,
                     true,
-                    true,
+                    PanePaint::WithCursor,
                     None,
                     Chrome::default(),
                 );
@@ -4779,7 +4929,7 @@ mod tests {
                         area,
                         2,
                         true,
-                        true,
+                        PanePaint::WithCursor,
                         None,
                         Chrome::default(),
                     );

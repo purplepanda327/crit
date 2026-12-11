@@ -217,48 +217,53 @@ pub fn visible(
     focus: (usize, usize),
     area: Rect,
 ) -> Vec<Tile> {
-    let targets = sessions(project, strip);
-    let mut after = targets.clone();
-    let Some(active) = after.position(|target| target == focus) else {
-        return vec![Tile {
-            workspace: focus.0,
-            session: focus.1,
-            area,
-            secondary: false,
-        }];
+    let focused = Tile {
+        workspace: focus.0,
+        session: focus.1,
+        area,
+        secondary: false,
     };
-    let count = active + 1 + after.count();
     let max_columns = usize::from((area.width / 30).max(1));
+    if max_columns == 1 {
+        return vec![focused];
+    }
     let max_rows = usize::from((area.height / 8).max(1));
-    let capacity = if max_columns == 1 {
-        1
-    } else {
-        max_columns * max_rows
-    };
-    let page = active / capacity * capacity;
-    let visible = (count - page).min(capacity);
+    let capacity = max_columns * max_rows;
+    let mut page = Vec::new();
+    let mut found = false;
+    for (workspace, session) in sessions(project, strip) {
+        page.push(Tile {
+            workspace,
+            session,
+            ..focused
+        });
+        found |= (workspace, session) == focus;
+        if page.len() == capacity {
+            if found {
+                break;
+            }
+            page.clear();
+        }
+    }
+    if !found {
+        return vec![focused];
+    }
+    let visible = page.len();
     let columns = visible.isqrt().max(1);
     let columns = (columns + usize::from(columns * columns < visible))
         .clamp(visible.div_ceil(max_rows), max_columns);
-    targets
-        .skip(page)
-        .take(visible)
-        .enumerate()
-        .map(|(i, (workspace, session))| Tile {
-            workspace,
-            session,
-            secondary: false,
-            area: tile_area(
-                area,
-                i,
-                visible,
-                columns,
-                max_rows >= 2,
-                [project.split_ratio, project.height_ratio],
-                &project.grid_sizes,
-            ),
-        })
-        .collect()
+    for (i, tile) in page.iter_mut().enumerate() {
+        tile.area = tile_area(
+            area,
+            i,
+            visible,
+            columns,
+            max_rows >= 2,
+            [project.split_ratio, project.height_ratio],
+            &project.grid_sizes,
+        );
+    }
+    page
 }
 
 fn tile_area(
@@ -311,6 +316,62 @@ fn tile_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_page_counts_only_visible_sessions_across_workspaces() {
+        let mut app = crate::app::strip_test_app();
+        let directory = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        for (id, workspace) in [0, 0, 1, 1].into_iter().enumerate() {
+            let session = crate::terminal::Session::spawn(
+                id as u64,
+                "shell",
+                None,
+                directory.path(),
+                &directory.path().join("unused.sock"),
+                tx.clone(),
+                8,
+                40,
+                Some(("/bin/cat".into(), Vec::new())),
+                false,
+                None,
+            )
+            .unwrap();
+            app.project.workspaces[workspace].sessions.push(session);
+        }
+        app.project.workspaces[0].sessions[1].remote_host = Some(crate::terminal::RemoteHost {
+            reconnect_error: None,
+            listed_once: true,
+            label: "offline".into(),
+            device: "1".repeat(32).parse().unwrap(),
+            job: "2".repeat(32).parse().unwrap(),
+        });
+        app.project.split_ratio = 6000;
+        let page = |focus, area| visible(&app.project, &app.chat_strip, focus, area);
+        let tile = |(workspace, session), area| Tile {
+            workspace,
+            session,
+            area,
+            secondary: false,
+        };
+        let area = Rect::new(3, 2, 80, 8);
+        for focus in [(0, 0), (1, 0)] {
+            assert_eq!(
+                page(focus, area),
+                [
+                    tile((0, 0), Rect::new(3, 2, 48, 8)),
+                    tile((1, 0), Rect::new(51, 2, 32, 8)),
+                ]
+            );
+        }
+        // Partial final page, filtered focus and missing focus each get the whole area.
+        for focus in [(1, 1), (0, 1), (1, 2)] {
+            assert_eq!(page(focus, area), [tile(focus, area)]);
+        }
+        let narrow = Rect::new(0, 1, 59, 32);
+        assert_eq!(page((1, 0), narrow), [tile((1, 0), narrow)]);
+    }
+
     #[test]
     fn three_terminals_stack_on_the_left_and_share_no_cells() {
         let area = Rect::new(0, 1, 101, 31);

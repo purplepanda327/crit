@@ -1053,7 +1053,8 @@ impl Requests {
                     &grant.checkpoint,
                     &staged.commit,
                 )?;
-                let files = sync::read_chat(File::open(metadata.with_extension("chat"))?)?;
+                let mut input = io::BufReader::new(File::open(metadata.with_extension("chat"))?);
+                let files = sync::read_chat(&mut input)?;
                 ensure!(
                     digest(&files) == staged.digest,
                     "the staged checkpoint is damaged"

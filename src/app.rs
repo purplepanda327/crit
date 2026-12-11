@@ -915,9 +915,14 @@ impl Project {
     /// Any folder: a Git checkout when present, otherwise an ordinary workspace.
     fn open(path: &Path) -> Result<Self> {
         let path = folder(path)?;
-        match worktree::discover_optional(&path)? {
+        let repository = worktree::discover_optional(&path)?;
+        Self::from_folder(path, repository)
+    }
+
+    fn from_folder(path: PathBuf, repository: Option<worktree::Repository>) -> Result<Self> {
+        match repository {
             Some(repository) => Self::from_repository(path, repository),
-            None => Self::terminal(&path),
+            None => Ok(Self::terminal_folder(path)),
         }
     }
 
@@ -952,7 +957,10 @@ impl Project {
     }
 
     fn terminal(path: &Path) -> Result<Self> {
-        let path = folder(path)?;
+        Ok(Self::terminal_folder(folder(path)?))
+    }
+
+    fn terminal_folder(path: PathBuf) -> Self {
         let mut name = folder_name(&path);
         if name.is_empty() {
             name.push_str("Terminal");
@@ -970,7 +978,7 @@ impl Project {
             bare: false,
             prunable: false,
         };
-        Ok(Self {
+        Self {
             custom_name: false,
             repository: None,
             name,
@@ -986,7 +994,7 @@ impl Project {
             height_ratio: restore::default_split_ratio(),
             grid_sizes: Default::default(),
             order: 0,
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -1004,7 +1012,7 @@ impl Project {
     /// Refresh each open checkout in place. A move can be followed by branch only
     /// when there is exactly one missing workspace and one available destination.
     /// Returns whether a visible workspace changed and whether saved paths changed.
-    fn refresh_workspaces(&mut self, trees: &[Worktree]) -> (bool, bool) {
+    fn refresh_workspaces(&mut self, trees: &[Worktree], follow_moves: bool) -> (bool, bool) {
         let by_id: HashMap<_, _> = trees.iter().map(|tree| (tree.id.as_str(), tree)).collect();
         let mut updates: Vec<_> = self
             .workspaces
@@ -1016,7 +1024,7 @@ impl Project {
                     .filter(|tree| tree.path == workspace.tree.path)
             })
             .collect();
-        if updates.iter().any(Option::is_none) {
+        if follow_moves && updates.iter().any(Option::is_none) {
             let mut missing = HashMap::new();
             let mut open = HashSet::new();
             for (index, workspace) in self.workspaces.iter().enumerate() {
@@ -1969,7 +1977,7 @@ impl App {
                     changed |= cleanup.refresh(project);
                 }
             }
-            let (updated, moved) = project.refresh_workspaces(trees);
+            let (updated, moved) = project.refresh_workspaces(trees, true);
             if updated {
                 self.tab_views.clear();
             }
@@ -6751,6 +6759,71 @@ fn restore_projects(
     (Some((current, projects)), skipped)
 }
 
+#[derive(Default)]
+struct RestoreWorktrees {
+    roots: HashMap<PathBuf, usize>,
+    reused: bool,
+}
+
+/// Rediscover each saved folder, sharing the worktree list only when Git still names the
+/// same common directory. The first surviving folder supplies the project's identity.
+fn reopen_workspace<'a>(
+    project: &'a mut Option<Project>,
+    listing: &mut RestoreWorktrees,
+    path: &Path,
+    terminal_only: bool,
+) -> Result<(&'a mut Project, Workspace)> {
+    let path = folder(path)?;
+    let repository = if terminal_only {
+        None
+    } else {
+        worktree::discover_optional(&path)?
+    };
+    let Some(current) = project else {
+        let mut opened = Project::from_folder(path, repository)?;
+        let workspace = opened.workspaces.remove(0);
+        return Ok((project.insert(opened), workspace));
+    };
+    match repository {
+        Some(repository) if current.common_dir() == Some(repository.common_dir.as_path()) => {
+            if listing.roots.is_empty() {
+                listing.roots.extend(
+                    current
+                        .trees
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tree)| (tree.path.clone(), i)),
+                );
+            }
+            if let Some(&index) = path
+                .ancestors()
+                .find_map(|parent| listing.roots.get(parent))
+                && current.trees[index].path == repository.root
+                && current.trees[index].is_checkout()
+            {
+                listing.reused = true;
+                let workspace = Workspace::new(current.trees[index].clone());
+                return Ok((current, workspace));
+            }
+            // A linked checkout may have appeared or disappeared under another checkout
+            // while an earlier pane was starting. Resolve the path against a fresh list.
+            let mut refreshed = Project::from_repository(path, repository)?;
+            current.trees = refreshed.trees;
+            listing.roots.clear();
+            Ok((current, refreshed.workspaces.remove(0)))
+        }
+        other => {
+            let mut opened = Project::from_folder(path, other)?;
+            anyhow::ensure!(
+                current.same_project(&opened),
+                "no longer part of {}",
+                current.name
+            );
+            Ok((current, opened.workspaces.remove(0)))
+        }
+    }
+}
+
 /// One saved project, or `None` when none of its folders reopened. Its panes are started with
 /// `spawn`. Every item that cannot be reopened adds a line to `skipped`.
 fn restore_project(
@@ -6763,38 +6836,21 @@ fn restore_project(
     link_ids: &mut LinkIds,
 ) -> Option<Project> {
     let mut project: Option<Project> = None;
+    let mut listing = RestoreWorktrees::default();
     // Where each saved workspace, and each saved session of the active one, ended up.
     let mut workspaces: Vec<Option<usize>> = Vec::with_capacity(saved.workspaces.len());
     let mut active_sessions: Vec<Option<usize>> = Vec::new();
     for (index, saved_workspace) in saved.workspaces.iter().enumerate() {
         let path = &saved_workspace.path;
-        let opened = if saved.terminal_only {
-            Project::terminal(path)
-        } else {
-            Project::open(path)
-        };
-        let mut opened = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                skipped.push(format!("{}: {error:#}", path.display()));
-                workspaces.push(None);
-                continue;
-            }
-        };
-        if let Some(project) = &project
-            && !project.same_project(&opened)
-        {
-            skipped.push(format!(
-                "{}: no longer part of {}",
-                path.display(),
-                project.name
-            ));
-            workspaces.push(None);
-            continue;
-        }
-        let tree = opened.workspaces.remove(0).tree;
-        let project = project.get_or_insert(opened);
-        let mut workspace = Workspace::new(tree);
+        let (project, mut workspace) =
+            match reopen_workspace(&mut project, &mut listing, path, saved.terminal_only) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    skipped.push(format!("{}: {error:#}", path.display()));
+                    workspaces.push(None);
+                    continue;
+                }
+            };
         workspace.custom_name.clone_from(&saved_workspace.label);
         workspace.source = saved_workspace.source.clone();
         let mut sessions = Vec::with_capacity(saved_workspace.sessions.len());
@@ -6923,6 +6979,15 @@ fn restore_project(
         }
     }
     let mut project = project?;
+    // Earlier panes can change another checkout's branch, HEAD or lock while starting.
+    // Refresh what will be displayed while keeping each running pane at its launch path.
+    if listing.reused
+        && let Some(repository) = &project.repository
+        && let Ok(trees) = worktree::list(repository)
+    {
+        project.refresh_workspaces(&trees, false);
+        project.trees = trees;
+    }
     project.tiled = saved.tiled;
     if let Some(name) = &saved.label {
         project.name.clone_from(name);
@@ -11876,7 +11941,7 @@ mod tests {
         let mut linked = project.workspaces[1].tree.clone();
         linked.locked = true;
         assert_eq!(
-            project.refresh_workspaces(&[main.clone(), linked.clone()]),
+            project.refresh_workspaces(&[main.clone(), linked.clone()], true),
             (true, false)
         );
         assert!(project.workspaces[1].tree.locked);
@@ -11889,7 +11954,7 @@ mod tests {
         candidate.id = "moved".into();
         candidate.path = PathBuf::from("/moved");
         assert_eq!(
-            project.refresh_workspaces(&[main.clone(), candidate.clone()]),
+            project.refresh_workspaces(&[main.clone(), candidate.clone()], true),
             (false, false)
         );
         assert_eq!(project.workspaces[1].tree.path, linked.path);
@@ -11898,7 +11963,7 @@ mod tests {
         project.workspaces.pop();
         candidate.prunable = true;
         assert_eq!(
-            project.refresh_workspaces(&[main, candidate]),
+            project.refresh_workspaces(&[main, candidate], true),
             (false, false)
         );
         assert_eq!(project.workspaces[1].tree.path, linked.path);
@@ -12860,6 +12925,235 @@ mod tests {
         .unwrap();
         assert!(restored.repository.is_none());
         assert_eq!(restored.path(), folder.canonicalize().unwrap());
+    }
+
+    fn fixture_git(directory: &Path, args: &[&str]) {
+        worktree::checked(
+            worktree::git(directory).args(args),
+            "prepare test worktrees",
+        )
+        .unwrap();
+    }
+
+    fn fixture_commit(directory: &Path, message: &str) {
+        fixture_git(
+            directory,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
+    fn restore_repository() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("main");
+        std::fs::create_dir(&root).unwrap();
+        fixture_git(&root, &["init", "-q", "-b", "main"]);
+        fixture_commit(&root, "initial");
+        (temp, root)
+    }
+
+    fn saved_shell() -> restore::SavedSession {
+        restore::SavedSession {
+            kind: "shell".into(),
+            resume: None,
+            label: None,
+            job: None,
+            cwd: None,
+        }
+    }
+
+    fn saved_checkouts(paths: &[PathBuf]) -> restore::SavedProject {
+        serde_json::from_value(serde_json::json!({
+            "workspaces": paths.iter().map(|path| serde_json::json!({
+                "path": path, "source": null, "sessions": [], "selected": 0
+            })).collect::<Vec<_>>(),
+            "active": 0, "secondary": null, "focus_secondary": false, "layout": "full"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn restore_reopens_many_checkouts_from_the_first_linked_root() {
+        let (_temp, main) = restore_repository();
+        let directory = main.parent().unwrap();
+        let mut paths = Vec::new();
+        for n in 1..24 {
+            let path = directory.join(format!("linked-{n}"));
+            fixture_git(
+                &main,
+                &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+            );
+            paths.push(path);
+        }
+        paths.push(main.clone());
+        let mut saved = saved_checkouts(&paths);
+        let alias = directory.join("old-name");
+        let sub = paths[0].join("subfolder");
+        std::fs::create_dir(&sub).unwrap();
+        std::os::unix::fs::symlink(sub, &alias).unwrap();
+        saved.workspaces[0].path = alias;
+        let mut skipped = Vec::new();
+        let project = restore_project(
+            &saved,
+            None,
+            &Settings::default(),
+            &mut Ok(Default::default()),
+            &mut |_, _, _| unreachable!(),
+            &mut skipped,
+            &mut LinkIds::new(),
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(project.path(), paths[0]);
+        assert_eq!(project.name, "main");
+        assert_eq!(project.trees.len(), paths.len());
+        assert!(project.workspaces.iter().map(|w| &w.tree.path).eq(&paths));
+    }
+
+    #[test]
+    fn restore_refreshes_checkout_metadata_before_display_and_keeps_launched_paths() {
+        let (_temp, main) = restore_repository();
+        let directory = main.parent().unwrap();
+        let first = directory.join("first");
+        let next = directory.join("next");
+        let moved = directory.join("moved");
+        fixture_git(
+            &main,
+            &["worktree", "add", "-q", "-b", "initial", "../first"],
+        );
+        fixture_git(&main, &["worktree", "add", "-q", "--detach", "../next"]);
+        let mut saved = saved_checkouts(&[first.clone(), next.clone()]);
+        for workspace in &mut saved.workspaces {
+            workspace.sessions.push(saved_shell());
+        }
+        let (app, _jobs, _events) = interaction_app();
+        let mut skipped = Vec::new();
+        let project = restore_project(
+            &saved,
+            None,
+            &Settings::default(),
+            &mut Ok(Default::default()),
+            &mut |_, _, cwd| {
+                if cwd == first {
+                    fixture_git(&next, &["switch", "-c", "changed"]);
+                    fixture_commit(&next, "changed during startup");
+                    fixture_git(&main, &["worktree", "lock", "../next"]);
+                    Ok(sleeping_session(&app, cwd, 1))
+                } else {
+                    assert_eq!(cwd, next);
+                    fixture_git(&main, &["worktree", "move", "../first", "../moved"]);
+                    Ok(sleeping_session(&app, cwd, 2))
+                }
+            },
+            &mut skipped,
+            &mut LinkIds::new(),
+        )
+        .unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(project.path(), first);
+        assert_eq!(project.workspaces[0].tree.path, first);
+        let current = &project.workspaces[1].tree;
+        assert_eq!(current.path, next);
+        assert_eq!(current.branch, "changed");
+        assert_ne!(current.head, project.workspaces[0].tree.head);
+        assert!(current.locked);
+        let live = worktree::list(project.repository.as_ref().unwrap()).unwrap();
+        assert!(live.contains(current));
+        assert!(live.iter().any(|tree| tree.path == moved));
+        assert_eq!(project.trees, live);
+    }
+
+    #[test]
+    fn restore_refreshes_nested_worktree_changes_and_skips_replaced_folders() {
+        let (_temp, main) = restore_repository();
+        let directory = main.parent().unwrap();
+        let linked = directory.join("linked");
+        let retired = main.join("retired");
+        let new = main.join("new");
+        let foreign = main.join("foreign");
+        let old = directory.join("old");
+        let moved = directory.join("moved");
+        for path in [&linked, &retired, &foreign, &old] {
+            fixture_git(
+                &main,
+                &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+            );
+        }
+        let missing = directory.join("missing");
+        let mut saved = saved_checkouts(&[
+            missing.clone(),
+            linked.clone(),
+            retired.clone(),
+            new.clone(),
+            foreign.clone(),
+            old.clone(),
+            moved.clone(),
+        ]);
+        for index in [1, 2] {
+            saved.workspaces[index].sessions.push(saved_shell());
+        }
+        saved.active = 3;
+        saved.secondary = Some(1);
+        saved.focus_secondary = true;
+        saved.layout = restore::SavedLayout::Vertical;
+        let (app, _jobs, _events) = interaction_app();
+        let mut skipped = Vec::new();
+        let project = restore_project(
+            &saved,
+            None,
+            &Settings::default(),
+            &mut Ok(Default::default()),
+            &mut |_, _, cwd| {
+                if cwd == linked {
+                    fixture_git(&main, &["worktree", "remove", "retired"]);
+                    std::fs::create_dir(&retired).unwrap();
+                    fixture_git(&main, &["worktree", "remove", "foreign"]);
+                    fixture_git(&main, &["init", "-q", "foreign"]);
+                    fixture_git(&main, &["worktree", "move", "../old", "../moved"]);
+                } else {
+                    assert_eq!(cwd, main);
+                    fixture_git(&main, &["worktree", "add", "-q", "--detach", "new"]);
+                }
+                Ok(sleeping_session(
+                    &app,
+                    cwd,
+                    if cwd == linked { 1 } else { 2 },
+                ))
+            },
+            &mut skipped,
+            &mut LinkIds::new(),
+        )
+        .unwrap();
+        assert_eq!(project.path(), linked);
+        assert_eq!(project.name, "main");
+        assert!(
+            project
+                .workspaces
+                .iter()
+                .map(|w| &w.tree.path)
+                .eq([&linked, &main, &new, &moved])
+        );
+        assert_eq!(project.active, 2);
+        assert_eq!(project.secondary, Some(0));
+        assert!(project.focus_secondary);
+        assert_eq!(project.layout, LayoutMode::Vertical);
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped[0].starts_with(&format!("{}: resolve folder", missing.display())));
+        assert_eq!(
+            skipped[1],
+            format!("{}: no longer part of main", foreign.display())
+        );
+        assert!(skipped[2].starts_with(&format!("{}: resolve folder", old.display())));
     }
 
     #[test]

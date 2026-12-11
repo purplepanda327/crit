@@ -476,31 +476,44 @@ impl Rewriter {
         Self { pairs }
     }
 
-    fn apply(&self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
+    /// Keeps the prefix of `protected` bytes verbatim and matches paths within its suffix.
+    fn apply<'a>(&self, data: &'a [u8], protected: usize) -> Cow<'a, [u8]> {
+        if self.pairs.is_empty() {
+            return Cow::Borrowed(data);
+        }
+        let (prefix, text) = data.split_at(protected);
+        let mut output = None;
         let (mut copied, mut at) = (0, 0);
         // Every path to find is absolute.
-        while let Some(found) = memchr::memchr(b'/', &data[at..]) {
+        while let Some(found) = memchr::memchr(b'/', &text[at..]) {
             let start = at + found;
             at = start + 1;
             let hit = self.pairs.iter().find(|(from, _)| {
-                data[start..].starts_with(from) && whole_path(data, start, start + from.len())
+                text[start..].starts_with(from) && whole_path(text, start, start + from.len())
             });
             if let Some((from, to)) = hit {
-                out.extend_from_slice(&data[copied..start]);
+                let out = output.get_or_insert_with(|| {
+                    let mut out = Vec::with_capacity(data.len() - from.len() + to.len());
+                    out.extend_from_slice(prefix);
+                    out
+                });
+                out.extend_from_slice(&text[copied..start]);
                 out.extend_from_slice(to);
                 copied = start + from.len();
                 at = copied;
             }
         }
-        out.extend_from_slice(&data[copied..]);
-        out
+        let Some(mut out) = output else {
+            return Cow::Borrowed(data);
+        };
+        out.extend_from_slice(&text[copied..]);
+        Cow::Owned(out)
     }
 
     /// `data` as the receiver keeps it at `path`: only a JSON file holds JSON text.
     fn file<'a>(&self, path: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
         match path.ends_with(".jsonl") || path.ends_with(".json") {
-            true => Cow::Owned(self.apply(data)),
+            true => self.apply(data, 0),
             false => Cow::Borrowed(data),
         }
     }
@@ -968,18 +981,39 @@ fn unpack_gemini(root: &Path, package: &Package<'_>, here: &str) -> Result<Strin
         read_file(&chat, &mut MAX_BYTES.clone())?.is_none_or(|kept| gemini_holds(&kept, id)),
         "Another Gemini chat on this device already uses this chat's file name"
     );
-    let mut text = package.rewriter(here, &project).apply(data);
-    // A chat names its project by the hash of the project's path.
-    let hash = hex(Sha256::digest(here));
-    for folder in &package.meta.cwd {
-        let stale = hex(Sha256::digest(folder));
-        let found: Vec<_> = memchr::memmem::find_iter(&text, &stale).collect();
-        for at in found {
-            text[at..at + hash.len()].copy_from_slice(hash.as_bytes());
-        }
-    }
+    let text = gemini_file(
+        &package.rewriter(here, &project),
+        data,
+        &package.meta.cwd,
+        here,
+    );
     install(&chat, &text)?;
     Ok(id.clone())
+}
+
+/// Gemini records both paths and the SHA-256 hash of its project folder in a chat.
+fn gemini_file<'a>(
+    rewriter: &Rewriter,
+    data: &'a [u8],
+    folders: &[String],
+    here: &str,
+) -> Cow<'a, [u8]> {
+    let mut text = rewriter.apply(data, 0);
+    let hash = hex(Sha256::digest(here));
+    for folder in folders {
+        let stale = hex(Sha256::digest(folder));
+        if stale == hash {
+            continue;
+        }
+        let finder = memchr::memmem::Finder::new(stale.as_bytes());
+        let mut at = 0;
+        while let Some(found) = finder.find(&text[at..]) {
+            let start = at + found;
+            at = start + hash.len();
+            text.to_mut()[start..at].copy_from_slice(hash.as_bytes());
+        }
+    }
+    text
 }
 
 /// Makes a folder in `root/tmp` that Gemini takes for project `cwd`: named as Gemini names a
@@ -1063,13 +1097,14 @@ fn omp_folder(cwd: &str, home: &Path, tmp: &Path) -> String {
 /// An OMP file as the receiver keeps it at `path`. The title slot that opens a session keeps
 /// every byte: OMP rewrites it in place.
 fn omp_file<'a>(rewriter: &Rewriter, path: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
-    if !path.ends_with(".jsonl") || !data.starts_with(br#"{"type":"title""#) {
+    if rewriter.pairs.is_empty()
+        || !path.ends_with(".jsonl")
+        || !data.starts_with(br#"{"type":"title""#)
+    {
         return rewriter.file(path, data);
     }
     let slot = memchr::memchr(b'\n', data).map_or(data.len(), |end| end + 1);
-    let mut text = data[..slot].to_vec();
-    text.extend(rewriter.apply(&data[slot..]));
-    Cow::Owned(text)
+    rewriter.apply(data, slot)
 }
 
 fn pack_omp(blobs: &Path, resume: &str, budget: &mut u64) -> Result<Chat> {
@@ -1240,6 +1275,59 @@ mod tests {
         packed
     }
 
+    fn assert_borrowed(result: Cow<'_, [u8]>, input: &[u8]) {
+        assert!(matches!(result, Cow::Borrowed(bytes) if std::ptr::eq(bytes, input)));
+    }
+
+    #[test]
+    fn unchanged_chat_files_borrow_their_input() {
+        let same = Rewriter::new([("/old", "/old")].into_iter());
+        let moved = Rewriter::new([("/old", "/new")].into_iter());
+        let json = br#"{"cwd":"/old"}"#;
+        let rejected = br#"{"text":"/backup/old /old-next /old.txt /elsewhere"}"#;
+        let binary = b"\xff/old\0";
+        assert_borrowed(same.file("chat.jsonl", json), json);
+        assert_borrowed(moved.file("meta.json", rejected), rejected);
+        assert_borrowed(moved.file("image.bin", binary), binary);
+    }
+
+    #[test]
+    fn omp_keeps_the_entire_title_slot_when_rewriting_the_suffix() {
+        let moved = Rewriter::new([("/old", "/new/home")].into_iter());
+        let title = br#"{"type":"title", "text":"/old", "pad":"  "}"#;
+        assert_borrowed(omp_file(&moved, "chat.jsonl", title), title);
+        let unchanged = [title.as_slice(), b"\r\n/old-sibling"].concat();
+        assert_borrowed(omp_file(&moved, "chat.jsonl", &unchanged), &unchanged);
+
+        let changed = [title.as_slice(), b"\r\n/old/file /old-sibling\n"].concat();
+        let expected = [title.as_slice(), b"\r\n/new/home/file /old-sibling\n"].concat();
+        assert_eq!(omp_file(&moved, "chat.jsonl", &changed).as_ref(), expected);
+    }
+
+    #[test]
+    fn gemini_replaces_each_old_project_hash_after_rewriting_paths() {
+        let old = "/source";
+        let alias = "/private/source";
+        let stale = hex(Sha256::digest(old));
+        let other = hex(Sha256::digest(alias));
+        let here = format!("/destination/{stale}");
+        let hash = hex(Sha256::digest(&here));
+        let folders = [old.to_owned(), alias.to_owned(), here.clone()];
+        let moved = Rewriter::new([(old, here.as_str())].into_iter());
+
+        let same = hash.as_bytes();
+        assert_borrowed(gemini_file(&moved, same, &folders, &here), same);
+        let hashes = format!("{stale}{stale} {other}");
+        assert_eq!(
+            gemini_file(&moved, hashes.as_bytes(), &folders, &here).as_ref(),
+            format!("{hash}{hash} {hash}").as_bytes()
+        );
+        assert_eq!(
+            gemini_file(&moved, old.as_bytes(), &folders, &here).as_ref(),
+            format!("/destination/{hash}").as_bytes()
+        );
+    }
+
     #[test]
     fn only_the_folder_and_paths_inside_it_are_rewritten() {
         let rewriter = Rewriter::new([("/", "/z"), ("/a/proj", "/b/new dir")].into_iter());
@@ -1254,7 +1342,7 @@ mod tests {
             "sentence": "It is in /a/proj. Next",
         })
         .to_string();
-        let moved: Value = serde_json::from_slice(&rewriter.apply(line.as_bytes())).unwrap();
+        let moved: Value = serde_json::from_slice(&rewriter.apply(line.as_bytes(), 0)).unwrap();
         assert_eq!(moved["cwd"], "/b/new dir");
         assert_eq!(
             moved["inside"],
@@ -1278,7 +1366,7 @@ mod tests {
         // A path is found as JSON spells it, and the longest folder that fits wins.
         let rewriter = Rewriter::new([("/a/q\"x", "/b"), ("/a/q\"x/sub", "/c/é")].into_iter());
         let line = json!({"one": "/a/q\"x/f", "two": "/a/q\"x/sub/f /a/q\"x/sub2"}).to_string();
-        let moved: Value = serde_json::from_slice(&rewriter.apply(line.as_bytes())).unwrap();
+        let moved: Value = serde_json::from_slice(&rewriter.apply(line.as_bytes(), 0)).unwrap();
         assert_eq!(moved["one"], "/b/f");
         assert_eq!(moved["two"], "/c/é/f /b/sub2");
     }

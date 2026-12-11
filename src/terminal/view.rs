@@ -175,6 +175,107 @@ enum CellMap {
     Grid(grid::GridView),
 }
 
+/// A frozen buffer owns its fitted history window. Another snapshot can have the
+/// same size and row count while every source coordinate refers to different text.
+pub(super) struct ReadingScreen {
+    screen: vt100::Screen,
+    recognizable_codex: std::cell::OnceCell<bool>,
+    fitted_layout: Option<((u16, u16), bool)>,
+    window: Option<LineWindow>,
+}
+
+impl ReadingScreen {
+    pub(super) fn new(source: &vt100::Screen) -> Self {
+        Self {
+            screen: source.clone(),
+            recognizable_codex: std::cell::OnceCell::new(),
+            fitted_layout: None,
+            window: None,
+        }
+    }
+
+    pub(super) fn screen(&self) -> &vt100::Screen {
+        &self.screen
+    }
+
+    pub(super) fn recognizable_codex(&self) -> bool {
+        *self
+            .recognizable_codex
+            .get_or_init(|| recognizable_codex(&self.screen))
+    }
+
+    pub(super) fn same_grid(&self, live: &vt100::Screen) -> bool {
+        self.screen.size() == live.size()
+            && self.screen.alternate_screen() == live.alternate_screen()
+    }
+
+    pub(super) fn matches_layout(&self, size: (u16, u16), codex: bool) -> bool {
+        self.fitted_layout == Some((size, codex))
+    }
+
+    pub(super) fn fit(
+        &mut self,
+        size: (u16, u16),
+        offset: usize,
+        column: Option<usize>,
+        codex: bool,
+    ) -> Option<FittedView> {
+        let retain = offset > 0
+            && column.is_none()
+            && !self.screen.alternate_screen()
+            && self.screen.history_rows() > 0;
+        if retain
+            && self.matches_layout(size, codex)
+            && let Some(window) = &self.window
+            && let Some(view) = window.project(&self.screen, size, offset)
+        {
+            return Some(view);
+        }
+        self.fitted_layout = Some((size, codex));
+        self.window = None;
+        FittedView::fit(
+            &self.screen,
+            size,
+            Some(offset),
+            column,
+            codex,
+            retain.then_some(&mut self.window),
+        )
+    }
+}
+
+struct LineWindow {
+    /// Indices in the complete rewrapped history, after footer and padding layout.
+    first: usize,
+    total: usize,
+    rows: Box<[ViewRow]>,
+}
+
+impl LineWindow {
+    fn project(
+        &self,
+        screen: &vt100::Screen,
+        size: (u16, u16),
+        offset: usize,
+    ) -> Option<FittedView> {
+        let height = usize::from(size.0);
+        let bottom = self.total.saturating_sub(height);
+        let top = bottom.saturating_sub(offset);
+        let start = top.checked_sub(self.first)?;
+        let end = (top + height).min(self.total) - self.first;
+        let rows = self.rows.get(start..end)?;
+        Some(FittedView::from_lines(
+            screen,
+            size,
+            Some(offset),
+            None,
+            rows.to_vec(),
+            bottom - top,
+            bottom,
+        ))
+    }
+}
+
 impl FittedView {
     pub fn new(
         screen: &vt100::Screen,
@@ -184,6 +285,18 @@ impl FittedView {
         column: Option<usize>,
         codex: bool,
     ) -> Option<Self> {
+        Self::fit(screen, (height, width), offset, column, codex, None)
+    }
+
+    fn fit(
+        screen: &vt100::Screen,
+        size: (u16, u16),
+        offset: Option<usize>,
+        column: Option<usize>,
+        codex: bool,
+        window: Option<&mut Option<LineWindow>>,
+    ) -> Option<Self> {
+        let (height, width) = size;
         let (source_height, source_width) = screen.size();
         if width == 0 || height == 0 || (source_width == width && source_height == height) {
             return None;
@@ -278,16 +391,48 @@ impl FittedView {
                 .position(|row| row.cursor.is_some())
                 .map_or(bottom, |cursor| bottom.min(cursor)),
         };
-        let rows: Vec<_> = rows
-            .into_iter()
-            .skip(top)
-            .take(usize::from(height))
-            .collect();
+        let page = usize::from(height);
+        if let (Some(window), Some(offset)) = (window, offset) {
+            // Keep one page on either side for wheel and page steps. Move that
+            // range into its own allocation so the full history is released.
+            let first = top.saturating_sub(page);
+            let total = rows.len();
+            let end = (top + 2 * page).min(total);
+            let window = window.insert(LineWindow {
+                first,
+                total,
+                rows: rows.drain(first..end).collect(),
+            });
+            return window.project(screen, size, offset);
+        }
+        let rows = rows.into_iter().skip(top).take(page).collect();
+        Some(Self::from_lines(
+            screen,
+            size,
+            offset,
+            column,
+            rows,
+            bottom - top,
+            bottom + if include_history { 0 } else { history },
+        ))
+    }
+
+    fn from_lines(
+        screen: &vt100::Screen,
+        size: (u16, u16),
+        requested_offset: Option<usize>,
+        column: Option<usize>,
+        rows: Vec<ViewRow>,
+        offset: usize,
+        max_offset: usize,
+    ) -> Self {
+        let (height, width) = size;
+        let history = screen.history_rows();
         let native_offset = rows
             .first()
             .and_then(ViewRow::first_source)
             .map_or(0, |row| history.saturating_sub(row));
-        let cursor = (offset.unwrap_or(0) == 0 && screen.scrollback() == 0)
+        let cursor = (requested_offset.unwrap_or(0) == 0 && screen.scrollback() == 0)
             .then(|| {
                 rows.iter()
                     .zip(0..)
@@ -304,7 +449,7 @@ impl FittedView {
             },
             |y| rows.get(usize::from(y)).is_some_and(|row| row.wrapped),
         );
-        Some(Self {
+        Self {
             screen: displayed,
             map: CellMap::Lines {
                 rows,
@@ -312,16 +457,16 @@ impl FittedView {
             },
             source_size: screen.size(),
             history,
-            requested_offset: offset,
+            requested_offset,
             requested_column: column,
-            offset: bottom - top,
-            max_offset: bottom + if include_history { 0 } else { history },
+            offset,
+            max_offset,
             native_offset,
             scroll_body: screen
                 .alternate_screen()
                 .then_some(Rect::new(0, 0, width, height)),
             tab_controls: None,
-        })
+        }
     }
 
     pub fn matches(
@@ -1643,5 +1788,66 @@ mod tests {
         let fit = FittedView::new(parser.screen(), 2, 4, Some(usize::MAX), None, false).unwrap();
         assert!(fit.screen.contents().starts_with("old row"));
         assert_eq!(fit.source(0, 0), None);
+    }
+
+    #[test]
+    fn frozen_history_windows_preserve_cells_wraps_selection_and_source_coordinates() {
+        let mut parser = vt100::Parser::new(8, 54, 160);
+        for i in 0..100 {
+            parser.process(format!("• Entry {i:03} with \x1b[36mwide 界\x1b[0m words and \x1b]8;;https://example.org\x07a link\x1b]8;;\x07.\r\n").as_bytes());
+        }
+        let source = parser.screen();
+        let mut held = ReadingScreen::new(source);
+        let mut check = |height, width, offset, codex| {
+            let expected =
+                FittedView::new(source, height, width, Some(offset), None, codex).unwrap();
+            let actual = held.fit((height, width), offset, None, codex).unwrap();
+            let scroll = |v: &FittedView| (v.offset, v.max_offset, v.native_offset);
+            assert_eq!(scroll(&actual), scroll(&expected));
+            assert!(actual.matches(height, width, Some(offset), None));
+            assert_eq!(actual.screen.hide_cursor(), expected.screen.hide_cursor());
+            assert_eq!(
+                actual.screen.cursor_position(),
+                expected.screen.cursor_position()
+            );
+            for (a, b) in actual
+                .screen
+                .visible_rows()
+                .zip(expected.screen.visible_rows())
+            {
+                assert_eq!(a.as_slice(), b.as_slice());
+                assert_eq!(a.wrapped(), b.wrapped());
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    assert_eq!(actual.source(x, y), expected.source(x, y));
+                    assert_eq!(actual.wheel_source(x, y), expected.wheel_source(x, y));
+                }
+            }
+            let copy = |v: &FittedView| {
+                let mut selection =
+                    Selection::new(1, Rect::new(0, 0, width, height), &v.screen, 1, 0);
+                v.selection(&mut selection);
+                selection.update(width - 1, height - 1);
+                selection.text()
+            };
+            assert_eq!(copy(&actual), copy(&expected));
+            held.window.as_ref().map(|window| {
+                assert!(window.rows.len() <= 3 * usize::from(height));
+                window.first
+            })
+        };
+        let near = check(5, 19, 6, false).unwrap();
+        assert_eq!(check(5, 19, 9, false), Some(near));
+        let far = check(5, 19, 80, false).unwrap();
+        assert_ne!(far, near);
+        assert_eq!(check(5, 19, 76, false), Some(far));
+        assert_eq!(check(5, 19, usize::MAX, false), Some(0));
+        check(5, 19, 1, false);
+        check(5, 13, 2, false);
+        check(9, 13, 3, false);
+        let transcript = check(9, 13, 7, true).unwrap();
+        assert_eq!(check(9, 13, 13, true), Some(transcript));
+        assert_eq!(check(9, 13, 0, true), None);
     }
 }

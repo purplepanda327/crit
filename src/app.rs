@@ -1772,9 +1772,9 @@ impl App {
     /// How often it is polled while the window has no focus, when few look: a tenth of the
     /// wake-ups and Git checks. Focus coming back polls at once.
     const UNFOCUSED_METADATA_INTERVAL: Duration = Duration::from_secs(10);
-    /// An agent that ends successfully within this long of starting stays open, as a failed one
-    /// does, rather than closing like a Kitty window: it most likely never got going (a tool that
-    /// refuses to run can still exit 0), and closing it could end Crit before anyone saw why.
+    /// An agent that ends within this long of starting stays open with its exit status rather
+    /// than closing like a Kitty window: it most likely never got going (a tool that refuses to
+    /// run can still exit 0), and closing it could end Crit before anyone saw why.
     const AGENT_STARTUP: Duration = Duration::from_secs(1);
     /// How often a window cleans the sandbox after its pass at startup.
     const SANDBOX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -3307,16 +3307,10 @@ impl App {
     }
 
     /// Session `id`'s program ended. A shell's pane closes like a Kitty window however it
-    /// ended, and an agent's does when it quit (Ctrl+D or its own quit command) after
-    /// `AGENT_STARTUP`. A failed agent stays open with its exit status in its header, and so
-    /// does a Docker log follower, which ends along with the stack it follows.
-    fn session_exited(
-        &mut self,
-        id: u64,
-        code: String,
-        success: bool,
-        ran: Duration,
-    ) -> Result<()> {
+    /// ended, and so does an agent's once it ran past `AGENT_STARTUP`, whether it quit, failed
+    /// or was killed. An agent that ended at once stays open with its exit status in its header,
+    /// and so does a Docker log follower, which ends along with the stack it follows.
+    fn session_exited(&mut self, id: u64, code: String, ran: Duration) -> Result<()> {
         // A session closed in Crit is gone before its program's exit is reported.
         let Some((slot, workspace, index)) = self.find_session(id) else {
             return Ok(());
@@ -3334,7 +3328,7 @@ impl App {
         session.refresh_program_status(true);
         let closes = match session.kind.as_str() {
             "shell" => true,
-            kind if AgentKind::from_kind(kind).is_some() => success && ran >= Self::AGENT_STARTUP,
+            kind if AgentKind::from_kind(kind).is_some() => ran >= Self::AGENT_STARTUP,
             _ => false,
         };
         if closes {
@@ -4955,12 +4949,7 @@ impl App {
                         .is_some_and(|s| s.id == id)
                 }));
             }
-            Event::Exited {
-                session,
-                code,
-                success,
-                ran,
-            } => self.session_exited(session, code, success, ran)?,
+            Event::Exited { session, code, ran } => self.session_exited(session, code, ran)?,
             Event::Clipboard { ty, data } => {
                 clipboard::copy_encoded(&ty, &data).context("forwarding a pane's OSC 52 copy")?;
                 return Ok(false);
@@ -9010,7 +8999,6 @@ mod tests {
         Event::Exited {
             session,
             code: code.into(),
-            success,
             ran: Duration::from_secs(5),
         }
     }
@@ -9136,19 +9124,23 @@ mod tests {
     }
 
     #[test]
-    fn failed_agent_stays_with_its_exit_status() {
+    fn failed_or_killed_agent_closes_like_one_that_quits() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = interaction_app();
-        let mut session = sleeping_session(&app, directory.path(), 1);
-        session.kind = "opencode".into();
-        app.project.workspaces[0].sessions.push(session);
+        for id in 1..=2 {
+            let mut session = sleeping_session(&app, directory.path(), id);
+            session.kind = "claude".into();
+            app.project.workspaces[0].sessions.push(session);
+        }
         app.handle(exited(1, false)).unwrap();
-        let session = app.focused_session().unwrap();
-        assert_eq!(session.id, 1);
-        assert_eq!(session.state, AgentState::Exited);
-        assert_eq!(session.message.as_deref(), Some("Exited with code 1"));
-        assert_eq!(app.project.workspaces.len(), 2);
-
+        assert_eq!(app.focused_session().unwrap().id, 2);
+        app.handle(Event::Exited {
+            session: 2,
+            code: "signal: 15 (SIGTERM)".into(),
+            ran: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert_eq!(app.project.workspaces.len(), 1);
         assert!(!app.should_quit);
     }
 
@@ -9165,7 +9157,6 @@ mod tests {
         let at_once = |session| Event::Exited {
             session,
             code: "Success".into(),
-            success: true,
             ran: App::AGENT_STARTUP - Duration::from_millis(1),
         };
         app.handle(at_once(2)).unwrap();

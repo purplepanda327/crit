@@ -76,8 +76,8 @@ New terminal or any folder. F1 opens Ask Crit. Ctrl+D goes to the focused pane:
 OMP and OpenCode quit on it, a shell reads end of input. When a shell or agent
 ends, or Ctrl+Shift+W closes a pane, the pane closes like a Kitty window: a
 split's other pane goes full width, an emptied tab closes, and the last tab
-closes Crit. An agent that fails, or quits within a second of starting, stays
-open for inspection. Use New agent / shell session in the command palette to
+closes Crit, however the program ended. An agent that ends within a second of
+starting stays open for inspection. Use New agent / shell session in the command palette to
 start another session in the same workspace.
 Ctrl+Shift+T opens New tab. Up/Down chooses a destination and Left/Right
 changes the program. Enter opens Home immediately. For a folder, new branch,

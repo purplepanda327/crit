@@ -49,8 +49,6 @@ pub enum Event {
     Exited {
         session: u64,
         code: String,
-        /// Exit code 0, not a signal. False as well when the status could not be read.
-        success: bool,
         /// How long the program ran: an agent that ends at once most likely did not start.
         ran: std::time::Duration,
     },

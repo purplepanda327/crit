@@ -621,16 +621,15 @@ impl Session {
                 let waited = child.wait();
                 #[cfg(not(target_os = "linux"))]
                 let waited = wait_supervisor.wait(|| child.wait());
-                let (code, success) = match waited {
-                    Ok(status) => (status.to_string(), status.success()),
-                    Err(error) => (error.to_string(), false),
+                let code = match waited {
+                    Ok(status) => status.to_string(),
+                    Err(error) => error.to_string(),
                 };
                 wait_alive.store(false, Ordering::Release);
                 wait_parser.lock().callbacks_mut().mirrors.clear();
                 let _ = wait_tx.send(Event::Exited {
                     session: id,
                     code,
-                    success,
                     ran: started.elapsed(),
                 });
             })

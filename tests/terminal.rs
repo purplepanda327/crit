@@ -1,10 +1,66 @@
 use portable_pty::{CommandBuilder, PtySize};
 use std::{
-    io::{Read, Write},
+    io::Write,
     process::Command,
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+mod pty;
+
+#[test]
+fn pty_reader_emits_synchronized_frames_and_immediate_unframed_output() {
+    use std::io::{self, Read};
+
+    // Each send supplies exactly one read. The stream stays open while the
+    // test waits for output, including unframed bytes and consecutive draws.
+    struct Reads(mpsc::Receiver<io::Result<&'static [u8]>>);
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk = self.0.recv().unwrap_or(Ok(&[]))?;
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    let (input, reads) = mpsc::channel();
+    let output = pty::frames(Reads(reads));
+    let write = |bytes: &'static [u8]| input.send(Ok(bytes)).unwrap();
+    let next = || output.recv_timeout(Duration::from_secs(5)).unwrap();
+    write(b"\x1b]10;?\x07\x1b[?20");
+    assert_eq!(next(), b"\x1b]10;?\x07");
+    write(b"26x\x1b[?2026l");
+    assert_eq!(next(), b"\x1b[?2026x\x1b[?2026l");
+
+    for byte in b"\x1b[?2026hfirst\x1b[?2026l".chunks(1) {
+        write(byte);
+        input.send(Err(io::ErrorKind::Interrupted.into())).unwrap();
+    }
+    assert_eq!(next(), b"\x1b[?2026hfirst\x1b[?2026l");
+    write(b"plain\x1b[?2026hsecond\x1b[?2026l\x1b[?2026hthird\x1b[?2026l[detached]\x1b[?");
+    for expected in [
+        b"plain".as_slice(),
+        b"\x1b[?2026hsecond\x1b[?2026l",
+        b"\x1b[?2026hthird\x1b[?2026l",
+        b"[detached]",
+    ] {
+        assert_eq!(next(), expected);
+    }
+    drop(input);
+    assert_eq!(next(), b"\x1b[?");
+    assert!(output.recv().is_err());
+}
+
+#[test]
+fn pty_reader_delivers_an_unclosed_frame_at_eof() {
+    let mut frame = b"\x1b[?2026h".to_vec();
+    frame.extend(std::iter::repeat_n(b'x', 20_000));
+    frame.extend_from_slice(b"\x1b[?2026");
+    let updates: Vec<_> = pty::frames(std::io::Cursor::new(frame.clone()))
+        .into_iter()
+        .collect();
+    assert_eq!(updates, [frame]);
+}
 
 struct ChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
 impl Drop for ChildGuard {
@@ -199,6 +255,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
         command.env("SHELL", "/bin/sh");
         command.env("TERM", "xterm-256color");
         command.env("HOME", home.path());
+        command.env_remove("XDG_CACHE_HOME");
         command.env_remove("XDG_CONFIG_HOME");
         command.env("PATH", &bin);
         command.env("PS1", "CRIT_TEST> ");
@@ -207,17 +264,9 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
         command.env("CRIT_SANDBOX", &sandbox);
         let mut child = ChildGuard(pair.slave.spawn_command(command).unwrap());
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
+        let reader = pair.master.try_clone_reader().unwrap();
         let mut writer = pair.master.take_writer().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = [0; 8192];
-            while let Ok(count) = reader.read(&mut bytes) {
-                if count == 0 || tx.send(bytes[..count].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
+        let rx = pty::frames(reader);
         let mut screen = vt100::Parser::new(24, 100, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         // Wait for raw-mode startup, so the outer PTY does not translate CR to LF.
@@ -849,6 +898,7 @@ impl Crit {
         command.env_remove("STY");
         command.env_remove("CRIT_DESKTOP_FG");
         command.env_remove("CRIT_DESKTOP_BG");
+        command.env_remove("XDG_CACHE_HOME");
         command.env_remove("XDG_CONFIG_HOME");
         command.env_remove("XDG_STATE_HOME");
         command.env_remove("XDG_DATA_HOME");
@@ -866,17 +916,9 @@ impl Crit {
         }
         let child = ChildGuard(pair.slave.spawn_command(command).unwrap());
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
+        let reader = pair.master.try_clone_reader().unwrap();
         let writer = pair.master.take_writer().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = [0; 8192];
-            while let Ok(count) = reader.read(&mut bytes) {
-                if count == 0 || tx.send(bytes[..count].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
+        let rx = pty::frames(reader);
         Self {
             _child: child,
             master: pair.master,
@@ -3000,7 +3042,7 @@ fn launching_crit_in_its_own_shell_keeps_one_workspace() {
         screen.contains("Crit is already open in this pane")
     });
     crit.drive(
-        b"\"$CRIT_BIN\" --version && printf 'same-%s\\n' shell\r",
+        b"[ \"$CRIT_NO_SELF_UPDATE\" = 1 ] && \"$CRIT_BIN\" --version && printf 'same-%s\\n' shell\r",
         |screen| screen.contains("same-shell") && screen.contains("crit 0."),
     );
 }

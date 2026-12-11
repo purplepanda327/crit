@@ -179,7 +179,7 @@ fn fetch(cache: &Path, target: &str, running: u64) -> Result<()> {
 }
 
 fn enabled() -> bool {
-    !cfg!(any(test, debug_assertions))
+    !cfg!(test)
         && env::var_os("CRIT_NO_SELF_UPDATE").as_deref() != Some(OsStr::new("1"))
         && unsafe { libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid() }
 }

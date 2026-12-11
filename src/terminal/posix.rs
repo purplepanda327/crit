@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
-    io,
+    io::{self, Read, Write},
     os::unix::process::CommandExt,
     process::Command,
     sync::{
@@ -116,6 +116,21 @@ impl ProcessEvents {
     }
 }
 
+// Darwin can report EPERM when both sides of fork call setpgid concurrently.
+// Only the parent creates the group. One byte releases the child to take the terminal.
+fn assign_pane_group(leader: libc::pid_t, mut release: io::PipeWriter) {
+    if unsafe { libc::setpgid(leader, leader) } == 0 {
+        let _ = release.write_all(&[1]);
+    }
+}
+
+fn wait_for_pane_group(mut ready: io::PipeReader) {
+    if ready.read_exact(&mut [0]).is_err() {
+        // The parent exited or could not create our group.
+        unsafe { libc::_exit(126) };
+    }
+}
+
 fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     // A direct child's parent changes when it is orphaned; no PID lookup or
     // signal to an unowned process is needed, even if the window PID is reused.
@@ -136,6 +151,7 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     }
     // An inherited SIGCHLD=SIG_IGN would autoreap the group leader.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    let (ready, release) = io::pipe().context("opening pane process group pipe")?;
     let mut tty_mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
     let mut inherited = tty_mask;
     unsafe {
@@ -149,10 +165,9 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     }
     let leader = unsafe { libc::fork() };
     if leader == 0 {
+        drop(release);
+        wait_for_pane_group(ready);
         unsafe {
-            if libc::setpgid(0, 0) < 0 {
-                libc::_exit(126);
-            }
             if libc::isatty(libc::STDIN_FILENO) == 1 {
                 libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
             }
@@ -183,10 +198,9 @@ fn supervise_child(parent: u32, command: &[OsString]) -> Result<()> {
     if leader < 0 {
         return Err(io::Error::last_os_error()).context("fork pane leader");
     }
+    assign_pane_group(leader, release);
+    drop(ready);
     unsafe {
-        // Both sides set the group so termination cannot race its creation.
-        // EACCES means the child already exec'd after its own successful setpgid.
-        libc::setpgid(leader, leader);
         libc::pthread_sigmask(libc::SIG_SETMASK, &inherited, std::ptr::null_mut());
     }
     #[cfg(target_os = "macos")]
@@ -379,6 +393,27 @@ mod tests {
             .env("CRIT_POSIX_PANE_FIXTURE", mode)
             .env("CRIT_POSIX_PANE_DIR", path);
         command
+    }
+
+    #[test]
+    fn pane_child_runs_only_after_its_parent_assigns_the_group() {
+        for assign in [true, false] {
+            let (ready, release) = io::pipe().unwrap();
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                drop(release);
+                wait_for_pane_group(ready);
+                unsafe { libc::_exit(i32::from(libc::getpgrp() != libc::getpid())) };
+            }
+            assert_eq!(unsafe { libc::getpgid(child) }, unsafe { libc::getpgrp() });
+            // An invalid target forces the parent-side failure before the child can exec.
+            assign_pane_group(if assign { child } else { -1 }, release);
+            drop(ready);
+            let status = reap(child).unwrap();
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), if assign { 0 } else { 126 });
+        }
     }
 
     #[test]

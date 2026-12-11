@@ -16,6 +16,8 @@ crit
 
 Opening a terminal, desktop, settings, or attached Crit window checks the latest GitHub Release. Each successful release build from `main` publishes executables for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux. Crit verifies the download, stores it in your user cache, and opens that version with your original arguments. Offline launches use the last available build. Running workspaces keep their sessions. Use `crit --version` to see the active build or `CRIT_NO_SELF_UPDATE=1 crit` to run a pinned installation. Older installations need one upgrade to a build with the checker. [Crit releases](https://github.com/purplepanda327/crit/releases)
 
+When testing local edits, run `CRIT_NO_SELF_UPDATE=1 cargo run -- --repo .` to open the build from your checkout.
+
 In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
 
 Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.

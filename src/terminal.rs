@@ -403,7 +403,7 @@ impl Session {
         for (name, _) in std::env::vars_os() {
             let name_str = name.to_string_lossy();
             if name_str.starts_with("HERDR_")
-                || name_str.starts_with("CRIT_")
+                || (name_str.starts_with("CRIT_") && name_str != "CRIT_NO_SELF_UPDATE")
                 || matches!(
                     name_str.as_ref(),
                     "OMPCODE"
@@ -1768,7 +1768,7 @@ pub fn supervise(args: &[OsString]) -> Result<()> {
     let executable = std::env::var_os("CRIT_BIN")
         .unwrap_or_else(|| format!("/proc/{}/exe", std::process::id()).into());
     // Nested check-exec supervisors retain the original pane lease identity.
-    // Pane launches strip inherited CRIT_* first, so they always use this worker.
+    // Pane launches clear the inherited pane PID, so they always use this worker.
     let pane =
         std::env::var_os("CRIT_PANE_PID").unwrap_or_else(|| std::process::id().to_string().into());
     // This worker has no threads. Fork is necessary to set the real agent PID in

@@ -5,7 +5,6 @@ use super::{
 use crate::app::{ChatMenu, ChatMenuRow, OffloadDevice, OffloadFilter};
 use crate::link::JobState;
 use picker::{Ink, write};
-use ratatui::widgets::Clear;
 use unicode_width::UnicodeWidthStr;
 
 fn field(row: Rect, offset: u16, width: u16) -> Rect {
@@ -159,8 +158,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &Offlo
         width,
         height,
     );
-    frame.render_widget(Clear, area);
-    frame.render_widget(ink.block(), area);
+    ink.draw_frame(frame, area, None);
     menu.bounds.set(area);
     let line = |y| Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
     let title = line(area.y + 1);

@@ -1,7 +1,6 @@
 //! The chat strip's popovers share one cell layout for painting, scrolling and pointer input.
 use super::{App, Frame, Rect, Style, UnicodeWidthStr, picker};
 use crate::app::ChatMenu;
-use ratatui::widgets::Clear;
 
 pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
     if let Some(filter) = menu.offload_filter() {
@@ -50,8 +49,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
     let x = anchor.map_or(bounds.x, |r| r.x).min(bounds.right() - width);
     let area = Rect::new(x, bounds.y, width, height);
     let ink = picker::Ink::for_window(app);
-    frame.render_widget(Clear, area);
-    frame.render_widget(ink.block(), area);
+    ink.draw_frame(frame, area, None);
     let row = Rect::new(x + 2, area.y + 1, inner, 1);
     picker::write(frame, row, menu.title, Style::default().bold());
     let list = Rect::new(

@@ -4,8 +4,9 @@ use crate::{app::App, dialog_size::DialogSizes, kitty::WindowColors};
 use ratatui::{
     Frame,
     layout::{Rect, Size},
-    style::Style,
-    widgets::{Block, BorderType, Clear},
+    style::{Color, Style},
+    text::Line,
+    widgets::{Block, BorderType},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -45,20 +46,51 @@ impl Ink {
         }
     }
 
-    pub(super) fn block(&self) -> Block<'static> {
-        Block::bordered()
+    pub(super) fn draw_frame(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: Option<Line<'_>>,
+    ) -> Rect {
+        let mut border = Block::bordered()
             .border_type(BorderType::Rounded)
-            .style(self.surface)
-            .border_style(self.rule)
+            .border_style(self.rule);
+        if let Some(title) = title {
+            border = border.title(title);
+        }
+        let area = area.intersection(frame.area());
+        let inner = border.inner(area);
+        let fill = self.surface.bg.unwrap_or(Color::Reset);
+        let buffer = frame.buffer_mut();
+        // The terminal would skip the left border if a two-column glyph still
+        // occupied it from the preceding cell.
+        if !area.is_empty() && area.x > buffer.area.x {
+            for y in area.y..area.bottom() {
+                let lead = &mut buffer[(area.x - 1, y)];
+                if lead.symbol().width() > 1 {
+                    let bg = lead.bg;
+                    lead.reset();
+                    lead.bg = bg;
+                    buffer[(area.x, y)].bg = bg;
+                }
+            }
+        }
+        for pos in area.positions() {
+            let cell = &mut buffer[pos];
+            // Box-drawing strokes cover only part of a cell. Keep the pane's
+            // background around the stroke while clearing the character behind it.
+            let bg = if inner.contains(pos) { fill } else { cell.bg };
+            cell.reset();
+            cell.bg = bg;
+        }
+        frame.render_widget(border, area);
+        inner
     }
 
     /// Reserve the heading and controls before spacing the content. Compact
     /// panels give their rows to choices or warnings, not decorative padding.
     pub fn panel(&self, frame: &mut Frame, area: Rect, min_content: u16) -> Panel {
-        let block = self.block();
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let inner = self.draw_frame(frame, area, None);
         let pad = (if inner.width >= 42 { 2 } else { 1 }).min(inner.width / 2);
         let body = Rect::new(inner.x + pad, inner.y, inner.width - 2 * pad, inner.height);
         if body.height < 2 {
@@ -99,9 +131,8 @@ impl Ink {
 
     pub(super) fn resize_grip(&self, frame: &mut Frame, area: Rect) {
         if area.width >= 3 && area.height >= 2 {
-            frame.buffer_mut()[(area.right() - 2, area.bottom() - 1)]
-                .set_symbol("◢")
-                .set_style(self.rule);
+            frame.buffer_mut()[(area.right() - 1, area.bottom() - 1)]
+                .set_style(self.secondary.bold());
         }
     }
 }

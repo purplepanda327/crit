@@ -6,7 +6,6 @@ use ratatui::{
     layout::{Alignment, Margin, Rect, Size},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::Clear,
 };
 
 pub(super) fn draw(
@@ -22,13 +21,13 @@ pub(super) fn draw(
         Size::new(48, 9 + u16::from(handoff)),
     );
     let heading = Style::default().fg(Color::Reset).bold().not_dim();
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        ink.block().title(Line::from(vec![
+    ink.draw_frame(
+        frame,
+        area,
+        Some(Line::from(vec![
             Span::styled("─", ink.rule),
             Span::styled(" Exit Crit? ", heading),
         ])),
-        area,
     );
     ink.resize_grip(frame, area);
 

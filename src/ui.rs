@@ -4569,6 +4569,71 @@ mod tests {
     }
 
     #[test]
+    fn offload_alert_confines_its_fill_to_the_inside_of_the_outline() {
+        let mut terminal = Terminal::new(TestBackend::new(84, 14)).unwrap();
+        let dialogs = DialogSizes::default();
+        let title = "Offload unavailable";
+        for colors in [
+            Some(crate::kitty::WindowColors {
+                background: [40, 30, 39],
+                foreground: [225, 218, 225],
+            }),
+            Some(crate::kitty::WindowColors {
+                background: [246, 242, 237],
+                foreground: [41, 36, 41],
+            }),
+            None,
+        ] {
+            let ink = Ink::new(colors);
+            let bounds = Rect::new(0, 0, 84, 14);
+            let area = dialogs.bounds(bounds, title, Size::new(76, 8));
+            let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+            let backdrop = |y| {
+                if y < area.y + 3 {
+                    Color::Reset
+                } else {
+                    Color::Indexed(4)
+                }
+            };
+            terminal
+                .draw(|frame| {
+                    for pos in bounds.positions() {
+                        frame.buffer_mut()[pos]
+                            .set_symbol("·")
+                            .set_style(Style::default().bg(backdrop(pos.y)).italic());
+                    }
+                    frame
+                        .buffer_mut()
+                        .set_string(area.x - 1, area.y + 1, "界", Style::default());
+                    alert_dialog(frame, &dialogs, title, "No eligible device online", &ink);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            for pos in area.positions() {
+                let cell = &buffer[pos];
+                if inner.contains(pos) {
+                    assert_eq!(cell.bg, ink.surface.bg.unwrap_or(Color::Reset));
+                } else {
+                    assert_eq!(cell.bg, backdrop(pos.y), "frame background at {pos:?}");
+                    assert!(
+                        matches!(cell.symbol(), "╭" | "╮" | "╯" | "╰" | "─" | "│"),
+                        "broken outline at {pos:?}"
+                    );
+                }
+                assert!(!cell.modifier.contains(Modifier::ITALIC));
+            }
+            assert_eq!(buffer[(area.x - 1, area.y)].symbol(), "·");
+            assert_eq!(buffer[(area.x - 1, area.y + 1)].symbol(), " ");
+            assert_eq!(buffer[(area.right() - 2, area.bottom() - 1)].symbol(), "─");
+            assert_eq!(buffer[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
+            assert_eq!(
+                buffer[(area.right(), area.bottom() - 1)].bg,
+                backdrop(area.bottom() - 1)
+            );
+        }
+    }
+
+    #[test]
     fn alert_preserves_dismiss_controls_and_final_unicode_cause() {
         for size in [Size::new(30, 10), Size::new(80, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();

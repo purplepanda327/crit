@@ -446,7 +446,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = Rect::new(1, 1, 32, 5);
-                    frame.render_widget(ink.block(), area);
+                    ink.draw_frame(frame, area, None);
                     edit(
                         frame,
                         Rect::new(2, 2, 30, 1),
@@ -459,7 +459,7 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(0, 0)].bg, Color::Reset);
-            assert_eq!(buffer[(1, 1)].bg, panel);
+            assert_eq!(buffer[(1, 1)].bg, Color::Reset);
             assert_eq!(buffer[(4, 2)].symbol(), "F");
             assert_eq!(buffer[(4, 2)].bg, panel);
             assert_eq!(buffer[(30, 2)].bg, panel);

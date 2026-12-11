@@ -46,8 +46,8 @@ New worktree asks for a branch name.
 Split terminal opens a shell in the same folder, including outside Git, whatever
 the focused pane runs. No branch or checkout is created. Closing a split session
 leaves its peer at full width.
-F2 lists active chats and their host. Select a local chat to choose a destination,
-or select a remote chat to bring it here. Esc closes the picker.
+F2 lists all reported jobs. Left/Right filters by device. Up/Down selects a job.
+Enter sends a local chat or brings a remote chat here. Esc closes the picker.
 One check environment serves each Git project, only while a check turn is owned.
 Opening a checkout does not start Docker. Agents request and release exclusive turns;
 The command palette offers Request / Release / Rebuild check environment, Check status and Check logs.

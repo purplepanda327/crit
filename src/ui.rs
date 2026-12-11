@@ -1,6 +1,7 @@
 mod chat_menu;
 mod cleanup;
 mod new_tab;
+mod offload_jobs;
 pub(crate) mod picker;
 mod quit;
 

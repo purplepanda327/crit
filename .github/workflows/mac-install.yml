@@ -107,6 +107,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91 xvfb xauth
           xvfb-run -a /usr/bin/python3 -m unittest discover -s integrations -p desktop_profile_test.py
+      - name: Verify the offload picker and device filters
+        run: cargo +stable test --locked --bin crit offload_
       - name: Test the updater
         run: |
           cargo +stable test --locked --bin crit self_update::

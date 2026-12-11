@@ -38,7 +38,7 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 | --- | --- |
 | Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
 | See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. See [Linked environments](docs/linked-instances-handoff.md). |
-| Move a chat between devices | Press **F2**. Select a local chat, choose its destination, and confirm the offload. Select a remote chat and confirm to bring it here. **Esc** closes the picker. |
+| Move a chat between devices | Press **F2** for all reported jobs. Click a device name or use **←/→** to filter. Choose a job with **↑/↓** and **Enter**. A local chat offers destinations. A remote chat offers to move here. |
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a tab or clean worktrees | **Ctrl+Shift+Q** closes the focused tab. Find **Clean linked worktrees** in **Ctrl+Shift+P** to review checkouts for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |

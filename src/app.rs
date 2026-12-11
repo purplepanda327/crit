@@ -25,7 +25,9 @@ use crate::{
     worktree::{self, Worktree},
 };
 use anyhow::{Context, Result};
-pub(crate) use chat_strip::{ChatMenu, ChatStrip, RemoteJob};
+pub(crate) use chat_strip::{
+    ChatMenu, ChatMenuRow, ChatStrip, OffloadDevice, OffloadFilter, RemoteJob,
+};
 pub(crate) use cleanup::{Cleanup, CleanupStep};
 use crossterm::{
     event::{

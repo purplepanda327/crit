@@ -13,7 +13,7 @@ The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (p
 | Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
 | macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
 | Automatic persistence | Local Rex Rune and tmux launch, detach and reconnect are implemented. | `src/attached.rs` and `src/attached/` |
-| Job controls | **F2** offloads active chats. The top row opens live chats. Closing a live chat tab can end its hosted pane. | |
+| Job controls | **F2** lists jobs by device and offloads eligible chats. The top row opens live chats. Closing a live chat tab can end its hosted pane. | |
 
 Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp cargo test --locked` on Linux. The short `TMPDIR` keeps test sockets within the Unix pathname limit.
 

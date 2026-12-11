@@ -1,3 +1,6 @@
+mod offload;
+pub(crate) use offload::{OffloadDetail, OffloadDevice, OffloadFilter};
+
 use super::*;
 use crate::link::{DeviceId, JobId, JobState, PeerView};
 use crossterm::event::MouseEvent;
@@ -260,71 +263,17 @@ pub struct ChatMenuRow {
     pub label: String,
     pub hint: &'static str,
     choice: Choice,
-    offload: Option<OffloadDetail>,
+    pub(crate) offload: Option<OffloadDetail>,
 }
 
-struct OffloadDetail {
-    name_bytes: usize,
-    work: bool,
-    available: bool,
-}
-
-impl ChatMenuRow {
-    fn offload(
-        key: ChatId,
-        name: Option<&str>,
-        host: &str,
-        work: bool,
-        action: std::result::Result<&'static str, &'static str>,
-    ) -> Self {
-        let name = name.filter(|s| !s.is_empty()).unwrap_or("Chat");
-        Self {
-            label: format!("{name} · {host}{}", if work { " [Work]" } else { "" }),
-            offload: Some(OffloadDetail {
-                name_bytes: name.len(),
-                work,
-                available: action.is_ok(),
-            }),
-            hint: action.unwrap_or_else(|reason| reason),
-            choice: Choice::Offload(key),
-        }
-    }
-
-    pub(crate) fn unavailable(&self) -> bool {
-        self.offload
-            .as_ref()
-            .is_some_and(|detail| !detail.available)
-    }
-
-    pub(crate) fn fit_label(&self, columns: usize) -> Cow<'_, str> {
-        let Some(detail) = &self.offload else {
-            return Cow::Borrowed(&self.label);
-        };
-        if self.label.width() <= columns {
-            return Cow::Borrowed(&self.label);
-        }
-        let (name, suffix) = self.label.split_at(detail.name_bytes);
-        let class = if detail.work { " [Work]" } else { "" };
-        let host = &suffix[" · ".len()..suffix.len() - class.len()];
-        let space = columns.saturating_sub(3 + class.len());
-        let host_width = host.width().min(space / 2);
-        Cow::Owned(format!(
-            "{} · {}{class}",
-            ui::middle_ellipsis(name, space - host_width),
-            ui::middle_ellipsis(host, host_width)
-        ))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChatMenuKind {
+enum ChatMenuKind {
     Filter,
     Chats,
-    Offload,
+    Offload(OffloadFilter),
 }
 
 pub struct ChatMenu {
-    pub(crate) kind: ChatMenuKind,
+    kind: ChatMenuKind,
     pub title: &'static str,
     pub rows: Vec<ChatMenuRow>,
     pub selected: usize,
@@ -337,11 +286,18 @@ pub struct ChatMenu {
 
 impl ChatMenu {
     pub(crate) fn is_device_filter(&self) -> bool {
-        self.kind == ChatMenuKind::Filter
+        matches!(&self.kind, ChatMenuKind::Filter)
     }
 
     pub(crate) fn is_offload(&self) -> bool {
-        self.kind == ChatMenuKind::Offload
+        self.offload_filter().is_some()
+    }
+
+    pub(crate) fn offload_filter(&self) -> Option<&OffloadFilter> {
+        match &self.kind {
+            ChatMenuKind::Offload(filter) => Some(filter),
+            _ => None,
+        }
     }
 
     fn new(
@@ -535,19 +491,20 @@ impl App {
         let Some(Modal::ChatMenu(old)) = &self.modal else {
             return;
         };
-        let kind = old.kind;
-        if kind == ChatMenuKind::Filter && !devices_changed {
+        if old.is_device_filter() && !devices_changed {
             return;
         }
         let highlighted = old.rows.get(old.selected).map(|row| row.choice.clone());
         let first = old.first.get();
-        let mut menu = match kind {
+        let mut menu = match &old.kind {
             ChatMenuKind::Filter => self.device_filter(),
             ChatMenuKind::Chats => {
                 self.rebuild_chat_strip();
                 self.device_chats()
             }
-            ChatMenuKind::Offload => self.offload_jobs(),
+            ChatMenuKind::Offload(filter) => {
+                self.offload_jobs(&filter.devices[filter.selected].scope)
+            }
         };
         if let Some(index) = menu
             .rows
@@ -624,139 +581,35 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn open_offload_jobs(&mut self) {
-        self.refresh_link_jobs();
-        self.modal = Some(Modal::ChatMenu(self.offload_jobs()));
-    }
-
-    fn offload_jobs(&self) -> ChatMenu {
-        let mut rows = Vec::new();
-        let local_panes: HashMap<_, _> = project_slots(&self.project, &self.saved_projects)
-            .flat_map(|(_, project)| &project.workspaces)
-            .flat_map(|workspace| &workspace.sessions)
-            .filter_map(|pane| Some((self.link_ids.get(&pane.id)?.id.as_ref()?, pane)))
-            .collect();
-        for job in self
-            .local_link_jobs()
-            .iter()
-            .filter(|j| j.state != JobState::Stopped)
-        {
-            let action = self
-                .local_offload_session(local_panes.get(&job.id).copied(), job.work)
-                .map(|_| "Send to…");
-            rows.push(ChatMenuRow::offload(
-                ChatId {
-                    device: None,
-                    job: job.id.clone(),
-                },
-                job.description.as_deref(),
-                link::local_host_name(),
-                job.work,
-                action,
-            ));
-        }
-        for row in self
-            .remote_jobs
-            .iter()
-            .filter(|j| j.state != JobState::Stopped)
-        {
-            let Ok(job) = row.id.parse::<JobId>() else {
-                continue;
-            };
-            let action = self
-                .check_viewer_access(&row.device, Some(row))
-                .map(|_| "Offload here")
-                .map_err(|reason| reason.label());
-            rows.push(ChatMenuRow::offload(
-                ChatId {
-                    device: Some(row.device.clone()),
-                    job,
-                },
-                row.description.as_deref(),
-                &row.owner,
-                row.work,
-                action,
-            ));
-        }
-        let focus = self.focused_session().and_then(|pane| {
-            let (device, job) = match &pane.remote_host {
-                Some(host) => (Some(host.device.clone()), host.job.clone()),
-                None => (None, self.link_ids.get(&pane.id)?.id.clone()?),
-            };
-            Some(Choice::Offload(ChatId { device, job }))
-        });
-        let selected = rows
-            .iter()
-            .position(|row| Some(&row.choice) == focus.as_ref())
-            .unwrap_or(0);
-        ChatMenu::new(ChatMenuKind::Offload, "Offload jobs", rows, selected)
-    }
-
-    fn local_offload_session(
-        &self,
-        pane: Option<&Session>,
-        work: bool,
-    ) -> std::result::Result<u64, &'static str> {
-        let pane = pane.ok_or("Open in another Crit window")?;
-        if !live_link_pane(pane) {
-            return Err("Session closed");
-        }
-        if !AgentKind::from_kind(&pane.kind).is_some_and(AgentKind::can_move_chat) {
-            return Err(if pane.kind == "opencode" {
-                crate::chat_transfer::OPENCODE_MOVE_UNSUPPORTED
-            } else {
-                "View only"
-            });
-        }
-        if self.chat_strip.peers.is_empty() {
-            return Err("Pair a device");
-        }
-        if !self
-            .chat_strip
-            .peers
-            .iter()
-            .any(|p| p.reachable && p.allows_job(self.link_is_work(), work))
-        {
-            return Err("No eligible device online");
-        }
-        Ok(pane.id)
-    }
-
-    fn select_offload(&mut self, key: &ChatId) -> Result<()> {
-        if let Some(device) = &key.device {
-            let row = self
-                .viewer_job(device, &key.job)
-                .map_err(|reason| anyhow::anyhow!("{}", reason.label()))?;
-            self.modal = Some(Modal::Confirm(Confirm::Fetch {
-                device: device.clone(),
-                job: key.job.clone(),
-                owner: row.owner.clone(),
-                description: row.description.clone().unwrap_or_else(|| "Chat".into()),
-                pointer: Default::default(),
-            }));
-        } else {
-            let job = self
-                .local_link_jobs()
-                .iter()
-                .find(|j| j.id == key.job && j.state != JobState::Stopped)
-                .context("This chat is no longer active.")?;
-            let pane = self
-                .local_job_session(&key.job)
-                .and_then(|id| self.find_session(id))
-                .map(|(slot, workspace, index)| {
-                    &self.project_at(slot).workspaces[workspace].sessions[index]
-                });
-            let session = self
-                .local_offload_session(pane, job.work)
-                .map_err(anyhow::Error::msg)?;
-            self.begin_move(session)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn chat_menu_key(&mut self, menu: &mut ChatMenu, key: KeyEvent) -> Result<bool> {
         if menu.is_offload() && keys::action(key) == Some(Action::OffloadJobs) {
             return Ok(false);
+        }
+        if let Some(filter) = menu.offload_filter()
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            let len = filter.devices.len();
+            let step = if key.code == KeyCode::Left {
+                len - 1
+            } else {
+                1
+            };
+            *menu = self.filtered_offload(menu, (filter.selected + step) % len);
+            return Ok(true);
+        }
+        if menu.is_offload() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let visible = menu.visible_rows.borrow();
+            let page = visible
+                .first()
+                .zip(visible.last())
+                .map_or(1, |(first, last)| last - first + 1);
+            menu.selected = if key.code == KeyCode::PageUp {
+                menu.selected.saturating_sub(page)
+            } else {
+                (menu.selected + page).min(menu.rows.len().saturating_sub(1))
+            };
+            return Ok(true);
         }
         if key.code != KeyCode::Enter {
             navigate(key, &mut menu.selected, menu.rows.len());
@@ -793,6 +646,16 @@ impl App {
     }
 
     pub(crate) fn chat_menu_mouse(&mut self, mouse: MouseEvent) -> Result<bool> {
+        if let Some(Modal::ChatMenu(menu)) = &self.modal
+            && !menu.bounds.get().is_empty()
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(filter) = menu.offload_filter()
+            && let Some(index) = filter.hit(mouse.column, mouse.row)
+        {
+            let next = self.filtered_offload(menu, index);
+            self.modal = Some(Modal::ChatMenu(next));
+            return Ok(true);
+        }
         let Some(Modal::ChatMenu(menu)) = &mut self.modal else {
             return Ok(false);
         };
@@ -835,50 +698,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offload_keeps_its_selected_job_across_refresh_and_rechecks_trust_on_confirm() {
-        let mut app = crate::app::strip_test_app();
-        let device: DeviceId = "1".repeat(32).parse().unwrap();
-        let job: JobId = "2".repeat(32).parse().unwrap();
-        let peer = |trusted, label: &str| PeerView {
-            device: device.clone(),
-            label: label.into(),
-            work: true,
-            work_trusted: trusted,
-            reachable: true,
-            jobs: vec![link::Published {
-                id: job.clone(),
-                state: JobState::Idle,
-                work: true,
-                description: Some("Long conversation about the client’s export format".into()),
-            }],
-        };
-        app.set_link_peers(vec![peer(true, "Workbox")]);
-        app.open_offload_jobs();
-        app.set_link_peers(vec![peer(true, "Office")]);
-        let Some(Modal::ChatMenu(menu)) = &app.modal else {
-            panic!("missing picker");
-        };
-        let row = &menu.rows[menu.selected];
-        assert!(row.label.contains("Office [Work]"));
-        let narrow = row.fit_label(24);
-        assert!(
-            narrow.width() <= 24 && narrow.contains("…") && narrow.ends_with("[Work]"),
-            "{narrow}"
-        );
-        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert!(
-            matches!(&app.modal, Some(Modal::Confirm(Confirm::Fetch { device: d, job: j, .. })) if d == &device && j == &job)
-        );
-        app.set_link_peers(vec![peer(false, "Office")]);
-        let error = app
-            .modal_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-            .unwrap_err();
-        assert!(error.to_string().contains("Status only"), "{error}");
-        assert!(app.link_requests.is_empty());
-    }
 
     #[test]
     fn clicking_a_tab_after_its_job_disappeared_is_silent() {

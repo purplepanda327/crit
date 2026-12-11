@@ -12,7 +12,9 @@ On the top row, an unnamed agent chat shows its project, with a non-default bran
 
 Click a personal remote chat to use it on its host. Work chats offer status by default. Two directly paired profiles can grant each other work access to open live terminals and hand off jobs. **+N** opens the list of chats in the current device filter.
 
-Press **F2** to offload an active chat. Each row names the chat and its execution host. Select a local chat to choose a destination. Select a remote chat to bring it here. The picker shows when a device is offline or a pairing grants only status. **Esc** or **F2** closes it. Use `crit link status` for the full device and job inventory.
+Press **F2** for **Offload jobs**. It opens on **All devices** and lists jobs reported by this profile and its direct peers, including stopped jobs and the last reports from offline devices. Click a device name or use **←/→** to filter this list. The chat bar keeps its own filter. Each device has a color, and each state has a symbol and a text label.
+
+Choose a job with **↑/↓** or **Page Up/Down**. Press **Enter** or click the row to send a local chat or request a remote chat here. Unavailable jobs show the reason. Work-access grants still govern each transfer. **Esc** or **F2** closes the list.
 
 ## Setup
 

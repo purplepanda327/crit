@@ -740,6 +740,23 @@ impl Window {
     }
 
     #[track_caller]
+    fn click_offload_job(&mut self, label: &str, action: &str) {
+        let (x, y) = self.wait_for_frame(b"", label, Duration::from_secs(5), |screen| {
+            screen
+                .rows(0, screen.size().1)
+                .enumerate()
+                .skip_while(|(_, line)| !line.contains("Offload jobs"))
+                .skip(1)
+                .take_while(|(_, line)| !line.contains('╰'))
+                .find_map(|(row, line)| {
+                    let (left, rest) = line.split_once(label)?;
+                    rest.contains(action).then(|| (left.width() + 1, row + 1))
+                })
+        });
+        self.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    }
+
+    #[track_caller]
     fn click_text(&mut self, label: &str) {
         let (x, y) = self.wait_for_frame(b"", label, Duration::from_secs(5), |screen| {
             screen
@@ -838,7 +855,9 @@ fn offload_lists_the_local_chat_and_explains_when_no_device_is_paired() {
     let picker = window.drive(b"\x1bOQ", "Pair a device");
     assert!(
         picker.contains("Offload jobs")
-            && picker.contains("claude · local-project / terminal · MacBook"),
+            && picker
+                .lines()
+                .any(|row| row.contains("claude · local-project") && row.contains("MacBook")),
         "{picker}"
     );
     window.drive(b"\x1bOQprintf local-%s ready\r", "local-ready");
@@ -860,7 +879,7 @@ fn offload_empty_state_updates_when_devices_pair_without_agent_jobs() {
     workbox.ok(&["init", "--work"]);
     pair(&linux, &local, "MacBook", "Linux");
     pair(&local, &workbox, "Workbox", "MacBook");
-    window.drive_within(b"", "No active chats", Duration::from_secs(10));
+    window.drive_within(b"", "No reported jobs", Duration::from_secs(10));
     window.close_offload();
     window.drive(
         b"\x1b[112;6uFilter chats by device\r",
@@ -897,17 +916,19 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     await_status(&mac, "Linux · running");
     await_status(&mac, "Workbox · running");
     mac_window.drive(b"\x1bOQ", "claude · mac-project");
-    let jobs = mac_window.drive(b"", "opencode · work-project / terminal · Workbox");
+    let jobs = mac_window.drive(b"", "opencode · work-project");
     assert!(
-        jobs.contains("claude · linux-project / terminal · Linux") && jobs.contains("Offload here"),
+        jobs.lines()
+            .any(|row| row.contains("claude · linux-project") && row.contains("Linux"))
+            && jobs.contains("Offload here"),
         "{jobs}"
     );
-    mac_window.click_text("opencode · work-project / terminal · Workbox");
+    mac_window.click_offload_job("opencode · work-project", "Status only");
     mac_window.offload_unavailable(b"", "Status only");
 
     await_status(&workbox, "Mac · idle");
-    work_window.drive(b"\x1bOQ", "claude · mac-project / terminal · Mac");
-    work_window.click_text("claude · mac-project / terminal · Mac");
+    work_window.drive(b"\x1bOQ", "claude · mac-project");
+    work_window.click_offload_job("claude · mac-project", "Status only");
     work_window.offload_unavailable(b"", "Status only");
     work_window.close_offload();
 
@@ -927,19 +948,32 @@ fn linked_windows_separate_personal_and_work_jobs_and_restore_the_same_crit_id()
     linux_window.confirm_exit(b"\x1b[21~", "Exit Crit");
     mac_window.wait_for_frame(
         b"",
-        "stopped chat removed from offload",
+        "stopped chat stays listed with its state",
         Duration::from_secs(10),
         |screen| {
             let text = screen.contents();
             (text.contains("Offload jobs")
-                && !text.contains("claude · linux-project / terminal · Linux"))
+                && text.lines().any(|line| {
+                    line.contains("claude · linux-project") && line.contains("Stopped")
+                }))
             .then_some(())
         },
     );
     assert_eq!(read_linux_id("stopped"), id);
     let mut linux_window = Window::open(&linux);
     linux_window.drive(b"", "claude pane ready");
-    mac_window.drive(b"", "claude · linux-project / terminal · Linux");
+    mac_window.wait_for_frame(
+        b"",
+        "restored job is running",
+        Duration::from_secs(10),
+        |screen| {
+            screen
+                .contents()
+                .lines()
+                .any(|line| line.contains("claude · linux-project") && line.contains("Running"))
+                .then_some(())
+        },
+    );
     assert_eq!(read_linux_id("running"), id);
     mac_window.close_offload();
     mac_window.drive(b"printf 'same local pane\\n'\r", "\n  same local pane");
@@ -2239,7 +2273,7 @@ fn jobs_move_between_paired_windows_with_their_chats() {
 
     // Request the selected Linux chat and confirm by mouse.
     mac_window.drive(b"\x1bOQ", "Offload here");
-    mac_window.click_text("Draft · Linux");
+    mac_window.click_offload_job("Draft", "Offload here");
     mac_window.drive(b"", "Move this job from Linux to this device?");
     mac_window.click_text("y confirm");
     mac_window.drive_within(b"", "Linux is moving the job here", patience);
@@ -2265,7 +2299,7 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     fs::write(mac_checkout.join("build-cache"), "local cache\n").unwrap();
     mac_window.drive(b"\r\x1bOQ", "Offload jobs");
     mac_window.drive_within(b"", "Draft (inherited)", patience);
-    mac_window.click_text("Draft (inherited) ·");
+    mac_window.click_offload_job("Draft (inherited)", "Send to…");
     mac_window.drive(b"", "Move Draft (inherited) to which device?");
     mac_window.click_text("▎ Linux");
     mac_window.drive(b"", "Enter offload");

@@ -448,7 +448,8 @@ PROJECTS
   Saved projects, worktrees, splits, focused panes and selected sessions reopen.
 
 OFFLOAD JOBS (F2)
-  The picker lists active chats with their execution host. Use Up/Down and
+  The page lists reported jobs with their execution host and status, including
+  stopped and offline jobs. Click a device name or use Left/Right to filter. Use Up/Down and
   Enter, or click a chat. A local chat opens the destination picker. A remote
   chat asks for confirmation before its host sends the checkout and conversation.
   Each pairing's work permissions apply. F2 or Esc returns to the terminal.

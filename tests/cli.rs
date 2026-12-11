@@ -198,7 +198,7 @@ fn persistent_workspace_cli_rejects_nested_or_malformed_launches_before_starting
         (&["attach", "--agent-cpu", "150"], "1 to 100"),
         (&["attach", "--repo"], "--repo needs a value"),
         (&["detach", "--fresh"], "takes no arguments"),
-        (&["detach"], "could not start tmux"),
+        (&["detach"], "no attached Crit viewers"),
     ] {
         let output = run(args);
         assert!(!output.status.success());

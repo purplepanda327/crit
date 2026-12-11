@@ -1087,7 +1087,6 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         home,
         home,
         &[
-            "attach",
             "--fresh",
             "--repo",
             home.to_str().unwrap(),
@@ -1152,7 +1151,7 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
         .unwrap();
     assert!(status.success());
     drop(smaller);
-    let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
+    let mut second = Crit::start_with_env(home, home, &["resume"], &[], &env);
     second.drive(b"", |screen| screen.contains(title));
     second.drive(b"AGAIN\r", |screen| screen.contains("AGAIN-LIVE-SHELL"));
     wait_geometry("1 160x24");
@@ -3346,15 +3345,17 @@ case "$1 $2" in
 "session ls")
   if [ -f "$HOME/label" ]; then printf '{"sessions":[{"session_id":"session:one","label":"%s"}]}' "$(/bin/cat "$HOME/label")"; else echo '{"sessions":[]}'; fi ;;
 "session new")
+  : > "$HOME/creating"
+  /bin/sleep 0.15
   printf '%s' "$3" > "$HOME/label"
   printf '%s\0' "$@" >> "$HOME/created"
   echo '{"session_id":"session:one","initial_windows":[{"block_ids":["block:original"]}]}' ;;
-"block ls") echo '{"blocks":[{"block_id":"block:unrelated"},{"block_id":"block:original"}]}' ;;
+"session inspect") echo '{"windows":[{"label":"Renamed","layers":[{"blocks":[{"block_id":"block:unrelated"},{"block_id":"block:original"}]}]}]}' ;;
 *) exit 4 ;;
 esac
 "#;
     let viewer = r#"#!/bin/sh
-printf '%s\n' "$@" > "$HOME/viewer-args"
+printf '%s\n' "$@" > "$HOME/viewer-args.$$"
 echo "RUNE VIEWER READY"
 exec /bin/sleep 60
 "#;
@@ -3365,6 +3366,15 @@ exec /bin/sleep 60
         &[("rex", rex), ("rex-rune", viewer)],
         &env,
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !home.join("creating").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Rex never started creating the workspace"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
     first.drive(b"", |s| s.contains("RUNE VIEWER READY"));
     let args: Vec<_> = fs::read(home.join("created"))
         .unwrap()
@@ -3377,12 +3387,27 @@ exec /bin/sleep 60
     );
     assert!(args.windows(2).any(|v| v == ["__frontend", "--no-kitty"]));
     let end = format!(
-        "--endpoint\nunix://{}/with%20%25%20spaces.sock\n--session\nsession:one\n--block\nblock:original\n",
+        "--endpoint\nunix://{}/with % spaces.sock\n--session\nsession:one\n--block\nblock:original\n",
         home.display()
     );
-    assert_eq!(fs::read_to_string(home.join("viewer-args")).unwrap(), end);
-    let mut second = Crit::start_with_env(home, home, &["attach"], &[], &env);
+    let check_viewers = |expected| {
+        let traces: Vec<_> = fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("viewer-args.")
+            })
+            .collect();
+        assert_eq!(traces.len(), expected);
+        for trace in traces {
+            assert_eq!(fs::read_to_string(trace.path()).unwrap(), end);
+        }
+    };
     second.drive(b"", |s| s.contains("RUNE VIEWER READY"));
+    check_viewers(2);
     let detach = || {
         Command::new(env!("CARGO_BIN_EXE_crit"))
             .env_clear()
@@ -3399,14 +3424,14 @@ exec /bin/sleep 60
     assert!(second._child.0.wait().unwrap().success());
     let mut reopened = Crit::start_with_env(home, home, &["resume"], &[], &env);
     reopened.drive(b"", |s| s.contains("RUNE VIEWER READY"));
-    assert_eq!(fs::read_to_string(home.join("viewer-args")).unwrap(), end);
-    assert_eq!(args.iter().filter(|s| *s == "new").count(), 1);
+    check_viewers(3);
+    let created = fs::read(home.join("created")).unwrap();
     assert_eq!(
-        args.len(),
-        fs::read(home.join("created"))
-            .unwrap()
+        created
             .split(|&c| c == 0)
-            .count()
+            .filter(|arg| *arg == b"new")
+            .count(),
+        1
     );
     assert!(detach().status.success());
 }

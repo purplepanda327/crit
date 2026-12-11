@@ -32,7 +32,7 @@ New agent panes use background CPU priority. They can use spare cores and yield 
 
 Run `crit` to open your workspace. On a graphical login with Rex Rune, the `rex` CLI and a running local Rex server, Crit opens the workspace in Rex Rune. Closing that window leaves the agents running on the host. Crit uses the personal Unix socket or the local socket named by `REX_SERVER`. [Rex Rune](https://github.com/shuv1337/rex-rune) · [Rex server and CLI](https://www.superlogical.com/rex/docs/reference/cli)
 
-In a terminal-only login, Crit uses tmux when available. A terminal already inside a multiplexer, or using Crit’s native Kitty or Ghostty shortcuts without Rex, opens Crit directly. Closing a direct window saves supported conversations for the next launch. A second plain `crit` window can work independently and shows **Unsaved** while the first owns the workspace.
+In a terminal-only login, Crit uses tmux when available. A terminal already inside a multiplexer, or using Crit’s native Kitty or Ghostty shortcuts without Rex, opens Crit directly. Use `crit --no-persist` to run directly in any terminal. Closing a direct window saves supported conversations for the next launch. A second plain `crit` window can work independently and shows **Unsaved** while the first owns the workspace.
 
 | Action | How |
 | --- | --- |

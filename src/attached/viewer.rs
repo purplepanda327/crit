@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const PREFIX: &str = "rex-view-";
 const PIPE: &str = "detach";
@@ -17,7 +18,7 @@ fn writers(state: &Path, detach: bool) -> Result<bool> {
     for entry in fs::read_dir(state)? {
         let entry = entry?;
         if !entry.file_name().as_bytes().starts_with(PREFIX.as_bytes())
-            || !entry.file_type()?.is_dir()
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
         }
@@ -29,7 +30,18 @@ fn writers(state: &Path, detach: bool) -> Result<bool> {
         {
             Ok(mut writer) if writer.metadata()?.file_type().is_fifo() => {
                 if detach {
-                    writer.write_all(b"d")?;
+                    let lease = match File::open(entry.path()) {
+                        Ok(dir) => dir,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if let Err(e) = writer.write_all(b"d")
+                        && e.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e.into());
+                    }
+                    // A subsequent plain launch can now reconnect to the same workspace.
+                    lease.lock_shared()?;
                 }
                 found = true;
             }
@@ -64,6 +76,7 @@ pub(super) fn detach(state: &Path) -> Result<bool> {
 pub(super) struct Listener {
     directory: tempfile::TempDir,
     receiver: File,
+    _lease: File,
 }
 
 impl Listener {
@@ -75,9 +88,12 @@ impl Listener {
             return Err(io::Error::last_os_error()).context("creating Rex viewer detach pipe");
         }
         let receiver = OpenOptions::new().read(true).write(true).open(path)?;
+        let lease = File::open(directory.path())?;
+        lease.lock()?;
         Ok(Self {
             directory,
             receiver,
+            _lease: lease,
         })
     }
 
@@ -103,6 +119,15 @@ impl Listener {
                 Ok(n) if wake[..n].contains(&b'd') => {
                     // This handle belongs only to the frontend we spawned. The server
                     // and the Crit process in its terminal have independent lifetimes.
+                    if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } == 0 {
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while Instant::now() < deadline {
+                            if child.try_wait()?.is_some() {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                     child.kill()?;
                     child.wait()?;
                     return Ok(());

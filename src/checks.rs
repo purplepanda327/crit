@@ -5,10 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -121,13 +118,7 @@ pub struct View {
 }
 fn root() -> Result<PathBuf> {
     let path = crate::restore::state_directory()?.join("checks");
-    fs::create_dir_all(&path)?;
-    let m = fs::symlink_metadata(&path)?;
-    ensure!(
-        m.is_dir() && !m.file_type().is_symlink() && m.uid() == unsafe { libc::geteuid() },
-        "unsafe checks state directory"
-    );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    crate::restore::private_directory(&path).context("opening the checks state directory")?;
     Ok(path)
 }
 fn load(dir: &Path) -> Result<Option<View>> {

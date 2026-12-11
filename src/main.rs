@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "crit — worktree-first terminals for coding agents
 
 USAGE
-  crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty]
+  crit [--fresh] [--repo PATH] [--agent omp|codex|claude|gemini|opencode|shell] [--no-kitty] [--no-persist]
   crit resume
   crit settings
   crit settings projects-dir [PATH|--reset]
@@ -498,7 +498,8 @@ RESOURCES AND WORKTREES (F2)
   cells (main, locked) only explain why that checkout cannot be deleted.
 
 RESTORE
-  Both crit and crit resume reopen the saved workspace.
+  crit resume reconnects to the live workspace or opens the saved workspace.
+  Use --no-persist to run directly in this terminal.
   Crit checkpoints workspace changes and agent chat references in
   $XDG_STATE_HOME/crit/workspace.json (default ~/.local/state/crit/workspace.json).
   Metadata is owner-private; chat contents stay in the agents' own stores.
@@ -669,8 +670,7 @@ fn run() -> Result<()> {
     let raw = &raw[usize::from(current_build)..];
     match raw.first().and_then(|arg| arg.to_str()) {
         Some("desktop") => return desktop::run(&raw[1..]),
-        Some("attach") => return attached::run(false, &raw[1..]),
-        Some("detach") => return attached::run(true, &raw[1..]),
+        Some("detach") => return attached::detach(&raw[1..]),
         Some("__checks") => return checks::internal(&raw[1..]),
         Some("__update-watchdog") => return updates::watchdog(&raw[1..]),
         Some("__shell-agent") => return native_chat::shell_agent(&raw[1..]),
@@ -689,6 +689,8 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
+    let attach = raw.first().is_some_and(|arg| arg == "attach");
+    let raw = &raw[usize::from(attach)..];
     let mut args = raw.iter().cloned();
     let mut positionals: Vec<OsString> = Vec::new();
     let mut repo = None;
@@ -697,22 +699,31 @@ fn run() -> Result<()> {
     let mut outer_shortcuts = true;
     let mut direct_start = false;
     let mut fresh = false;
+    let mut no_persist = false;
     let mut prefer_background = false;
     let mut all = false;
     while let Some(arg) = args.next() {
         // A non-UTF-8 argument cannot be an option, so it is a positional (a path).
         match arg.to_str() {
             Some("--help" | "-h") => {
-                print!("{HELP}");
+                println!(
+                    "{}",
+                    if attach {
+                        attached::HELP
+                    } else {
+                        HELP.trim_end()
+                    }
+                );
                 return Ok(());
             }
-            Some("--version" | "-V") => {
+            Some("--version" | "-V") if !attach => {
                 println!("crit {}", self_update::version());
                 return Ok(());
             }
             Some("--repo") => {
                 repo = Some(PathBuf::from(
-                    args.next().context("--repo requires a path")?,
+                    args.next()
+                        .context("--repo needs a value (a repository path)")?,
                 ));
                 direct_start = true;
             }
@@ -726,7 +737,7 @@ fn run() -> Result<()> {
                     format!("unsupported agent {name:?}; choose omp, codex, claude, gemini, opencode, or shell")
                 })?);
             }
-            Some("--base") => {
+            Some("--base") if !attach => {
                 base = Some(utf8(
                     "--base",
                     args.next().context("--base requires a Git reference")?,
@@ -740,8 +751,10 @@ fn run() -> Result<()> {
                 prefer_background = true;
             }
             Some("--fresh") => fresh = true,
-            Some("--all") => all = true,
+            Some("--all") if !attach => all = true,
+            Some("--no-persist") if !attach => no_persist = true,
             Some("--no-kitty") => outer_shortcuts = false,
+            _ if attach => bail!("unknown attach option {arg:?}; use crit attach --help"),
             Some(option) if option.starts_with('-') => {
                 bail!("unknown option {option}; use --help")
             }
@@ -762,6 +775,9 @@ fn run() -> Result<()> {
             bail!("crit resume reopens the saved workspace; use crit --fresh to start over");
         }
         positionals.clear();
+    }
+    if no_persist && !positionals.is_empty() {
+        bail!("--no-persist is only available when opening Crit");
     }
     if fresh && !positionals.is_empty() {
         bail!("--fresh is only available when opening Crit");
@@ -785,12 +801,16 @@ fn run() -> Result<()> {
     {
         None => {
             if terminal::inside_crit_pane() {
+                if attach {
+                    bail!("a Crit pane is already open; run crit attach from another terminal");
+                }
                 bail!(
                     "Crit is already open in this pane. Select a chat in the top row or press Ctrl+Shift+T to open a tab."
                 );
             }
-            if !current_build && interactive_terminal() {
-                self_update::on_open();
+            let interactive = !current_build && interactive_terminal();
+            if attach && !interactive {
+                bail!("crit attach needs an interactive terminal");
             }
             let settings = settings::Settings::load()?;
             if let Some(agent) = agent
@@ -801,18 +821,25 @@ fn run() -> Result<()> {
                     agent.label()
                 );
             }
-            let outer = if outer_shortcuts {
+            let outer = if outer_shortcuts && !attach {
                 outer_keys::OuterKeys::detect()
             } else {
                 outer_keys::OuterKeys::None
             };
-            if !current_build && interactive_terminal() {
-                let mode = if resume {
+            if interactive {
+                self_update::on_open();
+                let mode = if attach {
+                    attached::OpenMode::Attach
+                } else if resume {
                     attached::OpenMode::Resume
                 } else {
-                    attached::OpenMode::Auto
+                    attached::OpenMode::Auto {
+                        start_requested: fresh || direct_start || prefer_background,
+                    }
                 };
-                if attached::open(mode, raw, !matches!(outer, outer_keys::OuterKeys::None))? {
+                if !no_persist
+                    && attached::open(mode, raw, !matches!(outer, outer_keys::OuterKeys::None))?
+                {
                     return Ok(());
                 }
             }
@@ -821,7 +848,13 @@ fn run() -> Result<()> {
                 agent,
                 outer,
                 direct_start,
-                fresh,
+                if fresh {
+                    app::RestoreMode::Fresh
+                } else if resume {
+                    app::RestoreMode::Resume
+                } else {
+                    app::RestoreMode::Default
+                },
                 prefer_background,
                 settings,
             )

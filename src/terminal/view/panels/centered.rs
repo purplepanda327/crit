@@ -52,11 +52,9 @@ impl Grid<'_> {
         let free = available - visible;
         let above = start - header_end;
         let gaps = above + footer_start - end;
-        let top = if gaps == 0 {
-            free / 2
-        } else {
-            (free * above + gaps / 2) / gaps
-        };
+        let top = (free * above + gaps / 2)
+            .checked_div(gaps)
+            .unwrap_or(free / 2);
         let area = Rect::new(left, (header.len() + top) as u16, inner, visible as u16);
         let (body, offset, max_offset) = place(content, visible, offset, true);
 

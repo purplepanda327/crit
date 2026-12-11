@@ -2,16 +2,15 @@ mod rex;
 mod viewer;
 
 use crate::restore;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::ffi::{OsStr, OsString};
-use std::io::IsTerminal;
+use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME]
+pub(crate) const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME]
   Open a persistent Crit workspace or reconnect to the running one.
   Uses a running local Rex server with Rex Rune in a graphical login, or tmux in a terminal.
   Startup options apply when creating the workspace.
@@ -31,14 +30,26 @@ fn tmux(label: &str) -> Command {
     cmd
 }
 
-fn has_session(label: &str) -> Result<bool> {
-    Ok(tmux(label)
-        .args(["has-session", "-t", "=crit"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("could not start tmux for persistent Crit sessions")?
-        .success())
+fn tmux_clients(label: &str) -> Result<Option<usize>> {
+    let out = tmux(label)
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            "=crit:",
+            "#{session_attached}",
+        ])
+        .output()
+        .context("checking for a persistent tmux workspace")?;
+    let clients = out.stdout.trim_ascii();
+    if !out.status.success() || clients.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        std::str::from_utf8(clients)?
+            .parse()
+            .context("reading the tmux client count")?,
+    ))
 }
 
 fn server_label(state: &Path) -> String {
@@ -46,14 +57,19 @@ fn server_label(state: &Path) -> String {
     format!("crit-{}", &hash[..20])
 }
 
+fn frontend_args(args: &[OsString]) -> Result<Vec<OsString>> {
+    let program = crate::self_update::frontend_executable()?.into_os_string();
+    Ok([program, crate::FRONTEND_ARG.into(), "--no-kitty".into()]
+        .into_iter()
+        .chain(args.iter().cloned())
+        .collect())
+}
+
 // A single shell-word stream passed to /bin/sh keeps every argument literal, including a
 // standalone semicolon (which tmux otherwise consumes as its own command separator).
-fn launch_line(program: &OsStr, args: &[OsString]) -> OsString {
+fn launch_line(argv: &[OsString]) -> OsString {
     let mut command = b"exec".to_vec();
-    for arg in std::iter::once(program)
-        .chain([OsStr::new(crate::FRONTEND_ARG), OsStr::new("--no-kitty")])
-        .chain(args.iter().map(OsString::as_os_str))
-    {
+    for arg in argv {
         command.extend_from_slice(b" '");
         for byte in arg.as_bytes() {
             if *byte == b'\'' {
@@ -69,76 +85,44 @@ fn launch_line(program: &OsStr, args: &[OsString]) -> OsString {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
-    Auto,
+    Auto { start_requested: bool },
     Resume,
     Attach,
 }
 
-pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
+pub fn detach(args: &[OsString]) -> Result<()> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         println!("{HELP}");
         return Ok(());
     }
-    if detach {
-        anyhow::ensure!(args.is_empty(), "crit detach takes no arguments");
-        let state = restore::state_directory()?;
-        if viewer::detach(&state)? {
-            return Ok(());
-        }
-        let canonical = crate::worktree::canonical_path(&state)?;
-        let (label, exists) = tmux_workspace(&state, &canonical)?;
-        anyhow::ensure!(
-            exists,
-            "there is no connected persistent Crit workspace for this profile"
-        );
+    ensure!(args.is_empty(), "crit detach takes no arguments");
+    let state = restore::state_directory()?;
+    if viewer::detach(&state)? {
+        return Ok(());
+    }
+    let canonical = crate::worktree::canonical_path(&state)?;
+    if crate::updates::locate("tmux")?.is_some()
+        && let (label, Some(_)) = tmux_workspace(&state, &canonical)?
+    {
         return Err(tmux(&label).args(["detach-client", "-s", "=crit"]).exec())
             .context("disconnecting the persistent Crit clients");
     }
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.to_str() {
-            Some("--fresh" | "--no-kitty") => {}
-            Some(option @ ("--repo" | "--agent" | "--agent-cpu")) => {
-                let value = iter
-                    .next()
-                    .with_context(|| format!("{option} needs a value"))?;
-                match option {
-                    "--agent" => {
-                        let kind = crate::utf8(option, value.clone())?;
-                        crate::intent::Agent::from_kind(&kind)
-                            .with_context(|| format!("unsupported agent {kind:?}"))?;
-                    }
-                    "--agent-cpu" => {
-                        crate::validate_legacy_agent_cpu(value.clone())?;
-                    }
-                    _ => {}
-                }
-            }
-            _ => bail!("unknown attach option {arg:?}; use crit attach --help"),
-        }
-    }
-    if crate::terminal::inside_crit_pane() {
-        bail!("a Crit pane is already open; run crit attach from another terminal");
-    }
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        bail!("crit attach needs an interactive terminal");
-    }
-    crate::self_update::on_open();
-    open(OpenMode::Attach, args, false).map(|_| ())
+    anyhow::bail!("there are no attached Crit viewers for this profile")
 }
 
-fn tmux_workspace(state: &Path, canonical: &Path) -> Result<(String, bool)> {
+fn tmux_workspace(state: &Path, canonical: &Path) -> Result<(String, Option<usize>)> {
     let label = server_label(canonical);
-    if has_session(&label)? {
-        return Ok((label, true));
+    if let Some(clients) = tmux_clients(&label)? {
+        return Ok((label, Some(clients)));
     }
+    // Old builds used the original path spelling, including /tmp on macOS.
     if state != canonical {
         let legacy = server_label(state);
-        if has_session(&legacy)? {
-            return Ok((legacy, true));
+        if let Some(clients) = tmux_clients(&legacy)? {
+            return Ok((legacy, Some(clients)));
         }
     }
-    Ok((label, false))
+    Ok((label, None))
 }
 
 pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Result<bool> {
@@ -151,32 +135,33 @@ pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Resul
     }
     let state = restore::state_directory()?;
     let canonical = crate::worktree::canonical_path(&state)?;
-    let has_tmux = crate::updates::locate("tmux")?.is_some();
+    let has_tmux = crate::updates::locate("tmux").ok().flatten().is_some();
     let (label, existing_tmux) = if has_tmux {
         tmux_workspace(&state, &canonical)?
     } else {
-        (server_label(&canonical), false)
+        (server_label(&canonical), None)
     };
-    if existing_tmux {
-        if mode == OpenMode::Auto {
-            let clients = tmux(&label)
-                .args([
-                    "display-message",
-                    "-p",
-                    "-t",
-                    "=crit:",
-                    "#{session_attached}",
-                ])
-                .output()?;
-            if !clients.status.success() || clients.stdout.trim_ascii() != b"0" {
-                return Ok(false);
-            }
+    if let Some(clients) = existing_tmux {
+        if let OpenMode::Auto { start_requested } = mode
+            && (clients > 0 || start_requested)
+        {
+            return Ok(false);
         }
     } else {
-        if !nested && let Some(rex) = rex::Rex::discover() {
-            return rex.open(&state, &server_label(&canonical), args, mode);
+        if !nested
+            && args.iter().all(|arg| arg.to_str().is_some())
+            && let Some(rex) = rex::Rex::discover()
+        {
+            return rex.open(&state, &label, args, mode);
         }
-        if !explicit && (!has_tmux || outer_keys) {
+        if !has_tmux {
+            ensure!(
+                !explicit,
+                "crit attach needs a running local Rex server with Rex Rune, or tmux"
+            );
+            return Ok(false);
+        }
+        if !explicit && outer_keys {
             return Ok(false);
         }
     }
@@ -186,7 +171,7 @@ pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Resul
     client
         .args(["start-server", ";"])
         .args(["set", "-gw", "window-size", "largest", ";"]);
-    if existing_tmux {
+    if existing_tmux.is_some() {
         // resize-window can leave a window-specific override in an existing workspace.
         client
             .args(["set", "-wu", "-t", "=crit:", "window-size", ";"])
@@ -195,14 +180,13 @@ pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Resul
         // An ordinary Crit window may own this profile's snapshot. Starting a second one
         // would open a disposable workspace with no restoration or saving.
         if let Err(error) = restore::Store::open()
-            && !has_session(&label)?
+            && tmux_clients(&label)?.is_none()
         {
             if !explicit && error.is::<restore::Busy>() {
                 return Ok(false);
             }
             return Err(error.context("cannot open a persistent workspace for this profile"));
         }
-        let executable = crate::self_update::frontend_executable()?;
         client
             .args([
                 "set",
@@ -233,7 +217,7 @@ pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Resul
                 "/bin/sh",
                 "-c",
             ])
-            .arg(launch_line(executable.as_os_str(), args));
+            .arg(launch_line(&frontend_args(args)?));
     }
     Err(client.exec()).context("opening the dedicated Crit tmux client")
 }

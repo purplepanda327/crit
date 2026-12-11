@@ -3,26 +3,20 @@
 use super::{OpenMode, viewer};
 use crate::{restore, updates};
 use anyhow::{Context, Result, ensure};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufReader};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::io::Read;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const URI_PATH: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'/')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 const BOOKMARK: &str = "rex-session.json";
 const WINDOW: &str = "Crit";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Target {
     session_id: String,
     block_id: String,
@@ -35,7 +29,7 @@ struct Session {
     label: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct CreatedWindow {
     #[serde(default)]
     block_ids: Vec<String>,
@@ -43,16 +37,21 @@ struct CreatedWindow {
 
 #[derive(Deserialize)]
 struct Window {
-    window_id: String,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    layers: Vec<Layer>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    #[serde(default)]
+    blocks: Vec<Block>,
 }
 
 #[derive(Deserialize)]
 struct Block {
     block_id: String,
-    #[serde(default)]
-    window_id: Option<String>,
 }
 
 pub(super) struct Rex {
@@ -117,13 +116,11 @@ fn tool(name: &str) -> Option<PathBuf> {
 impl Rex {
     pub(super) fn discover() -> Option<Self> {
         let socket = local_socket(std::env::var_os("REX_SERVER").as_deref())?;
+        socket.to_str()?;
         let meta = fs::metadata(&socket).ok()?;
         if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
             return None;
         }
-        // A stopped service can leave its old socket on disk.
-        std::os::unix::net::UnixStream::connect(&socket).ok()?;
-        let cli = tool("rex")?;
         let desktop = std::env::var_os("SSH_TTY").is_none()
             && std::env::var_os("SSH_CONNECTION").is_none()
             && (cfg!(target_os = "macos")
@@ -134,6 +131,9 @@ impl Rex {
             return None;
         }
         let client = tool("rex-rune")?;
+        let cli = tool("rex")?;
+        // A stopped service can leave its old socket on disk.
+        std::os::unix::net::UnixStream::connect(&socket).ok()?;
         Some(Self {
             cli,
             socket,
@@ -170,51 +170,34 @@ impl Rex {
 
     fn live_block(&self, session: &str, saved: Option<&Target>) -> Result<Option<String>> {
         #[derive(Deserialize)]
-        struct Blocks {
-            #[serde(default)]
-            blocks: Vec<Block>,
-        }
-        let blocks = Self::json::<Blocks>(self.command().args([
-            "block",
-            "ls",
-            "--session",
-            session,
-            "--json",
-        ]))?
-        .blocks;
-        if let Some(saved) = saved.filter(|s| s.session_id == session) {
-            return Ok(blocks
-                .into_iter()
-                .find(|b| b.block_id == saved.block_id)
-                .map(|b| b.block_id));
-        }
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-        // Recover from a launcher interruption between Rex creating the terminal and
-        // publishing its ID. Never guess which user-created window to take over.
-        #[derive(Deserialize)]
         struct View {
             #[serde(default)]
             windows: Vec<Window>,
         }
-        let view = Self::json::<View>(
+        let view: View = Self::json(
             self.command()
                 .args(["session", "inspect", session, "--json"]),
         )?;
-        let mut matches = blocks.into_iter().filter(|b| {
-            view.windows
+        let mut blocks = view.windows.iter().flat_map(|window| {
+            window
+                .layers
                 .iter()
-                .any(|w| w.label == WINDOW && b.window_id.as_deref() == Some(&w.window_id))
+                .flat_map(|layer| &layer.blocks)
+                .map(move |b| (&window.label, &b.block_id))
         });
-        let first = matches
-            .next()
-            .context("cannot identify the Crit terminal in the existing Rex session")?;
+        if let Some(saved) = saved.filter(|target| target.session_id == session) {
+            return Ok(blocks
+                .any(|(_, id)| id == &saved.block_id)
+                .then(|| saved.block_id.clone()));
+        }
+        // A launcher may have stopped after creating the window and before saving its ID.
+        let mut candidates = blocks.filter_map(|(label, id)| (label == WINDOW).then_some(id));
+        let first = candidates.next().cloned();
         ensure!(
-            matches.next().is_none(),
+            candidates.next().is_none(),
             "more than one terminal matches the Crit window in Rex"
         );
-        Ok(Some(first.block_id))
+        Ok(first)
     }
 
     fn create(&self, label: &str, session: Option<&str>, args: &[OsString]) -> Result<Target> {
@@ -249,7 +232,9 @@ impl Rex {
             "XDG_RUNTIME_DIR",
             "TMPDIR",
             "CODEX_HOME",
+            "CODEX_SQLITE_HOME",
             "CLAUDE_CONFIG_DIR",
+            "GEMINI_CLI_HOME",
             "CRIT_NO_SELF_UPDATE",
         ] {
             match std::env::var_os(key) {
@@ -264,10 +249,7 @@ impl Rex {
                 }
             }
         }
-        cmd.args(assignments)
-            .arg(crate::self_update::frontend_executable()?)
-            .args([crate::FRONTEND_ARG, "--no-kitty"])
-            .args(args);
+        cmd.args(assignments).args(super::frontend_args(args)?);
         ensure!(
             cmd.get_args().all(|a| a.to_str().is_some()),
             "Rex requires UTF-8 paths and arguments"
@@ -312,18 +294,14 @@ impl Rex {
         profile
             .lock()
             .context("serializing Rex workspace launches")?;
-        if mode == OpenMode::Auto && viewer::active(state)? {
+        if matches!(mode, OpenMode::Auto { .. }) && viewer::active(state)? {
             return Ok(false);
         }
         let bookmark = state.join(BOOKMARK);
-        let saved: Option<Target> = match fs::File::open(&bookmark) {
-            Ok(f) => Some(
-                serde_json::from_reader(BufReader::new(f))
-                    .context("reading the saved Rex terminal ID")?,
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let saved: Option<Target> = restore::open_state_file(&bookmark)?
+            .map(|file| serde_json::from_reader(file.take(16 * 1024)))
+            .transpose()
+            .context("reading the saved Rex terminal ID")?;
         let sessions = self.sessions()?;
         let mut named = sessions.iter().filter(|s| s.label == label);
         let session = if let Some(found) = saved
@@ -344,6 +322,14 @@ impl Rex {
             .map(|s| self.live_block(s, saved.as_ref()))
             .transpose()?
             .flatten();
+        if block.is_some()
+            && mode
+                == (OpenMode::Auto {
+                    start_requested: true,
+                })
+        {
+            return Ok(false);
+        }
         let target = match (id, block) {
             (Some(id), Some(block)) => Target {
                 session_id: id.to_owned(),
@@ -362,19 +348,16 @@ impl Rex {
                 self.create(label, id, args)?
             }
         };
-        if !saved
-            .as_ref()
-            .is_some_and(|s| s.session_id == target.session_id && s.block_id == target.block_id)
-        {
+        if saved.as_ref() != Some(&target) {
             let mut file = tempfile::NamedTempFile::new_in(state)?;
             serde_json::to_writer(&mut file, &target)?;
             file.persist(&bookmark)?;
         }
         let mut client = Command::new(&self.client);
-        let endpoint = format!(
-            "unix://{}",
-            percent_encode(self.socket.as_os_str().as_bytes(), URI_PATH)
-        );
+        // Rex Rune's Unix transport uses the suffix literally, including spaces
+        // in the default macOS socket path. REX_SERVER URLs are decoded on input.
+        let mut endpoint = OsString::from("unix://");
+        endpoint.push(&self.socket);
         client.arg("--endpoint").arg(endpoint);
         client.args(["--session", &target.session_id, "--block", &target.block_id]);
         let listener = viewer::Listener::new(state)?;
@@ -391,11 +374,8 @@ mod tests {
     #[test]
     fn only_absolute_unix_endpoints_are_eligible() {
         let path = Path::new("/tmp/with % and #.sock");
-        let uri = format!(
-            "unix://{}",
-            percent_encode(path.as_os_str().as_bytes(), URI_PATH)
-        );
-        assert_eq!(local_socket(Some(OsStr::new(&uri))).as_deref(), Some(path));
+        let uri = "unix:///tmp/with%20%25%20and%20%23.sock";
+        assert_eq!(local_socket(Some(OsStr::new(uri))).as_deref(), Some(path));
         assert_eq!(local_socket(Some(path.as_os_str())).as_deref(), Some(path));
         for remote in [
             "https://host",

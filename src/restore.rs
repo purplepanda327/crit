@@ -140,7 +140,7 @@ struct NativeHandoff {
 
 impl NativeHandoff {
     fn read(path: &Path) -> Option<Self> {
-        let file = open_snapshot(path).ok()??;
+        let file = open_state_file(path).ok()??;
         let meta = file.metadata().ok()?;
         let limit = MAX_SNAPSHOT_BYTES + 16 * 1024;
         if meta.mode() & 0o077 != 0 || meta.len() > limit {
@@ -457,7 +457,7 @@ impl Store {
     /// A load error never modifies snapshot bytes. The caller must disable saving
     /// after failed recovery rather than overwrite the unreadable snapshot.
     pub fn load(&self) -> Result<Option<Snapshot>> {
-        let Some(file) = open_snapshot(&self.directory.join(SNAPSHOT_FILE))? else {
+        let Some(file) = open_state_file(&self.directory.join(SNAPSHOT_FILE))? else {
             return Ok(None);
         };
         file.set_permissions(fs::Permissions::from_mode(0o600))
@@ -598,14 +598,14 @@ pub fn peek() -> Result<Option<Snapshot>> {
 
 /// `peek` in this exact state directory.
 fn peek_in(directory: &Path) -> Result<Option<Snapshot>> {
-    match open_snapshot(&directory.join(SNAPSHOT_FILE))? {
+    match open_state_file(&directory.join(SNAPSHOT_FILE))? {
         Some(file) => read_snapshot(&file).map(Some),
         None => Ok(None),
     }
 }
 
-/// The snapshot file at `path`, the user's own regular file; `None` when there is none.
-fn open_snapshot(path: &Path) -> Result<Option<File>> {
+/// An owner-private profile file; missing files have no saved state.
+pub(crate) fn open_state_file(path: &Path) -> Result<Option<File>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -614,10 +614,11 @@ fn open_snapshot(path: &Path) -> Result<Option<File>> {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("opening snapshot {}", path.display()));
+            return Err(error).with_context(|| format!("opening state file {}", path.display()));
         }
     };
-    private_regular_file(&file).context("invalid workspace snapshot file")?;
+    private_regular_file(&file)
+        .with_context(|| format!("invalid state file {}", path.display()))?;
     Ok(Some(file))
 }
 

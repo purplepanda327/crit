@@ -7214,12 +7214,19 @@ pub fn run_settings() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RestoreMode {
+    Default,
+    Resume,
+    Fresh,
+}
+
 pub fn run(
     path: &Path,
     agent: Option<AgentKind>,
     outer_keys: OuterKeys,
     direct_start: bool,
-    fresh: bool,
+    restore_mode: RestoreMode,
     prefer_background: bool,
     settings: Settings,
 ) -> Result<()> {
@@ -7253,7 +7260,11 @@ pub fn run(
             viewport: ratatui::Viewport::Fixed(window_size()?.into()),
         },
     )?;
+    let fresh = restore_mode == RestoreMode::Fresh;
     let mut store = match restore::Store::open_for_window() {
+        Ok(None) if restore_mode == RestoreMode::Resume => {
+            anyhow::bail!("the saved workspace is already open in another Crit window");
+        }
         Ok(store) => store,
         Err(error) => {
             warnings.push(format!(

@@ -4587,7 +4587,6 @@ mod tests {
             let ink = Ink::new(colors);
             let bounds = Rect::new(0, 0, 84, 14);
             let area = dialogs.bounds(bounds, title, Size::new(76, 8));
-            let inner = area.inner(ratatui::layout::Margin::new(1, 1));
             let backdrop = |y| {
                 if y < area.y + 3 {
                     Color::Reset
@@ -4605,27 +4604,47 @@ mod tests {
                     frame
                         .buffer_mut()
                         .set_string(area.x - 1, area.y + 1, "界", Style::default());
+                    // The right edge cuts a wide glyph in either direction.
+                    for (x, y) in [
+                        (area.right() - 2, area.y + 2),
+                        (area.right() - 1, area.y + 3),
+                    ] {
+                        frame.buffer_mut().set_string(
+                            x,
+                            y,
+                            "界",
+                            Style::default().fg(Color::Yellow).reversed(),
+                        );
+                    }
                     alert_dialog(frame, &dialogs, title, "No eligible device online", &ink);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
             for pos in area.positions() {
                 let cell = &buffer[pos];
-                if inner.contains(pos) {
-                    assert_eq!(cell.bg, ink.surface.bg.unwrap_or(Color::Reset));
-                } else {
-                    assert_eq!(cell.bg, backdrop(pos.y), "frame background at {pos:?}");
-                    assert!(
-                        matches!(cell.symbol(), "╭" | "╮" | "╯" | "╰" | "─" | "│"),
-                        "broken outline at {pos:?}"
+                if pos.x == area.x || pos.x + 1 == area.right() {
+                    let wide =
+                        pos.x + 1 == area.right() && (area.y + 2..=area.y + 3).contains(&pos.y);
+                    assert_eq!(
+                        cell.bg,
+                        if wide { Color::Yellow } else { backdrop(pos.y) },
+                        "frame background at {pos:?}"
                     );
+                    assert_eq!(cell.symbol(), if pos.x == area.x { "▕" } else { "▏" });
+                } else {
+                    assert_eq!(cell.bg, ink.surface.bg.unwrap_or(Color::Reset));
+                    if pos.y == area.y {
+                        assert_eq!(cell.symbol(), "▔");
+                    } else if pos.y + 1 == area.bottom() {
+                        assert_eq!(cell.symbol(), "▁");
+                    }
                 }
                 assert!(!cell.modifier.contains(Modifier::ITALIC));
             }
             assert_eq!(buffer[(area.x - 1, area.y)].symbol(), "·");
             assert_eq!(buffer[(area.x - 1, area.y + 1)].symbol(), " ");
-            assert_eq!(buffer[(area.right() - 2, area.bottom() - 1)].symbol(), "─");
-            assert_eq!(buffer[(area.right() - 1, area.bottom() - 1)].symbol(), "╯");
+            assert_eq!(buffer[(area.right(), area.y + 3)].bg, Color::Yellow);
+            assert_eq!(buffer[(area.right(), area.y + 3)].symbol(), " ");
             assert_eq!(
                 buffer[(area.right(), area.bottom() - 1)].bg,
                 backdrop(area.bottom() - 1)
@@ -5204,7 +5223,7 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert!(list.y > app.panes[0].area.y && y < list.bottom());
             let bounds = menu.bounds.get();
-            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "╭");
+            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "▕");
             assert!(
                 (bounds.y + 1..list.y)
                     .any(|y| row_text(buffer, bounds, y).contains("Filter chats by device"))

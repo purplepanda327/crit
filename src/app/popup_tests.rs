@@ -1,6 +1,8 @@
 use super::{tests::interaction_app, *};
 use ratatui::{Terminal, backend::TestBackend};
 
+mod outlines;
+
 fn key(app: &mut App, code: KeyCode) {
     app.handle(Event::Input(crossterm::event::Event::Key(KeyEvent::new(
         code,

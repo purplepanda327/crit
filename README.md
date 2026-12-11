@@ -14,7 +14,7 @@ crit settings
 crit
 ```
 
-Opening a terminal, desktop, settings, or attached Crit window checks the latest GitHub Release. Each successful release build from `main` publishes executables for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux. Crit verifies the download, stores it in your user cache, and opens that version with your original arguments. Offline launches use the last available build. Running workspaces keep their sessions. Use `crit --version` to see the active build or `CRIT_NO_SELF_UPDATE=1 crit` to run a pinned installation. Older installations need one upgrade to a build with the checker. [Crit releases](https://github.com/purplepanda327/crit/releases)
+Opening a terminal, desktop, settings, or attached Crit window checks the latest GitHub Release. Each successful release build from `main` publishes executables for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux. Crit verifies the download, stores it in your user cache, and opens that version with your original arguments. Offline launches use the last available build. Running workspaces keep their sessions and use the same build for new tabs. To try the update alongside one, run `crit --no-persist` in a separate terminal. Use `crit --version` to see the active build or `CRIT_NO_SELF_UPDATE=1 crit` to run a pinned installation. Older installations need one upgrade to a build with the checker. [Crit releases](https://github.com/purplepanda327/crit/releases)
 
 When testing local edits, run `CRIT_NO_SELF_UPDATE=1 cargo run -- --repo .` to open the build from your checkout.
 

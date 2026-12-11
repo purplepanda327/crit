@@ -2,7 +2,7 @@
 
 PALETTE_CSS = b"""
 #palette-shade { background-color: rgba(0,0,0,.18); }
-#palette-panel { color: @picker_fg; background: @picker_surface;
+#palette-panel { color: @picker_fg; background: @picker_surface; background-clip: padding-box; box-shadow: none;
   border: 1px solid @picker_rule; border-radius: 12px; padding: 12px 16px; }
 #palette-panel.compact { padding: 4px 8px; }
 #palette-heading { font-weight: bold; margin-bottom: 4px; }
@@ -24,7 +24,6 @@ PALETTE_CSS = b"""
 #palette-footer button.accept { color: @picker_fg; }
 #palette-footer button:disabled { color: @picker_secondary; }
 #palette-footer button:hover { background: @picker_hover; }
-#palette-grip { color: @picker_secondary; font-size: 10px; }
 """
 
 
@@ -123,9 +122,6 @@ class NativePalette:
         grip.set_size_request(17, 15)
         grip.set_tooltip_text("Resize command palette · Alt+Shift+arrows")
         grip.get_accessible().set_name("Resize command palette")
-        mark = Gtk.Label(label="◢")
-        mark.set_name("palette-grip")
-        grip.add(mark)
         grip.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK |
                         Gdk.EventMask.BUTTON1_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK)
         grip.connect("enter-notify-event", self.grip_enter)

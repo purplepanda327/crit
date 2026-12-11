@@ -4,8 +4,7 @@ use crate::dialog_size::DialogSizes;
 use ratatui::{
     Frame,
     layout::{Alignment, Margin, Rect, Size},
-    style::{Color, Style},
-    text::{Line, Span},
+    style::Style,
 };
 
 pub(super) fn draw(
@@ -20,22 +19,22 @@ pub(super) fn draw(
         "Exit Crit?",
         Size::new(48, 9 + u16::from(handoff)),
     );
-    let heading = Style::default().fg(Color::Reset).bold().not_dim();
-    ink.draw_frame(
-        frame,
-        area,
-        Some(Line::from(vec![
-            Span::styled("─", ink.rule),
-            Span::styled(" Exit Crit? ", heading),
-        ])),
-    );
-    ink.resize_grip(frame, area);
+    ink.draw_frame(frame, area);
 
     let pad = if area.width >= 42 { 3 } else { 2 };
     let body = area.inner(Margin::new(pad, 1));
+    write(
+        frame,
+        line(body, body.y),
+        "Exit Crit?",
+        Style::default().bold(),
+    );
     let footer = line(body, body.bottom() - 1);
-    let divider = footer.y - 1 - u16::from(handoff);
-    let details = body.y + (divider - body.y - 3) / 2;
+    let actions_y = footer.y - u16::from(handoff);
+    let first = body.y + 1;
+    let show_divider = actions_y.saturating_sub(first) > 3;
+    let divider = actions_y - u16::from(show_divider);
+    let details = first + divider.saturating_sub(first + 3) / 2;
     for (offset, (label, detail, compact)) in [
         (
             "On exit",
@@ -65,17 +64,12 @@ pub(super) fn draw(
             write(frame, row, text, Style::default());
         }
     }
-    for x in area.x..area.right() {
-        let symbol = if x == area.x {
-            "├"
-        } else if x + 1 == area.right() {
-            "┤"
-        } else {
-            "─"
-        };
-        frame.buffer_mut()[(x, divider)]
-            .set_symbol(symbol)
-            .set_style(ink.rule);
+    if show_divider {
+        for x in body.x..body.right() {
+            frame.buffer_mut()[(x, divider)]
+                .set_symbol("─")
+                .set_style(ink.rule);
+        }
     }
 
     pointer.begin();
@@ -87,7 +81,7 @@ pub(super) fn draw(
         };
         let hit = action(
             frame,
-            line(body, divider + 1),
+            line(body, actions_y),
             " M ",
             label,
             ink.selection.bold(),

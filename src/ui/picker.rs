@@ -3,15 +3,15 @@ use super::{put_clipped, tab_color};
 use crate::{app::App, dialog_size::DialogSizes, kitty::WindowColors};
 use ratatui::{
     Frame,
-    layout::{Rect, Size},
-    style::{Color, Style},
-    text::Line,
-    widgets::{Block, BorderType},
+    buffer::Cell,
+    layout::{Margin, Rect, Size},
+    style::{Color, Modifier, Style},
 };
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ink {
+    terminal_foreground: Option<Color>,
     pub surface: Style,
     pub selection: Style,
     pub secondary: Style,
@@ -39,6 +39,10 @@ impl Ink {
             })
         };
         Self {
+            terminal_foreground: colors.map(|c| {
+                let [r, g, b] = c.foreground;
+                Color::Rgb(r, g, b)
+            }),
             surface: wash(16),
             selection: wash(46),
             secondary: tone(174),
@@ -46,51 +50,77 @@ impl Ink {
         }
     }
 
-    pub(super) fn draw_frame(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        title: Option<Line<'_>>,
-    ) -> Rect {
-        let mut border = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(self.rule);
-        if let Some(title) = title {
-            border = border.title(title);
+    /// A reversed cell displays its foreground as its background. Without a
+    /// palette, retain reverse video to express the terminal's default foreground.
+    fn backdrop(&self, cell: &Cell) -> Cell {
+        let mut blank = Cell::EMPTY;
+        if cell.modifier.contains(Modifier::REVERSED) {
+            match (cell.fg, self.terminal_foreground) {
+                (Color::Reset, None) => blank.modifier = Modifier::REVERSED,
+                (Color::Reset, Some(fg)) | (fg, _) => blank.bg = fg,
+            }
+        } else {
+            blank.bg = cell.bg;
         }
+        blank
+    }
+
+    pub(super) fn draw_frame(&self, frame: &mut Frame, area: Rect) -> Rect {
         let area = area.intersection(frame.area());
-        let inner = border.inner(area);
-        let fill = self.surface.bg.unwrap_or(Color::Reset);
+        let inner = area.inner(Margin::new(1, 1));
+        if area.is_empty() {
+            return inner;
+        }
+        // The side strokes face inward on the pane background. The caps sit on
+        // the outer pixel edges of the panel background. Their fills meet at a
+        // cell boundary in every row, including where a highlighted line crosses.
+        let mut paper = Cell::EMPTY;
+        paper.set_style(self.surface);
+        let mut top = paper.clone();
+        top.set_symbol("▔").set_style(self.rule);
+        let mut bottom = paper.clone();
+        bottom.set_symbol("▁").set_style(self.rule);
         let buffer = frame.buffer_mut();
-        // The terminal would skip the left border if a two-column glyph still
-        // occupied it from the preceding cell.
-        if !area.is_empty() && area.x > buffer.area.x {
-            for y in area.y..area.bottom() {
-                let lead = &mut buffer[(area.x - 1, y)];
-                if lead.symbol().width() > 1 {
-                    let bg = lead.bg;
-                    lead.reset();
-                    lead.bg = bg;
-                    buffer[(area.x, y)].bg = bg;
+        let right = area.right() - 1;
+        for y in area.y..area.bottom() {
+            // Only full glyphs can survive outside the panel. A continuation
+            // gets its displayed color from its lead, before that cell is cleared.
+            if right + 1 < buffer.area.right() && buffer[(right, y)].symbol().width() > 1 {
+                buffer[(right + 1, y)] = self.backdrop(&buffer[(right, y)]);
+            }
+            for (x, stroke) in [(right, "▏"), (area.x, "▕")] {
+                let lead = if x > buffer.area.x && buffer[(x - 1, y)].symbol().width() > 1 {
+                    x - 1
+                } else {
+                    x
+                };
+                let mut side = self.backdrop(&buffer[(lead, y)]);
+                if lead < area.x {
+                    buffer[(lead, y)] = side.clone();
                 }
+                side.set_symbol(stroke).set_style(self.rule);
+                buffer[(x, y)] = side;
+            }
+            if area.width > 2 {
+                let start = buffer.index_of(area.x + 1, y);
+                let end = start + usize::from(area.width - 2);
+                let face = if y == area.y {
+                    &top
+                } else if y + 1 == area.bottom() {
+                    &bottom
+                } else {
+                    &paper
+                };
+                buffer.content[start..end].fill(face.clone());
             }
         }
-        for pos in area.positions() {
-            let cell = &mut buffer[pos];
-            // Box-drawing strokes cover only part of a cell. Keep the pane's
-            // background around the stroke while clearing the character behind it.
-            let bg = if inner.contains(pos) { fill } else { cell.bg };
-            cell.reset();
-            cell.bg = bg;
-        }
-        frame.render_widget(border, area);
         inner
     }
 
     /// Reserve the heading and controls before spacing the content. Compact
     /// panels give their rows to choices or warnings, not decorative padding.
     pub fn panel(&self, frame: &mut Frame, area: Rect, min_content: u16) -> Panel {
-        let inner = self.draw_frame(frame, area, None);
+        let inner = self.draw_frame(frame, area);
         let pad = (if inner.width >= 42 { 2 } else { 1 }).min(inner.width / 2);
         let body = Rect::new(inner.x + pad, inner.y, inner.width - 2 * pad, inner.height);
         if body.height < 2 {
@@ -125,15 +155,7 @@ impl Ink {
         let area = dialogs.bounds(bounds, title, desired);
         let panel = self.panel(frame, area, min_content);
         write(frame, panel.header, title.trim(), Style::default().bold());
-        self.resize_grip(frame, area);
         panel
-    }
-
-    pub(super) fn resize_grip(&self, frame: &mut Frame, area: Rect) {
-        if area.width >= 3 && area.height >= 2 {
-            frame.buffer_mut()[(area.right() - 1, area.bottom() - 1)]
-                .set_style(self.secondary.bold());
-        }
     }
 }
 

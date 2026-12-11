@@ -49,7 +49,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
     let x = anchor.map_or(bounds.x, |r| r.x).min(bounds.right() - width);
     let area = Rect::new(x, bounds.y, width, height);
     let ink = picker::Ink::for_window(app);
-    ink.draw_frame(frame, area, None);
+    ink.draw_frame(frame, area);
     let row = Rect::new(x + 2, area.y + 1, inner, 1);
     picker::write(frame, row, menu.title, Style::default().bold());
     let list = Rect::new(

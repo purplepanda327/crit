@@ -84,6 +84,23 @@ class NativePaletteTest(unittest.TestCase):
         rect.width, rect.height = width, height
         self.overlay.size_allocate(rect)
 
+    def test_corner_handles_pointer_resizing_without_painting_over_the_outline(self):
+        palette = self.open(False)
+        self.allocate(680, 450)
+        grip, = (w for w in palette.panel.get_parent().get_children() if isinstance(w, Gtk.EventBox))
+        self.assertFalse(grip.get_visible_window())
+        self.assertIsNone(grip.get_child())
+        before = palette.panel.get_allocated_width()
+        press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
+        press.button, press.x_root, press.y_root = 1, 100., 100.
+        self.assertTrue(grip.emit("button-press-event", press))
+        move = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+        move.x_root, move.y_root = 115., 110.
+        self.assertTrue(grip.emit("motion-notify-event", move))
+        self.assertEqual(palette.desktop.palette_size[0], before + 30)
+        grip.emit("button-release-event", Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE))
+        self.assertIsNone(palette.drag)
+
     def test_resize_keeps_long_results_and_footer_inside_the_view(self):
         palette = self.open(False)
         self.allocate(650, 450)

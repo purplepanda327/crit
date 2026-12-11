@@ -1067,7 +1067,7 @@ impl App {
 
         let (socket, bridge) = UnixStream::pair()?;
         let mut cmd = Command::new(crate::platform::running_executable()?);
-        cmd.args(["link", "stream"]);
+        cmd.args([crate::CURRENT_BUILD_ARG, "link", "stream"]);
         if viewer_dials {
             cmd.arg("--listen");
         }
@@ -1361,6 +1361,7 @@ impl App {
         let command = (
             crate::platform::executable_argument()?,
             vec![
+                crate::CURRENT_BUILD_ARG.to_owned(),
                 "link".to_owned(),
                 "view".to_owned(),
                 device.to_string(),

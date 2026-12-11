@@ -9,6 +9,13 @@ import signal
 import subprocess
 import sys
 
+if __name__ == "__main__" and "CRIT_DESKTOP_EXE_FD" in os.environ:
+    # Keep the Rust-selected executable open in the GTK process while VTE
+    # starts its matching terminal. Other spawned programs do not need this fd.
+    executable_fd = int(os.environ.pop("CRIT_DESKTOP_EXE_FD"))
+    os.set_inheritable(executable_fd, False)
+    sys.argv[1] = f"/proc/{os.getpid()}/fd/{executable_fd}"
+
 try:
     import gi
     gi.require_version("Atk", "1.0")
@@ -551,7 +558,7 @@ class Desktop:
         child_env = ["CRIT_DESKTOP_FD=3", "COLORTERM=truecolor", "CRIT_DESKTOP_THEME=" + ("light" if LIGHT else "dark"),
                      "CRIT_DESKTOP_FG=" + PROFILE["foreground"], "CRIT_DESKTOP_BG=" + PROFILE["background"]]
         self.term.spawn_with_fds_async(Vte.PtyFlags.DEFAULT, None,
-            [sys.argv[1], "--no-kitty", *sys.argv[2:]], child_env,
+            [sys.argv[1], "__current", "--no-kitty", *sys.argv[2:]], child_env,
             [send.detach()], [3], GLib.SpawnFlags.DEFAULT, None, None, -1, None, self.spawned)
 
     def spawned(self, _term, pid, error, _data=None):

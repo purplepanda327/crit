@@ -3927,14 +3927,13 @@ impl App {
             }
             ComposeDown => self.modal = Some(Modal::Confirm(Confirm::StopCompose)),
             Artifacts => {
-                let executable = std::env::current_exe()?
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("Crit executable path is not UTF-8"))?;
                 self.spawn(
                     index,
                     "artifacts",
-                    Some((executable, vec!["artifacts".into()])),
+                    Some((
+                        crate::platform::executable_argument()?,
+                        vec![crate::CURRENT_BUILD_ARG.into(), "artifacts".into()],
+                    )),
                 )?;
             }
             RequestCheck => self.check(index, CheckOperation::Request)?,

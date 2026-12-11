@@ -3899,7 +3899,7 @@ mod tests {
     /// that resets it in children; `None` for a thread that is gone.
     #[cfg(target_os = "linux")]
     fn class(tid: libc::pid_t) -> Option<libc::c_int> {
-        let policy = unsafe { libc::sched_getscheduler(tid) };
+        let policy = scheduling::scheduler_policy(tid);
         (policy >= 0).then_some(policy & !libc::SCHED_RESET_ON_FORK)
     }
 
@@ -3910,11 +3910,10 @@ mod tests {
         // hands down to the panes it starts.
         std::thread::spawn(|| {
             // The tests may run in the batch class, which any thread may leave.
-            let policy = unsafe { libc::sched_getscheduler(0) };
+            let policy = scheduling::scheduler_policy(0);
             if class(0) == Some(libc::SCHED_BATCH) {
                 let normal = libc::SCHED_OTHER | (policy & libc::SCHED_RESET_ON_FORK);
-                let parameters = libc::sched_param { sched_priority: 0 };
-                unsafe { libc::sched_setscheduler(0, normal, &parameters) };
+                scheduling::set_scheduler_policy(normal);
             }
             let (slack, unused): (libc::c_ulong, libc::c_ulong) = (50_000, 0);
             unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, slack, unused, unused, unused) };

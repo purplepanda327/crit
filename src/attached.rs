@@ -46,7 +46,7 @@ fn server_label(state: &Path) -> String {
 fn launch_line(program: &OsStr, args: &[OsString]) -> OsString {
     let mut command = b"exec".to_vec();
     for arg in std::iter::once(program)
-        .chain(std::iter::once(OsStr::new("--no-kitty")))
+        .chain([OsStr::new(crate::FRONTEND_ARG), OsStr::new("--no-kitty")])
         .chain(args.iter().map(OsString::as_os_str))
     {
         command.extend_from_slice(b" '");
@@ -101,6 +101,7 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("crit attach needs an interactive terminal");
         }
+        crate::self_update::on_open();
     }
     let state = restore::state_directory()?;
     let canonical = crate::worktree::canonical_path(&state)?;
@@ -140,7 +141,7 @@ pub fn run(detach: bool, args: &[OsString]) -> Result<()> {
         {
             return Err(error.context("cannot open a persistent workspace for this profile"));
         }
-        let executable = std::env::current_exe().context("locating the Crit executable")?;
+        let executable = crate::self_update::frontend_executable()?;
         client
             .args([
                 "set",

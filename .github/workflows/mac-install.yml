@@ -1,30 +1,61 @@
-name: Build Mac installer binaries
-on: workflow_dispatch
+name: Release Crit for macOS and Linux
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build ${{ matrix.platform }} ${{ matrix.arch }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
+            platform: macos
             arch: arm64
+            target: aarch64-apple-darwin
           - runner: macos-15-intel
+            platform: macos
             arch: x86_64
+            target: x86_64-apple-darwin
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: aarch64
+            target: aarch64-unknown-linux-musl
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      ASSET: crit-${{ matrix.platform }}-${{ matrix.arch }}
+      TMPDIR: /tmp
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust for the native architecture
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          rustup update stable --no-self-update
+          rustup +stable target add "$CARGO_BUILD_TARGET"
       - name: Provide shells for the attachment and installer tests
+        if: runner.os == 'macOS'
         run: |
           command -v tmux >/dev/null || brew install tmux
           command -v fish >/dev/null || brew install fish
       # Each link test starts several Crit processes and terminal emulators.
-      - run: TMPDIR=/tmp cargo +stable test --locked --test ssh_setup --test link -- --test-threads=2
+      - name: Verify Mac SSH setup and linked sessions
+        if: runner.os == 'macOS'
+        run: cargo +stable test --locked --test ssh_setup --test link -- --test-threads=2
       - name: Verify native terminal projection and attachment
-        env:
-          TMPDIR: /tmp
+        if: runner.os == 'macOS'
         run: |
           cargo +stable test --locked --bin crit terminal::view::
           cargo +stable test --locked --bin crit terminal::tests::native_view_
@@ -35,41 +66,207 @@ jobs:
           cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace
           cargo +stable test --locked --test terminal attach_detach_keeps_the_live_shell_and_its_environment
           cargo +stable test --locked --test terminal ghostty_queries_only_the_direct_terminal
-      - run: cargo +stable build --locked --release
-      - name: Package and smoke-test the installer in a fresh login directory
-        env:
-          ARCH: ${{ matrix.arch }}
+      - name: Set up the native musl compiler
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          test "$(uname -m)" = "$ARCH"
-          codesign --force --sign - target/release/crit
-          codesign --verify --strict target/release/crit
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools tmux
+          target_env=${CARGO_BUILD_TARGET//-/_}
+          echo "CC_${target_env}=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_env^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - name: Verify the Linux CLI, pane scheduling, and Gemini integration on musl
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable test --locked --test cli
+          cargo +stable test --locked --bin crit terminal::tests::agent_priority_is_inherited_without_a_new_cgroup_or_cpu_affinity
+          cargo +stable test --locked --bin crit checks::linux::tests::transferred_lock_blocks_successor_after_original_owner_drops
+          cargo +stable test --locked --bin crit gemini_chat::
+      - name: Verify the Linux desktop launcher
+        if: runner.os == 'Linux' && matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91 xvfb xauth
+          xvfb-run -a /usr/bin/python3 -m unittest discover -s integrations -p desktop_profile_test.py
+      - name: Test the updater
+        run: |
+          cargo +stable test --locked --bin crit self_update::
+      - name: Build the release executable
+        env:
+          CRIT_RELEASE_COMMIT: ${{ github.sha }}
+          CRIT_RELEASE_BUILD: ${{ github.run_number }}
+        run: |
+          cargo +stable build --locked --release --bin crit
           mkdir dist
-          asset="crit-macos-$ARCH.gz"
-          gzip -n -c target/release/crit > "dist/$asset"
-          (cd dist && shasum -a 256 "$asset" > "$asset.sha256")
+          cp "target/$CARGO_BUILD_TARGET/release/crit" "dist/$ASSET"
+      - name: Sign the Mac executable and test the exact-commit installer
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - "dist/$ASSET"
+          codesign --verify --strict "dist/$ASSET"
+          gzip -n -c "dist/$ASSET" > "dist/$ASSET.gz"
+          (cd dist && shasum -a 256 "$ASSET.gz" > "$ASSET.gz.sha256")
           bash tests/mac-installer.sh "$PWD/dist"
-      - uses: actions/upload-artifact@v4
+      - name: Verify the Linux executable has no dynamic loader or libraries
+        if: runner.os == 'Linux'
+        run: |
+          readelf -lW "dist/$ASSET" > program-headers
+          readelf -dW "dist/$ASSET" > dynamic-section
+          if grep -E 'INTERP|\(NEEDED\)' program-headers dynamic-section; then exit 1; fi
+      - name: Run the packaged executable and verify its build identity
+        env:
+          CRIT_NO_SELF_UPDATE: '1'
+        run: |
+          version=$("dist/$ASSET" --version)
+          echo "$version"
+          [[ "$version" == *"build $GITHUB_RUN_NUMBER, $GITHUB_SHA)" ]]
+          python3 tests/release-cache.py "dist/$ASSET"
+      - uses: actions/upload-artifact@v7
         with:
-          name: mac-${{ matrix.arch }}
+          name: ${{ env.ASSET }}
           path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
   publish:
     if: github.ref == 'refs/heads/main'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+    concurrency:
+      group: crit-release-publication
+      queue: max
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: crit-*
           merge-multiple: true
-      - name: Publish binaries for this exact checkout
+      - name: Reserve or resume this run's release draft
+        id: draft
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          sha = os.environ["GITHUB_SHA"]
+          build = os.environ["GITHUB_RUN_NUMBER"]
+          marker = f'<!-- crit-release-run:{os.environ["GITHUB_RUN_ID"]} -->'
+          owner, repo = os.environ["GH_REPO"].split("/")
+          canonical = f"build-{sha}"
+          replay = f"{canonical}-{build}"
+          query = """query($owner: String!, $repo: String!, $canonical: String!, $replay: String!) {
+            repository(owner: $owner, name: $repo) {
+              canonical: release(tagName: $canonical) { isDraft description }
+              replay: release(tagName: $replay) { isDraft description }
+            }
+          }"""
+          releases = json.loads(subprocess.check_output([
+              "gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+              "-f", f"repo={repo}", "-f", f"canonical={canonical}", "-f", f"replay={replay}",
+          ]))["data"]["repository"]
+
+          def owned(release):
+              return marker in (release["description"] or "").splitlines()
+
+          tag, release = canonical, releases["canonical"]
+          if release and not release["isDraft"] and not owned(release):
+              tag, release = replay, releases["replay"]
+          if release and not release["isDraft"]:
+              if not owned(release):
+                  raise SystemExit(f"Published tag {tag} belongs to another run")
+              print(f"{tag} is already published.")
+              raise SystemExit(0)
+
+          notes = f"Native macOS and static Linux binaries for commit {sha}.\n\n{marker}"
+          details = ["--target", sha, "--title", f"Crit for macOS and Linux ({sha[:8]}, build {build})",
+                     "--notes", notes]
+          if release is None:
+              subprocess.run(["gh", "release", "create", tag, "--draft", *details], check=True)
+          elif not owned(release):
+              # An interrupted first publication left the exact-commit tag unpublished.
+              # The publisher holds the repository lock throughout this takeover and upload.
+              if tag != canonical:
+                  raise SystemExit(f"Draft tag {tag} belongs to another run")
+              subprocess.run(["gh", "release", "edit", tag, "--draft", *details], check=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag={tag}", file=output)
+          PY
+      - name: Verify all four executables and assemble the update manifest
+        if: steps.draft.outputs.tag != ''
+        working-directory: dist
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.draft.outputs.tag }}
+        run: |
+          for asset in crit-macos-arm64 crit-macos-x86_64; do
+            sha256sum -c "$asset.gz.sha256"
+            gzip -dc "$asset.gz" | cmp - "$asset"
+          done
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          assets = {}
+          for name in ("crit-macos-arm64", "crit-macos-x86_64", "crit-linux-aarch64", "crit-linux-x86_64"):
+              data = Path(name).read_bytes()
+              if not data:
+                  raise SystemExit(f"{name} is empty")
+              assets[name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          manifest = {"version": 1, "commit": os.environ["GITHUB_SHA"], "tag": os.environ["RELEASE_TAG"],
+                      "build": int(os.environ["GITHUB_RUN_NUMBER"]), "assets": assets}
+          Path("crit-update.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+      - name: Publish the completed release
+        if: steps.draft.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.draft.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="mac-$GITHUB_SHA"
-          gh release create "$tag" --target "$GITHUB_SHA" --title "Crit for macOS (${GITHUB_SHA:0:8})" \
-            --notes "Native Apple Silicon and Intel builds for the Mac setup script in this commit." dist/*
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+          (export LC_ALL=C; cd dist && sha256sum -- *) > "$RUNNER_TEMP/expected-assets"
+          gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets | sort_by(.name)[] | select(.state == "uploaded") | "\(.digest[7:])  \(.name)"' > "$RUNNER_TEMP/uploaded-assets"
+          diff -u "$RUNNER_TEMP/expected-assets" "$RUNNER_TEMP/uploaded-assets"
+
+          # Under the publication lock, compare the completed build with the current
+          # main tip and the generation already served by Latest, including repeated SHAs.
+          # shellcheck disable=SC2016
+          state=$(gh api graphql -f owner="${GH_REPO%/*}" -f name="${GH_REPO#*/}" \
+            -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+              main: ref(qualifiedName: "refs/heads/main") { target { oid } } latestRelease { tagName }
+            } }' --jq '.data.repository')
+          tip=$(jq -er '.main.target.oid' <<< "$state")
+          previous=$(jq -r '.latestRelease.tagName // ""' <<< "$state")
+          latest=false
+          on_main=false
+          if [[ "$GITHUB_SHA" == "$tip" ]]; then
+            on_main=true
+          else
+            # A newer push may already be building. A completed ancestor still
+            # advances Latest. An unrelated force-push has no comparison.
+            comparison="$RUNNER_TEMP/crit-compare.json"
+            status=$(curl --silent --show-error --retry 3 --output "$comparison" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GH_REPO/compare/$GITHUB_SHA...$tip?per_page=1")
+            case "$status" in
+              200) relation=$(jq -er '.status' "$comparison")
+                   if [[ "$relation" == ahead || "$relation" == identical ]]; then on_main=true; fi ;;
+              404) ;; # GitHub returns 404 for histories with no common ancestor.
+              *) echo "GitHub commit comparison returned HTTP $status" >&2; exit 1 ;;
+            esac
+          fi
+          if [[ "$on_main" == true ]]; then
+            previous_build=0
+            if [[ "$previous" == build-* ]]; then
+              previous_build=$(gh release download "$previous" --pattern crit-update.json --output - \
+                | jq -er '.build | numbers | select(. > 0 and . == floor)')
+              [[ "$previous_build" =~ ^[1-9][0-9]*$ ]]
+            fi
+            if (( GITHUB_RUN_NUMBER > previous_build )); then latest=true; fi
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --latest="$latest"

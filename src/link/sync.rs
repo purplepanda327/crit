@@ -1247,7 +1247,7 @@ pub(super) fn spawn_pull(
     }
     let child = crate::platform::running_executable().and_then(|crit| {
         Ok(Command::new(crit)
-            .args(["link", "pull"])
+            .args([crate::CURRENT_BUILD_ARG, "link", "pull"])
             .args([device.to_string(), project.to_string(), id.to_string()])
             .args(chat.then_some("chat"))
             .stdin(Stdio::null())

@@ -41,12 +41,18 @@ use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
 
 #[cfg(target_os = "linux")]
 pub fn gemini_env(socket: &Path, session: u64) -> Result<Vec<(String, String)>> {
-    if crate::updates::locate("gemini")?.is_some() {
-        crate::gemini_chat::install_hooks()?;
-    }
+    let key = if crate::updates::locate("gemini")?.is_some() {
+        crate::gemini_chat::install_hooks()?
+    } else {
+        String::new()
+    };
     Ok(vec![
+        // A still-running older window uses its original extension and variable.
+        // Clear any inherited legacy reporter so each Gemini event has one owner.
+        ("CRIT_GEMINI_REPORTER".into(), String::new()),
+        ("CRIT_GEMINI_REPORTER_KEY".into(), key),
         (
-            "CRIT_GEMINI_REPORTER".into(),
+            "CRIT_GEMINI_REPORTER_V2".into(),
             format!("/proc/{}/exe", std::process::id()),
         ),
         ("CRIT_SESSION".into(), session.to_string()),
@@ -458,7 +464,7 @@ fn configure_shell_chat(command: &mut Command, agent: Agent, args: &[&str]) -> R
         } else {
             let session = env::var("CRIT_SESSION")?.parse()?;
             command.envs(gemini_env(Path::new(&socket), session)?);
-            command.env("CRIT_GEMINI_REPORTER", format!("/proc/{window}/exe"));
+            command.env("CRIT_GEMINI_REPORTER_V2", format!("/proc/{window}/exe"));
         }
     }
     Ok(())

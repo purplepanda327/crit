@@ -117,6 +117,7 @@ impl Native {
     fn command(&self, owner: usize, action: &str) -> Command {
         let mut command = self.base(env!("CARGO_BIN_EXE_crit"));
         command
+            .env("CRIT_NO_SELF_UPDATE", "1")
             .args(["check", action])
             .env("CRIT_WINDOW_PID", std::process::id().to_string())
             .env("CRIT_AGENT_PID", self.owners[owner].0.id().to_string())

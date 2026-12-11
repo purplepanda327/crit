@@ -39,6 +39,7 @@ exec /bin/sh -c "$2"
     }
     fn run(&self, home: &Path, args: &[&str]) -> Output {
         Command::new(CRIT)
+            .env("CRIT_NO_SELF_UPDATE", "1")
             .args(args)
             .env("HOME", home)
             .env_remove("XDG_CONFIG_HOME")

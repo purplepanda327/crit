@@ -1,5 +1,11 @@
 use std::{fs, process::Command};
 
+fn crit() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crit"));
+    command.env("CRIT_NO_SELF_UPDATE", "1");
+    command
+}
+
 #[test]
 fn clear_preserves_unidentified_directories_and_reports_incomplete_cleanup() {
     let temp = tempfile::tempdir().unwrap();
@@ -9,7 +15,7 @@ fn clear_preserves_unidentified_directories_and_reports_incomplete_cleanup() {
     fs::write(unknown.join("important"), "not identified as Crit scratch").unwrap();
     let helper = sandbox.join("helper-download");
     fs::write(&helper, "temporary").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_crit"))
+    let output = crit()
         .args(["sandbox", "clean", "--all"])
         .env("CRIT_SANDBOX", &sandbox)
         .env("XDG_STATE_HOME", temp.path().join("state"))
@@ -31,7 +37,7 @@ fn relative_xdg_state_does_not_write_runtime_files_into_the_checkout() {
     let output = Command::new("git").arg("init").arg(&repo).output().unwrap();
     assert!(output.status.success());
     let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_crit"))
+        let output = crit()
             .current_dir(&repo)
             .args(args)
             .env("HOME", temp.path())
@@ -118,7 +124,7 @@ fn missing_checkout_removal_preserves_uncertain_runtime_and_moved_source() {
     });
     fs::write(&view, snapshot.to_string()).unwrap();
     let remove = || {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .args(["worktree", "remove"])
             .arg(&checkout)
             .arg("--repo")
@@ -151,7 +157,7 @@ fn missing_checkout_removal_preserves_uncertain_runtime_and_moved_source() {
 fn explicit_agent_uses_the_active_profiles_settings() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .args(args)
             .env("XDG_CONFIG_HOME", dir.path())
             .output()
@@ -174,8 +180,9 @@ fn explicit_agent_uses_the_active_profiles_settings() {
 fn persistent_workspace_cli_rejects_nested_or_malformed_launches_before_starting_tmux() {
     let profile = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .env_clear()
+            .env("CRIT_NO_SELF_UPDATE", "1")
             .env("HOME", profile.path())
             .env("PATH", profile.path())
             .env("CRIT_WINDOW_PID", "123")
@@ -207,8 +214,9 @@ fn persistent_workspace_cli_rejects_nested_or_malformed_launches_before_starting
 #[test]
 fn native_window_help_and_theme_validation_work_without_a_display_or_python() {
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .env_clear()
+            .env("CRIT_NO_SELF_UPDATE", "1")
             .env("PATH", "")
             .arg("desktop")
             .args(args)
@@ -251,7 +259,7 @@ esac
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .current_dir(&cwd)
             .env("PATH", &path)
             .arg("__compose-project")
@@ -311,7 +319,7 @@ esac
 fn builtin_update_watchdog_reaps_adopted_processes_and_preserves_exit_status() {
     let dir = tempfile::tempdir().unwrap();
     let run = |deadline: &str, script: &str| {
-        Command::new(env!("CARGO_BIN_EXE_crit"))
+        crit()
             .current_dir(dir.path())
             .args(["__update-watchdog", deadline, "80", "/bin/sh", "-c", script])
             .status()

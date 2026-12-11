@@ -189,6 +189,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             })
             .unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crit"));
+        command.env("CRIT_NO_SELF_UPDATE", "1");
         command.arg("--no-kitty");
         command.arg("--fresh");
         if direct_start {
@@ -829,6 +830,7 @@ impl Crit {
             })
             .unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_crit"));
+        command.env("CRIT_NO_SELF_UPDATE", "1");
         if args.first() == Some(&"attach") {
             command.env_remove("CRIT_WINDOW_PID");
             command.env_remove("CRIT_SESSION");
@@ -1093,6 +1095,7 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     let state_alias = home.join("state-alias");
     std::os::unix::fs::symlink(home.join(".local/state"), &state_alias).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_crit"))
+        .env("CRIT_NO_SELF_UPDATE", "1")
         .arg("detach")
         .env("HOME", home)
         .env("XDG_STATE_HOME", state_alias)
@@ -1323,6 +1326,7 @@ fn profile_projects_dir_scopes_startup_and_new_tab_pickers() {
     }
     let folder_setting = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_crit"))
+            .env("CRIT_NO_SELF_UPDATE", "1")
             .current_dir(&launch)
             .env("HOME", home.path())
             .env_remove("XDG_CONFIG_HOME")
@@ -2368,7 +2372,9 @@ case "$2" in
     {second}) label=B; switched={first};;
     *) exit 1;;
 esac
-report() {{ GEMINI_SESSION_ID="$1" "$CRIT_GEMINI_REPORTER" __chat-hook </dev/null >/dev/null; }}
+hook=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["SessionEnd"][0]["hooks"][0]["command"])' \
+    "$HOME/.gemini/extensions/crit-session-v2/hooks/hooks.json") || exit 1
+report() {{ GEMINI_SESSION_ID="$1" /bin/sh -c "$hook" </dev/null >/dev/null; }}
 trap 'report "$switched"; exit' TERM
 report "$2"
 echo "RESUMED-$CRIT_SESSION-$label"

@@ -37,6 +37,7 @@ impl Profile {
     fn argv(&self) -> Vec<String> {
         vec![
             "env".into(),
+            "CRIT_NO_SELF_UPDATE=1".into(),
             format!("HOME={}", self.home.display()),
             format!("XDG_CONFIG_HOME={}", self.config.display()),
             format!("XDG_STATE_HOME={}", self.state.display()),
@@ -600,6 +601,7 @@ impl Window {
             })
             .unwrap();
         let mut command = CommandBuilder::new(binary);
+        command.env("CRIT_NO_SELF_UPDATE", "1");
         command.arg("--no-kitty");
         command.args(args);
         command.cwd(&profile.home);

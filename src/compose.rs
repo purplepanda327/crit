@@ -685,13 +685,14 @@ fn publish_local_file(
     target: &std::ffi::CStr,
 ) -> i32 {
     unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             directory,
             source.as_ptr(),
             directory,
             target.as_ptr(),
             libc::RENAME_NOREPLACE,
-        )
+        ) as i32
     }
 }
 

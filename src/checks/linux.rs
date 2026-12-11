@@ -117,13 +117,12 @@ fn send_fd(socket: &UnixStream, fd: i32) -> Result<()> {
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen =
-        unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+    message.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as _;
     unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
         *(libc::CMSG_DATA(header).cast::<i32>()) = fd;
     }
     ensure!(
@@ -144,7 +143,7 @@ fn receive_fd(socket: i32) -> i32 {
     message.msg_iov = &mut iov;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = std::mem::size_of_val(&control);
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
     if unsafe { libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC) } != 1 {
         return -1;
     }
@@ -153,7 +152,8 @@ fn receive_fd(socket: i32) -> i32 {
         if header.is_null()
             || (*header).cmsg_level != libc::SOL_SOCKET
             || (*header).cmsg_type != libc::SCM_RIGHTS
-            || (*header).cmsg_len != libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize
+            || (*header).cmsg_len as usize
+                != libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize
         {
             return -1;
         }

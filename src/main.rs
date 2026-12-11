@@ -27,6 +27,7 @@ mod program_status;
 mod restore;
 mod sandbox;
 mod selection;
+mod self_update;
 mod settings;
 mod terminal;
 mod tiles;
@@ -354,6 +355,11 @@ AGENT RUNTIME
   merges that setting with cli.json and other inherited terminal preferences.
 
 UPDATES
+  Opening a Crit window checks GitHub for the latest published build from main.
+  Crit verifies the download, saves it in your user cache and opens that build.
+  Offline launches use the last available build. Run crit --version to see it.
+  Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
+
   The window owning the saved workspace (see RESTORE) checks enabled agents
   at startup and displays Checking for updates... while it waits.
   Crit waits for the checks and any necessary installs before restoring or
@@ -605,11 +611,12 @@ Ordinary folders are never deleted. Deletion shows progress; Esc hides it.
 A refusal leaves the tab and checkout intact and shows an error dialog.
 Crit owns its pane and checking command descendants and stops them on close.
 The next launch restores saved workspace and supported chats, not old processes
-or checking turns. Gemini's first tracked launch installs the crit-session extension
-in its profile. It reports chat selections only to the originating Crit pane.
+or checking turns. Gemini's first tracked launch installs Crit's extension in
+its profile. It reports chat selections only to the originating Crit pane.
 ";
 
 fn main() {
+    self_update::pin_running();
     let result = run();
     // Dropped sessions are killed by threads that must finish before Crit exits.
     terminal::join_reapers();
@@ -635,8 +642,28 @@ fn validate_legacy_agent_cpu(value: OsString) -> Result<()> {
     }
 }
 
+pub(crate) const CURRENT_BUILD_ARG: &str = "__current";
+pub(crate) const FRONTEND_ARG: &str = "__frontend";
+
 fn run() -> Result<()> {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let first = raw.first().and_then(|arg| arg.to_str());
+    // Helpers use the build of the window that owns their protocol. Agent check
+    // clients explicitly invoke that window's CRIT_BIN with the public check syntax.
+    let window_check = first == Some("check")
+        && std::env::var_os("CRIT_WINDOW_PID").is_some()
+        && std::env::var_os("CRIT_BIN")
+            .is_some_and(|bin| std::env::args_os().next().as_ref() == Some(&bin));
+    let frontend = first == Some(FRONTEND_ARG);
+    if frontend {
+        // The tmux client already checked online. Select the cached build after
+        // the server starts its child.
+        self_update::use_frontend_cache();
+    } else if !first.is_some_and(|arg| arg.starts_with("__")) && !window_check {
+        self_update::use_cached();
+    }
+    let current_build = frontend || first == Some(CURRENT_BUILD_ARG);
+    let raw = &raw[usize::from(current_build)..];
     match raw.first().and_then(|arg| arg.to_str()) {
         Some("desktop") => return desktop::run(&raw[1..]),
         Some("attach") => return attached::run(false, &raw[1..]),
@@ -659,7 +686,7 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    let mut args = std::env::args_os().skip(1);
+    let mut args = raw.iter().cloned();
     let mut positionals: Vec<OsString> = Vec::new();
     let mut repo = None;
     let mut agent = None;
@@ -677,7 +704,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             Some("--version" | "-V") => {
-                println!("crit {}", env!("CARGO_PKG_VERSION"));
+                println!("crit {}", self_update::version());
                 return Ok(());
             }
             Some("--repo") => {
@@ -752,6 +779,9 @@ fn run() -> Result<()> {
                     "Crit is already open in this pane. Select a chat in the top row or press Ctrl+Shift+T to open a tab."
                 );
             }
+            if !current_build && interactive_terminal() {
+                self_update::on_open();
+            }
             let settings = settings::Settings::load()?;
             if let Some(agent) = agent
                 && !settings.allows(agent)
@@ -775,7 +805,12 @@ fn run() -> Result<()> {
                 settings,
             )
         }
-        Some("settings" | "setting") if positionals.len() == 1 => app::run_settings(),
+        Some("settings" | "setting") if positionals.len() == 1 => {
+            if !current_build && interactive_terminal() {
+                self_update::on_open();
+            }
+            app::run_settings()
+        }
         Some("keys") if positionals.len() == 1 => {
             print!("{}", keys::HELP);
             Ok(())
@@ -874,6 +909,11 @@ fn run() -> Result<()> {
         }
         _ => bail!("unknown command; use crit --help"),
     }
+}
+
+fn interactive_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 fn selected_tree(repository: &worktree::Repository, path: &Path) -> Result<worktree::Worktree> {

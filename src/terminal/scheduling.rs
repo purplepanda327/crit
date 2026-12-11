@@ -5,6 +5,21 @@ pub(super) fn background_nice(inherited: libc::c_int) -> libc::c_int {
     (inherited.max(0) + adjustment).min(19)
 }
 
+// musl's POSIX scheduler wrappers return ENOSYS. The Linux syscalls apply to
+// the individual thread whose policy the pane supervisor wants to change.
+#[cfg(target_os = "linux")]
+pub(super) fn scheduler_policy(tid: libc::pid_t) -> libc::c_int {
+    unsafe { libc::syscall(libc::SYS_sched_getscheduler, tid) as libc::c_int }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn set_scheduler_policy(policy: libc::c_int) {
+    unsafe {
+        let parameters: libc::sched_param = std::mem::zeroed();
+        libc::syscall(libc::SYS_sched_setscheduler, 0, policy, &parameters);
+    }
+}
+
 pub(super) fn apply_agent_priority() {
     if std::env::var_os("CRIT_PANE_LOW_PRIORITY").is_none() {
         return;
@@ -20,10 +35,10 @@ pub(super) fn apply_agent_priority() {
     }
     #[cfg(target_os = "linux")]
     unsafe {
-        let policy = libc::sched_getscheduler(0);
+        let policy = scheduler_policy(0);
         if policy >= 0 && policy & !libc::SCHED_RESET_ON_FORK == libc::SCHED_OTHER {
             let batch = libc::SCHED_BATCH | (policy & libc::SCHED_RESET_ON_FORK);
-            libc::sched_setscheduler(0, batch, &libc::sched_param { sched_priority: 0 });
+            set_scheduler_policy(batch);
         }
         // A 1 ms wakeup tolerance lets the kernel coalesce background timers. Keep any
         // coarser setting that the caller already supplied.

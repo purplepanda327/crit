@@ -45,6 +45,8 @@ trap 'exit 143' TERM
 bin_dir="$HOME/.local/bin"
 mkdir -p "$bin_dir"
 export PATH="$bin_dir:$HOME/.opencode/bin:$PATH"
+# Run this checkout's setup commands even when a newer Crit is already cached.
+export CRIT_NO_SELF_UPDATE=1
 fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "$1" -o "$2"; }
 arch=$(uname -m)
 case $arch in arm64|x86_64) ;; *) die "Unsupported Mac architecture $arch" ;; esac
@@ -63,14 +65,18 @@ build_source() {
     cargo install --locked --path "$source_dir" --root "$HOME/.local" --force
 }
 install_crit() {
-    local rev base
+    local rev releases base
     if "$from_source"; then build_source; return; fi
     rev=$(git -C "$source_dir" rev-parse --verify HEAD)
-    base="https://github.com/purplepanda327/crit/releases/download/mac-$rev"
+    releases=https://github.com/purplepanda327/crit/releases/download
+    base="$releases/build-$rev"
     if ! fetch "$base/$artifact.sha256" "$scratch/digest"; then
-        echo 'No prebuilt release is available for this checkout. Building its source.'
-        build_source
-        return
+        base="$releases/mac-$rev"
+        if ! fetch "$base/$artifact.sha256" "$scratch/digest"; then
+            echo 'No prebuilt release is available for this checkout. Building its source.'
+            build_source
+            return
+        fi
     fi
     fetch "$base/$artifact" "$scratch/$artifact"
     local digest

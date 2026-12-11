@@ -12,6 +12,8 @@ than no profile at all on real agent output. Repaints, wide characters and a spl
 It runs in a throwaway home and state directory, so the user's workspace, agents and updaters
 are never touched. Only the Python standard library is used.
 """
+from __future__ import annotations
+
 import fcntl
 import os
 import pty
@@ -48,6 +50,7 @@ def main() -> None:
     # throwaway one this deep would be too long a path for a socket.
     env = dict(
         os.environ,
+        CRIT_NO_SELF_UPDATE="1",
         HOME=str(root / "home"),
         XDG_CONFIG_HOME=str(root / "home" / ".config"),
         XDG_STATE_HOME=str(root / "state"),

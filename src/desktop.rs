@@ -4,6 +4,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use std::ffi::OsString;
 #[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -55,5 +57,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
             _ => bail!("unknown desktop option {arg:?}; use crit desktop --help"),
         }
     }
+    crate::self_update::on_open();
+    let lease = crate::self_update::desktop_lease()?;
+    command.env("CRIT_DESKTOP_EXE_FD", lease.as_raw_fd().to_string());
     Err(command.exec()).context("starting the native Crit window with python3")
 }

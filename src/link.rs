@@ -691,7 +691,7 @@ impl Requests {
     ) -> Result<Landed> {
         let mut command = Command::new(crate::platform::running_executable()?);
         command
-            .args(["link", "offload"])
+            .args([crate::CURRENT_BUILD_ARG, "link", "offload"])
             .arg(device.to_string())
             .arg(cwd);
         if let Some((agent, identity)) = chat {

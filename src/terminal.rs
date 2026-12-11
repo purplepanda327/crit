@@ -490,9 +490,8 @@ impl Session {
         responses.track_codex = matches!(kind, "codex" | "codex-view");
         // Terminal queries and clipboard writes belong to the device running the program.
         responses.muted = kind == "remote";
-        // Only Linux adopts agents from a shell. A shell title on other platforms
-        // has no saved identity and does not need a PTY descriptor or index lookup.
-        #[cfg(target_os = "linux")]
+        // Shell titles belong to the foreground job that emitted them.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if kind == "shell"
             && let Some(fd) = pair.master.as_raw_fd()
         {
@@ -1441,6 +1440,29 @@ impl Session {
                 supervisor.terminate();
                 supervisor.wait_for_handoff()
             }
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn shell_codex(&self) -> Option<crate::integration::ForegroundAgent> {
+        if self.kind != "shell" {
+            return None;
+        }
+        let (hint, captured) = self.parser.lock().callbacks().codex_title.clone()?;
+        let group = captured?;
+        if self.foreground_group() != Some(group) {
+            return None;
+        }
+        let (pid, cwd) = crate::integration::macos::foreground_codex(group)?;
+        let id = hint.resolve(&cwd, None)?;
+        if self.foreground_group() != Some(group) {
+            return None;
+        }
+        Some(crate::integration::ForegroundAgent {
+            pid,
+            kind: "codex",
+            resume: crate::integration::ResumeUpdate::Selected(id),
+            cwd: Some(cwd),
         })
     }
 

@@ -2282,10 +2282,18 @@ impl App {
             .unwrap_or(&pane.launch_cwd);
         let observed = process.map(|p| &p.resume);
         let resume = match kind {
-            "codex" => pane.codex_identity().or_else(|| match observed {
-                Some(ResumeUpdate::Selected(id)) => Some(id.clone()),
-                _ => None,
-            }),
+            "codex" => {
+                let selected = || match observed {
+                    Some(ResumeUpdate::Selected(id)) => Some(id.clone()),
+                    _ => None,
+                };
+                if cfg!(target_os = "macos") && pane.kind == "shell" {
+                    // The foreground check captured the title and cwd from the same job.
+                    selected()
+                } else {
+                    pane.codex_identity().or_else(selected)
+                }
+            }
             "gemini" => process
                 .and_then(|p| crate::native_chat::gemini_identity(&self.socket, p.pid))
                 .or_else(|| {
@@ -2336,13 +2344,11 @@ impl App {
             Option<&integration::ForegroundAgent>,
         ),
     ) -> restore::Snapshot {
-        let foreground = integration::adopted_agents(
+        let foreground = integration::checkpoint_agents(
             std::iter::once(&self.project)
                 .chain(&self.saved_projects)
                 .flat_map(|project| &project.workspaces)
-                .flat_map(|workspace| &workspace.sessions)
-                .filter(|session| matches!(session.kind.as_str(), "shell" | "claude" | "gemini"))
-                .filter_map(|session| Some((session.foreground_group()?, session.id))),
+                .flat_map(|workspace| &workspace.sessions),
         );
         let mut active_project = 0;
         let projects = project_slots(&self.project, &self.saved_projects)

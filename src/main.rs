@@ -118,8 +118,9 @@ F12 and quitting Crit restore the terminal's shortcuts. In Kitty, run
 `crit setup kitty` once to enable window-scoped mappings.
 
 MACOS
-  Project-exclusive checks, automatic tracking of agents launched from a shell,
-  live Claude/Gemini checkpoints and the Crit-managed Codex daemon require Linux.
+  Crit can reopen a Codex chat started from a shell on macOS. Shell tracking
+  for other agents, project-exclusive checks, live Claude/Gemini checkpoints
+  and the Crit-managed Codex daemon require Linux.
 
 AGENT SETTINGS
   Run crit settings to choose the agents shown in this profile and the default
@@ -518,9 +519,10 @@ RESTORE
   last page until the whole chat is in.
   Switching chats inside an agent updates its saved reference. Closing a session
   or tab removes it from the saved workspace, without deleting chat history.
-  When an enabled agent is running in a shell at exit, Crit recognizes the
-  foreground TUI and records its chat when the agent exposes an identity.
-  Terminal-launched agents reopen in their launch directory.
+  On Linux, Crit recognizes an enabled foreground agent in a shell at exit
+  and records its chat when the agent exposes an identity. On macOS, Crit
+  recognizes Codex and records the selected conversation. Both reopen tracked
+  chats in the directory where the agent was running.
   Shells reopen fresh in their worktrees; running processes, unsent input and
   terminal scrollback are not restored. Docker log followers are not reopened.
   --fresh skips restoration and starts a new saved workspace; use it with

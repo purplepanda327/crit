@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 mod macho;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1134,12 +1136,28 @@ pub struct ForegroundAgent {
     pub cwd: Option<PathBuf>,
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn adopted_agents(
-    _groups: impl IntoIterator<Item = (libc::pid_t, u64)>,
+pub fn checkpoint_agents<'a>(
+    panes: impl Iterator<Item = &'a crate::terminal::Session>,
 ) -> HashMap<u64, ForegroundAgent> {
-    // POSIX exposes the foreground PGID, but not its members' argv, cwd or identity.
-    HashMap::new()
+    #[cfg(target_os = "linux")]
+    {
+        adopted_agents(
+            panes
+                .filter(|s| matches!(s.kind.as_str(), "shell" | "claude" | "gemini"))
+                .filter_map(|s| Some((s.foreground_group()?, s.id))),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        panes
+            .filter_map(|pane| Some((pane.id, pane.shell_codex()?)))
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = panes;
+        HashMap::new()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1276,7 +1294,7 @@ fn agent_tui(argv: &[&str]) -> Option<&'static str> {
     interactive(program, args)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
     let (program, args) = argv.split_first()?;
     match (program.rsplit('/').next()?, args) {
@@ -1296,11 +1314,10 @@ fn cli_program<'a>(argv: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
             Some(("claude", rest))
         }
         // Shell-script frontends can keep their interpreter PID for their whole session.
-        ("bash" | "sh", [script, rest @ ..]) if script.ends_with("/bin/claude") => {
-            Some(("claude", rest))
-        }
-        ("bash" | "sh", [script, rest @ ..]) if script.ends_with("/bin/gemini") => {
-            Some(("gemini", rest))
+        ("bash" | "sh", [script, rest @ ..]) => {
+            let (dir, name) = script.rsplit_once('/')?;
+            (dir.ends_with("/bin") && matches!(name, "codex" | "claude" | "gemini"))
+                .then_some((name, rest))
         }
         (
             name @ ("opencode" | "opencode.exe" | "opencode2" | "omp" | "codex" | "codex.exe"
@@ -2050,6 +2067,7 @@ mod tests {
         assert_eq!(agent_tui(&["omp", "-p", "a prompt"]), None);
         for argv in [
             vec!["codex"],
+            vec!["/bin/sh", "/opt/bin/codex"],
             vec!["codex", "resume", "b834a7f1-8b85-4abe-b46e-d9f2472abb0f"],
             vec!["codex", "--no-daemon", "fork", "--last"],
             vec!["codex", "--remote", "unix://", "resume", "--last"],
@@ -2084,6 +2102,7 @@ mod tests {
                 "--last",
             ],
             vec!["codex", "app-server"],
+            vec!["/bin/sh", "/opt/bin/codex", "exec"],
             vec!["codex", "--remote", "unix://", "exec"],
             vec!["claude", "--resume", "--print", "fixture"],
             vec!["claude", "mcp", "serve"],

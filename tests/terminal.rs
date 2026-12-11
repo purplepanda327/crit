@@ -938,6 +938,17 @@ impl Crit {
         drive_until(&mut self.writer, &self.rx, &mut self.screen, input, ready);
     }
 
+    fn quit_saving_workspace(&mut self) {
+        self.drive(b"\x1b[21~", |screen| screen.contains("Exit Crit?"));
+        self.writer.write_all(b"y").unwrap();
+        self.writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self._child.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "Crit did not checkpoint on exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn resize(&mut self, rows: u16, cols: u16) {
         self.master
             .resize(PtySize {
@@ -2865,6 +2876,139 @@ while IFS= read -r _; do :; done
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_shell_codex_resumes_its_selected_thread_in_the_original_directory() {
+    use std::fs;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let config = home.join(".config/crit");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.json"), r#"{"enabled":["codex"]}"#).unwrap();
+    let folder = home.join("nested project");
+    fs::create_dir_all(folder.join(".index")).unwrap();
+    let db = rusqlite::Connection::open(folder.join(".index/state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER NOT NULL)")
+        .unwrap();
+    let first = "01a2344b-aaaa-7001-8000-000000000001";
+    let switched = "01a2344b-bbbb-7002-8000-000000000002";
+    for thread in [first, switched] {
+        db.execute("INSERT INTO threads VALUES (?1,0)", [thread])
+            .unwrap();
+    }
+    drop(db);
+    let program = r#"#!/bin/sh
+set -eu
+case "${1:-}" in --version) echo 'codex-cli 0.0.0-dev'; exit;; --help) exit;; esac
+[ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] && shift 2
+[ "$1" = --dangerously-bypass-approvals-and-sandbox ] && shift
+title() { printf '\033]0;codex | %s...\007' "${1%???????}"; }
+if [ "${1:-}" = resume ]; then
+    printf '%s\n%s\n' "$2" "$PWD" > "$HOME/resumed"
+    echo 'EXACT CHAT REOPENED'
+else
+    title 01a2344b-aaaa-7001-8000-000000000001
+    echo 'INITIAL CHAT READY'
+fi
+while IFS= read -r line; do
+    case "$line" in
+        switch) title 01a2344b-bbbb-7002-8000-000000000002; echo 'CHANGED THREAD';;
+        leave) exit 0;;
+    esac
+done
+"#;
+    fs::write(home.join(".zshrc"), "PS1='CRIT_TEST> '\n").unwrap();
+    let env = [
+        ("SHELL", "/bin/zsh"),
+        ("ZDOTDIR", home.to_str().unwrap()),
+        ("CODEX_SQLITE_HOME", ".index"),
+    ];
+    let start =
+        |args: &[&str]| Crit::start_with_env(&home, &home, args, &[("codex", program)], &env);
+    let mut crit = start(&[
+        "--fresh",
+        "--repo",
+        home.to_str().unwrap(),
+        "--agent",
+        "shell",
+    ]);
+    crit.drive(b"", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"cd 'nested project' && codex\r", |s| {
+        s.contains("INITIAL CHAT READY")
+    });
+    let workspace_file = home.join(".local/state/crit/workspace.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read(&workspace_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|saved| {
+                saved["projects"][0]["workspaces"][0]["sessions"][0]["resume"] == first
+            })
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "live shell chat was never saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    crit.drive(b"switch\r", |s| s.contains("CHANGED THREAD"));
+    crit.quit_saving_workspace();
+    drop(crit);
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(workspace_file).unwrap()).unwrap();
+    let saved = &snapshot["projects"][0]["workspaces"][0]["sessions"][0];
+    assert_eq!(saved["kind"], "codex");
+    assert_eq!(saved["resume"], switched);
+    assert_eq!(saved["cwd"], folder.to_str().unwrap());
+    let mut reopened = start(&["resume"]);
+    reopened.drive(b"", |s| s.contains("EXACT CHAT REOPENED"));
+    assert_eq!(
+        fs::read_to_string(home.join("resumed")).unwrap(),
+        format!("{switched}\n{}\n", folder.display())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_shell_codex_ignores_titles_at_the_shell_prompt_and_from_headless_commands() {
+    let program = r#"#!/bin/sh
+case "$1" in
+    --version) echo 'codex-cli 0.0.0-dev'; exit;;
+    exec) printf '\033]0;codex | 01a2344b-aaaa-7001-8000-000000000001\007headless-ready\n';;
+esac
+while IFS= read -r line; do :; done
+"#;
+    for (command, ready) in [
+        (
+            r"printf '\033]0;codex | 01a2344b-aaaa-7001-8000-000000000001\007prompt-%s\n' ready",
+            "prompt-ready",
+        ),
+        ("codex exec", "headless-ready"),
+    ] {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let config = root.join(".config/crit");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("settings.json"), r#"{"enabled":["codex"]}"#).unwrap();
+        let mut crit = Crit::start(
+            &root,
+            &root,
+            &["--fresh", "--agent", "shell"],
+            &[("codex", program)],
+        );
+        crit.drive(b"", |s| s.contains("CRIT_TEST>"));
+        crit.drive(format!("{command}\r").as_bytes(), |s| s.contains(ready));
+        crit.quit_saving_workspace();
+        let snapshot: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(".local/state/crit/workspace.json")).unwrap(),
+        )
+        .unwrap();
+        let saved = &snapshot["projects"][0]["workspaces"][0]["sessions"][0];
+        assert_eq!(saved["kind"], "shell");
+        assert!(saved["resume"].is_null());
+    }
+}
+
 #[test]
 fn concurrent_codex_panes_restore_their_own_chats_and_reopen_an_empty_pane() {
     // The real control socket must fit sun_path, including on macOS with a deep TMPDIR.
@@ -2936,13 +3080,7 @@ done
     });
     crit.drive(b"\x1b[9;5u", |screen| screen.contains("PANE-3-fresh"));
 
-    crit.writer.write_all(b"\x1b[21~y").unwrap();
-    crit.writer.flush().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while crit._child.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "Crit did not checkpoint on exit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crit.quit_saving_workspace();
     drop(crit);
 
     // An outside client brought up a daemon. Linux joins its verified listener;

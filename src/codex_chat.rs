@@ -469,9 +469,14 @@ impl Title {
                     0 => {
                         #[cfg(target_os = "linux")]
                         let job = _group.map(|pid| PathBuf::from(format!("/proc/{pid}/cwd")));
-                        #[cfg(target_os = "linux")]
+                        #[cfg(target_os = "macos")]
+                        let job = match _group {
+                            Some(pid) => Some(crate::integration::macos::process_cwd(pid)?),
+                            None => None,
+                        };
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         let directory = job.as_deref().unwrap_or(cwd);
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                         let directory = _group.is_none().then_some(cwd)?;
                         resolve_prefix(&open_index(&home, directory).ok()??, prefix)
                             .ok()

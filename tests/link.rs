@@ -747,7 +747,7 @@ impl Window {
                 .enumerate()
                 .skip_while(|(_, line)| !line.contains("Offload jobs"))
                 .skip(1)
-                .take_while(|(_, line)| !line.contains("▁▁▁"))
+                .take_while(|(_, line)| !["🮆🮆🮆", "▁▁▁", "▔▔▔"].iter().any(|cap| line.contains(cap)))
                 .find_map(|(row, line)| {
                     let (left, rest) = line.split_once(label)?;
                     rest.contains(action).then(|| (left.width() + 1, row + 1))

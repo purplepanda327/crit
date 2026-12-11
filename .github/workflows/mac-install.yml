@@ -105,8 +105,9 @@ jobs:
       - name: Verify the Linux desktop launcher
         if: runner.os == 'Linux' && matrix.arch == 'x86_64'
         run: |
-          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91 xvfb xauth
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91 fonts-dejavu-core xvfb xauth
           xvfb-run -a /usr/bin/python3 -m unittest discover -s integrations -p desktop_profile_test.py
+          xvfb-run -a /usr/bin/python3 tests/dialog_strokes.py "target/$CARGO_BUILD_TARGET/debug/crit"
       - name: Verify offloading and terminal dialog outlines
         run: |
           cargo +stable test --locked --bin crit offload_

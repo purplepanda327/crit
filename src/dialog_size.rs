@@ -1,7 +1,10 @@
 //! Geometry and input shared by Crit's centered terminal dialogs.
 use crate::app::{CleanupStep, Modal};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
-use ratatui::layout::{Rect, Size};
+use ratatui::{
+    backend::WindowSize,
+    layout::{Rect, Size},
+};
 use std::{cell::Cell, collections::HashMap, mem::Discriminant};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -65,9 +68,26 @@ impl Geometry {
     }
 }
 
+/// Pixel geometry and block rendering of the terminal showing this dialog.
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalCell {
+    pub(crate) pixels: Size,
+    pub(crate) kitty: bool,
+}
+
+impl Default for TerminalCell {
+    fn default() -> Self {
+        Self {
+            pixels: Size::default(),
+            kitty: crate::kitty::is_outer_terminal(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DialogSizes {
     layer: Layer,
+    pub(crate) cell: TerminalCell,
     drawn: Cell<Option<Geometry>>,
     preferred: HashMap<&'static str, PreferredSize>,
     // Fixed origin for the entire drag, even while the centered dialog is moving.
@@ -75,6 +95,21 @@ pub(crate) struct DialogSizes {
 }
 
 impl DialogSizes {
+    pub(crate) fn set_window_size(&mut self, window: WindowSize) {
+        self.cell.pixels = Size::new(
+            window
+                .pixels
+                .width
+                .checked_div(window.columns_rows.width)
+                .unwrap_or(0),
+            window
+                .pixels
+                .height
+                .checked_div(window.columns_rows.height)
+                .unwrap_or(0),
+        );
+    }
+
     fn preference(&self, title: &str) -> PreferredSize {
         self.preferred.get(title).copied().unwrap_or_default()
     }

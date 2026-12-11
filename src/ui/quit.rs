@@ -19,7 +19,7 @@ pub(super) fn draw(
         "Exit Crit?",
         Size::new(48, 9 + u16::from(handoff)),
     );
-    ink.draw_frame(frame, area);
+    ink.draw_frame(frame, area, dialogs.cell);
 
     let pad = if area.width >= 42 { 3 } else { 2 };
     let body = area.inner(Margin::new(pad, 1));

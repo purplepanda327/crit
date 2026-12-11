@@ -158,7 +158,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &Offlo
         width,
         height,
     );
-    ink.draw_frame(frame, area);
+    ink.draw_frame(frame, area, app.dialogs.cell);
     menu.bounds.set(area);
     let line = |y| Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
     let title = line(area.y + 1);

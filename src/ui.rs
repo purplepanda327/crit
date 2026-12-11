@@ -4169,8 +4169,9 @@ mod tests {
                     })
                     .unwrap();
                 let buffer = terminal.backend().buffer();
+                let choice = ["▎ New worktree", "▎ Split terminal"][selected];
                 let row = (0..bounds.bottom())
-                    .find(|&row| row_text(buffer, bounds, row).contains('▎'))
+                    .find(|&row| row_text(buffer, bounds, row).contains(choice))
                     .expect("selected split action must be visible");
                 selected_rows.push(row);
                 let marker = (0..bounds.width)
@@ -4630,13 +4631,13 @@ mod tests {
                         if wide { Color::Yellow } else { backdrop(pos.y) },
                         "frame background at {pos:?}"
                     );
-                    assert_eq!(cell.symbol(), if pos.x == area.x { "▕" } else { "▏" });
+                    assert_eq!(cell.symbol(), if pos.x == area.x { "🮇" } else { "▎" });
                 } else {
                     assert_eq!(cell.bg, ink.surface.bg.unwrap_or(Color::Reset));
                     if pos.y == area.y {
-                        assert_eq!(cell.symbol(), "▔");
+                        assert_eq!(cell.symbol(), if colors.is_some() { "▇" } else { "▔" });
                     } else if pos.y + 1 == area.bottom() {
-                        assert_eq!(cell.symbol(), "▁");
+                        assert_eq!(cell.symbol(), if colors.is_some() { "🮆" } else { "▁" });
                     }
                 }
                 assert!(!cell.modifier.contains(Modifier::ITALIC));
@@ -5223,7 +5224,7 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert!(list.y > app.panes[0].area.y && y < list.bottom());
             let bounds = menu.bounds.get();
-            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "▕");
+            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "🮇");
             assert!(
                 (bounds.y + 1..list.y)
                     .any(|y| row_text(buffer, bounds, y).contains("Filter chats by device"))

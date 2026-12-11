@@ -1,4 +1,5 @@
 """The native window displays the same Crit PTY and routes controls to its rendered hit targets."""
+import fcntl
 import json
 from collections import deque
 import os
@@ -7,7 +8,9 @@ import shlex
 import socket
 import signal
 import subprocess
+import struct
 import sys
+import termios
 
 if __name__ == "__main__" and "CRIT_DESKTOP_EXE_FD" in os.environ:
     # Keep the Rust-selected executable open in the GTK process while VTE
@@ -398,6 +401,24 @@ class PalettePanel(Gtk.Box):
         return minimum, max(minimum, self.ideal_width)
 
 
+def sync_pty_pixels(term, *_):
+    """VTE supplies rows and columns. Also publish the cell's pixel dimensions to Crit."""
+    pty = term.get_pty()
+    if pty is None:
+        return
+    try:
+        fd = pty.get_fd()
+        if fd < 0:
+            return
+        rows, cols, width, height = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))
+        pixels = cols * term.get_char_width(), rows * term.get_char_height()
+        if 0 < min(pixels) and max(pixels) <= 65535 and pixels != (width, height):
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, *pixels))
+    except OSError:
+        # The last allocation can arrive while the terminal is closing.
+        pass
+
+
 class TerminalSurface(Gtk.Bin):
     """Clip the PTY rows replaced by the native toolbar and its divider."""
     def __init__(self):
@@ -543,6 +564,8 @@ class Desktop:
         self.term.set_scrollback_lines(0)
         self.term.set_mouse_autohide(True)
         self.layout.add(self.term)
+        self.term.connect_after("notify::pty", sync_pty_pixels)
+        self.term.connect_after("size-allocate", sync_pty_pixels)
         self.term.connect("char-size-changed", lambda *_: self.update_size())
         self.term.connect("child-exited", self.exited)
         self.recv, send = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -555,7 +578,7 @@ class Desktop:
         self.term.grab_focus()
         self.update_size()
         # VTE owns and closes the sending descriptor once it has mapped it in Crit.
-        child_env = ["CRIT_DESKTOP_FD=3", "COLORTERM=truecolor", "CRIT_DESKTOP_THEME=" + ("light" if LIGHT else "dark"),
+        child_env = ["CRIT_DESKTOP_FD=3", "TERM_PROGRAM=vte", "COLORTERM=truecolor", "CRIT_DESKTOP_THEME=" + ("light" if LIGHT else "dark"),
                      "CRIT_DESKTOP_FG=" + PROFILE["foreground"], "CRIT_DESKTOP_BG=" + PROFILE["background"]]
         self.term.spawn_with_fds_async(Vte.PtyFlags.DEFAULT, None,
             [sys.argv[1], "__current", "--no-kitty", *sys.argv[2:]], child_env,

@@ -1,9 +1,13 @@
 //! Shared presentation for Crit's pickers and their child dialogs.
 use super::{put_clipped, tab_color};
-use crate::{app::App, dialog_size::DialogSizes, kitty::WindowColors};
+use crate::{
+    app::App,
+    dialog_size::{DialogSizes, TerminalCell},
+    kitty::WindowColors,
+};
 use ratatui::{
     Frame,
-    buffer::Cell,
+    buffer::{Buffer, Cell},
     layout::{Margin, Rect, Size},
     style::{Color, Modifier, Style},
 };
@@ -65,53 +69,93 @@ impl Ink {
         blank
     }
 
-    pub(super) fn draw_frame(&self, frame: &mut Frame, area: Rect) -> Rect {
+    // A continuation gets its displayed color from its wide glyph's lead.
+    // If the frame cuts that glyph in half, clear the other half as well.
+    fn pane_stroke(&self, buffer: &mut Buffer, area: Rect, x: u16, y: u16, glyph: &str) {
+        let lead = if x > buffer.area.x && buffer[(x - 1, y)].symbol().width() > 1 {
+            x - 1
+        } else {
+            x
+        };
+        let mut cell = self.backdrop(&buffer[(lead, y)]);
+        if lead < area.x {
+            buffer[(lead, y)] = cell.clone();
+        }
+        if glyph != " " {
+            cell.set_symbol(glyph).set_style(self.rule);
+        }
+        buffer[(x, y)] = cell;
+    }
+
+    pub(super) fn draw_frame(&self, frame: &mut Frame, area: Rect, cell: TerminalCell) -> Rect {
         let area = area.intersection(frame.area());
         let inner = area.inner(Margin::new(1, 1));
         if area.is_empty() {
             return inner;
         }
-        // The side strokes face inward on the pane background. The caps sit on
-        // the outer pixel edges of the panel background. Their fills meet at a
-        // cell boundary in every row, including where a highlighted line crosses.
+        let outline = Outline::for_cell(cell, self.surface.bg.is_some());
         let mut paper = Cell::EMPTY;
         paper.set_style(self.surface);
         let mut top = paper.clone();
-        top.set_symbol("▔").set_style(self.rule);
         let mut bottom = paper.clone();
-        bottom.set_symbol("▁").set_style(self.rule);
+        let bottom_y = area.bottom() - 1;
+        let outer_cap = match outline.caps {
+            Caps::Lower if area.width >= 4 && area.height >= 2 => Some((area.y, "▁", "🭼", "🭿")),
+            Caps::Upper if area.width >= 4 && area.height >= 2 => Some((bottom_y, "▔", "🭽", "🭾")),
+            _ => None,
+        };
+        if let Some((_, glyph, _, _)) = outer_cap {
+            top.set_symbol(glyph).set_style(self.rule);
+            bottom = top.clone();
+        } else if self.surface.bg.is_some() {
+            // Seven eighths of paper leave a narrow rule flush with the face.
+            top.set_symbol("▇").set_style(self.rule.reversed());
+            bottom.set_symbol("🮆").set_style(self.rule.reversed());
+        } else {
+            // Dim applies to the foreground. Use that channel on every edge.
+            top.set_symbol("▔").set_style(self.rule);
+            bottom.set_symbol("▁").set_style(self.rule);
+        }
         let buffer = frame.buffer_mut();
         let right = area.right() - 1;
         for y in area.y..area.bottom() {
-            // Only full glyphs can survive outside the panel. A continuation
-            // gets its displayed color from its lead, before that cell is cleared.
             if right + 1 < buffer.area.right() && buffer[(right, y)].symbol().width() > 1 {
                 buffer[(right + 1, y)] = self.backdrop(&buffer[(right, y)]);
             }
-            for (x, stroke) in [(right, "▏"), (area.x, "▕")] {
-                let lead = if x > buffer.area.x && buffer[(x - 1, y)].symbol().width() > 1 {
-                    x - 1
-                } else {
-                    x
-                };
-                let mut side = self.backdrop(&buffer[(lead, y)]);
-                if lead < area.x {
-                    buffer[(lead, y)] = side.clone();
+            if let Some((_, cap, _, _)) = outer_cap.filter(|(row, ..)| *row == y) {
+                // Read a wide glyph's continuation before replacing its lead.
+                for x in (area.x..=right).rev() {
+                    let glyph = if x == area.x || x == right { " " } else { cap };
+                    self.pane_stroke(buffer, area, x, y, glyph);
                 }
-                side.set_symbol(stroke).set_style(self.rule);
-                buffer[(x, y)] = side;
+                continue;
             }
+            self.pane_stroke(buffer, area, right, y, outline.right);
+            self.pane_stroke(buffer, area, area.x, y, outline.left);
             if area.width > 2 {
-                let start = buffer.index_of(area.x + 1, y);
-                let end = start + usize::from(area.width - 2);
                 let face = if y == area.y {
                     &top
-                } else if y + 1 == area.bottom() {
+                } else if y == bottom_y {
                     &bottom
                 } else {
                     &paper
                 };
+                let start = buffer.index_of(area.x + 1, y);
+                let end = start + usize::from(area.width - 2);
                 buffer.content[start..end].fill(face.clone());
+                if let Some((_, _, left_corner, right_corner)) = outer_cap {
+                    let (left, right_glyph) = if y == area.y || y == bottom_y {
+                        (left_corner, right_corner)
+                    } else {
+                        ("▏", "▕")
+                    };
+                    buffer[(area.x + 1, y)]
+                        .set_symbol(left)
+                        .set_style(self.rule);
+                    buffer[(right - 1, y)]
+                        .set_symbol(right_glyph)
+                        .set_style(self.rule);
+                }
             }
         }
         inner
@@ -119,8 +163,8 @@ impl Ink {
 
     /// Reserve the heading and controls before spacing the content. Compact
     /// panels give their rows to choices or warnings, not decorative padding.
-    pub fn panel(&self, frame: &mut Frame, area: Rect, min_content: u16) -> Panel {
-        let inner = self.draw_frame(frame, area);
+    fn panel(&self, frame: &mut Frame, area: Rect, min_content: u16, cell: TerminalCell) -> Panel {
+        let inner = self.draw_frame(frame, area, cell);
         let pad = (if inner.width >= 42 { 2 } else { 1 }).min(inner.width / 2);
         let body = Rect::new(inner.x + pad, inner.y, inner.width - 2 * pad, inner.height);
         if body.height < 2 {
@@ -153,9 +197,66 @@ impl Ink {
         min_content: u16,
     ) -> Panel {
         let area = dialogs.bounds(bounds, title, desired);
-        let panel = self.panel(frame, area, min_content);
+        let panel = self.panel(frame, area, min_content, dialogs.cell);
         write(frame, panel.header, title.trim(), Style::default().bold());
         panel
+    }
+}
+
+enum Caps {
+    Inside,
+    Upper,
+    Lower,
+}
+
+struct Outline {
+    left: &'static str,
+    right: &'static str,
+    caps: Caps,
+}
+
+impl Outline {
+    fn for_cell(cell: TerminalCell, inverse_caps: bool) -> Self {
+        let (w, h) = (u32::from(cell.pixels.width), u32::from(cell.pixels.height));
+        // Kitty truncates fractional blocks. Ghostty and Alacritty round them.
+        // An inverse cap is the remainder after rounding seven eighths of
+        // paper, so a half pixel rounds down. A direct foreground rounds up.
+        let cap = if cell.kitty {
+            h / 8
+        } else if inverse_caps {
+            (h + 3) / 8
+        } else {
+            (h + 4) / 8
+        };
+        let quarter = if cell.kitty { w / 4 } else { (w + 2) / 4 };
+        let eighth = if cell.kitty { w / 8 } else { (w + 4) / 8 };
+        let eighths = ("▕", "▏");
+        let quarters = ("🮇", "▎");
+        // A cap takes up one eighth of the cell height. At the usual 2:1
+        // aspect ratio, a quarter of its width gives the same physical stroke.
+        let ((left, right), caps) = if w == 0 || h == 0 {
+            (quarters, Caps::Inside)
+        } else if 2 * h < 3 * w {
+            (eighths, Caps::Inside)
+        } else if cap > quarter || (h == 2 * w && w % 4 != 0) {
+            // At these sizes opposite fractional blocks can round differently.
+            // Straddle the cell boundary with an extra eighth on the inside,
+            // and use the same cap glyph on both rows to match its raster.
+            let outer = if h == 2 * w || cap <= 2 * eighth.max(1) {
+                eighths
+            } else {
+                quarters
+            };
+            let caps = if h == 2 * w && w % 8 >= 4 {
+                Caps::Upper
+            } else {
+                Caps::Lower
+            };
+            (outer, caps)
+        } else {
+            (quarters, Caps::Inside)
+        };
+        Self { left, right, caps }
     }
 }
 

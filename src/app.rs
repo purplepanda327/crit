@@ -44,7 +44,11 @@ use crossterm::{
 pub(crate) use new_tab::{NewTabDestination, NewTabPicker, NewTabStep};
 pub(crate) use new_tab_pointer::{NewTabHit, NewTabPointer};
 pub(crate) use offload::{MoveJob, ViewerAction};
-use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+use ratatui::{
+    Terminal,
+    backend::{CrosstermBackend, WindowSize},
+    layout::{Rect, Size},
+};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
@@ -5984,7 +5988,7 @@ impl Write for FrameWriter {
 /// terminal. crossterm's `terminal::size` opens and closes `/dev/tty` around the same `ioctl`,
 /// and a full-screen ratatui viewport calls it on every frame, so `run` gives its terminal a
 /// fixed viewport, which `draw_frame` fits to this size.
-fn window_size() -> io::Result<ratatui::layout::Size> {
+fn window_size() -> io::Result<WindowSize> {
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -5994,7 +5998,10 @@ fn window_size() -> io::Result<ratatui::layout::Size> {
     if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(ratatui::layout::Size::new(size.ws_col, size.ws_row))
+    Ok(WindowSize {
+        columns_rows: Size::new(size.ws_col, size.ws_row),
+        pixels: Size::new(size.ws_xpixel, size.ws_ypixel),
+    })
 }
 
 // Only consulted after terminal I/O fails, when EOF can race the shutdown notification.
@@ -6013,11 +6020,11 @@ fn terminal_closed() -> bool {
 fn draw_current_frame(
     terminal: &mut Terminal<CrosstermBackend<FrameWriter>>,
     output: &FrameWriter,
-    render: impl FnOnce(&mut ratatui::Frame),
+    render: impl FnOnce(&mut ratatui::Frame, WindowSize),
 ) -> Result<bool> {
     match window_size()
         .map_err(anyhow::Error::from)
-        .and_then(|size| draw_frame(terminal, output, size, render))
+        .and_then(|size| draw_frame(terminal, output, size.columns_rows, |f| render(f, size)))
     {
         Ok(()) => Ok(true),
         Err(_) if terminal_closed() => Ok(false),
@@ -6072,7 +6079,7 @@ fn finish_startup_updates(
         }
         let step = (started.elapsed().as_millis() / u128::from(FRAME_MS)) as u64;
         if drawn_step != Some(step) {
-            if !draw_current_frame(terminal, output, |frame| {
+            if !draw_current_frame(terminal, output, |frame, _| {
                 ui::draw_startup_updates(frame, (step % 24) as usize);
             })? {
                 return Ok(false);
@@ -6136,7 +6143,8 @@ fn choose_project(
     let mut redraw = true;
     loop {
         if redraw
-            && !draw_current_frame(terminal, output, |frame| {
+            && !draw_current_frame(terminal, output, |frame, size| {
+                dialogs.set_window_size(size);
                 let bounds = frame.area();
                 interaction_visible = bounds.width >= 30 && bounds.height >= 10;
                 dialogs.begin(if error.is_some() {
@@ -6780,7 +6788,8 @@ pub fn run_settings() -> Result<()> {
     let saved = loop {
         if redraw {
             dialogs.begin(crate::dialog_size::Layer::Standalone);
-            if !draw_current_frame(&mut terminal, &output, |frame| {
+            if !draw_current_frame(&mut terminal, &output, |frame, size| {
+                dialogs.set_window_size(size);
                 ui::draw_settings(frame, &dialogs, &dialog)
             })? {
                 break false;
@@ -6891,7 +6900,7 @@ pub fn run(
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(output.clone()),
         ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(window_size()?.into()),
+            viewport: ratatui::Viewport::Fixed(window_size()?.columns_rows.into()),
         },
     )?;
     let fresh = restore_mode == RestoreMode::Fresh;
@@ -7177,7 +7186,10 @@ pub fn run(
             // Sized before the hold is checked: the resize is what makes an app repaint, and
             // a frame drawn before that would show the pane's old content cut to its new size.
             let size = match window_size() {
-                Ok(size) => size,
+                Ok(window) => {
+                    app.dialogs.set_window_size(window);
+                    window.columns_rows
+                }
                 Err(_) if terminal_closed() => break Ok(()),
                 Err(error) => break Err(error.into()),
             };

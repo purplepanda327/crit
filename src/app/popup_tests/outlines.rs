@@ -23,18 +23,43 @@ fn striped_screen(width: u16, height: u16, draw: impl FnOnce(&mut ratatui::Frame
     term.backend().buffer().clone()
 }
 
-fn assert_dialog_outline(name: &str, screen: &Buffer, under: &Buffer, default_fg: Color) {
-    let top = screen
-        .area
-        .positions()
-        .find(|&p| screen[p].symbol() == "▔")
+#[derive(Clone, Copy)]
+struct Edges {
+    sides: (&'static str, &'static str),
+    // When the sides straddle a cell boundary, both caps use this glyph.
+    shared_cap: Option<&'static str>,
+}
+
+fn assert_dialog_outline(
+    name: &str,
+    screen: &Buffer,
+    under: &Buffer,
+    default_fg: Color,
+    edges: Edges,
+) {
+    let mut caps = screen.area.positions().filter(|&p| {
+        matches!(
+            screen[p].symbol(),
+            "▇" | "🮆" | "▔" | "▁" | "🭽" | "🭾" | "🭼" | "🭿"
+        )
+    });
+    let top = caps
+        .next()
         .unwrap_or_else(|| panic!("{name} has no top edge at {:?}", screen.area));
-    let end = screen
-        .area
-        .positions()
-        .filter(|&p| screen[p].symbol() == "▁")
+    let end = caps
         .last()
         .unwrap_or_else(|| panic!("{name} has no bottom edge"));
+    let inverted = screen[top].symbol() == "▇";
+    let (top_rule, bottom_rule) = match edges.shared_cap {
+        Some(cap) => (cap, cap),
+        None if inverted => ("▇", "🮆"),
+        None => ("▔", "▁"),
+    };
+    let exterior = match edges.shared_cap {
+        Some("▁") => Some(top.y),
+        Some("▔") => Some(end.y),
+        _ => None,
+    };
     let filled = Rect::new(top.x, top.y, end.x - top.x + 1, end.y - top.y + 1);
     let background = |cell: &ratatui::buffer::Cell| {
         if !cell.modifier.contains(Modifier::REVERSED) {
@@ -46,14 +71,45 @@ fn assert_dialog_outline(name: &str, screen: &Buffer, under: &Buffer, default_fg
         }
     };
     for y in filled.y..filled.bottom() {
-        assert_eq!(screen[(top.x - 1, y)].symbol(), "▕", "{name} left edge");
-        assert_eq!(screen[(end.x + 1, y)].symbol(), "▏", "{name} right edge");
+        let sides = if Some(y) == exterior {
+            (" ", " ")
+        } else {
+            edges.sides
+        };
+        assert_eq!(screen[(top.x - 1, y)].symbol(), sides.0, "{name} left edge");
+        assert_eq!(
+            screen[(end.x + 1, y)].symbol(),
+            sides.1,
+            "{name} right edge"
+        );
+        if exterior.is_some() && y > top.y && y < end.y {
+            assert_eq!(screen[(top.x, y)].symbol(), "▏", "{name} inside left");
+            assert_eq!(screen[(end.x, y)].symbol(), "▕", "{name} inside right");
+        }
     }
-    for x in filled.x..filled.right() {
-        assert_eq!(screen[(x, top.y)].symbol(), "▔", "{name} top edge");
-        assert_eq!(screen[(x, end.y)].symbol(), "▁", "{name} bottom edge");
+    for (y, rule, left_corner, right_corner) in
+        [(top.y, top_rule, "🭽", "🭾"), (end.y, bottom_rule, "🭼", "🭿")]
+    {
+        for x in filled.x..filled.right() {
+            let glyph = match exterior {
+                Some(outer) if y != outer && x == top.x => left_corner,
+                Some(outer) if y != outer && x == end.x => right_corner,
+                _ => rule,
+            };
+            assert_eq!(screen[(x, y)].symbol(), glyph, "{name} cap at {x},{y}");
+            if Some(y) != exterior {
+                assert_eq!(
+                    screen[(x, y)].modifier.contains(Modifier::REVERSED),
+                    inverted
+                );
+            }
+        }
     }
-    for pos in screen.area.positions().filter(|p| !filled.contains(*p)) {
+    for pos in screen
+        .area
+        .positions()
+        .filter(|p| !filled.contains(*p) || Some(p.y) == exterior)
+    {
         assert_eq!(
             background(&screen[pos]),
             background(&under[pos]),
@@ -74,8 +130,23 @@ fn popup_outlines_follow_the_visible_terminal_background() {
     ] {
         let [r, g, b] = foreground;
         let fg = Color::Rgb(r, g, b);
-        for (width, height) in [(30, 10), (62, 16), (80, 24), (120, 36)] {
+        for (width, height, cell_w, cell_h, kitty, sides, shared_cap) in [
+            (30, 10, 0, 0, false, ("🮇", "▎"), None),
+            (62, 16, 9, 20, true, ("🮇", "▎"), None),
+            (62, 16, 9, 21, false, ("🮇", "▎"), Some("▁")),
+            (80, 24, 9, 18, false, ("▕", "▏"), Some("▁")),
+            (80, 24, 13, 26, false, ("▕", "▏"), Some("▔")),
+            (80, 24, 11, 26, false, ("🮇", "▎"), None),
+            (80, 24, 11, 26, true, ("🮇", "▎"), Some("▁")),
+            (120, 36, 14, 18, false, ("▕", "▏"), None),
+        ] {
+            let edges = Edges { sides, shared_cap };
             let (mut app, jobs, _events) = interaction_app();
+            app.dialogs.cell.kitty = kitty;
+            app.dialogs.set_window_size(WindowSize {
+                columns_rows: Size::new(width, height),
+                pixels: Size::new(width * cell_w, height * cell_h),
+            });
             app.window_colors = Some(crate::kitty::WindowColors {
                 foreground,
                 background,
@@ -91,7 +162,7 @@ fn popup_outlines_follow_the_visible_terminal_background() {
                     app.modal.is_some() || app.alert.is_some(),
                     "{name} did not open"
                 );
-                assert_dialog_outline(name, &workspace(app), &under, fg);
+                assert_dialog_outline(name, &workspace(app), &under, fg, edges);
             };
             for action in [
                 Action::NewTab,
@@ -246,14 +317,20 @@ fn popup_outlines_follow_the_visible_terminal_background() {
             let rendered = striped_screen(width, height, |f| {
                 ui::draw_settings(f, &app.dialogs, &settings)
             });
-            assert_dialog_outline("standalone settings", &rendered, &base, fg);
+            assert_dialog_outline("standalone settings", &rendered, &base, fg, edges);
             while jobs.try_recv().is_ok() {}
             let project = ProjectPicker::new(PathBuf::from("/demo"), &app.jobs, 2).unwrap();
             for error in [None, Some("Cannot open project")] {
                 let rendered = striped_screen(width, height, |f| {
                     ui::draw_project_chooser(f, &app.dialogs, &project, error, false, false);
                 });
-                assert_dialog_outline("startup project chooser or error", &rendered, &base, fg);
+                assert_dialog_outline(
+                    "startup project chooser or error",
+                    &rendered,
+                    &base,
+                    fg,
+                    edges,
+                );
             }
         }
     }

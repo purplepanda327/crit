@@ -446,7 +446,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = Rect::new(1, 1, 32, 5);
-                    ink.draw_frame(frame, area);
+                    ink.draw_frame(frame, area, Default::default());
                     edit(
                         frame,
                         Rect::new(2, 2, 30, 1),

@@ -41,7 +41,7 @@ fn orderly_shutdown_hands_off_once_and_a_reboot_can_view_the_survivor() {
     );
     independent.drive(b"", "LOCAL_SHELL>");
     independent.drive(b"\x1b[21~", "Hand off eligible chats and quit");
-    independent.send(b"m");
+    independent.click_text("Hand off eligible chats and quit");
     eventually("the independent window did not quit", || {
         independent
             .child

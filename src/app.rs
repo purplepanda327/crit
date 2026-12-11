@@ -68,7 +68,7 @@ pub enum LayoutMode {
 }
 #[derive(Clone)]
 pub enum Confirm {
-    Quit,
+    Quit(std::rc::Rc<NewTabPointer>),
     CloseWorktree {
         selected: usize,
     },
@@ -607,7 +607,7 @@ impl Modal {
             Self::Settings(dialog) => Some(&dialog.pointer),
             Self::Commands(palette) => Some(&palette.pointer),
             Self::MoveJob(job) => Some(&job.pointer),
-            Self::Confirm(Confirm::Fetch { pointer, .. }) => Some(pointer),
+            Self::Confirm(Confirm::Quit(pointer) | Confirm::Fetch { pointer, .. }) => Some(pointer),
             _ => None,
         }
     }
@@ -624,7 +624,7 @@ impl Modal {
                 job.pointer
                     .list_key(mouse, &mut job.selected, job.hosts.len(), KeyCode::Null)
             }
-            Self::Confirm(Confirm::Fetch { pointer, .. }) => {
+            Self::Confirm(Confirm::Quit(pointer) | Confirm::Fetch { pointer, .. }) => {
                 pointer.mouse_key(mouse, |_| None).map(|key| match key {
                     KeyCode::Enter => KeyCode::Char('y'),
                     other => other,
@@ -4041,7 +4041,7 @@ impl App {
                 self.background_agents = !self.background_agents;
                 self.state_dirty = true;
             }
-            Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit)),
+            Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit(Default::default()))),
             Action::NewTab => {
                 self.modal = Some(Modal::NewTab(NewTabPicker::new(self)?));
             }
@@ -4526,7 +4526,7 @@ impl App {
                         KeyCode::Char('y' | 'Y') if confirm_key => Some(0),
                         KeyCode::Char('m' | 'M')
                             if confirm_key
-                                && matches!(confirm, Confirm::Quit)
+                                && matches!(confirm, Confirm::Quit(_))
                                 && self.offers_shutdown_handoff() =>
                         {
                             Some(1)
@@ -4541,7 +4541,7 @@ impl App {
                     if let Some(choice @ (0 | 1)) = choice {
                         let index = self.focused_index();
                         match confirm {
-                            Confirm::Quit if choice == 1 => {
+                            Confirm::Quit(_) if choice == 1 => {
                                 retain = false;
                                 self.begin_shutdown_handoff(Duration::from_secs(600));
                                 if !self.should_quit {
@@ -4551,7 +4551,7 @@ impl App {
                                     );
                                 }
                             }
-                            Confirm::Quit => self.should_quit = true,
+                            Confirm::Quit(_) => self.should_quit = true,
                             Confirm::CloseWorktree { .. } if choice == 0 => {
                                 retain = false;
                                 if self.focused_session().is_some() {
@@ -10926,7 +10926,7 @@ mod tests {
             ))
             .unwrap()
         );
-        app.modal = Some(Modal::Confirm(Confirm::Quit));
+        app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         assert!(
             !app.handle(mouse_event(MouseEventKind::Moved, 1, 1))
                 .unwrap()
@@ -11016,7 +11016,7 @@ mod tests {
         ))
         .unwrap();
         assert!(app.mouse_capture.is_some());
-        app.modal = Some(Modal::Confirm(Confirm::Quit));
+        app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         app.handle(mouse_event(MouseEventKind::Up(MouseButton::Left), x, y))
             .unwrap();
         app.modal = None;
@@ -12259,7 +12259,7 @@ mod tests {
         };
         app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        app.modal = Some(Modal::Confirm(Confirm::Quit));
+        app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         let tree = app.project.workspaces[1].tree.clone();
         app.handle(Event::Worktrees {
             request,
@@ -12268,7 +12268,7 @@ mod tests {
             agent: None,
         })
         .unwrap();
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         assert!(!app.should_quit);
 
         app.run_command(IntentCommand::OpenWorktree).unwrap();
@@ -12503,9 +12503,9 @@ mod tests {
         );
         submit(&mut app);
         queued.recv().unwrap();
-        app.modal = Some(Modal::Confirm(Confirm::Quit));
+        app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         app.handle(failed()).unwrap();
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         assert!(app.pending_creations.is_empty());
         submit(&mut app);
         queued.recv().unwrap();
@@ -12581,10 +12581,10 @@ mod tests {
         app.handle(Event::Input(crossterm::event::Event::Resize(29, 9)))
             .unwrap();
         assert!(!app.interaction_visible);
-        app.modal = Some(Modal::Confirm(Confirm::Quit));
+        app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         assert!(!app.handle(input(KeyCode::Char('y'))).unwrap());
         assert!(!app.should_quit);
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         app.handle(input(KeyCode::Esc)).unwrap();
         assert!(app.modal.is_none());
         app.handle(input(KeyCode::F(10))).unwrap();
@@ -13506,7 +13506,7 @@ mod tests {
             match hidden_by {
                 0 => app.window_focused = false,
                 1 => app.show_error("unrelated warning"),
-                _ => app.modal = Some(Modal::Confirm(Confirm::Quit)),
+                _ => app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default()))),
             }
             app.handle(update(1, AgentState::Working)).unwrap();
             app.handle(update(1, AgentState::Idle)).unwrap();
@@ -14434,7 +14434,7 @@ mod tests {
             }),
         })
         .unwrap();
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         assert!(!app.should_quit);
     }
 
@@ -14713,7 +14713,7 @@ mod tests {
         assert!(matches!(&app.modal, Some(Modal::Commands(palette)) if
             palette.matches.as_slice() == [("Exit Crit", IntentCommand::Quit)]));
         app.handle(key_event(KeyCode::Enter)).unwrap();
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         app.handle(key_event(KeyCode::Esc)).unwrap();
         app.handle(Event::Input(crossterm::event::Event::Key(shortcut)))
             .unwrap();
@@ -14742,7 +14742,7 @@ mod tests {
         );
         app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+        assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         for key in [
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
@@ -14750,7 +14750,7 @@ mod tests {
         ] {
             app.modal_key(key).unwrap();
             assert!(!app.should_quit);
-            assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit))));
+            assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         }
         app.modal_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT))
             .unwrap();

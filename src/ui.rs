@@ -1,6 +1,7 @@
 mod chat_menu;
 mod new_tab;
 pub(crate) mod picker;
+mod quit;
 
 use picker::{Ink, Panel, footer, line, option, write};
 
@@ -3419,14 +3420,18 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 &ink,
             );
         }
+        Modal::Confirm(Confirm::Quit(pointer)) => {
+            quit::draw(
+                frame,
+                &app.dialogs,
+                pointer,
+                app.offers_shutdown_handoff(),
+                &ink,
+            );
+        }
         Modal::Confirm(confirm) => {
             let panel = dialog(frame, "Confirm", 76, 14, 6);
-            let mut message = confirmation_message(confirm, panel.content);
-            if matches!(confirm, Confirm::Quit) && app.offers_shutdown_handoff() {
-                message
-                    .to_mut()
-                    .push_str("\nm  Hand off eligible chats and quit");
-            }
+            let message = confirmation_message(confirm, panel.content);
             let actions = draw_confirmation(frame, panel, &message, &ink);
             if let Confirm::Fetch { pointer, .. } = confirm {
                 register_choices(pointer, Rect::default(), 0..0, actions);
@@ -3734,11 +3739,7 @@ fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
     let width = usize::from(area.width);
     match confirm {
         Confirm::CloseWorktree { .. } => unreachable!("close tab has three choices"),
-        Confirm::Quit => if compact {
-            "Exit Crit?\nSessions/checks stop.\nSaved chats reopen.\nFiles & volumes stay."
-        } else {
-            "Exit Crit; stop sessions and owned checks?\nSaved chats reopen.\nCheckouts and volumes stay."
-        },
+        Confirm::Quit(_) => unreachable!("quit has its own dialog"),
         Confirm::CloseSession => if compact {
             "End focused session?\nEmpty tab closes.\nCheck turn ends.\nFiles & volumes stay."
         } else {
@@ -5212,6 +5213,61 @@ mod tests {
                     terminal.backend().buffer()[(cursor.x - 1, cursor.y)].symbol(),
                     "e\u{301}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn quit_dialog_fits_the_window_with_and_without_handoff() {
+        for (width, height) in [(30, 10), (44, 10), (100, 32)] {
+            for handoff in [false, true] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        quit::draw(
+                            frame,
+                            &Default::default(),
+                            &Default::default(),
+                            handoff,
+                            &Ink::new(None),
+                        );
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let screen = (0..height)
+                    .map(|row| row_text(buffer, buffer.area, row))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (stops, stays, back) = if width == 30 {
+                    ("Sessions & checks stop", "Checkouts/volumes stay", "Stay")
+                } else {
+                    (
+                        "Sessions and owned checks stop",
+                        "Checkouts and volumes stay",
+                        "Keep open",
+                    )
+                };
+                for label in [
+                    "Exit Crit?",
+                    stops,
+                    "Saved chats reopen",
+                    stays,
+                    "Esc",
+                    back,
+                    "Y  Exit",
+                ] {
+                    assert!(
+                        screen.contains(label),
+                        "{label:?} missing at {width}×{height}\n{screen}"
+                    );
+                }
+                let handoff_label = if width == 30 {
+                    "M  Hand off & exit"
+                } else {
+                    "M  Hand off eligible chats and quit"
+                };
+                assert_eq!(screen.contains(handoff_label), handoff, "{screen}");
+                assert!(!screen.contains('…'), "{screen}");
             }
         }
     }

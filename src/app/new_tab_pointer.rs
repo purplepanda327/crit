@@ -11,6 +11,7 @@ pub(crate) enum NewTabHit {
     NextProgram,
     Back,
     Accept,
+    Shortcut(char),
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ impl NewTabPointer {
                     NewTabHit::NextProgram => Some(KeyCode::Right),
                     NewTabHit::Back => Some(KeyCode::Esc),
                     NewTabHit::Accept => Some(KeyCode::Enter),
+                    NewTabHit::Shortcut(key) => Some(KeyCode::Char(key)),
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown

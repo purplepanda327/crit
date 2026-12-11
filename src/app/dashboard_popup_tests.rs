@@ -47,6 +47,46 @@ fn locate(terminal: &Terminal<TestBackend>, text: &str) -> (u16, u16) {
 }
 
 #[test]
+fn quit_actions_require_a_click_on_the_same_visible_control() {
+    let (mut app, _jobs, _events) = interaction_app();
+    let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+    let release = |app: &mut App, (column, row)| {
+        app.handle(Event::Input(crossterm::event::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })))
+        .unwrap();
+    };
+
+    key(&mut app, KeyCode::F(10));
+    draw(&mut app, &mut terminal);
+    let stay = locate(&terminal, "Stay");
+    let exit = locate(&terminal, "Y  Exit");
+    release(&mut app, exit);
+    press(&mut app, stay);
+    release(&mut app, exit);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.modal.is_some() && !app.should_quit);
+
+    press(&mut app, stay);
+    release(&mut app, stay);
+    assert!(app.modal.is_none() && !app.should_quit);
+    key(&mut app, KeyCode::F(10));
+    draw(&mut app, &mut terminal);
+    press(&mut app, exit);
+    app.handle(Event::Input(crossterm::event::Event::Resize(30, 10)))
+        .unwrap();
+    release(&mut app, exit);
+    assert!(!app.should_quit);
+    draw(&mut app, &mut terminal);
+    press(&mut app, exit);
+    release(&mut app, exit);
+    assert!(app.should_quit);
+}
+
+#[test]
 fn compact_cleanup_reviews_the_clicked_row_and_rejects_footer_click_through() {
     let (mut app, jobs, _events) = interaction_app();
     let other = &app.project.workspaces[1].tree;

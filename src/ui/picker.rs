@@ -93,12 +93,16 @@ impl Ink {
         let area = dialogs.bounds(bounds, title, desired);
         let panel = self.panel(frame, area, min_content);
         write(frame, panel.header, title.trim(), Style::default().bold());
+        self.resize_grip(frame, area);
+        panel
+    }
+
+    pub(super) fn resize_grip(&self, frame: &mut Frame, area: Rect) {
         if area.width >= 3 && area.height >= 2 {
             frame.buffer_mut()[(area.right() - 2, area.bottom() - 1)]
                 .set_symbol("◢")
                 .set_style(self.rule);
         }
-        panel
     }
 }
 

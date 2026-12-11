@@ -45,11 +45,31 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           rustup update stable --no-self-update
           rustup +stable target add "$CARGO_BUILD_TARGET"
-      - name: Provide shells for the attachment and installer tests
-        if: runner.os == 'macOS'
+      - name: Provide shells for the Apple Silicon attachment and installer tests
+        if: runner.os == 'macOS' && matrix.arch == 'arm64'
         run: |
           command -v tmux >/dev/null || brew install tmux
           command -v fish >/dev/null || brew install fish
+      - name: Install upstream tmux and fish binaries for the Intel Mac tests
+        if: runner.os == 'macOS' && matrix.arch == 'x86_64'
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/crit-test-shells"
+          cd "$RUNNER_TEMP/crit-test-shells"
+          fetch() { curl --proto '=https' -fsSL --retry 2 --retry-max-time 60 --connect-timeout 10 --max-time 45 "$1" -o "$2"; }
+          fetch https://github.com/tmux/tmux-builds/releases/download/v3.7c/tmux-3.7c-macos-x86_64.tar.gz tmux.tar.gz
+          fetch https://github.com/fish-shell/fish-shell/releases/download/4.8.1/fish-4.8.1.app.zip fish.app.zip
+          shasum -a 256 -c - <<'SUMS'
+          1c21f9ade964e4a539be05ffe3a4e95854ab76a0a9c4c05d0ffbe7fc6c4d783f  tmux.tar.gz
+          aec7606269bbd0af8ac29f66d7f50f32f72b1d68d3b278227ae3e94cf501bb7f  fish.app.zip
+          SUMS
+          tar -xzf tmux.tar.gz tmux
+          ditto -x -k fish.app.zip .
+          fish_bin="$PWD/fish-4.8.1.app/Contents/Resources/base/usr/local/bin"
+          ./tmux -V
+          "$fish_bin/fish" --version
+          printf '%s\n' "$PWD" "$fish_bin" >> "$GITHUB_PATH"
       # Each link test starts several Crit processes and terminal emulators.
       - name: Verify Mac SSH setup and linked sessions
         if: runner.os == 'macOS'

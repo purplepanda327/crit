@@ -557,6 +557,11 @@ fn check_and_update(
 ) -> Result<Check> {
     match agent {
         Agent::Omp => {
+            // A Homebrew keg belongs to brew even when OMP has its own
+            // background installer. Never run two installers on the same CLI.
+            if let Some(check) = installer::brew(lease, path, &["omp"], true)? {
+                return Ok(check);
+            }
             // Ask OMP for the effective setting, including profiles and overlays.
             // Its background installer owns the channel when enabled.
             let config =
@@ -585,12 +590,16 @@ fn check_opencode(
     if policy == Some(policy::OpenCode::NoNetwork) {
         return Ok(Check::Ready);
     }
+    let install = !matches!(
+        policy,
+        Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
+    );
+    if let Some(check) = installer::brew(lease, path, &["opencode", "opencode-v2"], install)? {
+        return Ok(check);
+    }
     let installed = installed_version(path)?;
     if installed.major != 2 || !installed.pre.is_empty() {
-        if matches!(
-            policy,
-            Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
-        ) {
+        if !install {
             return Ok(Check::Ready);
         }
         // Custom builds and preview versions do not identify an npm dist-tag. Let the native
@@ -617,10 +626,7 @@ fn check_opencode(
         release_version(&platform, &platform_package)? == published,
         "OpenCode platform release does not match launcher version {published}"
     );
-    if matches!(
-        policy,
-        Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
-    ) {
+    if !install {
         return Ok(Check::Available(format!(
             "OpenCode {published} is available (installed {installed}). Run `opencode upgrade {published}` to install it."
         )));
@@ -701,6 +707,7 @@ fn command_version(path: &Path) -> Result<Version> {
     UpdateProcess::probe_output(path, &["--version"])?.read_to_string(&mut output)?;
     let text = output.trim();
     let text = text.strip_prefix("codex-cli ").unwrap_or(text);
+    let text = text.strip_prefix("omp/").unwrap_or(text);
     parse_version(text.strip_suffix(" (Claude Code)").unwrap_or(text))
 }
 

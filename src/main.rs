@@ -368,15 +368,16 @@ UPDATES
   Crit waits for the agents it is opening or restoring. Existing sessions
   keep running. Missing tools and project-local node_modules/.bin are skipped.
 
+  For all five Homebrew agents, Crit checks the owning formula or cask
+  with brew outdated, respects pins and verifies upgrades. Outside Homebrew,
   OMP handles its own installs when update.auto is enabled. Otherwise Crit
   runs omp update. Native Claude installations use claude update.
   Stable global npm installs of Codex and Gemini update at their existing
-  prefix. Homebrew installs of Claude, Gemini and Codex use their own brew
-  and respect pins. Standalone Codex uses codex update. Standalone Gemini
+  prefix. Standalone Codex uses codex update. Standalone Gemini
   and supported Linux system packages of Claude and Gemini get log entries.
   Crit respects Claude and Gemini settings that disable automatic updates.
 
-  For stable OpenCode 2, Crit checks the launcher and platform package
+  For stable OpenCode 2 outside Homebrew, Crit checks the platform package
   before running opencode upgrade VERSION for a newer release of the same
   major. This includes the auto policy. Notify and disable policies only
   log available releases. OPENCODE_DISABLE_AUTOUPDATE=1 skips the check.

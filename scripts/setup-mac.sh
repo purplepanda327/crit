@@ -50,6 +50,17 @@ export CRIT_NO_SELF_UPDATE=1
 fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "$1" -o "$2"; }
 arch=$(uname -m)
 case $arch in arm64|x86_64) ;; *) die "Unsupported Mac architecture $arch" ;; esac
+# A new login (especially over SSH) may not have run brew shellenv yet.
+# Keep existing commands and the login's chosen Homebrew first.
+brew_bin=''
+if ! command -v brew >/dev/null; then
+    candidate=/opt/homebrew/bin
+    [ "$arch" = arm64 ] || candidate=/usr/local/bin
+    if [ -x "$candidate/brew" ]; then
+        brew_bin=$candidate
+        export PATH="$PATH:$brew_bin"
+    fi
+fi
 artifact="crit-macos-$arch.gz"
 build_source() {
     if ! command -v cargo >/dev/null; then
@@ -122,24 +133,36 @@ ensure_node() {
     printf '%s\n' "$installation/bin" > "$HOME/.local/share/crit/node-path"
     export PATH="$installation/bin:$PATH"
 }
+ensure_agent() {
+    local program=$1 kind=$2 package=$3 repository prefix
+    if command -v "$program" >/dev/null; then return 0; fi
+    # Another login can use the existing binaries without owning Homebrew.
+    # Only install with this login's own Homebrew, without sudo or trust prompts.
+    command -v brew >/dev/null || return 1
+    repository=$(brew --repository) || return 1
+    prefix=$(brew --prefix) || return 1
+    [ -O "$repository" ] && [ -w "$repository" ] && [ -w "$prefix/bin" ] || return 1
+    brew install "$kind" "$package" </dev/null || :
+    command -v "$program" >/dev/null
+}
 install_agents() {
-    if ! command -v opencode >/dev/null; then
+    if ! ensure_agent opencode --formula opencode; then
         fetch https://opencode.ai/v2/install "$scratch/opencode.sh"
         bash "$scratch/opencode.sh" --no-modify-path
         command -v opencode >/dev/null || die 'OpenCode installation did not provide opencode'
     fi
     [ "$profile" = personal ] || return 0
-    if ! command -v omp >/dev/null; then
+    if ! ensure_agent omp --formula can1357/tap/omp; then
         fetch https://omp.sh/install "$scratch/omp.sh"
         PI_INSTALL_DIR="$bin_dir" sh "$scratch/omp.sh" --binary
     fi
-    if ! command -v claude >/dev/null; then
+    if ! ensure_agent claude --cask claude-code; then
         fetch https://claude.ai/install.sh "$scratch/claude.sh"
         bash "$scratch/claude.sh"
     fi
     set --
-    command -v codex >/dev/null || set -- "$@" '@openai/codex'
-    command -v gemini >/dev/null || set -- "$@" '@google/gemini-cli'
+    ensure_agent codex --cask codex || set -- "$@" '@openai/codex'
+    ensure_agent gemini --formula gemini-cli || set -- "$@" '@google/gemini-cli'
     if [ "$#" -gt 0 ] || [ -d "$HOME/.local/lib/node_modules/@google/gemini-cli" ] || [ -d "$HOME/.local/lib/node_modules/@openai/codex" ]; then
         ensure_node
     fi
@@ -175,6 +198,14 @@ install_paths() {
         *) startup="$HOME/.profile" ;;
     esac
     if ! grep -Fqx "$line" "$startup" 2>/dev/null; then printf '\n%s\n' "$line" >> "$startup"; fi
+    if [ -n "$brew_bin" ]; then
+        if [ "$shell_name" = fish ]; then
+            line="fish_add_path --path --append $brew_bin"
+        else
+            line="export PATH=\"\$PATH:$brew_bin\""
+        fi
+        if ! grep -Fqx "$line" "$startup" 2>/dev/null; then printf '\n%s\n' "$line" >> "$startup"; fi
+    fi
     local marker="$HOME/.local/share/crit/node-path" node_path=''
     if [ -f "$marker" ]; then
         IFS= read -r node_path < "$marker" || :

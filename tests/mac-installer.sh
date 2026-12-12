@@ -19,6 +19,10 @@ for arg; do
             [ "${CRIT_TEST_LEGACY_ONLY:-0}" = 1 ] || exit 22
             url=$arg; assets=$CRIT_TEST_ASSETS ;;
         https://nodejs.org/dist/*) url=$arg; assets=${CRIT_TEST_NODE_ASSETS:?} ;;
+        https://opencode.ai/v2/install|https://omp.sh/install|https://claude.ai/install.sh)
+            echo "$arg" >> "$CRIT_TEST_REQUESTS"
+            cp "${CRIT_TEST_AGENT_ASSETS:?}/${arg#https://}" "${!#}"
+            exit ;;
     esac
 done
 [ -n "${url:-}" ] || exit 94
@@ -50,6 +54,57 @@ fresh_login() {
     export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state" XDG_DATA_HOME="$HOME/.local/share" ZDOTDIR="$HOME"
     mkdir -p "$HOME"
 }
+
+# Limit PATH to the test prefix and macOS tools. Never install packages on the runner.
+for mode in brew fallback work; do (
+    fresh_login "$mode agents" /bin/zsh
+    export PATH="$HOME/brew/bin:$root/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export CRIT_TEST_MODE=$mode
+    mkdir -p "$HOME/brew/bin"
+    cat > "$HOME/brew/bin/brew" <<'EOF'
+#!/bin/bash
+set -eu
+case "$*" in
+    --prefix|--repository) echo "$HOME/brew"; exit ;;
+    'install --formula opencode') program=opencode ;;
+    'install --formula can1357/tap/omp') program=omp ;;
+    'install --cask claude-code') program=claude ;;
+    'install --cask codex') program=codex ;;
+    'install --formula gemini-cli') program=gemini ;;
+    *) exit 91 ;;
+esac
+echo "$program" >> "$HOME/installs"
+[ "$CRIT_TEST_MODE" != fallback ] || exit 2
+ln -s /usr/bin/true "$HOME/brew/bin/$program"
+EOF
+    chmod +x "$HOME/brew/bin/brew"
+    if [ "$mode" = fallback ]; then
+        export CRIT_TEST_AGENT_ASSETS="$HOME/native"
+        mkdir -p "$HOME/native/opencode.ai/v2" "$HOME/native/omp.sh" "$HOME/native/claude.ai"
+        cat > "$HOME/native/opencode.ai/v2/install" <<'EOF'
+test "$1" = --no-modify-path || exit 1
+mkdir -p "$HOME/.opencode/bin"
+ln -s /usr/bin/true "$HOME/.opencode/bin/opencode"
+EOF
+        echo 'test "$1" = --binary && ln -s /usr/bin/true "$PI_INSTALL_DIR/omp"' > "$HOME/native/omp.sh/install"
+        echo 'ln -s /usr/bin/true "$HOME/.local/bin/claude"' > "$HOME/native/claude.ai/install.sh"
+        ln -s /usr/bin/true "$HOME/brew/bin/node"
+        cat > "$HOME/brew/bin/npm" <<'EOF'
+#!/bin/bash
+set -eu
+[ "$*" = "install --global --prefix $HOME/.local @openai/codex @google/gemini-cli" ]
+for agent in codex gemini; do ln -s /usr/bin/true "$HOME/.local/bin/$agent"; done
+EOF
+        chmod +x "$HOME/brew/bin/npm"
+    fi
+    profile=personal
+    [ "$mode" != work ] || profile=work
+    bash "$repo/scripts/setup-mac.sh" "$profile" --local
+    bash "$repo/scripts/setup-mac.sh" "$profile" --local
+    expected=opencode
+    [ "$profile" = work ] || expected=$'opencode\nomp\nclaude\ncodex\ngemini'
+    test "$(cat "$HOME/installs")" = "$expected"
+); done
 
 for startup in .bash_profile .bash_login .profile; do (
     fresh_login "$startup login" /bin/bash
@@ -157,4 +212,4 @@ EOF
     bash "$repo/scripts/setup-mac.sh" personal desktop --skip-agents
     test -f "$CRIT_TEST_SSH/enrolled"
 )
-echo 'Mac installer passed for profile isolation, login PATH, Node recovery and personal SSH enrollment.'
+echo 'Mac installer passed for Homebrew, native fallbacks, profile isolation, login PATH, Node recovery and personal SSH enrollment.'

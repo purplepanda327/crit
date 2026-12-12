@@ -22,7 +22,7 @@ In settings, enable the agent CLIs installed in this environment. Crit supports 
 
 Each workspace launch or reconnect checks all five agent CLIs on `PATH`, including those disabled in the profile. Shells and the project picker open while checks run. Crit waits only for the agents it needs to start or restore. Overlapping launches share checks. Existing chats keep running. Open a new tab to use an updated CLI.
 
-When OMP has `update.auto` enabled, OMP handles its own installation. For Homebrew installations of Codex, Claude and Gemini, Crit uses `brew outdated` so Homebrew can refresh its catalog on its normal schedule. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Failures and manual upgrade notices go to a private log. Run `crit artifacts` to see its location.
+For all five Homebrew agents, Crit uses `brew outdated` and upgrades the formula or cask that owns the command. Homebrew refreshes its catalog on its normal schedule. Outside Homebrew, OMP handles its own installation when `update.auto` is enabled. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Failures and manual upgrade notices go to a private log. Run `crit artifacts` to see its location.
 
 Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.
 

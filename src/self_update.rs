@@ -613,10 +613,38 @@ pub(crate) fn use_cached() {
     }
 }
 
+fn should_check() -> bool {
+    enabled() && env::var(CHECKED_PID).ok().and_then(|s| s.parse().ok()) != Some(std::process::id())
+}
+
+/// A source installation with no verified release yet can still acquire
+/// its first published build and dispatch to it on the same launch.
+pub(crate) fn bootstrap() {
+    if running_release().is_none() {
+        on_open();
+    }
+}
+
+/// The launcher already selected the newest verified executable. Refresh
+/// the cache for the next window without replacing a live UI or its helpers.
+pub(crate) fn refresh() -> Option<std::thread::JoinHandle<()>> {
+    if !should_check() {
+        return None;
+    }
+    let target = target()?;
+    let running = running_release()?.build;
+    std::thread::Builder::new()
+        .name("crit-release".into())
+        .spawn(move || {
+            if let Ok(cache) = cache_directory(true) {
+                let _ = fetch(&cache, target, running);
+            }
+        })
+        .ok()
+}
+
 pub(crate) fn on_open() {
-    if !enabled()
-        || env::var(CHECKED_PID).ok().and_then(|s| s.parse().ok()) == Some(std::process::id())
-    {
+    if !should_check() {
         return;
     }
     if let Some(target) = target()

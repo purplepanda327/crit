@@ -341,31 +341,33 @@ AGENT RUNTIME
   merges that setting with cli.json and other inherited terminal preferences.
 
 UPDATES
-  Opening a Crit window checks GitHub for the latest published build from main.
-  Crit verifies the download, saves it in your user cache and opens that build.
-  Offline launches use the last available build. Run crit --version to see it.
+  Crit opens the newest verified build on your machine. It checks GitHub in
+  the background and saves new builds for the next window. A source install
+  can fetch its first release on launch. Run crit --version to see the build.
   Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
 
   Opening or reconnecting to a workspace checks all five agents on PATH,
   including agents hidden in this profile. Overlapping launches in the same
-  profile share a check. Crit waits for updates before opening or restoring
-  panes. Running sessions keep their processes. Missing tools and project
-  dependencies in node_modules/.bin are skipped.
+  profile share a check. Shells and the project picker open while checks run.
+  Crit waits for the agents it is opening or restoring. Existing sessions
+  keep running. Missing tools and project-local node_modules/.bin are skipped.
 
-  Crit runs omp update and claude update for their native installations.
+  OMP handles its own installs when update.auto is enabled. Otherwise Crit
+  runs omp update. Native Claude installations use claude update.
   Stable global npm installs of Codex and Gemini update at their existing
   prefix. Homebrew installs of Claude, Gemini and Codex use their own brew
   and respect pins. Standalone Codex uses codex update. Standalone Gemini
-  and supported Linux system packages of Claude and Gemini get notices.
+  and supported Linux system packages of Claude and Gemini get log entries.
   Crit respects Claude and Gemini settings that disable automatic updates.
 
   For stable OpenCode 2, Crit checks the launcher and platform package
   before running opencode upgrade VERSION for a newer release of the same
   major. This includes the auto policy. Notify and disable policies only
-  report available releases. OPENCODE_DISABLE_AUTOUPDATE=1 skips the check.
+  log available releases. OPENCODE_DISABLE_AUTOUPDATE=1 skips the check.
   Custom and prerelease builds keep their native upgrade check.
   Release metadata requests and version probes have 15 seconds each. Crit
-  reports failures and continues with the installed version.
+  keeps the installed version on failure. Update failures and manual upgrade
+  notices go to a private log. Run crit artifacts to see its location.
   Esc quits the startup screen and leaves the saved workspace untouched.
   Installers already running can finish. Reopening Crit waits for them.
   Crit's watchdog stops an installer after 10 minutes and gives it another
@@ -607,8 +609,8 @@ fn run() -> Result<()> {
             .is_some_and(|bin| std::env::args_os().next().as_ref() == Some(&bin));
     let frontend = first == Some(FRONTEND_ARG);
     if frontend {
-        // The persistent workspace launcher already checked online. Select the cached build after
-        // the server starts its child.
+        // The server can keep an older launcher. Select the newest verified
+        // build when its frontend actually starts.
         self_update::use_frontend_cache();
     } else if !first.is_some_and(|arg| arg.starts_with("__")) && !window_check {
         self_update::use_cached();
@@ -774,7 +776,7 @@ fn run() -> Result<()> {
                 outer_keys::OuterKeys::None
             };
             if interactive {
-                self_update::on_open();
+                self_update::bootstrap();
                 let mode = if attach {
                     attached::OpenMode::Attach
                 } else if resume {

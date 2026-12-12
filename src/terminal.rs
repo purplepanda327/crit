@@ -360,6 +360,9 @@ impl Session {
         let mut supervised = vec!["__pane".into(), "--parent".into(), window.to_string()];
         #[cfg(target_os = "linux")]
         supervised.extend(["--parent-start".into(), process_start(window)?.to_string()]);
+        if Agent::from_kind(kind).is_some_and(|agent| agent != Agent::Shell) {
+            supervised.extend(["--agent".into(), kind.to_owned()]);
+        }
         supervised.extend(["--".into(), program]);
         supervised.extend(args);
         #[cfg(test)]
@@ -1934,6 +1937,12 @@ fn pane_arguments(args: &[OsString]) -> Result<(u32, Option<u64>, &[OsString])> 
                     .context("invalid parent PID")?
                     .parse::<u32>()?,
             );
+        } else if option == "--agent" {
+            let agent = value
+                .to_str()
+                .and_then(Agent::from_kind)
+                .context("invalid pane agent")?;
+            crate::updates::wait_for_agent(agent)?;
         } else if option == "--parent-start" {
             start = Some(
                 value

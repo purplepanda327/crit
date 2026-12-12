@@ -1139,8 +1139,9 @@ pub fn artifacts(folder: &Path) -> Result<String> {
     );
     let _ = writeln!(
         out,
-        "Agent integrations\n  {}\n  Installed hooks, not project files.\n",
-        crate::integration::assets_directory()?.display()
+        "Agent integrations\n  {}\n  Installed hooks, not project files.\n\nAgent update log\n  {}\n  Failures and manual upgrades from the latest check.\n",
+        crate::integration::assets_directory()?.display(),
+        state.join("agent-updates/last.log").display()
     );
     if let Ok(repository) = worktree::discover(&folder) {
         out.push_str("Source checkouts (never scratch-cleaned)\n");

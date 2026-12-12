@@ -11,8 +11,8 @@ use std::{
     env,
     ffi::{CString, OsStr},
     fs::{self, File, TryLockError},
-    io::{self, Read, Seek, SeekFrom},
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ExitStatus, Stdio},
     sync::{Arc, mpsc},
@@ -66,14 +66,22 @@ impl UpdateLease {
     }
 
     fn native(&self, path: &Path, arguments: &[&str]) -> Result<Check> {
-        let writer = installer::writer(path);
+        let _writer = installer::writer(path);
+        // A brief DNS failure during the initial lookup is safe to retry.
+        // Never replay a partial installation or double a long network wait.
         let mut process = self.install(path, arguments)?;
-        if writer.is_some() {
-            process.wait()?;
-            Ok(Check::Ready)
-        } else {
-            Ok(Check::Running(process))
+        if let Err(error) = process.wait() {
+            if matches!(&error, Failure::Error(detail)
+                if detail.contains("Failed to check for updates:") && dns_failure(detail))
+                && process.started.elapsed() < Duration::from_secs(1)
+            {
+                std::thread::sleep(Duration::from_millis(120));
+                self.install(path, arguments)?.wait()?;
+            } else {
+                return Err(error.into());
+            }
         }
+        Ok(Check::Ready)
     }
 
     #[cfg(test)]
@@ -114,6 +122,15 @@ impl std::fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+fn dns_failure(detail: &str) -> bool {
+    detail
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|code| code == "EAI_AGAIN")
+        || detail
+            .to_ascii_lowercase()
+            .contains("temporary failure in name resolution")
+}
 
 impl UpdateProcess {
     /// Installers get their own watchdog, which outlives the Crit window.
@@ -228,16 +245,6 @@ impl UpdateProcess {
         Ok(message)
     }
 
-    /// `None` while the updater runs; its outcome once it has exited.
-    fn poll(&mut self) -> Option<Result<(), Failure>> {
-        let status = match self.child.try_wait() {
-            Ok(None) => return None,
-            Ok(Some(status)) => status,
-            Err(error) => return Some(Err(Failure::Error(error.to_string()))),
-        };
-        Some(self.outcome(status))
-    }
-
     fn wait(&mut self) -> Result<(), Failure> {
         let status = self
             .child
@@ -266,7 +273,6 @@ impl UpdateProcess {
 }
 
 enum Check {
-    Running(UpdateProcess),
     Ready,
     Available(String),
 }
@@ -275,13 +281,31 @@ enum Check {
 /// installer; its separate watchdog still holds it to the deadline.
 #[derive(Default)]
 pub struct Checks {
-    pending: Option<mpsc::Receiver<(&'static str, Result<Check, String>)>>,
-    updaters: Vec<(String, Result<UpdateProcess, String>)>,
+    pending: Option<mpsc::Receiver<UpdateResult>>,
+    active: Vec<&'static str>,
     // Independent of workspace ownership. Two simultaneous launches share one pass.
     lease: Option<Arc<File>>,
 }
 
-type UpdateSender = mpsc::Sender<(&'static str, Result<Check, String>)>;
+type UpdateResult = (&'static str, Result<Check, Failure>);
+type UpdateSender = mpsc::Sender<UpdateResult>;
+
+/// A pane opened while the rest of the launch checks run can wait for its
+/// own executable in the pane process, without blocking keyboard input.
+pub(crate) fn wait_for_agent(agent: Agent) -> Result<()> {
+    let Ok(state) = restore::state_directory() else {
+        return Ok(());
+    };
+    let path = state.join("agent-updates").join(agent.as_str());
+    if let Ok(file) = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        file.lock_shared()?;
+    }
+    Ok(())
+}
 
 /// Launcher preferences govern starting chats, not maintaining installed programs.
 pub fn start(project: Option<&Path>) -> Checks {
@@ -291,18 +315,20 @@ pub fn start(project: Option<&Path>) -> Checks {
         ..Checks::default()
     };
     // A concurrent installer may temporarily remove the executable it is replacing.
-    let begin = || -> Result<()> {
+    let mut begin = || -> Result<()> {
         let directory = restore::state_directory()?.join("agent-updates");
         let file = Arc::new(restore::private_directory(&directory)?);
         match file.try_lock() {
             Ok(()) => {
-                if dispatch(&directory, &file, &tx, project, false) {
+                checks.active = dispatch(&directory, &file, &tx, project, false);
+                if !checks.active.is_empty() {
                     checks.lease = Some(file);
                 } else {
                     checks.pending = None;
                 }
             }
             Err(TryLockError::WouldBlock) => {
+                let tx = tx.clone();
                 let project = project.map(Path::to_owned);
                 std::thread::Builder::new()
                     .name("wait-for-agent-updates".into())
@@ -310,7 +336,7 @@ pub fn start(project: Option<&Path>) -> Checks {
                         // Serialize survivors too. Only the first retries probes
                         // interrupted by a window closing before installer startup.
                         if let Err(error) = file.lock() {
-                            let _ = tx.send(("Agent", Err(error.to_string())));
+                            let _ = tx.send(("Agent", Err(Failure::Error(error.to_string()))));
                         } else {
                             dispatch(&directory, &file, &tx, project.as_deref(), true);
                         }
@@ -321,9 +347,10 @@ pub fn start(project: Option<&Path>) -> Checks {
         Ok(())
     };
     if let Err(error) = begin() {
-        checks
-            .updaters
-            .push(("Agent".into(), Err(format!("lock updates: {error:#}"))));
+        let _ = tx.send((
+            "Agent",
+            Err(Failure::Error(format!("lock updates: {error:#}"))),
+        ));
     }
     checks
 }
@@ -334,8 +361,27 @@ fn dispatch(
     tx: &UpdateSender,
     project: Option<&Path>,
     interrupted_only: bool,
-) -> bool {
-    let mut started = false;
+) -> Vec<&'static str> {
+    let mut started = Vec::new();
+    // Keep the latest diagnostics private. Workers can finish after the
+    // launch screen is gone, so logging cannot depend on the UI polling.
+    let log = if interrupted_only {
+        None
+    } else {
+        tempfile::NamedTempFile::new_in(directory)
+            .ok()
+            .and_then(|temp| temp.persist(directory.join("last.log")).ok())
+            .map(Arc::new)
+    };
+    let tx = tx.clone();
+    let report = move |name, result: Result<Check, Failure>| {
+        if let Some(file) = &log
+            && let Some(message) = Checks::message(name, &result)
+        {
+            let _ = (&**file).write_all(format!("{message}\n").as_bytes());
+        }
+        let _ = tx.send((name, result));
+    };
     for agent in Agent::ALL_AGENTS {
         let (name, program) = (agent.label(), agent.as_str());
         let probe = directory.join(format!("{program}.pending"));
@@ -357,66 +403,100 @@ fn dispatch(
                 continue;
             }
             Err(error) => {
-                started = true;
-                let _ = tx.send((name, Err(format!("find {program}: {error}"))));
+                started.push(name);
+                report(
+                    name,
+                    Err(Failure::Error(format!("find {program}: {error}"))),
+                );
                 continue;
             }
         };
-        started = true;
+        started.push(name);
         // The marker contains no user data. Only a probe interrupted by process
         // exit should survive the lease, never a failed or running installer.
         if let Err(error) = File::create_new(&probe)
             && error.kind() != io::ErrorKind::AlreadyExists
         {
-            let _ = tx.send((name, Err(format!("track update: {error}"))));
+            report(name, Err(Failure::Error(format!("track update: {error}"))));
             continue;
         }
+        // Take the lock before returning from dispatch. A user can start this
+        // program from a shell as soon as we hand back the terminal.
+        let guard = match restore::private_directory(&directory.join(program)).and_then(|file| {
+            file.try_lock()?;
+            Ok(file)
+        }) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_file(&probe);
+                report(name, Err(Failure::Error(error.to_string())));
+                continue;
+            }
+        };
         let worker = UpdateLease {
             file: file.clone(),
             probe: Some(probe.clone()),
         };
         let project = project.map(Path::to_owned);
-        let results = tx.clone();
+        let results = report.clone();
         if let Err(error) = std::thread::Builder::new()
             .name(format!("{program}-update"))
             .spawn(move || {
-                let outcome = check_and_update(&worker, agent, &path, project.as_deref())
-                    .map_err(|error| format!("{error:#}"));
+                let outcome =
+                    check_and_update(&worker, agent, &path, project.as_deref()).map_err(|error| {
+                        error
+                            .downcast::<Failure>()
+                            .unwrap_or_else(|error| Failure::Error(format!("{error:#}")))
+                    });
                 worker.probe_finished();
-                let _ = results.send((name, outcome));
+                drop(guard);
+                results(name, outcome);
             })
         {
             let _ = fs::remove_file(&probe);
-            let _ = tx.send((name, Err(error.to_string())));
+            report(name, Err(Failure::Error(error.to_string())));
         }
     }
     started
 }
 
 impl Checks {
-    /// Startup may launch agents only after every version check and installer has finished.
     pub fn is_running(&self) -> bool {
-        self.pending.is_some() || !self.updaters.is_empty()
+        self.pending.is_some()
+    }
+
+    /// Another window may have temporarily removed the executable being
+    /// installed. In that case we do not know which checks are outstanding.
+    pub fn needs(&self, agent: Agent) -> bool {
+        agent != Agent::Shell
+            && self.is_running()
+            && (self.lease.is_none() || self.active.contains(&agent.label()))
     }
 
     #[cfg(test)]
-    /// Starts each of `tools`, held to `deadline`.
-    fn spawn(tools: &[(&str, &str, &str)], deadline: Duration) -> Self {
-        let updaters = tools
-            .iter()
-            .filter_map(|&(name, program, argument)| {
-                let process = match UpdateProcess::spawn(program, argument, deadline) {
-                    Ok(Some(process)) => Ok(process),
-                    // Not installed: nothing to update, nothing to report.
-                    Ok(None) => return None,
-                    Err(error) => Err(format!("{error:#}")),
-                };
-                Some((name.to_owned(), process))
-            })
-            .collect();
+    fn spawn(tools: &[(&'static str, &str, &str)], deadline: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut active = Vec::new();
+        for &(name, program, argument) in tools {
+            let mut process = match UpdateProcess::spawn(program, argument, deadline) {
+                Ok(Some(process)) => process,
+                Ok(None) => continue,
+                Err(error) => {
+                    active.push(name);
+                    tx.send((name, Err(Failure::Error(format!("{error:#}")))))
+                        .unwrap();
+                    continue;
+                }
+            };
+            active.push(name);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send((name, process.wait().map(|()| Check::Ready)));
+            });
+        }
         Self {
-            updaters,
-            pending: None,
+            pending: Some(rx),
+            active,
             lease: None,
         }
     }
@@ -425,43 +505,33 @@ impl Checks {
     pub fn poll(&mut self) -> Vec<String> {
         let mut messages = Vec::new();
         while let Some(pending) = &self.pending {
-            match pending.try_recv() {
-                Ok((name, Ok(Check::Running(process)))) => {
-                    self.updaters.push((name.to_owned(), Ok(process)));
-                }
-                Ok((_, Ok(Check::Available(message)))) => messages.push(message),
-                Ok((_, Ok(Check::Ready))) => {}
-                Ok((name, Err(error))) => {
-                    self.updaters.push((name.to_owned(), Err(error)));
-                }
+            let (name, result) = match pending.try_recv() {
+                Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.lease = None;
+                    break;
+                }
+            };
+            self.active.retain(|&tool| tool != name);
+            if let Some(message) = Self::message(name, &result) {
+                messages.push(message);
             }
         }
-        self.updaters.retain_mut(|(name, process)| {
-            let outcome = match process {
-                Ok(process) => match process.poll() {
-                    None => return true,
-                    Some(outcome) => outcome,
-                },
-                Err(error) => Err(Failure::Error(std::mem::take(error))),
-            };
-            let failure = match outcome {
-                Ok(()) => return false,
-                Err(Failure::TimedOut(deadline)) => {
-                    format!("timed out after {}", in_words(deadline))
-                }
-                Err(Failure::Error(detail)) => format!("failed: {detail}"),
-            };
-            messages.push(format!(
-                "{name} update {failure}. Continuing with the installed version."
-            ));
-            false
-        });
-        if !self.is_running() {
-            self.lease = None;
-        }
         messages
+    }
+
+    fn message(name: &str, result: &Result<Check, Failure>) -> Option<String> {
+        let failure = match result {
+            Ok(Check::Ready) => return None,
+            Ok(Check::Available(message)) => return Some(message.clone()),
+            Err(Failure::TimedOut(deadline)) => format!("timed out after {}", in_words(*deadline)),
+            Err(Failure::Error(detail)) => format!("failed: {detail}"),
+        };
+        Some(format!(
+            "{name} update {failure}. Continuing with the installed version."
+        ))
     }
 }
 
@@ -472,8 +542,19 @@ fn check_and_update(
     project: Option<&Path>,
 ) -> Result<Check> {
     match agent {
-        // The native updater resolves the configured stable/canary channel.
-        Agent::Omp => lease.native(path, &["update"]),
+        Agent::Omp => {
+            // Ask OMP for the effective setting, including profiles and overlays.
+            // Its background installer owns the channel when enabled.
+            let config =
+                UpdateProcess::probe_json(path, &["config", "get", "update.auto", "--json"])?;
+            match config["value"]
+                .as_bool()
+                .context("missing OMP update.auto setting")?
+            {
+                true => Ok(Check::Ready),
+                false => lease.native(path, &["update"]),
+            }
+        }
         Agent::Codex => codex::check(lease, path),
         Agent::Claude | Agent::Gemini => policy::check_managed(lease, agent, path, project),
         Agent::OpenCode => check_opencode(lease, path, policy::opencode()?, release_json),
@@ -754,7 +835,8 @@ echo claude >> "$HOME/calls"
             script(
                 bin.join(name),
                 &format!(
-                    r#"[ "$*" = update ]
+                    r#"if [ "$*" = 'config get update.auto --json' ]; then echo '{{"value":false}}'; exit 0; fi
+[ "$*" = update ]
 echo {name} >> "$HOME/calls""#
                 ),
             );
@@ -927,7 +1009,7 @@ esac
             ("Not on PATH", "crit-test-tool-not-on-path", "update"),
         ];
         let mut checks = Checks::spawn(&tools, UPDATE_DEADLINE);
-        assert!(checks.updaters.is_empty());
+        assert!(checks.active.is_empty());
         assert!(checks.poll().is_empty());
     }
 
@@ -945,7 +1027,7 @@ esac
             ("Locked", locked.to_str().unwrap(), "update"),
         ];
         let mut checks = Checks::spawn(&tools, UPDATE_DEADLINE);
-        assert_eq!(checks.updaters.len(), tools.len());
+        assert_eq!(checks.active.len(), tools.len());
         let errors = finish(&mut checks);
         assert_eq!(errors.len(), 2);
         assert!(
@@ -1045,7 +1127,7 @@ exit 9"#,
             ("Quick", "true", "update"),
         ];
         let mut checks = Checks::spawn(&tools, Duration::from_secs(1));
-        assert_eq!(checks.updaters.len(), 2);
+        assert_eq!(checks.active.len(), 2);
         assert_eq!(
             finish(&mut checks),
             ["Hanging update timed out after 1 second. Continuing with the installed version."]

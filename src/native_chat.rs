@@ -376,6 +376,7 @@ pub fn shell_agent(args: &[std::ffi::OsString]) -> Result<()> {
     let agent = Agent::from_kind(name)
         .filter(|agent| *agent != Agent::Shell)
         .context("unknown shell launcher")?;
+    crate::updates::wait_for_agent(agent)?;
     let launcher = fs::metadata(wrapper)?;
     let path = env::var_os("PATH").unwrap_or_default();
     // Match by inode even when PATH names the shim's directory via a symlink.

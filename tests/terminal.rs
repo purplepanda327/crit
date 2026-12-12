@@ -1479,6 +1479,7 @@ fn selected_tab_emphasizes_the_complete_session_label() {
         let agent = r#"#!/bin/sh
 case "$1" in
     --version) echo "codex-cli 0.0.0-test"; exit 0;;
+    config) echo '{"value":true}'; exit 0;;
     update) exit 0;;
     usage) echo "[]"; exit 0;;
     features) exit 0;;
@@ -1912,35 +1913,129 @@ fn startup_recovery_warning_blocks_input_until_dismissed_and_preserves_snapshot(
     );
 }
 
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "missing {}", path.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn updater_error_requires_enter_before_shell_input_resumes() {
-    let home = tempfile::tempdir().unwrap();
-    let home_path = home.path().canonicalize().unwrap();
+fn updater_failures_and_dns_retries_never_interrupt_shell_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    std::fs::create_dir(home.join(".gemini")).unwrap();
+    std::fs::write(home.join(".gemini/settings.json"), "{bad").unwrap();
+    let failed = "#!/bin/sh\necho refused >&2\nexit 1\n";
+    let omp = r#"#!/bin/sh
+case "$1" in
+  config) echo '{"value":false}' ;;
+  update)
+    echo update >> "$HOME/attempts"
+    echo "Current version: 19.5.1"
+    echo "Failed to check for updates: getaddrinfo EAI_AGAIN build.stencil.so" >&2
+    exit 1 ;;
+esac
+"#;
     let mut crit = Crit::start(
-        &home_path,
-        &home_path,
+        home,
+        home,
         &["--fresh", "--agent", "shell"],
-        &[("opencode", "#!/bin/sh\necho refused >&2\nexit 1\n")],
+        &[
+            ("opencode", failed),
+            ("codex", failed),
+            ("claude", failed),
+            ("gemini", failed),
+            ("omp", omp),
+        ],
     );
-    crit.drive(b"", |screen| {
-        screen.contains("OpenCode update failed")
-            && screen.contains("Enter")
-            && screen.contains("Esc")
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    let log = home.join(".local/state/crit/agent-updates/last.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("EAI_AGAIN")
+            && ["OMP", "OpenCode", "Codex CLI", "Claude Code", "Gemini CLI"]
+                .iter()
+                .all(|name| text.contains(&format!("{name} update failed")))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.join("attempts")).unwrap(),
+        "update\nupdate\n"
+    );
+    crit.drive(b"printf 'first-%s\\n' command\r", |s| {
+        s.contains("first-command")
     });
-    let blocked = home_path.join("blocked-input");
-    let command = format!("printf blocked > '{}'\r", blocked.display());
-    crit.writer.write_all(command.as_bytes()).unwrap();
+    assert!(!crit.screen.screen().contents().contains("Enter dismiss"));
+}
+
+#[test]
+fn omp_auto_install_owns_updates_and_does_not_wait_for_other_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = r#"#!/bin/sh
+case "$*" in
+  'config get update.auto --json') echo '{"key":"update.auto","value":true}'; exit 0 ;;
+  update) : > "$HOME/duplicate"; exit 1 ;;
+esac
+echo "omp-window-ready"
+exec /bin/sleep 30
+"#;
+    let other = r#"#!/bin/sh
+: > "$HOME/other-started"
+while [ ! -e "$HOME/go" ]; do /bin/sleep 0.02; done
+echo refused >&2
+exit 1
+"#;
+    let mut crit = Crit::start(
+        home,
+        home,
+        &["--fresh", "--agent", "omp"],
+        &[("omp", omp), ("claude", other)],
+    );
+    wait_for_file(&home.join("other-started"));
+    crit.drive(b"", |s| s.contains("omp-window-ready"));
+    std::fs::write(home.join("go"), "").unwrap();
+    assert!(!home.join("duplicate").exists());
+}
+
+#[test]
+fn shell_works_during_an_install_but_its_agent_launcher_waits() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let omp = r#"#!/bin/sh
+case "$1" in
+  config) echo '{"value":false}' ;;
+  update)
+    : > "$HOME/updating"
+    while [ ! -e "$HOME/go" ]; do /bin/sleep 0.02; done
+    : > "$HOME/updated" ;;
+  *)
+    [ -e "$HOME/updated" ] || : > "$HOME/early"
+    echo "updated-agent-ready" ;;
+esac
+"#;
+    let mut crit = Crit::start(
+        home,
+        home,
+        &["--fresh", "--agent", "shell"],
+        &[("omp", omp)],
+    );
+    wait_for_file(&home.join("updating"));
+    crit.drive(b"", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"printf 'usable-%s\\n' now\r", |s| s.contains("usable-now"));
+    crit.writer.write_all(b"omp --version\r").unwrap();
     crit.writer.flush().unwrap();
     crit.settle();
-    assert!(
-        !blocked.exists(),
-        "error dialog forwarded input to the shell"
-    );
-    crit.drive(b"\r", |screen| !screen.contains("OpenCode update failed"));
-    crit.drive(b"printf 'update-%s\\n' dismissed\r", |screen| {
-        screen.contains("update-dismissed")
-    });
-    assert!(!blocked.exists(), "dismissal replayed blocked input");
+    std::fs::write(home.join("go"), "").unwrap();
+    crit.drive(b"", |s| s.contains("updated-agent-ready"));
+    assert!(!home.join("early").exists());
 }
 
 #[test]
@@ -2003,7 +2098,7 @@ fn slash_settings_applies_to_new_tabs_without_an_omp_agent() {
         &["--fresh", "--agent", "shell"],
         &[(
             "omp",
-            "#!/bin/sh\n[ \"$1\" = update ] && exit 0\n: > \"$HOME/omp-started\"\nexit 1\n",
+            "#!/bin/sh\n[ \"$1\" = config ] && exit 1\n[ \"$1\" = update ] && exit 0\n: > \"$HOME/omp-started\"\nexit 1\n",
         )],
     );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
@@ -2059,6 +2154,7 @@ fn reconnect_checks_installed_agents_even_in_a_shell_only_profile() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("settings.json"), r#"{"enabled":[]}"#).unwrap();
     let omp = r#"#!/bin/sh
+if [ "$1" = config ]; then echo '{"value":false}'; exit 0; fi
 [ "$*" = update ] || exit 1
 /bin/sleep 0.05
 echo updated >> "$HOME/updated"
@@ -2097,7 +2193,7 @@ esac
         &[("opencode", opencode)],
     );
     let checking = |s: &str| s.contains("Checking for updates...");
-    first.drive(b"", checking);
+    first.drive(b"", |s| s.contains("CRIT_TEST>"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !home.join("probing").exists() {
         assert!(Instant::now() < deadline, "probe never started");
@@ -2120,6 +2216,7 @@ esac
 fn relaunch_waits_for_an_install_that_outlived_its_window() {
     let omp = r#"#!/bin/sh
 set -eu
+if [ "$1" = config ]; then echo '{"value":false}'; exit 0; fi
 [ "$*" = update ]
 [ ! -d /dev/fd/0 ] || exit 2
 echo started >> "$HOME/installs"
@@ -2136,7 +2233,7 @@ echo done >> "$HOME/installs"
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let installs = home.join("installs");
-        let args = ["--fresh", "--agent", "shell"];
+        let args = ["--fresh", "--agent", "omp"];
         let checking = |s: &str| s.contains("Checking for updates...");
         let mut first = Crit::start(home, home, &args, &[("omp", omp)]);
         first.drive(b"", checking);
@@ -2201,7 +2298,7 @@ esac
         &[("opencode", probe)],
     );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
-    assert!(home.path().join("check-ran").is_file());
+    wait_for_file(&home.path().join("check-ran"));
 }
 
 #[test]
@@ -2209,6 +2306,7 @@ fn fresh_and_restored_panes_use_each_agents_update_policy() {
     use std::os::unix::fs::PermissionsExt;
     let old = r#"#!/bin/sh
 case "$1" in
+  config) echo '{"value":false}'; exit 0;;
   --version) echo 2.0.0-test; exit 0;;
   api) printf '{"data":[],"cursor":{"next":null}}'; exit 0;;
   update|upgrade)
@@ -2507,6 +2605,7 @@ fn restored_omp_panes_open_an_initialized_store() {
     );
     let omp = r#"#!/bin/sh
 case "$1" in
+  config) echo '{"value":true}'; exit 0;;
   update) exit 0;;
   usage)
     /bin/sleep 0.1
@@ -2742,6 +2841,7 @@ exec /bin/sleep 30
 "#;
     let disabled = r#"#!/bin/sh
 case "$1" in
+    config) echo '{"value":false}' ;;
     --version) echo 2.0.0-test ;;
     update|upgrade) : > "$0.updated" ;;
     *) echo "$0 $*" >> "$HOME/disabled-ran"; exit 1 ;;
@@ -2807,8 +2907,8 @@ esac
             folder.to_str().unwrap()
         );
         assert!(!path.join("disabled-ran").exists());
-        assert!(path.join("bin/omp.updated").exists());
-        assert!(path.join("bin/opencode.updated").exists());
+        wait_for_file(&path.join("bin/omp.updated"));
+        wait_for_file(&path.join("bin/opencode.updated"));
     }
 }
 

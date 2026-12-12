@@ -35,16 +35,16 @@ fn tmux(label: &str) -> Command {
 /// update the executables used by future launches. A Rex client is already
 /// registered here, so a detach must be able to cancel the wait.
 fn on_reconnect(listener: Option<&viewer::Listener>) -> Result<bool> {
+    let release = crate::self_update::refresh();
     let mut checks = crate::updates::start(None);
+    let started = std::time::Instant::now();
     let mut announced = false;
     loop {
-        for message in checks.poll() {
-            eprintln!("crit: {message}");
-        }
-        if !checks.is_running() {
+        checks.poll();
+        if !checks.is_running() && release.as_ref().is_none_or(|job| job.is_finished()) {
             return Ok(true);
         }
-        if !announced {
+        if !announced && started.elapsed() >= Duration::from_millis(160) {
             eprintln!("Checking for updates...");
             announced = true;
         }

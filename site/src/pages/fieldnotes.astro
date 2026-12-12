@@ -274,7 +274,7 @@ const boundaries = [
 const guide = [
   {
     q: 'Which tools does Crit launch?',
-    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Crit installs supported upgrades automatically, respects update restrictions and reports upgrades that require a manual install. Release metadata requests honor environment proxies and NO_PROXY. If an update fails, startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
+    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Shells open while checks run. Crit respects update restrictions and lets OMP handle its own automatic installs. Release metadata requests honor environment proxies and NO_PROXY. Failures and manual upgrade notices go to a private log listed by crit artifacts. Esc quits the startup screen without replacing the saved workspace.',
   },
   {
     q: 'Which agents run in YOLO mode?',

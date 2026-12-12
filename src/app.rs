@@ -6315,13 +6315,15 @@ fn draw_frame(
     Ok(())
 }
 
-/// Keeps startup responsive while updates finish, before any restored or fresh agent is spawned.
+/// Wait only for agents the window is about to open. Other checks continue
+/// while the user works, including in the initial shell or project picker.
 /// Quitting leaves an installer alone, held to its existing process deadline.
 fn finish_startup_updates(
     terminal: &mut Terminal<CrosstermBackend<FrameWriter>>,
     output: &FrameWriter,
     rx: &mpsc::Receiver<Event>,
-    mut checks: updates::Checks,
+    checks: &mut updates::Checks,
+    needed: &[AgentKind],
     warnings: &mut Vec<String>,
     window_focused: &mut bool,
 ) -> Result<bool> {
@@ -6329,12 +6331,13 @@ fn finish_startup_updates(
     let started = Instant::now();
     let mut drawn_step = None;
     loop {
-        warnings.extend(checks.poll());
-        if !checks.is_running() {
+        checks.poll();
+        if !needed.iter().any(|&agent| checks.needs(agent)) {
             return Ok(true);
         }
         let step = (started.elapsed().as_millis() / u128::from(FRAME_MS)) as u64;
-        if drawn_step != Some(step) {
+        // Avoid flashing a progress screen for fast local probes.
+        if step >= 2 && drawn_step != Some(step) {
             if !draw_current_frame(terminal, output, |frame, _| {
                 ui::draw_startup_updates(frame, (step % 24) as usize);
             })? {
@@ -6343,7 +6346,10 @@ fn finish_startup_updates(
             drawn_step = Some(step);
         }
         let next_frame = Duration::from_millis((step + 1) * FRAME_MS);
-        match rx.recv_timeout(next_frame.saturating_sub(started.elapsed())) {
+        let wait = next_frame
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(12));
+        match rx.recv_timeout(wait) {
             Ok(Event::Shutdown | Event::DrainOnShutdown)
             | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
             Ok(Event::Input(crossterm::event::Event::Key(key)))
@@ -7201,8 +7207,8 @@ pub fn run(
     let sandbox = Sandbox::open(&mut warnings);
     if let Some(sandbox) = &sandbox {
         for name in ["TMPDIR", "TMP", "TEMP"] {
-            // SAFETY: no other thread exists yet, as `start_worker` below starts the first, so
-            // nothing reads the environment while it changes. Every helper Crit runs (the
+            // SAFETY: no worker or input thread has started yet, so nothing reads
+            // the environment while it changes. Every helper Crit runs (the
             // updaters, Ask Crit's `omp --print`, Git, Docker) then keeps its temp files in the
             // sandbox too.
             unsafe { std::env::set_var(name, sandbox.root()) };
@@ -7212,6 +7218,7 @@ pub fn run(
     if let Some(publisher) = &desktop {
         publisher.start_input(tx.clone())?;
     }
+    let _release = crate::self_update::refresh();
     let jobs = start_worker(tx.clone(), sandbox.clone())?;
     let (_guard, signal_handle) = start_terminal_input(tx.clone(), outer_keys.clone())?;
     let output = FrameWriter::default();
@@ -7237,19 +7244,8 @@ pub fn run(
             None
         }
     };
-    // Updates must finish before restoration or direct launch opens an agent executable.
+    let mut agent_updates = updates::start(Some(path));
     let mut window_focused = true;
-    if !finish_startup_updates(
-        &mut terminal,
-        &output,
-        &rx,
-        updates::start(Some(path)),
-        &mut warnings,
-        &mut window_focused,
-    )? {
-        signal_handle.close();
-        return Ok(());
-    }
     let snapshot = if fresh {
         None
     } else {
@@ -7265,6 +7261,45 @@ pub fn run(
             }
         }
     };
+    let initial = if snapshot.is_none() {
+        initial_project(path, direct_start, restore_mode, recovering)
+    } else {
+        None
+    };
+    let mut needed = Vec::new();
+    if let Some(saved) = &snapshot {
+        for session in saved
+            .projects
+            .iter()
+            .flat_map(|project| &project.workspaces)
+            .flat_map(|workspace| &workspace.sessions)
+        {
+            if let Some(agent) = AgentKind::from_kind(&session.kind)
+                && settings.allows(agent)
+                && !needed.contains(&agent)
+            {
+                needed.push(agent);
+            }
+        }
+    }
+    if direct_start || matches!(initial, Some(Ok((_, false)))) {
+        needed.push(agent.unwrap_or_else(|| settings.default_agent()));
+    }
+    if !finish_startup_updates(
+        &mut terminal,
+        &output,
+        &rx,
+        &mut agent_updates,
+        &needed,
+        &mut warnings,
+        &mut window_focused,
+    )? {
+        signal_handle.close();
+        return Ok(());
+    }
+    // Each worker retains the lease until its updater exits. No result can
+    // interrupt input in a picker or a live pane.
+    drop(agent_updates);
     let background_agents = prefer_background
         || snapshot
             .as_ref()
@@ -7336,7 +7371,12 @@ pub fn run(
     let (project, saved_projects, start_shell) = if let Some((project, saved)) = restored {
         (project, saved, false)
     } else {
-        let selection = match initial_project(path, direct_start, restore_mode, recovering) {
+        let initial = if snapshot.is_some() {
+            initial_project(path, direct_start, restore_mode, recovering)
+        } else {
+            initial
+        };
+        let selection = match initial {
             Some(Ok(selection)) => Ok(Some(selection)),
             result => {
                 warnings.extend(

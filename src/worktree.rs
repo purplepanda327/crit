@@ -166,10 +166,23 @@ fn checkout_root(path: &Path) -> Result<Option<PathBuf>> {
 // A one-shot, bounded search keeps the launcher responsive without indexing
 // dependency trees or following directory symlinks outside this profile's projects folder.
 pub fn projects(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    scan_projects(root, home, 32_768)
+    projects_while(root, home, || true)
 }
 
-fn scan_projects(root: &Path, _home: Option<&Path>, mut remaining: usize) -> Vec<PathBuf> {
+pub(crate) fn projects_while(
+    root: &Path,
+    home: Option<&Path>,
+    keep_going: impl FnMut() -> bool,
+) -> Vec<PathBuf> {
+    scan_projects(root, home, 32_768, keep_going)
+}
+
+fn scan_projects(
+    root: &Path,
+    _home: Option<&Path>,
+    mut remaining: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Vec<PathBuf> {
     let Ok(root) = fs::canonicalize(root) else {
         return Vec::new();
     };
@@ -179,6 +192,9 @@ fn scan_projects(root: &Path, _home: Option<&Path>, mut remaining: usize) -> Vec
     let mut pending = VecDeque::from([(root, 0)]);
     let mut queued = 1;
     while let Some((directory, depth)) = pending.pop_front() {
+        if !keep_going() {
+            return Vec::new();
+        }
         // A stale .git marker must not hide every project beneath this folder.
         if directory.join(".git").exists()
             && git(&directory)
@@ -1121,7 +1137,8 @@ mod tests {
             expected.push(folder);
         }
         expected.sort();
-        assert_eq!(scan_projects(&root, None, 3), expected);
+        assert_eq!(scan_projects(&root, None, 3, || true), expected);
+        assert!(projects_while(&root, None, || false).is_empty());
     }
 
     #[cfg(target_os = "macos")]

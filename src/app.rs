@@ -159,7 +159,11 @@ impl ProjectPicker {
             base: base.clone(),
         })
         .context("command queue is busy")?;
-        Ok(Self {
+        Ok(Self::empty(base, jobs, request))
+    }
+
+    fn empty(base: PathBuf, jobs: &SyncSender<Job>, request: u64) -> Self {
+        Self {
             base,
             terminal_path: None,
             hosted: None,
@@ -176,7 +180,7 @@ impl ProjectPicker {
             matches: Vec::new(),
             viewport: Cell::new((0, 1)),
             pointer: NewTabPointer::default(),
-        })
+        }
     }
 
     fn set_projects(&mut self, projects: Vec<PathBuf>) -> bool {
@@ -2916,7 +2920,7 @@ impl App {
         }
     }
 
-    /// `fresh_tab` (Home) opens another tab for a plain folder even if it is already open,
+    /// `fresh_tab` opens another tab for a plain folder even if it is already open,
     /// and another session in the tab of a Git checkout, whose id must stay unique.
     fn open_project(
         &mut self,
@@ -5398,10 +5402,16 @@ impl App {
                 }
             }
             Event::Hosting { request, update } => {
+                // Late replies must not clear a mouse press in a newer picker.
+                if request.strong_count() == 0 {
+                    return Ok(false);
+                }
                 let picker = match &mut self.modal {
                     Some(Modal::NewTab(launcher)) => match &mut launcher.step {
                         NewTabStep::Folder(folder) if launcher.opening.is_none() => {
-                            launcher.pointer.invalidate();
+                            if !matches!(update, hosting::Update::Progress(..)) {
+                                launcher.pointer.invalidate();
+                            }
                             folder.as_mut()
                         }
                         _ => return Ok(false),
@@ -5419,7 +5429,9 @@ impl App {
             Event::Projects { request, projects } => {
                 let picker = match &mut self.modal {
                     Some(Modal::NewTab(launcher)) => match &mut launcher.step {
-                        NewTabStep::Folder(picker) if picker.request == request => {
+                        NewTabStep::Folder(picker)
+                            if picker.request == request && picker.source().is_none() =>
+                        {
                             launcher.pointer.invalidate();
                             Some(picker.as_mut())
                         }
@@ -6014,11 +6026,12 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
             // Polls list a repository again only after something Git would list changed.
             let mut listing_cache = worktree::ListingCache::default();
             let searches = project_search::Searches::default();
+            let hosted_listings = hosting::Listings::default();
             while let Ok(job) = rx.recv() {
                 let event = match job {
                     Job::ReadWindowColors => Event::WindowColors(kitty::window_colors()),
                     Job::Hosting(provider, task, request) => {
-                        hosting::start(provider, task, request, &tx);
+                        hosting::start(provider, task, request, &tx, hosted_listings.clone());
                         continue;
                     }
                     Job::Projects { request, base } => {
@@ -8125,6 +8138,63 @@ mod tests {
         assert!(
             matches!(jobs.try_recv().unwrap(), Job::OpenProject { path: picked, .. } if picked == path)
         );
+    }
+
+    #[test]
+    fn late_search_replies_do_not_drop_a_github_click() {
+        use hosting::{Account, Provider, Task, Update};
+        let (mut app, jobs, _events) = interaction_app();
+        app.action(Action::NewTab).unwrap();
+        let key = |app: &mut App, code| {
+            app.modal_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap();
+        };
+        key(&mut app, KeyCode::Char('a'));
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected local search");
+        };
+        key(&mut app, KeyCode::BackTab);
+        let Job::Hosting(Provider::GitLab, Task::List, stale) = jobs.try_recv().unwrap() else {
+            panic!("expected GitLab search");
+        };
+        key(&mut app, KeyCode::BackTab);
+        let Job::Hosting(Provider::GitHub, Task::List, current) = jobs.try_recv().unwrap() else {
+            panic!("expected GitHub search");
+        };
+        app.handle(Event::Hosting {
+            request: current,
+            update: Update::Repositories {
+                account: Account {
+                    user: "alice".into(),
+                    host: "github.com".into(),
+                },
+                names: vec!["alice/app".into()],
+            },
+        })
+        .unwrap();
+        let Some(Modal::NewTab(picker)) = &app.modal else {
+            panic!("expected GitHub picker");
+        };
+        picker
+            .pointer
+            .add(Rect::new(12, 8, 20, 1), NewTabHit::Row(0));
+        app.handle(mouse_event(MouseEventKind::Down(MouseButton::Left), 14, 8))
+            .unwrap();
+        app.handle(Event::Projects {
+            request,
+            projects: vec![],
+        })
+        .unwrap();
+        app.handle(Event::Hosting {
+            request: stale,
+            update: Update::SignIn,
+        })
+        .unwrap();
+        app.handle(mouse_event(MouseEventKind::Up(MouseButton::Left), 14, 8))
+            .unwrap();
+        assert!(matches!(jobs.try_recv(), Ok(Job::Hosting(
+            Provider::GitHub, Task::Open { repository, .. }, _
+        )) if repository == "alice/app"));
     }
 
     #[test]

@@ -2623,7 +2623,9 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
         );
         y += 1;
     }
-    let hint = if rows.len() < picker.row_count() {
+    let hint = if picker.hosted_busy() {
+        Cow::Borrowed("")
+    } else if rows.len() < picker.row_count() {
         Cow::Owned(format!(
             "{}/{}  ↑↓  PgUp/PgDn",
             picker.selected + 1,

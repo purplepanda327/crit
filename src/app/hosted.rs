@@ -5,6 +5,7 @@ pub(super) struct Hosted {
     provider: Provider,
     request: Arc<()>,
     view: View,
+    progress: Option<(&'static str, u64)>,
 }
 
 enum View {
@@ -21,6 +22,13 @@ enum View {
 impl ProjectPicker {
     pub fn source(&self) -> Option<Provider> {
         self.hosted.as_ref().map(|remote| remote.provider)
+    }
+
+    pub fn hosted_busy(&self) -> bool {
+        matches!(
+            self.hosted.as_ref().map(|remote| &remote.view),
+            Some(View::Loading | View::Opening | View::Authorizing { .. })
+        )
     }
 
     pub fn destination(&self) -> Option<&Destination> {
@@ -94,7 +102,7 @@ impl ProjectPicker {
             }
             Some(View::Destination(_)) => "Enter browse",
             Some(View::Error(_)) => "Enter retry",
-            Some(View::Ready(_)) | None => "Enter open",
+            Some(View::Ready(_) | View::Opened(_)) | None => "Enter open",
             _ => "",
         }
     }
@@ -103,6 +111,13 @@ impl ProjectPicker {
         let remote = self.hosted.as_ref()?;
         let label = remote.provider.label();
         Some(match &remote.view {
+            View::Loading | View::Opening if let Some((step, seconds)) = remote.progress => {
+                if seconds == 0 {
+                    vec![format!("{step}…")]
+                } else {
+                    vec![format!("{step}…  {seconds}s")]
+                }
+            }
             View::Loading => vec![format!("Loading {label}…")],
             View::SignIn => vec![
                 format!("Enter to sign in to {label}"),
@@ -123,7 +138,9 @@ impl ProjectPicker {
                 ],
                 None => vec![format!("Signing in to {host}…")],
             },
-            View::Opening | View::Opened(_) => vec!["Opening repository…".into()],
+            View::Opening => vec!["Looking for a local checkout…".into()],
+            View::Opened(_) if self.pending => vec!["Opening project…".into()],
+            View::Opened(_) => vec!["Repository ready".into()],
             View::Error(error) => vec![error.clone()],
             View::Ready(_) if self.projects.is_empty() => {
                 vec!["No repositories for this account".into()]
@@ -177,6 +194,7 @@ impl ProjectPicker {
             request,
             provider,
             view,
+            progress: None,
         }));
         Ok(())
     }
@@ -252,9 +270,19 @@ impl ProjectPicker {
         if !request.ptr_eq(&Arc::downgrade(&remote.request)) {
             return false;
         }
-        self.pointer.invalidate();
-        self.searching = false;
+        if !matches!(update, Update::Progress(..)) {
+            self.pointer.invalidate();
+            self.searching = false;
+        }
         match update {
+            Update::Progress(step, seconds) => {
+                if matches!(remote.view, View::Authorizing { .. }) {
+                    // Stop showing the device code as soon as browser login finishes.
+                    remote.view = View::Loading;
+                    self.searching = true;
+                }
+                remote.progress = Some((step, seconds));
+            }
             Update::SignIn => {
                 self.input.clear();
                 self.submit_after_search = false;

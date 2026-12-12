@@ -145,6 +145,11 @@ impl NewTabPicker {
 
     fn browse_folders(&mut self, jobs: &SyncSender<Job>) -> Result<()> {
         let folder = ProjectPicker::new(self.project_root.clone(), jobs, self.folder_request)?;
+        self.show_folders(folder);
+        Ok(())
+    }
+
+    fn show_folders(&mut self, folder: ProjectPicker) {
         self.selected = self
             .destinations
             .iter()
@@ -152,7 +157,6 @@ impl NewTabPicker {
             .expect("every launcher has a folder destination");
         self.step = NewTabStep::Folder(Box::new(folder));
         self.pointer.invalidate();
-        Ok(())
     }
 
     pub(super) fn paste(&mut self, text: &str, jobs: &SyncSender<Job>) -> Result<bool> {
@@ -183,8 +187,6 @@ impl NewTabPicker {
 
     fn open_path(&mut self, app: &mut App, path: PathBuf, fresh_tab: bool) -> Result<()> {
         let request = app.new_request();
-        // Reopening a folder with the default program should return to the live
-        // session, just like choosing the same checkout in the worktree list.
         app.queue_open_path(request, path, self.explicit_choice(), fresh_tab)?;
         self.opening = Some(request);
         self.pointer.invalidate();
@@ -212,7 +214,12 @@ impl NewTabPicker {
         if matches!(self.step, NewTabStep::Destinations)
             && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         {
-            self.browse_folders(&app.jobs)?;
+            // Going directly to a provider needs no Local discovery.
+            let mut folder =
+                ProjectPicker::empty(self.project_root.clone(), &app.jobs, self.folder_request);
+            folder.change_source(key.code == KeyCode::BackTab)?;
+            self.show_folders(folder);
+            return Ok(Outcome::Stay);
         }
         if matches!(self.step, NewTabStep::Destinations)
             && let KeyCode::Char(c) = key.code
@@ -313,7 +320,10 @@ impl NewTabPicker {
                     self.pointer.invalidate();
                 }
                 if let Some(ProjectSelection::Folder(path)) = choice {
-                    self.open_path(app, path, false)?;
+                    // Hosted New tab reuses the checkout, but needs its own session.
+                    // Local folder selection keeps its existing switch-to-tab behavior.
+                    let fresh_tab = folder.source().is_some();
+                    self.open_path(app, path, fresh_tab)?;
                 }
             }
             NewTabStep::Branch { input, .. } => {

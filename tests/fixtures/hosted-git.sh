@@ -4,6 +4,10 @@
 set -eu
 export GIT_ALLOW_PROTOCOL=file:fd
 case " $* " in
+    *" clone "*) if test -f "$HOME/slow-clone"; then /bin/sleep 0.4; fi ;;
+    *" fetch "*) if test -f "$HOME/slow-fetch"; then /bin/sleep 2; fi ;;
+esac
+case " $* " in
     *" --get-url "*|*" fd::"*) ;;
     *" clone "*|*" fetch "*|*" push "*|*" ls-remote "*)
         case "$*" in

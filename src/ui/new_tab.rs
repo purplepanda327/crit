@@ -385,7 +385,9 @@ fn footer_controls(
     accept: &str,
     ink: &Ink,
 ) {
-    let close = if picker.opening.is_some() {
+    let busy = picker.opening.is_some()
+        || matches!(&picker.step, NewTabStep::Folder(folder) if folder.hosted_busy());
+    let close = if busy {
         "Esc cancel"
     } else if root {
         "Esc close"
@@ -400,7 +402,7 @@ fn footer_controls(
         accept
     };
 
-    let hint = if picker.opening.is_some() {
+    let hint = if busy {
         ""
     } else {
         let vertical = !matches!(picker.step, NewTabStep::Branch { .. });

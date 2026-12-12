@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Weak, mpsc::SyncSender},
+    sync::{Arc, Weak, mpsc::SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -246,6 +246,7 @@ pub(crate) enum Task {
 pub(crate) enum Update {
     SignIn,
     Code(String),
+    Progress(&'static str, u64),
     Repositories {
         account: Account,
         names: Vec<PathBuf>,
@@ -255,23 +256,34 @@ pub(crate) enum Update {
     Error(String),
 }
 
+// Keep only the names, in memory, for quick trips back to the picker. Read the
+// account first on every visit so logout and profile changes take effect immediately.
+#[derive(Default, Clone)]
+pub(crate) struct Listings(Arc<parking_lot::Mutex<Vec<Listing>>>);
+
+struct Listing {
+    provider: Provider,
+    account: Account,
+    signed_in: std::time::SystemTime,
+    loaded: Instant,
+    names: Vec<PathBuf>,
+}
+
 // Dropping the picker or switching sources invalidates its request, including any
 // late replies still in the event queue.
-pub(crate) fn start(provider: Provider, task: Task, request: Weak<()>, tx: &SyncSender<Event>) {
+pub(crate) fn start(
+    provider: Provider,
+    task: Task,
+    request: Weak<()>,
+    tx: &SyncSender<Event>,
+    listings: Listings,
+) {
     let events = tx.clone();
     let token = request.clone();
     let started = thread::Builder::new()
         .name("repository-picker".into())
         .spawn(move || {
-            let send = |update| {
-                if token.strong_count() != 0 {
-                    let _ = events.send(Event::Hosting {
-                        request: token.clone(),
-                        update,
-                    });
-                }
-            };
-            let client = Client(Some(&token));
+            let client = Client(Some((&token, &events)));
             let result = match task {
                 Task::Open {
                     operation,
@@ -279,9 +291,9 @@ pub(crate) fn start(provider: Provider, task: Task, request: Weak<()>, tx: &Sync
                     repository,
                     account,
                 } => client.open(provider, operation, root, repository, account),
-                task => client.repositories(provider, task, send),
+                task => client.repositories(provider, task, &listings),
             };
-            send(result.unwrap_or_else(|error| Update::Error(error.to_string())));
+            client.send(result.unwrap_or_else(|error| Update::Error(error.to_string())));
         });
     if started.is_err() {
         let _ = tx.send(Event::Hosting {
@@ -291,21 +303,40 @@ pub(crate) fn start(provider: Provider, task: Task, request: Weak<()>, tx: &Sync
     }
 }
 
-struct Client<'a>(Option<&'a Weak<()>>);
+struct Client<'a>(Option<(&'a Weak<()>, &'a SyncSender<Event>)>);
 
 impl Client<'_> {
     fn cancelled(&self) -> bool {
-        self.0.is_some_and(|request| request.strong_count() == 0)
+        self.0
+            .is_some_and(|(request, _)| request.strong_count() == 0)
     }
 
-    // Capture to unlinked files so a large list cannot block on a full pipe. Login is
-    // the only command whose progress is shown, and only the device code is exposed.
+    fn send(&self, update: Update) {
+        if let Some((request, events)) = self.0
+            && !self.cancelled()
+        {
+            let progress = matches!(update, Update::Progress(..));
+            let event = Event::Hosting {
+                request: request.clone(),
+                update,
+            };
+            if progress {
+                // A full UI queue must not block the subprocess timeout or cancellation.
+                let _ = events.try_send(event);
+            } else {
+                let _ = events.send(event);
+            }
+        }
+    }
+
+    // Capture to unlinked files so a large list cannot block on a full pipe.
+    // Only the device code can reach the UI from the command's output.
     fn run(
         &self,
         command: &mut Command,
-        operation: &str,
+        operation: &'static str,
         seconds: u64,
-        mut login: Option<&dyn Fn(Update)>,
+        login: bool,
     ) -> Result<String> {
         ensure!(!self.cancelled(), "Cancelled");
         let mut stdout = tempfile::tempfile()?;
@@ -321,7 +352,10 @@ impl Client<'_> {
                 Some("glab") => Provider::GitLab.cli_error(),
                 _ => "Cannot run Git".to_owned(),
             })?;
-        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(seconds);
+        let mut waiting_for_code = login;
+        let mut next_progress = 0;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -334,14 +368,18 @@ impl Client<'_> {
                 let _ = child.wait();
                 bail!("{operation} timed out");
             }
-            if let Some(send) = login {
+            if waiting_for_code {
                 let mut bytes = [0; 4096];
                 let mut n = stderr.read_at(&mut bytes, 0).unwrap_or(0);
                 n += stdout.read_at(&mut bytes[n..], 0).unwrap_or(0);
                 if let Some(code) = device_code(&bytes[..n]) {
-                    send(Update::Code(code));
-                    login = None;
+                    self.send(Update::Code(code));
+                    waiting_for_code = false;
                 }
+            } else if !login && self.0.is_some() && start.elapsed().as_secs() >= next_progress {
+                let elapsed = start.elapsed().as_secs();
+                self.send(Update::Progress(operation, elapsed));
+                next_progress = elapsed + 1;
             }
             thread::sleep(Duration::from_millis(40));
         };
@@ -364,7 +402,7 @@ impl Client<'_> {
             login: String,
         }
         let mut command = provider.command(&["api", "--hostname", &host, "user"])?;
-        let output = self.run(&mut command, "Account check", 15, None)?;
+        let output = self.run(&mut command, "Checking account", 15, false)?;
         let user = serde_json::from_str::<User>(&output)?.login;
         ensure!(valid_part(&user), "Invalid account");
         let account = Account { user, host };
@@ -376,21 +414,31 @@ impl Client<'_> {
         Ok(account)
     }
 
-    fn repositories(
-        &self,
-        provider: Provider,
-        task: Task,
-        send: impl Fn(Update),
-    ) -> Result<Update> {
-        let account = if let Task::Login(input) = task {
-            let host = provider.server(&input)?;
-            self.run(&mut provider.login(&host)?, "Login", 900, Some(&send))?;
+    fn repositories(&self, provider: Provider, task: Task, listings: &Listings) -> Result<Update> {
+        let account = if let Task::Login(input) = &task {
+            let host = provider.server(input)?;
+            self.run(&mut provider.login(&host)?, "Login", 900, true)?;
             self.save_login(provider, host)?
         } else if let Some(account) = provider.account()? {
             account
         } else {
             return Ok(Update::SignIn);
         };
+        let record = provider.directory()?.join("account.json");
+        let signed_in = fs::metadata(&record)?.modified()?;
+        if matches!(task, Task::List)
+            && let Some(entry) = listings.0.lock().iter().find(|entry| {
+                entry.provider == provider
+                    && entry.account == account
+                    && entry.signed_in == signed_in
+                    && entry.loaded.elapsed() < Duration::from_secs(30)
+            })
+        {
+            return Ok(Update::Repositories {
+                account,
+                names: entry.names.clone(),
+            });
+        }
         let endpoint = match provider {
             Provider::GitHub => {
                 "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"
@@ -401,8 +449,26 @@ impl Client<'_> {
         };
         let mut command =
             provider.command(&["api", "--hostname", &account.host, "--paginate", endpoint])?;
-        let output = self.run(&mut command, "Loading repositories", 90, None)?;
+        let output = self.run(&mut command, "Loading repositories", 90, false)?;
         let names = repositories(provider, &output)?;
+        ensure!(!self.cancelled(), "Cancelled");
+        // Login or logout in another shell may have raced the network request.
+        let Some(current) = provider.account()? else {
+            return Ok(Update::SignIn);
+        };
+        ensure!(
+            current == account && fs::metadata(record)?.modified()? == signed_in,
+            "Account changed. Reopen the picker"
+        );
+        let mut cache = listings.0.lock();
+        cache.retain(|entry| entry.provider != provider);
+        cache.push(Listing {
+            provider,
+            account: account.clone(),
+            signed_in,
+            loaded: Instant::now(),
+            names: names.clone(),
+        });
         Ok(Update::Repositories { account, names })
     }
 }

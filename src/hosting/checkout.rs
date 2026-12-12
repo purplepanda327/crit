@@ -195,13 +195,25 @@ impl Client<'_> {
             Operation::Locate => {
                 let home = std::env::var_os("HOME").map(PathBuf::from);
                 let mut found = None;
-                for path in worktree::projects(&root, home.as_deref()) {
-                    ensure!(!self.cancelled(), "Cancelled");
+                let start = Instant::now();
+                let mut reported = 0;
+                let mut scanning = || {
+                    let elapsed = start.elapsed().as_secs();
+                    if elapsed > reported {
+                        self.send(Update::Progress("Looking for a local checkout", elapsed));
+                        reported = elapsed;
+                    }
+                    !self.cancelled()
+                };
+                let paths = worktree::projects_while(&root, home.as_deref(), &mut scanning);
+                for path in paths {
+                    ensure!(scanning(), "Cancelled");
                     if Remote::read(&path, false).as_ref() == Some(&remote) {
                         ensure!(found.is_none(), "Multiple clones. Select one in Local");
                         found = Some(path);
                     }
                 }
+                ensure!(!self.cancelled(), "Cancelled");
                 // A one-off location should not expand local project discovery. Recheck
                 // its origin every time, since that directory may have been repurposed.
                 if found.is_none()
@@ -215,6 +227,7 @@ impl Client<'_> {
                 }
                 if let Some(path) = found {
                     let result = self.catch_up(provider, &path, &remote);
+                    ensure!(!self.cancelled(), "Cancelled");
                     provider.record(
                         &remote,
                         result.unwrap_or("Fetch failed. Kept the local checkout"),
@@ -285,7 +298,7 @@ impl Client<'_> {
         command
             .args(["clone", "--quiet", "--", &remote.url()])
             .arg(staging.path());
-        self.run(&mut command, "Clone", 900, None)?;
+        self.run(&mut command, "Cloning repository", 900, false)?;
         ensure!(!self.cancelled(), "Cancelled");
         renameat_with(CWD, staging.path(), CWD, &path, RenameFlags::NOREPLACE)
             .context("The clone destination is unavailable")?;
@@ -311,7 +324,7 @@ impl Client<'_> {
             &remote.url(),
             &format!("refs/heads/{branch}:{target}"),
         ]);
-        self.run(&mut command, "Fetch", 60, None)?;
+        self.run(&mut command, "Fetching updates", 60, false)?;
         if self.cancelled()
             || tracked(path).as_ref() != Some(&branch)
             || !clean(path)
@@ -327,6 +340,7 @@ impl Client<'_> {
         {
             return Ok("Kept local commits");
         }
+        ensure!(!self.cancelled(), "Cancelled");
         let output = git(path)
             .args([
                 "merge",
@@ -444,7 +458,7 @@ fn push(
     let target = format!("refs/heads/{branch}");
     let mut check = provider.transport(path, remote, false)?;
     check.args(["ls-remote", "--exit-code", "--refs", &remote.url(), &target]);
-    let refs = Client(None).run(&mut check, "Checking the upstream", 20, None)?;
+    let refs = Client(None).run(&mut check, "Checking the upstream", 20, false)?;
     let old = refs
         .trim_end()
         .strip_suffix(&format!("\t{target}"))
@@ -459,7 +473,7 @@ fn push(
             &remote.url(),
             &format!("{head}:{target}"),
         ]);
-        Client(None).run(&mut command, "Push", 90, None)?;
+        Client(None).run(&mut command, "Push", 90, false)?;
     }
     // Pushing by URL bypasses Git's usual update to origin/BRANCH. Never undo a
     // concurrent fetch or roll back a tracking ref with commits of its own.

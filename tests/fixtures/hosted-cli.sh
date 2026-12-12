@@ -11,6 +11,8 @@ case "$0" in
                 ;;
             "api --hostname github.com user") echo '{"login":"alice"}' ;;
             "api --hostname github.com --paginate user/repos?"*)
+                echo list >> "$HOME/github-lists"
+                if test -f "$HOME/slow-list"; then /bin/sleep 1.5; fi
                 echo '[{"full_name":"org/first"}]'
                 echo '[{"full_name":"alice/app"},{"full_name":"other/app"}]'
                 ;;

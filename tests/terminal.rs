@@ -1419,7 +1419,12 @@ fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
     crit.drive(b"", |s| s.contains("company/team/app"));
     crit.click_text("GitHub");
     crit.drive(b"", |s| s.contains("Enter to sign in to GitHub"));
+    fs::write(root.join("slow-list"), "").unwrap();
     crit.drive(b"\r", |s| s.contains("ABCD-EFGH"));
+    crit.drive(b"", |s| {
+        s.contains("Loading repositories…  1s") && !s.contains("ABCD-EFGH")
+    });
+    fs::remove_file(root.join("slow-list")).unwrap();
     crit.drive(b"", |s| {
         s.contains("org/first") && s.contains("alice/app") && s.contains("other/app")
     });
@@ -1427,7 +1432,10 @@ fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
         s.contains("Clone alice/app") && s.contains("Use ~/projects")
     });
     assert!(!projects.join("alice--app").exists());
-    crit.drive(b"\r", |s| s.contains("CRIT_TEST>"));
+    fs::write(root.join("slow-clone"), "").unwrap();
+    crit.drive(b"\r", |s| s.contains("Cloning repository"));
+    crit.drive(b"", |s| s.contains("CRIT_TEST>"));
+    fs::remove_file(root.join("slow-clone")).unwrap();
     assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "local");
     let cloned = projects.join("alice--app");
     assert_eq!(fs::read_to_string(cloned.join("file")).unwrap(), "one");
@@ -1464,25 +1472,56 @@ fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
     crit.drive(b"\x1b[116;6u", new_tab_launcher);
     crit.click_text("GitHub");
     crit.drive(b"", |s| s.contains("alice/app"));
+    fs::write(root.join("slow-fetch"), "").unwrap();
+    crit.click_text("alice/app");
+    crit.drive(b"", |s| {
+        s.contains("Fetching updates") && s.contains("Esc cancel")
+    });
+    crit.drive(b"\x1b", new_tab_launcher);
+    fs::remove_file(root.join("slow-fetch")).unwrap();
+    assert_eq!(fs::read_to_string(renamed.join("file")).unwrap(), "one");
+    crit.drive(b"\t", |s| s.contains("alice/app"));
+    // One successful list per process, even after cancelling and trying again.
+    assert_eq!(
+        fs::read_to_string(root.join("github-lists")).unwrap(),
+        "list\nlist\n"
+    );
     crit.click_text("alice/app");
     crit.drive(b"", |s| !s.contains("New tab") && s.contains("CRIT_TEST>"));
     assert_eq!(fs::read_to_string(renamed.join("file")).unwrap(), "two");
     assert!(!cloned.exists());
+    // New tab on the current hosted checkout must leave the live session intact
+    // and select a new one, even when the default program hasn't changed.
+    crit.drive(b"PREVIOUS=old; printf 'previous-%s\\n' ready\r", |s| {
+        s.contains("previous-ready")
+    });
     fs::write(renamed.join("file"), "local edit").unwrap();
     commit("three");
     crit.drive(b"\x1b[116;6u", new_tab_launcher);
     crit.drive(b"\t", |s| s.contains("alice/app"));
     crit.click_text("alice/app");
     crit.drive(b"", |s| !s.contains("New tab") && s.contains("CRIT_TEST>"));
+    crit.drive(b"printf 'selected-%s\\n' \"${PREVIOUS:-new}\"\r", |s| {
+        s.contains("selected-new") || s.contains("selected-old")
+    });
+    assert!(crit.screen.screen().contents().contains("selected-new"));
     assert_eq!(
         fs::read_to_string(renamed.join("file")).unwrap(),
         "local edit"
     );
 
+    // Signing out externally invalidates a warm list immediately.
+    let account = settings.join("github/account.json");
+    let saved = fs::read(&account).unwrap();
+    fs::remove_file(&account).unwrap();
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\t", |s| s.contains("Enter to sign in to GitHub"));
+    fs::write(account, saved).unwrap();
+    crit.drive(b"\x1b", new_tab_launcher);
+
     // Browse to a different parent and make it this profile's default.
     let preferred = projects.join("preferred");
     fs::create_dir_all(&preferred).unwrap();
-    crit.drive(b"\x1b[116;6u", new_tab_launcher);
     crit.click_text("GitLab");
     crit.drive(b"", |s| s.contains("company/team/app"));
     crit.drive(b"\r", |s| s.contains("preferred/"));

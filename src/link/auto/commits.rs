@@ -295,14 +295,18 @@ fn advance(
             .all(|entry| entry.is_empty() || entry.starts_with(b"H ")),
         "Git index has hidden changes"
     );
-    if changes(root, None)?.is_empty() {
+    // A normal fast-forward can leave unrelated untracked files in place.
+    // Git reports nested repositories with a trailing slash, even with -uall.
+    let before = changes(root, None)?;
+    let only_untracked = before
+        .iter()
+        .all(|line| line.starts_with(b"?? ") && !line.ends_with(b"/"));
+    if only_untracked
+        && crate::link::sync::additions_fit(root, &local.commit, &remote.commit)
+            .map_err(|_| anyhow::anyhow!("cannot check incoming paths"))?
+    {
         ensure!(
-            crate::link::sync::additions_fit(root, &local.commit, &remote.commit)
-                .map_err(|_| anyhow::anyhow!("cannot check incoming paths"))?,
-            "local files block fast-forward"
-        );
-        ensure!(
-            changes(root, None)?.is_empty(),
+            changes(root, None)? == before,
             "checkout changed during sync"
         );
         authorize()?;
@@ -318,6 +322,7 @@ fn advance(
             "cannot fast-forward Git branch",
         )?;
     } else {
+        ensure!(!before.is_empty(), "local files block fast-forward");
         follow_saved_edits(root, local, remote, authorize)?;
     }
     ensure!(inspect(root)? == *remote, "checkout changed during sync");
@@ -386,7 +391,7 @@ mod tests {
         assert!(result.status.success(), "{args:?} {result:?}");
     }
 
-    fn pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn clones() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("source");
         let dst = dir.path().join("destination");
@@ -409,9 +414,68 @@ mod tests {
             ],
         );
         run(&dst, &["remote", "remove", "origin"]);
+        (dir, src, dst)
+    }
+
+    fn pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, src, dst) = clones();
         fs::write(src.join("file"), "two").unwrap();
         run(&src, &["commit", "-am", "next", "-q"]);
         (dir, src, dst)
+    }
+
+    #[test]
+    fn fast_forward_preserves_unrelated_untracked_files() {
+        let (_dir, src, dst) = pair();
+        let old = inspect(&dst).unwrap();
+        let new = inspect(&src).unwrap();
+        let data = prepare(&src, &new, &old).unwrap();
+        fs::write(dst.join("notes"), "unsent").unwrap();
+        assert!(!pristine(&dst).unwrap());
+        advance(&dst, &old, &new, &data, || Ok(())).unwrap();
+        assert_eq!(inspect(&dst).unwrap(), new);
+        assert_eq!(fs::read_to_string(dst.join("file")).unwrap(), "two");
+        assert_eq!(fs::read_to_string(dst.join("notes")).unwrap(), "unsent");
+        assert_eq!(changes(&dst, None).unwrap(), [b"?? notes"]);
+        assert!(!pristine(&dst).unwrap());
+    }
+
+    #[test]
+    fn fast_forward_blocks_an_untracked_collision_and_accepts_only_an_exact_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, src, dst) = clones();
+        fs::write(src.join("new"), "incoming").unwrap();
+        run(&src, &["add", "new"]);
+        run(&src, &["commit", "-qm", "new file only"]);
+        let old = inspect(&dst).unwrap();
+        let new = inspect(&src).unwrap();
+        let data = prepare(&src, &new, &old).unwrap();
+        let file = dst.join("new");
+        fs::write(&file, "original").unwrap();
+        assert!(advance(&dst, &old, &new, &data, || Ok(())).is_err());
+        assert_eq!(inspect(&dst).unwrap(), old);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(changes(&dst, None).unwrap(), [b"?? new"]);
+
+        fs::write(&file, "incoming").unwrap();
+        let inode = file.metadata().unwrap().ino();
+        advance(&dst, &old, &new, &data, || Ok(())).unwrap();
+        assert_eq!(inspect(&dst).unwrap(), new);
+        assert_eq!(file.metadata().unwrap().ino(), inode);
+        assert!(pristine(&dst).unwrap());
+    }
+
+    #[test]
+    fn an_untracked_nested_repository_blocks_fast_forward() {
+        let (_dir, src, dst) = pair();
+        let old = inspect(&dst).unwrap();
+        let new = inspect(&src).unwrap();
+        let data = prepare(&src, &new, &old).unwrap();
+        run(&dst, &["init", "-q", "inner"]);
+        assert_eq!(changes(&dst, None).unwrap(), [b"?? inner/"]);
+        assert!(advance(&dst, &old, &new, &data, || Ok(())).is_err());
+        assert_eq!(inspect(&dst).unwrap(), old);
+        assert!(dst.join("inner/.git").is_dir());
     }
 
     #[test]

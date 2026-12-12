@@ -1401,6 +1401,9 @@ fn auto_sync_uses_one_paired_route_for_both_directions_and_preserves_conflicts()
     git(&repo, &["add", "file"]);
     git(&repo, &["commit", "-qm", "unpublished"]);
     fs::write(repo.join("file"), "unsaved to Git").unwrap();
+    // A new laptop file outside the incoming paths survives the fast-forward
+    // and travels back to the desktop in the very same round.
+    fs::write(clone.join("notes.txt"), "laptop draft").unwrap();
     Window::seed(&laptop, &clone, "shell");
     let mut window = Window::open(&laptop);
     window.drive(b"", "LOCAL_SHELL>");
@@ -1416,7 +1419,13 @@ fn auto_sync_uses_one_paired_route_for_both_directions_and_preserves_conflicts()
         fs::read_to_string(clone.join("file")).unwrap(),
         "unsaved to Git"
     );
-    assert!(git_output(&clone, &["diff", "--cached", "--name-only"]).is_empty());
+    for checkout in [&repo, &clone] {
+        assert_eq!(
+            fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+            "laptop draft"
+        );
+        assert!(git_output(checkout, &["diff", "--cached", "--name-only"]).is_empty());
+    }
     assert_eq!(fs::read(left.join("new")).unwrap(), vec![42; 100_000]);
     assert_eq!(fs::read_to_string(right.join("shared")).unwrap(), "old");
     assert!(!right.join(".env").exists() && !right.join(".git").exists());

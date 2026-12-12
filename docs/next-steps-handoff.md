@@ -1,48 +1,68 @@
-# Next steps handoff
+# Crit development handoff
 
-Read this first when continuing on another machine. It records what is built, what the owner decided, and what remains, in order.
-
-The Linux desktop (`purplepanda327`) already connects to the Air as `MacBook` (personal) and to the separate `Workbox` profile (work). The Air agent can update Crit, configure work access on its direct Workbox pairing, and verify all three devices using the [paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air).
+Use the [README](../README.md) for everyday commands, [Mac setup](mac-setup.md) for login and SSH enrollment, and [Linked environments](linked-instances-handoff.md) for project matching, transfers and recovery. Check `crit --version` and `crit link status` on each machine before troubleshooting. Device labels and connection state belong to the current profile.
 
 ## Where things stand
 
-| Area | State | Details |
+| Area | Current behavior | Implementation |
 | --- | --- | --- |
-| Linked environments | Built and tested on Linux | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| Project links, `crit link send` | Available on Linux and macOS. | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| Offloading jobs | Automatic placement for linked projects, live terminals, manual moves, and orderly shutdown handoff. | [linked-instances-handoff.md](linked-instances-handoff.md) |
-| macOS build | Native build on Apple Silicon. | [macos-port-handoff.md](macos-port-handoff.md) |
-| Automatic persistence | Local Rex Rune and tmux launch, detach and reconnect are implemented. | `src/attached.rs` and `src/attached/` |
-| Job controls | **F2** lists jobs by device and offloads eligible chats. The top row opens live chats. Closing a live chat tab can end its hosted pane. | |
+| Distribution | Each push to `main` runs the native Mac and Linux builds. The launcher selects the newest verified local release. A live window retains its own executable and helpers. | [Release workflow](../.github/workflows/mac-install.yml), [self-update](../src/self_update.rs) |
+| Agent updates | Launch and reconnect check all five installed agents on the profile’s path. Shells and project selection can open while checks run. Installer notices go to the log shown by `crit artifacts`. | [Checks](../src/updates.rs), [package owners](../src/updates/installer.rs), [policy](../src/updates/policy.rs) |
+| Workspace persistence | Crit can host the workspace in Rex Rune or tmux, or open directly. `crit resume` rejoins a hosted workspace or restores saved tabs and supported chats. | [Attachment](../src/attached.rs), [restoration](../src/restore.rs) |
+| Project sources | Local, GitHub and GitLab share a per-profile projects folder. Hosted selection finds or clones a checkout. In New tab, a hosted selection starts a fresh session even for an open checkout. | [Picker](../src/app/hosted.rs), [New tab](../src/app/new_tab.rs), [checkout selection](../src/hosting/checkout.rs) |
+| Paired devices | The top row opens a live view. F2 lists jobs, filters by device, moves eligible chats and toggles sync for the local project. F10 then m offers a shutdown handoff. | [Offload picker](../src/app/chat_strip/offload.rs), [job handoff](../src/app/offload/handoff.rs) |
+| Project sync | F2 then s enables the main Git checkout or a plain folder per profile. Matching copies exchange changes over the paired connection. | [Selections and scheduler](../src/link/auto.rs), [paired integration tests](../tests/link.rs) |
 
-Run `cargo fmt --check`, `cargo check --locked --all-targets`, and `TMPDIR=/tmp cargo test --locked` on Linux. The short `TMPDIR` keeps test sockets within the Unix pathname limit.
+## Pairing and persistence
 
-## What the owner decided
+- A personal desktop, a personal Mac login, a work Mac login and Workbox each have their own identity. Check local labels and grants with `crit link status` and `crit link trust-work`. Work links start with status access. Live terminals and file transfers require direct mutual work grants and the appropriate project classification.
+- The [SSH transport](../src/link/transport.rs) checks the destination’s `~/.local/bin/crit`, then `~/.cargo/bin/crit`, then `PATH`. One authenticated route supports transfers in either direction. A Mac that initiates SSH can leave Remote Login off. A configured Workbox SSH listener can start Workbox on demand.
+- Crit decides whether to publish status when it starts. Reopen a workspace after initial enrollment. Windows of the same profile share job reports. Only one window owns the saved workspace, which records a stable job ID per pane.
+- Closing a Rex Rune viewer or detaching tmux keeps the hosted processes alive. The host must stay awake. F10 exits the workspace. A later restore starts new processes from saved state. [Session controls](../README.md#open-and-manage-sessions)
 
-1. Crit is the one place to see every job on every paired device. Either personal device can host a job for the other: a job can be started on the other device, and a running job can be moved there with its code and chat. This replaces the earlier decision that a job never moves.
-2. Crit moves code between personal devices itself. Projects are linked, so a transfer lands in the checkout the receiver already has. Crit never clones. Everything travels over SSH connections that the MacBook opens; the MacBook runs no SSH server.
-3. Company job **status** can appear in the chat bar and **F2** picker. Only the explicitly trusted Workbox–Air pairing can share a live work terminal or hand off a work job. Personal Linux receives status. A chat started in OpenCode stays in OpenCode. Crit never sends job data to a model, including the Ask Crit model.
-4. Crit runs natively on Linux and macOS.
-5. Keeping chats running must be automatic. The owner never types a tmux command or key.
-6. F2 is dedicated to moving chats between devices.
+## Project transfers
 
-## Remaining work, in order
+### Background auto-sync
 
-### 1. Verify the paired Air
+The local selection file is `auto-sync.json` beside the profile’s `settings.json`. Each entry records the path, directory identity, generation and approved peer keys by digest. A replacement folder or pairing needs a new opt-in. The selection never goes into the project. A Git opt-in also registers the main checkout in `link.json`.
 
-Use the existing Air identity and its personal Linux pairing. In a new Ghostty window the **All ▾** picker should show **MacBook** for the Air, **Linux**, and **Workbox** after the direct work link is paired. The device filter includes paired profiles even when they report no jobs. The Mac agent owns installation, pairing and verification. [Paired Air handoff](https://github.com/purplepanda327/workbox/blob/main/docs/new-mac.md#mac-agent-handoff-for-the-paired-air)
+The [status protocol](../src/link/protocol.rs) periodically advertises eligible project IDs. Matching opt-ins trigger a separate authenticated connection. The child doing the round shares the project lock with manual transfers. A busy project can retry in a later round.
 
-### 2. Automatic persistence
+1. [Git reconciliation](../src/link/auto/commits.rs) compares the branch and origin, verifies ancestry and transfers missing history in a bounded bundle. A normal fast-forward can keep unrelated untracked files. When a peer has committed the exact mirrored edits, Crit can advance the index and branch without rewriting the files.
+2. [File scanning](../src/link/auto/files.rs) applies the same path restrictions during discovery, reads and installation. [The exchange](../src/link/auto/round.rs) uses the last common file contents for each pairing and selection. Both sides preserve conflicts. Uncommitted deletions stay local.
+3. F2 and `crit link status` read the result. Auto-sync creates no worktrees or provider pushes. See [Auto-sync](linked-instances-handoff.md#auto-sync) for eligibility, limits and recovery.
 
-Plain `crit` opens the profile on a running local Rex server with Rex Rune, or in a dedicated tmux workspace when available. An existing tmux workspace keeps its backend. A second ordinary window can work independently. `crit resume` and `crit attach` explicitly reconnect. Closing Rex Rune or detaching tmux keeps the hosted processes alive while that machine is running.
+### One-time sends and chat handoff
 
-Crit opens directly inside a multiplexer, for `crit desktop`, and when a new tmux workspace would hide Kitty or Ghostty’s native shortcuts. `crit detach` disconnects Crit-launched viewers. F10 exits the hosted workspace and checkpoints it.
+- [Checkout transfer](../src/link/sync.rs) creates a temporary commit at `refs/crit/sync/ID` from the current files using a separate Git index. The parent is the checked-out revision. Its message carries the branch name when available. Git serves the snapshot via `upload-pack` and receives it via `fetch` over the connection. The receiver needs a linked checkout. Independent work can land on a new branch in a separate worktree.
+- For a transfer toward the device that opens SSH, the sender advertises an offer. The connecting side fetches the snapshot and reports the result. For chat moves, [chat transfer](../src/chat_transfer.rs) packs and installs the agent’s files separately. [Ownership](../src/link/ownership.rs) tracks the job and its acknowledged checkpoint. A live viewer uses a separate terminal stream.
+- After a successful send, [provider publishing](../src/hosting/checkout.rs) can push the original committed revision to an eligible tracked branch. The temporary snapshot and chat files stay off the provider. This step runs independently of transfer completion. [Push conditions](linked-instances-handoff.md#when-crit-pushes)
 
-### 3. Usage
+## Verification
 
-`src/usage.rs`, independent of the rest of the crate:
+Run these checks from the repository root on Linux. The short temporary directory keeps test socket names within platform limits.
 
-```rust
+```sh
+cargo fmt --check
+cargo check --locked --all-targets
+TMPDIR=/tmp cargo test --locked --tests -- --test-threads=4
+CRIT_NO_SELF_UPDATE=1 cargo run --locked -- --help
+CRIT_NO_SELF_UPDATE=1 cargo run --locked -- keys
+```
+
+For the paired-device path, run `cargo test --locked --bin crit link::auto::` and `TMPDIR=/tmp cargo test --locked --test link --test ssh_setup -- --test-threads=2`. For macOS, follow the [native test matrix](macos-port-handoff.md#build-and-run-verification-on-a-mac). The hosted picker tests use disposable accounts and CLI fixtures. Keep live GitLab verification in the intended work login.
+
+## Remaining work
+
+- Existing OpenCode conversations support live viewing on a trusted link. Moving their saved conversation between devices remains unsupported.
+- Live Claude Code and Gemini conversation tracking on macOS remains limited. An unidentified chat cannot be moved. See [Mac platform coverage](macos-port-handoff.md).
+- Verify a real GitLab device login, clone and permitted tracked-branch push in a work environment before treating that deployment as tested.
+
+### Proposed usage sampler
+
+This is a design proposal for a future `src/usage.rs`. Current automatic placement uses projected running jobs per available CPU. There is no process sampler in this checkout.
+
+```text
 pub struct Usage { pub cpu_milli: u32, pub memory_kib: u64, pub processes: u32 }
 pub struct Process { pub name: String, pub cpu_milli: u32, pub memory_kib: u64 }
 pub struct Machine { pub cpus: u32, pub cpu_milli: u32, pub memory_total_kib: u64,
@@ -51,37 +71,8 @@ pub struct Sample { pub machine: Machine, pub roots: Vec<(u32, Usage)> }
 impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, roots: &[u32]) -> Result<Sample>; }
 ```
 
-- `cpu_milli` is thousandths of one core. `memory_kib` is resident memory. One `sample` is one pass over the process table.
+- `cpu_milli` is thousandths of one core. `memory_kib` is resident memory. One `sample` would be one pass over the process table.
 - `roots` are the jobs' root processes. A process belongs to its nearest ancestor that is a root. `top` holds at most 5 command names outside every root's tree, summed per name, ordered by CPU then memory. Names only, never arguments.
-- Linux reads `/proc` (CPU time deltas between calls; machine CPU from `/proc/stat`; memory used is `MemTotal - MemAvailable`).
-- macOS uses one `ps -A -o pid=,ppid=,pcpu=,rss=,comm=` per sample, total memory from `sysconf`, and the sum of resident sizes as used memory until something better is verified on a Mac. Keep this path compiled and tested on Linux too.
-- Not covered: GPU, and containers an agent starts through the Docker daemon.
-
-### 4. Offloading
-
-New tabs offer automatic host selection. Existing chats can move with their checkout, including during orderly shutdown. The current behavior and recovery rules are in [Linked environments](linked-instances-handoff.md).
-
-How a transfer works, for whoever continues:
-
-- A snapshot is one commit under `refs/crit/sync/ID`: the checkout's commit as its parent, and a tree with every uncommitted change that Git does not ignore. Its message carries the branch name.
-- The side that holds the snapshot runs `git upload-pack` with every other ref hidden. The receiver runs `git fetch` over the connection's own descriptors (`fd::IN,OUT`) and then lands the snapshot (`src/link/sync.rs`). No side runs `receive-pack`.
-- The MacBook opens every connection. To send toward the MacBook, the desktop writes an offer in its state directory, its status session sends `{"type":"offer"}`, and the MacBook's session starts `crit link pull`, which fetches, lands, and reports the outcome on a third connection.
-- A chat never enters Git. `src/chat_transfer.rs` packs an agent's chat into named files and installs such a pack for another folder. After the checkout has landed, the files cross on a connection of their own (`{"type":"chat"}`): the MacBook sends them for the landed path, or fetches the pack that the desktop keeps beside its offer (`offers/DEVICE/SNAPSHOT.chat`, with `"chat":true` in the offer).
-- Requests use profile-local outboxes and inboxes. One window receives remote launches; job-specific requests go to the window hosting that job. A terminal viewer opens a separate authenticated stream, not a chat transfer.
-- A window sends a checkout by running `crit link offload DEVICE PATH [AGENT CHAT]` as a child process, which prints the outcome as one JSON line.
-
-Remaining, in order:
-
-1. **Host persistence.** The initiating window can disconnect; the host's Crit window must stay open. See item 2 above.
-2. **Know every pane's chat on macOS.** Claude Code panes that did not reopen a saved chat cannot move from the Mac, because the Mac port has no live chat tracking for them (see [macos-port-handoff.md](macos-port-handoff.md)).
-3. **Move OpenCode chats.**
-
-## Things to know
-
-- The profile shares job status across its open windows. A second window keeps a separate workspace, not a separate list of linked chats.
-- Saved workspaces now carry a `job` ID per pane. An older Crit refuses such a file and disables saving, so install this version in every profile that shares a state directory.
-- Pairing needs `crit` on the `PATH` of non-interactive SSH sessions. Otherwise pair with the full path: `crit link pair Linux --code CODE -- ssh -o BatchMode=yes desktop /full/path/to/crit link serve`.
-- The desktop’s existing work pairing runs `workbox run -- crit link serve` while Workbox is running. The Air reaches that same company Crit profile through the pinned `ssh workbox` shortcut. That SSH listener starts Workbox on demand, including when the Air opens a status connection.
-- Crit decides at startup whether to publish. After `crit link init`, a window that is already open publishes only after a restart.
-- A publishing window re-evaluates its panes once a second, also while unfocused.
-- The macOS cross-check used on the desktop (`rustup` toolchain plus `cargo-zigbuild check --target aarch64-apple-darwin --all-targets`) cannot link or run. On the Mac, build natively.
+- On Linux the proposed sampler reads CPU time deltas from `/proc`, machine CPU from `/proc/stat` and memory use as `MemTotal - MemAvailable`.
+- On macOS the proposal uses one `ps -A -o pid=,ppid=,pcpu=,rss=,comm=` per sample, total memory from `sysconf`, and the sum of resident sizes as used memory until something better is verified on a Mac. Keep this path compiled and tested on Linux too.
+- The proposed scope excludes GPU usage and containers an agent starts through the Docker daemon.

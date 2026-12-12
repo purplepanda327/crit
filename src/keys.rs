@@ -5,6 +5,7 @@ pub const HELP: &str = "Crit shortcuts
   F12                    Toggle Crit shortcuts / pane keys (persistent)
   Ctrl+Shift+N (⌘N in Ghostty)  New session here with the default program
   Ctrl+Shift+T (⌘T in Ghostty)  New tab (type a project or path, ←/→ program)
+  In New tab             Tab opens GitHub, Shift+Tab opens GitLab
   Ctrl+Shift+Q            Close tab: Yes / Yes, delete worktree / No
   Ctrl+Tab / Ctrl+Shift+Right  Next session (wraps into the next open project)
   Ctrl+Shift+Tab / Ctrl+Shift+Left  Previous session
@@ -20,10 +21,12 @@ pub const HELP: &str = "Crit shortcuts
   Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
   Ctrl+Shift+P            Search manual controls, then Up/Down and Enter
   F2                     Offload a chat between paired devices
+  F2 then s              Toggle Auto-sync for the local project on this device
   F6                     Zoom the focused split or tiled pane, or restore the layout
   Alt+Shift+arrows       Pan a linked application screen that exceeds this pane
   Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
   F10                    Exit Crit (confirmation required)
+  F10 then m             Hand off eligible chats before quitting
 
 Independent sessions in a workspace have tabs labeled with their agent or pane name.
 Paired terminals share a tab. Click a tab to return to that view.
@@ -49,7 +52,10 @@ the focused pane runs. No branch or checkout is created. Closing a split session
 leaves its peer at full width.
 F2 lists all reported jobs. Left/Right filters by device. Up/Down selects a job.
 Enter sends a local chat or brings a remote chat here. Esc closes the picker.
-One check environment serves each Git project, only while a check turn is owned.
+Press s or click Auto-sync in each local copy to sync over the paired connection.
+The switch follows the local project's main Git checkout or plain folder.
+Choosing another job or device in F2 leaves that target unchanged.
+On Linux, one check environment serves each Git project during a check turn.
 Opening a checkout does not start Docker. Agents request and release exclusive turns;
 The command palette offers Request / Release / Rebuild check environment, Check status and Check logs.
 Preview follows the check owner, not the focused checkout. Blocked means startup or

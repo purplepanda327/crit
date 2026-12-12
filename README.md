@@ -2,11 +2,13 @@
 
 Crit is a Linux and macOS terminal workspace for coding agents and shells. Keep sessions in project tabs, open branches in separate Git worktrees, and move active chats between paired devices. Plain folders work too.
 
+[Mac setup](docs/mac-setup.md) · [Pair devices](docs/linked-instances-handoff.md#setup) · [Auto-sync](docs/linked-instances-handoff.md#auto-sync) · [Move a chat](docs/linked-instances-handoff.md#move-a-job) · [Development notes](docs/next-steps-handoff.md)
+
 ## Get started
 
-On a Mac, pull this checkout and run `./scripts/setup-mac.sh personal` in your personal login. In your separate work login, run `./scripts/setup-mac.sh work --via desktop`. The installer sets up Crit, the selected agents and an authenticated SSH link. It can also install locally while the desktop is off. [Mac setup and first-time SSH enrollment](docs/mac-setup.md)
+**On macOS**, run `./scripts/setup-mac.sh personal` from the checkout to install Crit and the agent CLIs and pair with your SSH destination `desktop`. Add `--local` to skip pairing. For a separate work login and Workbox, follow [Mac setup and first-time SSH enrollment](docs/mac-setup.md).
 
-From the root of this checkout, install with a current stable Rust toolchain. Make sure Cargo’s bin directory is on your `PATH`.
+**To install from source on Linux or macOS**, run these commands from the root of the checkout with stable Rust and Cargo’s bin directory on your `PATH`.
 
 ```sh
 cargo install --locked --path .
@@ -14,31 +16,43 @@ crit settings
 crit
 ```
 
-Crit opens the newest verified build on your machine. It checks GitHub Releases in the background and saves updates for your next window. A source installation can fetch its first release on the first launch. Each successful release build from `main` publishes executables for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux. Running workspaces keep their sessions and use the same build for new tabs. To try the update alongside one, run `crit --no-persist` in a separate terminal. Use `crit --version` to see the active build or `CRIT_NO_SELF_UPDATE=1 crit` to run a pinned installation. Older installations need one upgrade to a build with the checker. [Crit releases](https://github.com/purplepanda327/crit/releases)
+In `crit settings`, press **Space** to enable or disable an agent, **d** to make it the default and **Enter** to save. A shell is always available. Inside Crit, use **F1** and type `/setting` to reopen the editor. Each profile has its own `$XDG_CONFIG_HOME/crit/settings.json` (usually `~/.config/crit/settings.json`).
 
-When testing local edits, run `CRIT_NO_SELF_UPDATE=1 cargo run -- --repo .` to open the build from your checkout.
+### Updates
 
-In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
+**Crit** opens the newest verified local build and checks [GitHub Releases](https://github.com/purplepanda327/crit/releases) in the background for the next window. A source installation can fetch its first release on launch. The release workflow builds for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux.
 
-Each workspace launch or reconnect checks all five agent CLIs on `PATH`, including those disabled in the profile. Shells and the project picker open while checks run. Crit waits only for the agents it needs to start or restore. Overlapping launches share checks. Existing chats keep running. Open a new tab to use an updated CLI.
+To check now, run `crit settings` in a separate terminal, dismiss it with **Esc**, then run `crit --version`. This shows the build a new launch will use. Live workspaces keep their current build, including for new tabs. Try the update alongside one with `crit --no-persist`, or quit with **F10** when your work is saved and run `crit resume`. To test local edits, use `CRIT_NO_SELF_UPDATE=1 cargo run --locked -- --repo .`.
 
-For all five Homebrew agents, Crit uses `brew outdated` and upgrades the formula or cask that owns the command. Homebrew refreshes its catalog on its normal schedule. Outside Homebrew, OMP handles its own installation when `update.auto` is enabled. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Failures and manual upgrade notices go to a private log. Run `crit artifacts` to see its location.
+**Agent CLIs** get a separate check at workspace launch or reconnect. Crit checks installed OMP, Codex CLI, Claude Code, Gemini CLI and OpenCode commands on `PATH`, including agents hidden in the profile. Shells and the picker open while checks run. Crit waits only for agents it needs to start or restore. Existing chats keep running. Start a fresh session to use a new CLI.
 
-Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.
+For Homebrew installs, Crit uses `brew outdated` and upgrades the owning formula or cask, including third-party taps. Outside Homebrew, OMP handles its own installation when `update.auto` is enabled. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Update failures and manual upgrade notices go to a private log. Run `crit artifacts` to find it.
+
+### Open a local or hosted project
+
+Press **Ctrl+Shift+T** to open **New tab**. Use **←/→** to choose an agent or Terminal.
+
+| Source | How to open it | If the checkout is already open |
+| --- | --- | --- |
+| Local | Type or paste a project name or path and press **Enter**. | The default selection focuses the existing session. |
+| GitHub | Press **Tab**. Sign in with GitHub CLI (`gh`) on first use. | Starts another session in the same checkout. |
+| GitLab | Press **Shift+Tab**. Enter a company hostname if needed and sign in with GitLab CLI (`glab`). | Starts another session in the same checkout. |
+
+Crit looks for projects in **`~/development` on Linux** and **`~/code` on macOS**. Run `crit settings projects-dir` to see the current folder, `crit settings projects-dir ~/projects` to change it, or `crit settings projects-dir --reset` to restore the platform default. Explicit paths work outside this folder.
+
+Selecting a hosted repository looks for a matching `origin` by host and full repository path. A clean branch tracking the same branch on `origin` can fast-forward. If several clones match, choose one in **Local**. For a new clone, press **Enter** to use your projects folder or browse to another parent. **Use** applies once. **Set as default and clone** changes the projects folder for all three sources. Crit remembers one-off clone locations.
 
 ### Open a project from another device
 
-Press **Ctrl+Shift+T** and type to search **Local**, or press **Tab** for **GitHub** and **Shift+Tab** for **GitLab**. You can also click a source. On first use, press **Enter** to sign in for this Crit profile with GitHub CLI (`gh`) or GitLab CLI (`glab`). For a company GitLab, type its hostname before pressing **Enter**. Local browsing works without either CLI.
+**Keep two copies in sync.** [Pair the devices](docs/linked-instances-handoff.md#setup), then open the project locally on each device and press **F2**, then **s**, or click **Auto-sync**. The switch starts off for every project. Crit checks about every 20 seconds over the paired connection, including after reconnecting. No hosting account is required.
 
-Select a repository to open a matching clone. If it’s already open, **New tab** starts a fresh session in that checkout and keeps your current session available. For a new clone, press **Enter** to use your projects folder (`~/code` on macOS). You can also browse or paste another parent folder. **Use** applies to this clone only. **Set as default and clone** saves that folder for this profile’s Local, GitHub and GitLab pickers. Crit remembers one-off locations when you reopen a hosted repository.
+- For **Git**, Crit links the main checkout for you. Copies with matching history, branch and origin can exchange unpushed commits, saved edits and new files.
+- For **plain folders**, enable folders with the same final name on paired personal devices, such as `~/development/notes` and `~/code/notes`.
+- Conflicting edits stay on both devices. Only deletions in Git commits propagate. Check **F2** for status or turn the switch off on either side. [Matching, exclusions and troubleshooting](docs/linked-instances-handoff.md#auto-sync)
 
-Crit compares the host and full repository path, including the owner or group. It can find a renamed folder and recognize SSH and HTTPS copies. A clean branch tracking the same branch on `origin` can fast-forward. If you have multiple matching clones, choose one in **Local**.
+**Move a chat or send a checkout once.** For manual transfers alone, run `crit link project` in each Git copy. Select an eligible chat in **F2** to move its saved conversation and checkout, or use `crit link send LABEL` to send just the checkout. If the destination has independent work, Crit can create a separate worktree there.
 
-**Moving a chat with F2 also moves your saved work.** Pair the devices and run `crit link project` once in each copy of the Git repository. Crit sends unpushed commits, saved edits and new files directly between devices. Git-ignored untracked files stay local. This works without a hosting account or Git remote. If both devices have independent work, Crit opens a separate worktree on the receiving device.
-
-**To keep a project in sync**, open its local copy on each paired device and press **F2**, then **s**, or click **Auto-sync**. Crit links Git checkouts for you. Plain folders can sync too when both have the same folder name. Crit checks the paired connection about every 20 seconds and shows conflicts in F2. [See what travels and how to pause sync](docs/linked-instances-handoff.md#auto-sync).
-
-Signing in also enables background pushes after a successful handoff for your own personal GitHub repositories and tracked projects on the signed-in GitLab host. Only committed changes on an existing matching upstream branch are eligible. See [project matching, private transfers and account settings](docs/linked-instances-handoff.md#project-sources).
+Auto-sync stays between paired devices. After a successful checkout transfer such as a chat handoff or `crit link send`, a signed-in profile can also push the committed revision to an existing matching branch on your personal GitHub repository or the signed-in GitLab host. [When Crit pushes](docs/linked-instances-handoff.md#when-crit-pushes)
 
 ### Start a workspace
 
@@ -61,7 +75,7 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 | Action | How |
 | --- | --- |
 | Start another session here | **Ctrl+Shift+N** (**⌘N** in Ghostty) uses the default program. To choose a program, use **New agent / shell session** in the command palette. |
-| Open a tab | Press **Ctrl+Shift+T**, type or paste a project name or path, then press **Enter**. An open checkout returns to its existing session. **↑/↓** browses destinations and **←/→** changes the program. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. |
+| Open a tab | Press **Ctrl+Shift+T**. **↑/↓** browses destinations and **←/→** changes the program. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. |
 | Split the terminal | **Ctrl+Shift+,** opens a shell beside the focused session. **Ctrl+Shift+.** opens one below. Switch direction to keep both panes or repeat the shortcut for full width. To split into a new worktree, use **Split** in the command palette. |
 | See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. See [Linked environments](docs/linked-instances-handoff.md). |
 | Move a chat between devices | Press **F2** for all reported jobs. Click a device name or use **←/→** to filter. Choose a job with **↑/↓** and **Enter**. A local chat offers destinations. A remote chat offers to move here. |

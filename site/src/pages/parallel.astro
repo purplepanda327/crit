@@ -94,9 +94,9 @@ interface LifecycleRow { event: string; keys?: string[]; command?: string; resul
 const lifecycle: LifecycleRow[] = [
   { event: 'Close a tab', keys: ['Ctrl+Shift+Q'], result: 'Choose Yes to close only, Yes, delete worktree to remove its checkout too, or No to cancel. No is selected by default; close-only keeps the checkout and agent chat history.' },
   { event: 'Remove a worktree', keys: ['Ctrl+Shift+P'], result: 'Also available in the close-tab popup. Deletion refuses dirty, locked, or main worktrees and running Docker environments; the branch is kept. The popup shows progress or the refusal reason, and the tab closes only on success.' },
-  { event: 'Exit Crit', keys: ['F10'], result: 'After you confirm, Crit stops its agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes stay.' },
+  { event: 'Exit Crit', keys: ['F10'], result: 'Confirm to stop the workspace or press m to hand off eligible chats before quitting. Managed containers stop when the queue drains. Code and volumes stay.' },
   { event: 'Launch again', command: 'crit', result: 'Projects, worktrees, splits, focused panes and selected sessions reopen. Enabled agents resume their saved chats, including background tabs. Shells start fresh. Restoration never starts the checking runtime.' },
-  { event: 'Reconnect', command: 'crit attach', result: 'Start or rejoin a persistent workspace through tmux. Ctrl+B then d detaches the terminal and keeps its processes running.' },
+  { event: 'Reconnect', command: 'crit attach', result: 'Start or rejoin a persistent workspace. Use crit detach to disconnect viewers and keep its processes running.' },
   { event: 'Start clean', command: 'crit --fresh', result: 'Skips restoration and starts a new saved workspace.' },
 ];
 
@@ -218,8 +218,8 @@ const needs = [
           <ul class="pl-notes">
             <li><h3>From the focused HEAD</h3><p>New worktrees start from the checkout in front of you, unless you name another base.</p></li>
             <li><h3>Beside the repository</h3><p>Checkouts live under <code>.crit-worktrees/</code> next to the repository, one directory per branch.</p></li>
-            <li><h3>Open a new tab</h3><p>Type a project name or paste its path. Use ←/→ to change the program. For a folder or worktree, choose the path or branch in the same panel. Esc goes back.</p></li>
-            <li><h3>Switching keeps things running</h3><p>Click a chat tab to return to its live terminal. Press F2 to move a chat to a paired device.</p></li>
+            <li><h3>Open a new tab</h3><p>Type a local project or path, press Tab for GitHub or Shift+Tab for GitLab. Use ←/→ to change the program. Esc goes back.</p></li>
+            <li><h3>Switching keeps things running</h3><p>Click a chat tab to return to its live terminal. F2 moves eligible chats. Press F2 then s on both local copies to turn on project sync.</p></li>
           </ul>
           <ul class="pl-keys" aria-label="Lane shortcuts">
             {laneKeys.map(([key, action]) => <li><kbd>{key}</kbd><span>{action}</span></li>)}
@@ -233,7 +233,7 @@ const needs = [
             <p class="pl-num" aria-hidden="true">02</p>
             <p class="pl-kicker">The shell</p>
             <h2 id="shell-title" class="pl-h2">One key closes one tier. The rest keeps going.</h2>
-            <p class="pl-lead">Ctrl+D goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; a split’s survivor takes the full width; an empty tab closes. Ctrl+Shift+, opens a shell beside the agent. Ctrl+Shift+. opens it below. An agent that fails stays on screen with its exit status, so a crash is never silently closed.</p>
+            <p class="pl-lead">Ctrl+D goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; a split’s survivor takes the full width; an empty tab closes. Ctrl+Shift+, opens a shell beside the agent. Ctrl+Shift+. opens it below. An agent that exits within its first second stays open for inspection.</p>
           </header>
           <div class="pl-shell-grid">
             <div class="pl-caps-art">
@@ -262,7 +262,7 @@ const needs = [
             <p class="pl-num" aria-hidden="true">03</p>
             <p class="pl-kicker">Ask Crit</p>
             <h2 id="ask-title" class="pl-h2">Say it. Or steer it.</h2>
-            <p class="pl-lead">F1 opens Ask Crit, a small launcher that turns a sentence into one of Crit’s own actions. Press Ctrl+Shift+P to pick an action by hand. F2 lists jobs by device and lets you offload an eligible chat. Nothing destructive happens without a yes.</p>
+            <p class="pl-lead">F1 opens Ask Crit, a small launcher that turns a sentence into one of Crit’s own actions. Press Ctrl+Shift+P to pick an action by hand. F2 lists jobs by device and shows the current project’s Auto-sync status.</p>
           </header>
           <div class="pl-modes">
             <article class="pl-mode pl-mode-f1" aria-labelledby="f1-title">
@@ -417,7 +417,7 @@ const needs = [
                   <h3 class="pl-mini">Good to know</h3>
                   <ul>
                     <li>OMP, Codex, Claude Code, Gemini CLI and OpenCode open in YOLO mode, including restored chats. Codex also disables its own sandbox, and OpenCode honors explicit deny rules. In a Crit shell, you can override the default by passing a permission flag when you open a chat.</li>
-                    <li>Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Shells open while checks run. Crit respects update restrictions and lets OMP handle its own automatic installs. Failures and manual upgrades go to a private log listed by <code>crit artifacts</code>.</li>
+                    <li>Launch and reconnect check all five installed agent CLIs, even those hidden in the profile. Shells open while checks run. Crit uses Homebrew for its formulas and casks. Outside Homebrew, OMP handles its own updates when update.auto is on. Failures and manual upgrades go to a private log listed by <code>crit artifacts</code>.</li>
                     <li><code>crit desktop</code> opens the Linux window with GTK 3, VTE 2.91 and Python PyGObject.</li>
                     <li><code>crit --help</code> carries the full notes on projects, restore, Ask Crit and Docker.</li>
                   </ul>

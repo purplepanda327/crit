@@ -267,14 +267,18 @@ const checkCommands = [
 const boundaries = [
   ['Not a coding agent.', 'Crit launches your enabled coding CLIs and keeps their sessions in order. Ask Crit handles workspace commands.'],
   ['Not an editor.', 'Your editor stays yours. Crit is the terminal around the work, not the place you type it.'],
-  ['Session lifetime.', 'F10 ends the workspace and its processes. If you start it with crit attach, Ctrl+B then d disconnects your terminal and lets the workspace keep running.'],
+  ['Session lifetime.', 'F10 quits the workspace. Use F10 then m to hand off eligible chats before quitting, or crit detach to leave a hosted workspace running.'],
   ['Not a sandbox.', 'The shared runtime is local development convenience, not a security boundary. Configured bind mounts still share whatever they point at.'],
 ];
 
 const guide = [
   {
     q: 'Which tools does Crit launch?',
-    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Shells open while checks run. Crit respects update restrictions and lets OMP handle its own automatic installs. Release metadata requests honor environment proxies and NO_PROXY. Failures and manual upgrade notices go to a private log listed by crit artifacts. Esc quits the startup screen without replacing the saved workspace.',
+    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. Launch and reconnect check all five installed agent CLIs, even those hidden in the profile. Shells open while checks run. Crit uses Homebrew for its formulas and casks. Outside Homebrew, OMP handles its own updates when update.auto is on. Release metadata requests honor environment proxies and NO_PROXY. Failures and manual upgrade notices go to a private log listed by crit artifacts. Esc quits the startup screen without replacing the saved workspace.',
+  },
+  {
+    q: 'Can I sync a project without GitHub?',
+    a: 'Yes. Pair the devices, then press F2 followed by s in the local project on both devices. Crit checks about every 20 seconds while connected. Git copies can exchange unpushed commits and saved changes. Plain folders with the same final name can exchange files between personal profiles. Conflicting edits stay on both devices. F2 shows the reason for a pause.',
   },
   {
     q: 'Which agents run in YOLO mode?',
@@ -313,7 +317,7 @@ const guide = [
 const steps = [
   {
     title: 'Build and install from your local checkout',
-    body: 'Crit is built from source with Cargo. Run this inside the Crit repository you have on disk; there is no one-line public download.',
+    body: 'Run this in the Crit repository. On macOS, ./scripts/setup-mac.sh personal can also install the release for this checkout and pair with your desktop.',
     command: 'cargo install --locked --path .',
   },
   {
@@ -374,7 +378,7 @@ const prerequisites = [
           <ol class="fn-notes">
             <li><b>a.</b><span>Every branch gets a Git worktree of its own, and every worktree a tab.</span></li>
             <li><b>b.</b><span>Ctrl+Shift+, opens a shell beside the agent, which keeps running. Ctrl+D closes one tier at a time, like Kitty.</span></li>
-            <li><b>c.</b><span>F1 asks through OMP; Ctrl+Shift+P opens manual controls. F2 opens the offload picker.</span></li>
+            <li><b>c.</b><span>F1 asks through OMP; Ctrl+Shift+P opens manual controls. F2 shows jobs and project sync.</span></li>
             <li><b>d.</b><span>Optional demand-started Compose checks: one project runtime, exclusive FIFO turns.</span></li>
           </ol>
         </aside>
@@ -409,9 +413,9 @@ const prerequisites = [
           </figure>
         </div>
         <aside class="fn-margin" aria-label="Shortcuts for rooms">
-          <p><kbd>Ctrl+Shift+T</kbd><br />Type or paste a project name or path and press Enter. Use ←/→ to change the program. Folder, branch and worktree details stay in the same panel. Esc goes back.</p>
+          <p><kbd>Ctrl+Shift+T</kbd><br />Type a local project or path. Press Tab for GitHub or Shift+Tab for GitLab. Use ←/→ to change the program. Esc goes back.</p>
           <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Open a shell beside or below the current session. Search for Split in the command palette to create a separate worktree. Choose Open worktree in New tab to open a registered checkout.</p>
-          <p><kbd>F2</kbd><br />Choose a local chat to send to another device, or bring a paired device’s chat here. Each row names its current host.</p>
+          <p><kbd>F2</kbd><br />Choose a chat to move between devices. To sync a project, press <kbd>s</kbd> in this menu on both local copies.</p>
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
           <p>The terminal owns the bottom row. Routine closes, cleanup and creation successes are silent. Real errors, startup recovery warnings and explicitly requested environment status appear in centered dialogs; <kbd>Enter</kbd> or <kbd>Esc</kbd> dismisses them without resizing the panes.</p>
@@ -480,7 +484,7 @@ const prerequisites = [
           <h2 id="shell-title" class="fn-h2">The shell is never far.</h2>
           <p class="fn-lead">Agents are good company until you need to run one command yourself. The split shortcut opens a shell beside the agent in the same worktree.</p>
           <div class="fn-prose">
-            <p>Inside an agent session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens a shell in the same worktree. The agent keeps running. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that fails stays on screen with its exit status.</p>
+            <p>Inside an agent session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens a shell in the same worktree. The agent keeps running. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that exits within its first second stays open for inspection.</p>
           </div>
           <dl class="fn-ledger" aria-label="What Ctrl+D does">
             {ledger.map(([where, what]) => (

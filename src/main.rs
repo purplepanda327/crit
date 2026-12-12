@@ -62,10 +62,11 @@ USAGE
   crit link [status]
   crit link init [--work]
   crit link connect SSH_DEST [--label NAME] [--as NAME] [--trust-work]
+                    [--retire-personal LABEL]
   crit link invite LABEL
   crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
   crit link unpair LABEL
-  crit link trust-work [--remove] LABEL
+  crit link trust-work [[--remove] LABEL]
   crit link project [--work|--remove|--sync|--no-sync] [PATH]
   crit link send LABEL [PATH]
   crit link serve
@@ -90,14 +91,14 @@ Esc goes back one screen and closes the launcher from the destination list.
 In the folder picker, type to filter or enter a path. Page Up and Page Down
 move by one visible page, and Enter opens the highlighted match or explicit path.
 Click a workspace tab or choose Switch project from the ⋯ menu.
-F2 opens Offload jobs. Select a chat on this device to choose its destination.
+F2 opens Offload jobs. Press s for project Auto-sync or select a chat to move.
 Select a chat on a paired device to bring it here. Esc closes the picker.
 Ctrl+Shift+P searches commands, including Clean linked worktrees and Rename.
 Drag a divider to resize split and tiled panes.
 Resize a dialog from its lower-right corner or with Alt+Shift+arrows.
 F6 zooms or restores a pane. Ctrl+Shift+F searches its screen and scrollback.
-Run crit desktop for Crit's graphical window. In a terminal, Crit can join a local
-Rex server using Rex Rune, or keep a workspace in tmux. Closing a
+Run crit desktop for Crit's graphical window on Linux. In a terminal, Crit
+can join a local Rex server using Rex Rune, or keep a workspace in tmux. Closing a
 Rex Rune window or detaching tmux (Ctrl+B then d) leaves its agents running.
 Run crit resume to reconnect, or crit detach to disconnect this profile's clients.
 Ctrl+Shift+, or Ctrl+Shift+. opens a shell beside or below the focused session.
@@ -125,33 +126,40 @@ AGENT SETTINGS
   Supply a path to set it for this profile, or --reset for the platform default.
 
 PROJECT SOURCES
-  In New tab or Open project, Tab switches between Local, GitHub and GitLab.
+  In New tab, type a local path or project name, press Tab for GitHub or
+  Shift+Tab for GitLab. In the folder picker, Tab cycles through sources.
   Enter signs in with gh or glab for this profile. For a company GitLab server,
   enter its hostname first. An existing clone opens directly. A clean matching
   branch can fast-forward when opened from the provider. For a new clone,
   Enter accepts the projects folder. Browse or paste another parent to use
   it once or choose Set as default and clone to save it for this profile.
-  After a successful handoff, Crit also pushes committed changes to matching
-  tracked branches on your own personal GitHub repositories or the signed-in
-  GitLab host. Use crit github status or crit gitlab status for the last result.
-  Local changes travel directly to the peer, including when no host is set up.
+  After a successful checkout transfer, including crit link send, a signed-in
+  profile can push the committed revision to a matching tracked branch on
+  your own personal GitHub repository or the signed-in GitLab host.
+  Use crit github status or crit gitlab status for the last provider result.
+  Uncommitted files travel directly to the peer. Auto-sync never pushes.
 
 LINKED ENVIRONMENTS
   The top row starts on All devices. Click its device selector or run “Filter
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
   Click a chat to use it on its host. Work pairings default to job status.
   +N shows more chats from the selected device filter. F2 opens Offload jobs.
-  To auto-sync a project, open its local copy on both paired devices. In F2
-  press s or click Auto-sync. This links the Git checkout and copies changes
-  on matching branches. Plain folders match by name. Check F2 for conflicts.
-  Use crit link project --sync or --no-sync for the same switch in a shell.
+  Auto-sync starts off. Open the project locally on both paired devices.
+  On each one, press F2 then s or click Auto-sync. Crit checks about every
+  20 seconds while connected. Turn it off on either side to stop syncing.
+  Git sync links the main checkout and needs matching history, origin and
+  branch. It fast-forwards commits and copies eligible saved edits both ways.
+  Personal profiles can also sync plain folders with the same final name.
+  Conflicting edits stay in place. Only committed deletions propagate.
+  At the project root, use crit link project --sync or crit link project
+  --no-sync. Both accept a path. F2 and crit link status show the latest result.
 
   Use crit setup profile personal or crit setup profile work once per OS login.
   From a matching login, crit link connect SSH_DEST establishes and checks a
   direct SSH connection. --trust-work grants mutual access to two work logins.
   --label names the remote peer and --as names this login on that peer.
-  --retire-personal LABEL retires an old personal grant on the destination
-  after the replacement work login verifies mutual access.
+  With --trust-work, --retire-personal LABEL retires an old personal grant
+  on the destination after the replacement work login verifies mutual access.
   The Mac installer in scripts/setup-mac.sh also sets up agents and SSH keys.
 
   For invite pairing, run crit link init once per profile; use --work in Workbox. Crit starts
@@ -164,17 +172,19 @@ LINKED ENVIRONMENTS
   From the desktop, run Workbox's own link commands as workbox run -- crit link ...
   Labels are local to each profile. Run crit link status to see peer job status.
 
-  Run crit link project in a Git project's checkout on each device to link
-  that project. Crit matches shared Git history across folders. If both
-  origins are recognized, their host and repository path must agree.
-  crit link status lists every linked
-  project with the checkouts that eligible peers share. crit link project --remove
-  unlinks it. A peer learns the first commit's ID and the checkout's path.
+  For manual transfers alone, run crit link project in each Git checkout.
+  Crit matches shared Git history across folders. If both origins are
+  recognized, their host and repository path must agree.
+  crit link status lists the checkouts that eligible peers share.
+  crit link project --no-sync keeps the Git link for manual transfers.
+  crit link project --remove unlinks it and turns off sync for that path.
+  A peer learns the first commit's ID and the linked checkout's path.
 
   To use live work terminals and hand off work chats between Workbox and a
   MacBook Air, run crit link trust-work LABEL on each of those two profiles.
-  For a handoff, link the company checkout with crit link project in Workbox
-  and crit link project --work on the Air. Personal Linux sees work job status.
+  Run crit link trust-work alone to inspect grants. Work profiles classify
+  their Git links as work. In a personal login, run crit link project --work
+  on the company checkout before enabling sync or moving a chat.
   Use crit link trust-work --remove LABEL to revoke the grant.
 
   Run crit link send LABEL in a checkout to copy its commits and its
@@ -183,8 +193,8 @@ LINKED ENVIRONMENTS
   there at the same commit, in the checkout that already has it open when
   that checkout is clean and only behind, otherwise in a new worktree. A
   branch with other work there is left alone and the copy gets a new branch
-  beside it. Ignored files are not sent. The device that paired with --ssh
-  or a command opens every connection, so sending to it needs Crit open there.
+  beside it. Git-ignored untracked files stay local. Keep Crit open on the
+  device that initiates the connection, including when it receives files.
 
   In a linked project, New tab defaults to This checkout · automatic
   host. Crit compares running jobs per available CPU on ready devices, keeps
@@ -271,9 +281,9 @@ COPY, PASTE, AND LINKS
   Drag terminal text to select it and copy to the clipboard and primary selection.
   Ctrl+Shift+C copies again. Ctrl+drag overrides a child application's mouse capture.
   Ctrl+Shift+V uses Kitty's clipboard paste; Shift+Insert uses primary selection.
-  Middle-click and forwarded Ctrl+Shift+V use wl-paste, xclip, or xsel locally.
+  Local paste uses wl-paste, xclip or xsel on Linux and pbpaste on macOS.
   Over SSH, native terminal paste works without those local clipboard tools.
-  Click plain URLs or underlined OSC 8 links to open the exact target via xdg-open.
+  Click a URL or OSC 8 link to open it with xdg-open on Linux or open on macOS.
   Agent OSC 52 clipboard writes are forwarded; unsolicited clipboard reads are not.
   Run crit setup kitty after upgrading to install the updated clipboard mappings;
   reload Kitty configuration with Ctrl+Shift+F5. Other Kitty windows are unaffected.
@@ -288,15 +298,16 @@ AGENT SCHEDULING
 SCRATCH SPACE
   Agents leave scratch behind: clones, virtualenvs, builds, downloads. In a
   RAM-backed /tmp those files hold memory, then swap, until they are deleted,
-  and ending the agents frees none of it. So every pane's TMPDIR, TMP and TEMP
-  point to its workspace's folder in a disk-backed sandbox, shells included:
-  the agents' own temp files, worktrees and shell snapshots go there. OMP and
+  and ending the agents frees none of it. Crit sets TMPDIR, TMP and TEMP in
+  each pane to its workspace's scratch folder, including in shells. Linux
+  skips RAM-backed filesystems when choosing a location automatically.
+  macOS accepts writable private locations without checking backing. OMP and
   OpenCode also get a system-prompt note telling the agent to keep clones,
   virtualenvs, builds and downloads there, never under /tmp. Crit's own
   helpers (the updaters, Ask Crit, Git, Docker) use the sandbox too.
-  The sandbox is the first of these that works: CRIT_SANDBOX=DIR, on any
-  filesystem; $TMPDIR/crit-USER when TMPDIR is on a disk (inside a Crit pane,
-  the sandbox TMPDIR is in); /var/tmp/crit-USER; $XDG_CACHE_HOME/crit/sandbox
+  Crit tries CRIT_SANDBOX=DIR (explicitly allows any filesystem), then
+  $TMPDIR/crit-USER (inside a Crit pane, the existing sandbox), then
+  /var/tmp/crit-USER and finally $XDG_CACHE_HOME/crit/sandbox
   (default ~/.cache/crit/sandbox). It must be a directory you own, not a
   symlink, and Crit makes it private. Each workspace has SANDBOX/FOLDER-ID
   there: its folder's name, then an ID of its path.
@@ -363,7 +374,9 @@ AGENT RUNTIME
 UPDATES
   Crit opens the newest verified build on your machine. It checks GitHub in
   the background and saves new builds for the next window. A source install
-  can fetch its first release on launch. Run crit --version to see the build.
+  can fetch its first release on launch. For an immediate check, open
+  crit settings in a separate terminal and press Esc. Run crit --version
+  to see the build selected for a new launch. Live windows keep their build.
   Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
 
   Opening or reconnecting to a workspace checks all five agents on PATH,
@@ -407,8 +420,9 @@ PROJECTS
   the profile default or the enabled --agent override. Left/Right cycles
   through enabled agents and Terminal. Enter on a destination opens Home
   or lets you choose a folder, name a branch, or select a worktree.
-  Opening a live checkout with the default selection focuses its existing
-  session. Choose a different program to use that program in the checkout.
+  In New tab, choosing an open checkout from Local with the default selection
+  focuses its existing session. Choosing it from GitHub or GitLab starts
+  another session in that checkout and leaves the existing session running.
   Crit passes --allow-home to OMP so a home-folder workspace stays in home,
   rather than being automatically relocated to /tmp.
   Project pickers search ~/development on Linux and ~/code on macOS. Set
@@ -462,6 +476,9 @@ PROJECTS
   Saved projects, worktrees, splits, focused panes and selected sessions reopen.
 
 OFFLOAD JOBS (F2)
+  The Auto-sync row controls the current local project even with no jobs.
+  From a Git worktree it targets the main checkout. Remote views and Home
+  have no switch. Press s or click the row to toggle it on this device.
   The page lists reported jobs with their execution host and status, including
   stopped and offline jobs. Click a device name or use Left/Right to filter. Use Up/Down and
   Enter, or click a chat. A local chat opens the destination picker. A remote
@@ -524,7 +541,7 @@ PROJECT SERVICES
   override image users. Existing root-owned paths need a project-specific
   ownership fix; do not run Crit with sudo or apply recursive chmod 777.
 
-CHECKING RUNTIME
+CHECKING RUNTIME (LINUX)
   Shared checking is optional. Run ordinary project commands, including Docker
   Compose, directly unless the user or project explicitly requests coordination.
   An unavailable optional checker does not block ordinary project workflows.

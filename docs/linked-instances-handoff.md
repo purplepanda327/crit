@@ -2,6 +2,16 @@
 
 Link Crit profiles to see where your jobs are running without opening their chats. A personal desktop profile, Workbox, and a MacBook profile are separate environments, even when two of them use the same machine.
 
+| Goal | Start here |
+| --- | --- |
+| Get the first copy of a repository | [Open it from GitHub or GitLab](#project-sources) or [clone a private repository once](#start-without-a-hosting-service). |
+| Keep two existing copies up to date | [Enable Auto-sync](#auto-sync) with **F2**, then **s**, on each device. |
+| Copy a Git checkout once | [Send a checkout](#send-a-checkout) with `crit link send LABEL`. |
+| Use a chat while it keeps running on its host | [Select its tab](#view-chats-and-jobs) in the top row. |
+| Change which device runs a chat | [Move a job](#move-a-job) in **F2**. To hand off before quitting, use **F10**, then **m**. |
+
+## View chats and jobs
+
 The top row starts on **All** with open panes first, then active chats from other windows and paired devices, grouped by execution host. An open viewer appears once. Click **All ▾** (or run **Filter chats by device** from **Ctrl+Shift+P**). The picker shows the local device name with **this device**, followed by the labels of all directly paired profiles, including offline devices and devices with no jobs. Choose a device with a click or **↑/↓** and **Enter**. **Esc** closes the picker. The selected device’s live chats appear above your current pane. Choose **All devices** to bring back the open-pane tabs.
 
 A device’s chat tabs disappear from the top row while it is offline. When it comes back online, viewers for its live chats return with their scrollback. A chat that closes on the host disappears from the viewing window automatically. If it had focus, focus moves to a neighboring tab.
@@ -18,11 +28,17 @@ Choose a job with **↑/↓** or **Page Up/Down**. Press **Enter** or click the 
 
 ## Setup
 
-For matching personal or work logins, the Mac installer handles both ends of pairing. `crit link connect SSH_DEST` also works from an enrolled login and verifies the saved connection. Add `--trust-work` for mutual access between two work identities. The invite steps below also support mixed-profile pairings and custom transports. [Mac setup](mac-setup.md)
+The [Mac installer](mac-setup.md) pairs matching logins on both ends. If `crit link status` already lists your peer, you can go straight to [Auto-sync](#auto-sync) or [Link projects](#link-projects).
+
+For manual setup between two personal logins, run `crit setup profile personal` in each login. On the device that can reach the other over SSH, run `crit link connect desktop --label Linux --as MacBook`, replacing `desktop` with your SSH destination. The command verifies the route. Open a new Crit window in each login after initial setup. For two work logins use `crit setup profile work` and add `--trust-work` to the connect command.
+
+### Pair by invitation
+
+Use an invitation for mixed personal and work profiles or a custom transport.
 
 1. On each profile run `crit link init` once. In Workbox, use `crit link init --work` instead. Crit starts publishing a profile’s jobs when it starts, so restart Crit once after this step.
 2. For each pairing, run `crit link invite LABEL` on the receiving profile. Use the name you want that profile to show for the connecting profile. The code works once and expires after ten minutes.
-3. Replace `CODE` with the new invite code and run the appropriate command on the connecting profile:
+3. Replace `CODE` with the new invite code and run the appropriate command on the connecting profile.
 
    | From → to | Pair command |
    | --- | --- |
@@ -30,7 +46,7 @@ For matching personal or work logins, the Mac installer handles both ends of pai
    | MacBook → desktop | `crit link pair Linux --code CODE --ssh desktop` |
    | MacBook → Workbox | `crit link pair Workbox --code CODE --ssh workbox` |
 
-   Replace `desktop` with your SSH destination. SSH destinations need key-based, non-interactive access and `crit` on the destination’s `PATH`. Each side sees the other’s jobs; pairing does not share a peer’s jobs with other peers.
+   Replace `desktop` with your SSH destination. The SSH route needs non-interactive key access. Crit checks `~/.local/bin/crit`, then `~/.cargo/bin/crit`, then the remote `PATH`. Each side sees the other’s jobs. Crit shares job reports only with direct peers.
 4. Open the **All ▾** device filter or run `crit link status`. To remove a pairing, run `crit link unpair LABEL`. Keep the desktop awake and reachable if you use it as the hub.
 
 ### Workbox
@@ -42,53 +58,93 @@ For matching personal or work logins, the Mac installer handles both ends of pai
 
 ### Work chats on Workbox and a MacBook Air
 
-Use the labels from **each profile’s own** `crit link status`. The following commands assume the Air calls its peer `Workbox` and Workbox calls its peer `MacBook`.
+With separate work logins, connected Mac work setup grants access in both directions. Check with `crit link trust-work`. Both profiles classify their Git links as work. Use **F2**, then **s**, on each local copy to enable sync, or `crit link project` on each for manual transfers alone.
+
+For a **personal Mac login paired directly with Workbox**, mark the company repository as work **before** enabling sync or transferring it. Use the labels from each profile’s own `crit link status`. This example assumes the Air calls its peer `Workbox` and Workbox calls its peer `MacBook`.
 
 | Profile | Grant the direct pairing | In the company project’s checkout |
 | --- | --- | --- |
 | MacBook Air | `crit link trust-work Workbox` | `crit link project --work` |
 | Workbox | `crit link trust-work MacBook` | `crit link project` |
 
-Workbox classifies its projects as work automatically. The Air can keep personal projects linked to Linux and mark individual company checkouts as work. Personal Linux can see a work job’s status on either host. The trusted Workbox–Air pairing can use **Enter** for the live terminal, **m** to move an eligible chat with its checkout, or **F10**, then **m**, for shutdown handoff. Keep the receiving Crit workspace open. Both devices need a linked checkout of the company project for handoff.
+Personal Linux can see work job status. Only the trusted pairing can use the work project's files and live terminal. Click the chat tab for live viewing, use **F2** to move an eligible chat, or press **F10**, then **m**, for shutdown handoff. Keep the receiving Crit workspace open. Work access requires Git for project transfers. Plain-folder sync is limited to personal pairings.
 
 To return a pairing to status only for work, run `crit link trust-work --remove LABEL` on either profile. This closes linked work terminals and blocks new transfers. A file or chat transfer already in progress can finish.
 
 ## Project sources
 
-**Local** opens files on this device. **GitHub** and **GitLab** show repositories available to the signed-in account, including repositories you have never cloned. Switch sources with **Tab** or click a source in **Open project**. In **New tab**, **Tab** opens GitHub directly and **Shift+Tab** opens GitLab. Local startup and browsing make no requests to either service.
+Press **Ctrl+Shift+T** for **New tab**. Type to find a **Local** folder, press **Tab** for **GitHub**, or **Shift+Tab** for **GitLab**. In the folder picker, **Tab** cycles through the sources. Local browsing needs no provider account. GitHub shows repositories you own or can access as a collaborator or organization member. GitLab lists projects you belong to, including ones you have never cloned.
 
-The first time you choose a service, press **Enter** to sign in and use the code shown in the picker. GitHub uses [GitHub CLI browser login](https://cli.github.com/manual/gh_auth_login). GitLab uses [GitLab CLI device login](https://docs.gitlab.com/cli/auth/login/) and requires a server with device authorization enabled. For GitLab Self-Managed, enter the server hostname first. Each Crit profile uses separate CLI configuration under its settings folder. A shell token or an unrelated CLI login does not select your Crit account.
+The first time you choose a service, press **Enter** to sign in and use the code shown in the picker. GitHub uses [GitHub CLI browser login](https://cli.github.com/manual/gh_auth_login). GitLab uses [GitLab CLI device login](https://docs.gitlab.com/cli/auth/login/) and requires a server with device authorization enabled. For GitLab Self-Managed, enter the server hostname first. Crit keeps the CLI configuration in the profile’s `github/` and `gitlab/` directories beside `settings.json`. A shell token or an unrelated CLI login does not select your Crit account.
 
 | Account action | GitHub | GitLab |
 | --- | --- | --- |
 | Sign in from a terminal | `crit github login` | `crit gitlab login [HOST]` |
-| See the saved account and last sync result | `crit github status` | `crit gitlab status` |
+| See the saved account and last provider result | `crit github status` | `crit gitlab status` |
 | Disconnect this profile | `crit github logout` | `crit gitlab logout` |
 
-Opening a hosted project looks for its `origin` in the folders that Local searches and rechecks any saved clone location. An existing checkout with a matching upstream can fast-forward on open. A dirty checkout or a branch with independent commits stays as it is.
+Crit keeps repository names in memory for up to 30 seconds per account. Selecting a repository searches the Local projects folder for a matching `origin` and, if needed, checks the saved clone location. The folder name can differ. Multiple matches require choosing one in **Local**. A clean checkout tracking the same branch on `origin` can fast-forward on open. Crit keeps local edits or independent commits and opens the local copy even if the fetch fails.
+
+If the checkout is already open, choosing it from GitHub or GitLab in **New tab** starts a new session there. Choosing it from Local with the default program selection returns to its existing session. The picker shows progress during slower operations. **Esc** backs out and **Enter** retries a failed provider request.
 
 For a new clone, **Enter** accepts your projects folder (`~/code` on macOS or `~/development` on Linux by default). To choose somewhere else, browse the folders with the arrow keys and **Enter**, click a folder, or paste a parent path. **Use** keeps your current default. **Set as default and clone** changes the profile’s `projects_dir` after cloning succeeds. This changes the starting folder for Local and both providers. **Esc** returns to the repository list. Crit clones over HTTPS and includes the owner or group in the new directory name if the short name is taken.
 
-After a successful direct transfer, a signed-in profile tries to push the committed revision in the background. GitHub pushes are limited to the signed-in user's own personal repositories. GitLab pushes require the configured GitLab host. The branch must already track the same branch on `origin`, and the push destination must agree. Crit never force-pushes or publishes its snapshot. If the host is offline or refuses a push, the peer already has the files. The status command shows the result.
+### When Crit pushes
 
-**A private project needs no hosted remote.** Start with two copies of the same Git history. For example, clone the desktop checkout over SSH once with `git clone desktop:development/my-project ~/code/my-project` on the Mac. Pair the profiles and link each copy as described below. F2 transfers the checkout at handoff time. Changes in an unsaved editor buffer and files on an unreachable device cannot be recovered from a hosting service.
+Signing in enables background pushes after successful checkout transfers, including `crit link send`, sending a checkout for a remote launch, and chat handoff. The sender can push the committed revision only when the existing branch tracks the same branch on `origin`, the push destination agrees and the checkout still points to that revision. GitHub pushes are limited to the signed-in user’s own personal repositories. GitLab pushes require the configured GitLab host.
+
+Crit never force-pushes or publishes the temporary snapshot. A failed push leaves the direct transfer intact. Check `crit github status` or `crit gitlab status` for the last provider result. **Auto-sync never triggers a provider push**, even when signed in.
+
+### Start without a hosting service
+
+If both copies already have the same Git history, open them locally and enable sync. Two independently initialized repositories with the same filename or directory name have different histories.
+
+If only the desktop has the project and it has no `origin`, clone it once from the Mac over SSH. Replace `desktop` and the paths with your own.
+
+```sh
+git clone --origin desktop desktop:development/my-project ~/code/my-project
+```
+
+Naming the clone remote `desktop` keeps `origin` absent on both copies. If the desktop already has a hosted `origin`, clone from that repository on the Mac so both copies identify the same project. For a plain folder, create the same final folder name on the other device and enable sync in both. Save editor buffers to disk first.
 
 ## Auto-sync
 
-Auto-sync starts off for every project. In each device’s local copy of the project, press **F2**, then **s**, or click **Auto-sync**. Turn it off on either device to stop future rounds. The setting lives in each Crit profile, outside your project. F2 shows the project name and the latest result. Selecting a different chat in the list keeps the switch tied to the local project you started from.
+Auto-sync starts off for every project. On **each paired device**, open the local copy of the project, press **F2**, then press **s** or click **Auto-sync**. The row works even if the job list is empty. The device filter and selected job have no effect on which project the switch controls. Turning it off on either device stops future rounds between those two copies.
 
-Crit checks about every 20 seconds while its paired connection is active, including after reconnecting. In a MacBook-to-desktop pairing, keep Crit running on the MacBook and the desktop reachable over SSH. The existing connection can use your tailnet. No reverse SSH login or Git hosting account is required. Only currently paired devices where you enabled this project can participate. After re-pairing, turn the switch off and back on to include the new pairing.
+Crit checks about every 20 seconds while connected and checks again after reconnecting. Keep Crit running on the device that opens the SSH connection. In the usual MacBook-to-desktop setup, the MacBook runs Crit and the desktop must be reachable over SSH. The route can use your tailnet. No reverse SSH login, Git hosting account or separate sync service is required.
 
-| Project | What syncs |
+### How two copies match
+
+| Project | What Crit compares |
 | --- | --- |
-| Git | Turning sync on also links the main checkout. Both copies need the same Git history, matching origin identity and branch. Unpushed commits can fast-forward the other copy. Crit also copies saved file changes, including new files, without staging or committing them. |
-| Plain folder | Enable two folders with the same final name, such as `~/development/notes` and `~/code/notes`. Crit copies regular files in either direction. It leaves the folders outside Git. Use a distinct name for each project. |
+| Git | Shared root commit, same checked-out branch and matching `origin`. Supported HTTPS and Git SSH URLs for the same host and full path match, including private servers. Local directory origins and absent origins both count as no server. Folder names can differ. |
+| Plain folder | The same final folder name, including case. For example, enable `~/development/notes` and `~/code/notes`. Use a distinct name for each project. Crit leaves the folders outside Git. |
 
-The first pass keeps different existing versions of a plain file on both devices. Later passes compare file contents with the last common version. If both sides change the same file independently, Crit leaves both versions in place and reports the conflict in F2. Reconcile the contents on both sides to clear it. Removing an individual file outside a Git commit leaves the other copy in place. A Git fast-forward includes the commit’s deletions. Separate branches, divergent commits and incompatible local edits pause Git synchronization.
+In a Git worktree, the switch targets the repository’s **main checkout**, whatever branch is checked out there. Crit links that checkout when you enable sync. Use [Send a checkout](#send-a-checkout) to transfer a different worktree. Plain folders support file sync only. Chat handoff requires Git.
 
-File sync skips hidden paths, symbolic links, hard links, nested repositories, common credential names, dependency and build folders, and files over 16 MiB. Git ignore rules apply to Git checkouts. A scan supports up to 16,384 files and 256 MiB of eligible contents. A Git transfer supports up to 64 MiB of missing history. Committed contents travel as part of Git history, including any secrets already committed. Keep private data outside synced projects. Auto-sync does not publish to GitHub or GitLab.
+The setting lives in `$XDG_CONFIG_HOME/crit/auto-sync.json` (usually `~/.config/crit/auto-sync.json`), outside the project. A project can sync with **all eligible peers** that were paired when you enabled it and also have the matching project enabled. After adding or replacing a pairing, turn sync off and back on for that project to include the new peer.
 
-The equivalent shell commands are `crit link project --sync [PATH]` and `crit link project --no-sync [PATH]`. Run `crit link status` to check the last result. Turning off sync retains the Git link for manual handoffs. Plain folders support file sync only. Chat handoffs still require Git.
+### What travels
+
+Crit fast-forwards missing commits before comparing saved files. If the laptop is five commits behind and has an unrelated untracked draft, it can receive the five commits and send the draft back in the same round. An untracked file that would be overwritten by different incoming contents blocks the fast-forward. If one side commits exactly the edits already mirrored on the other side, Crit can advance the second copy without rewriting those files.
+
+Crit copies eligible saved file changes in either direction without staging, committing or pushing them. On the first pass, files unique to one plain folder can travel to the other. Different versions of the same file stay in place. Later passes compare contents with the last common version. For matching Git revisions, a clean file can also receive the other side’s saved edit on the first pass.
+
+**File deletions outside Git commits stay local.** When a previously shared file disappears on just one side, Crit keeps the other copy and flags a conflict. A Git fast-forward applies the commit’s deletions.
+
+File sync skips hidden paths, symbolic and hard links, nested repositories, common credential names, dependency and build folders, and files over 16 MiB. Git ignore rules apply in Git checkouts. A scan supports up to 16,384 eligible files and 256 MiB of contents, with a limit of 65,536 directory entries examined. Missing Git history travels in a bundle of up to 64 MiB. **Committed contents travel with Git history**, including secrets already committed. Keep private data outside synced projects.
+
+### Read the F2 status
+
+| Status | What to do |
+| --- | --- |
+| **Unavailable** | Choose a local project folder such as `~/code/notes`. Home itself and remote views are ineligible. Check for a pairing with access and overlapping enabled folders. For Git, use a complete clone with at least one commit. |
+| **Off** | Press **s** on both copies to start. If F2 goes to the pane, press **F12** first. |
+| **On · Waiting** | Check `crit link status` for connectivity. Verify the other copy is enabled, matches this project and runs a build with Auto-sync. |
+| **On · In sync** | The last round completed for eligible files. Unsaved editor buffers and excluded files stay local. |
+| **On · Paused** | Read the reason. For a file conflict, compare both versions and save the intended contents on both sides. For Git, check the branch, origin, local edits and any unfinished Git operation. Crit retries automatically. |
+
+From a shell, run `crit link project --sync [PATH]` or `crit link project --no-sync [PATH]` using the main checkout or plain folder root. The path defaults to the current directory. `crit link status` includes the result for each enabled project. Disabling sync keeps the Git link for manual handoffs. `crit link project --remove [PATH]` removes the link and its sync selection.
 
 ## Link projects
 
@@ -132,11 +188,11 @@ Sent crit to Linux: /home/you/development/.crit-worktrees/4b7e…/topic-8f70… 
 | Situation | What happens |
 | --- | --- |
 | You have uncommitted changes | They arrive uncommitted and unstaged. New files arrive untracked. Your own checkout and index are not changed. |
-| A file is ignored by Git | It is not sent. |
+| A new file is ignored by Git | It stays local. Tracked files, including tracked dotfiles, can travel in the checkout snapshot. |
 | The checkout is on a detached commit | It lands on a new branch `crit-ID`. |
 | The peer has not linked the project | `LABEL: the project is not linked on that device`. Nothing is sent. |
 | The peer runs an older Crit | `link refused`. |
-| You send to the device that opens the connections, and Crit is not open there | After a minute: `no answer; open Crit there and try again`. |
+| You send to the device that opens the connections, and Crit is closed there | After a minute you see `no answer; open Crit there and try again`. |
 
 Only the device that paired with `--ssh` or a command opens connections. In the usual setup that is the MacBook, which runs no SSH server. From the desktop, `crit link send MacBook` offers the copy over the open status connection and the MacBook fetches it, so Crit must be open on the MacBook.
 
@@ -162,7 +218,9 @@ With a live linked chat focused, press **Ctrl+Shift+W** or **Ctrl+Shift+Q**. The
 
 Automatic placement counts running Crit jobs and available logical CPUs on each device. It picks the lowest projected jobs per CPU, including the new job. A tie stays local. A sleeping peer, a stale heartbeat, and a peer with only an SSH listener are skipped. A shell opens locally. If a remote start goes unanswered, the job list reconciles its identity when the device returns. Starting a second copy could repeat an action already underway.
 
-Open the chat in each device’s own Crit window. The host pane sets the terminal size for the running job and keeps its last size while hidden. Each viewer fits that screen to its own window or split, including while the chat is idle. Terminal soft wraps and completed Codex messages follow the reader’s width. On structured screens, Crit keeps the columns of a picker, sidebar, or dialog aligned and follows the focused control. Use **Alt+Shift+arrows** (**Option+Shift+arrows** on Mac) to reach content outside the pane. Typing or pasting follows the live cursor again. Returning to the tab resumes the same chat.
+Open the chat in each device’s own Crit window. For supported dedicated Codex chats with a saved turn, Crit can open a separate frontend sized to the viewer. Submitted turns and replies are shared. Drafts, menus and scrolling stay independent.
+
+To see the host’s unsent typing, set `"linked_codex_view": "mirror"` in the viewing profile’s `settings.json` and reopen the view. Other agents and unsupported Codex sessions also use a mirror. The host sets the terminal size and each viewer fits that screen to its own pane. Use **Alt+Shift+arrows** (**Option+Shift+arrows** on Mac) to pan wide pickers and dialogs. Typing or pasting follows the live cursor again.
 
 | Situation | What happens |
 | --- | --- |
@@ -215,7 +273,7 @@ To keep a host available when its terminal closes, start its workspace with `cri
 
 A paired profile receives a job’s Crit ID, state, work classification, and short description. If you set a pane label, that is the description; otherwise it uses the program and project labels plus the workspace label if it differs. Do not put secrets in those labels. Linked jobs and their descriptions are not sent to the model used by Ask Crit.
 
-For each linked project it can access, a peer also receives the ID of its first commit and the path of its checkout.
+For each linked Git project it can access, a peer receives the ID of its first commit and the path of its checkout. Auto-sync advertises project identifiers to eligible paired peers. When two enabled selections match, the devices can exchange file names, content hashes and eligible contents, plus missing commits for Git projects.
 
 Opening a dedicated agent’s terminal sends its visible screen and subsequent output across the link. Keys typed on the peer go to the host. A manual or shutdown handoff gives the receiving peer the checkout and the agent’s chat files. Automatic placement of a new chat sends its checkout when a peer is selected.
 
@@ -227,7 +285,3 @@ A personal peer for personal jobs, or a peer granted work access for work jobs, 
 - Ask for one of this device's jobs, which then moves to that peer.
 
 Work pairings default to job status. Grant work access only to the direct peer you intend to use for these actions.
-
-## Later
-
-Existing OpenCode conversations stay on their execution host and support linked terminal viewing.

@@ -1423,7 +1423,11 @@ fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
     crit.drive(b"", |s| {
         s.contains("org/first") && s.contains("alice/app") && s.contains("other/app")
     });
-    crit.drive(b"alice/app\r", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"alice/app\r", |s| {
+        s.contains("Clone alice/app") && s.contains("Use ~/projects")
+    });
+    assert!(!projects.join("alice--app").exists());
+    crit.drive(b"\r", |s| s.contains("CRIT_TEST>"));
     assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "local");
     let cloned = projects.join("alice--app");
     assert_eq!(fs::read_to_string(cloned.join("file")).unwrap(), "one");
@@ -1474,6 +1478,61 @@ fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
         fs::read_to_string(renamed.join("file")).unwrap(),
         "local edit"
     );
+
+    // Browse to a different parent and make it this profile's default.
+    let preferred = projects.join("preferred");
+    fs::create_dir_all(&preferred).unwrap();
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.click_text("GitLab");
+    crit.drive(b"", |s| s.contains("company/team/app"));
+    crit.drive(b"\r", |s| s.contains("preferred/"));
+    crit.drive(b"\x1b", |s| {
+        s.contains("company/team/app") && !s.contains("Clone ")
+    });
+    assert!(!preferred.join("app").exists());
+    crit.drive(b"\r", |s| s.contains("preferred/"));
+    crit.click_text("preferred/");
+    crit.drive(b"", |s| s.contains("Use ~/projects/preferred"));
+    crit.click_text("Set as default and clone");
+    crit.drive(b"", |s| !s.contains("New tab") && s.contains("CRIT_TEST>"));
+    assert_eq!(
+        fs::read_to_string(preferred.join("app/file")).unwrap(),
+        "three"
+    );
+    let profile = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(settings.join("settings.json")).unwrap()).unwrap()
+    };
+    assert_eq!(profile()["enabled"], serde_json::json!([]));
+    assert_eq!(
+        profile()["projects_dir"],
+        serde_json::json!(preferred.canonicalize().unwrap())
+    );
+
+    // A one-time location can be outside that tree. Opening it again finds the
+    // actual clone without changing the default or making a second copy.
+    let once = root.join("one time/first");
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\t", |s| s.contains("org/first"));
+    crit.drive(b"\r", |s| {
+        s.contains("Clone org/first") && s.contains("preferred")
+    });
+    crit.drive(b"~/one time", |s| s.contains("Use ~/one time"));
+    crit.drive(b"\r", |s| {
+        !s.contains("New tab") && s.contains("CRIT_TEST>")
+    });
+    assert_eq!(fs::read_to_string(once.join("file")).unwrap(), "three");
+    assert_eq!(
+        profile()["projects_dir"],
+        serde_json::json!(preferred.canonicalize().unwrap())
+    );
+    commit("four");
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\t", |s| s.contains("org/first"));
+    crit.drive(b"\r", |s| {
+        !s.contains("New tab") && s.contains("CRIT_TEST>")
+    });
+    assert_eq!(fs::read_to_string(once.join("file")).unwrap(), "four");
+    assert!(!preferred.join("first").exists());
 }
 
 #[test]

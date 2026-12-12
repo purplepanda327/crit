@@ -65,7 +65,9 @@ The first time you choose a service, press **Enter** to sign in and use the code
 | See the saved account and last sync result | `crit github status` | `crit gitlab status` |
 | Disconnect this profile | `crit github logout` | `crit gitlab logout` |
 
-Opening a hosted project looks for its `origin` in the same folders that Local searches. If there is no match, Crit clones over HTTPS. A name collision uses the owner or group in the new directory name. An existing checkout with a matching upstream can fast-forward on open. A dirty checkout or a branch with independent commits stays as it is.
+Opening a hosted project looks for its `origin` in the folders that Local searches and rechecks any saved clone location. An existing checkout with a matching upstream can fast-forward on open. A dirty checkout or a branch with independent commits stays as it is.
+
+For a new clone, **Enter** accepts your projects folder (`~/code` on macOS or `~/development` on Linux by default). To choose somewhere else, browse the folders with the arrow keys and **Enter**, click a folder, or paste a parent path. **Use** keeps your current default. **Set as default and clone** changes the profile’s `projects_dir` after cloning succeeds. This changes the starting folder for Local and both providers. **Esc** returns to the repository list. Crit clones over HTTPS and includes the owner or group in the new directory name if the short name is taken.
 
 After a successful direct transfer, a signed-in profile tries to push the committed revision in the background. GitHub pushes are limited to the signed-in user's own personal repositories. GitLab pushes require the configured GitLab host. The branch must already track the same branch on `origin`, and the push destination must agree. Crit never force-pushes or publishes its snapshot. If the host is offline or refuses a push, the peer already has the files. The status command shows the result.
 

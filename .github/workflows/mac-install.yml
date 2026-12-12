@@ -83,6 +83,7 @@ jobs:
           cargo +stable test --locked --bin crit selection::
           cargo +stable test --locked --bin crit settings::tests::project_search_uses_the_login_folder
           cargo +stable test --locked --test terminal profile_projects_dir_scopes_startup_and_new_tab_pickers
+          cargo +stable test --locked --test terminal hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout
           cargo +stable test --locked --test terminal launching_crit_in_its_own_shell_keeps_one_workspace
           cargo +stable test --locked --test terminal mac_shell_codex
           cargo +stable test --locked --test terminal attach_detach_keeps_the_live_shell_and_its_environment

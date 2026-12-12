@@ -118,9 +118,11 @@ impl NewTabPicker {
                 }
                 NewTabStep::Folder(folder) if index < folder.row_count() => {
                     folder.selected = index;
-                    self.pointer
-                        .folder
-                        .set(folder.visible_projects(index).next().cloned());
+                    if folder.source().is_none() {
+                        self.pointer
+                            .folder
+                            .set(folder.visible_projects(index).next().cloned());
+                    }
                 }
                 NewTabStep::Worktrees {
                     trees: Some(trees),

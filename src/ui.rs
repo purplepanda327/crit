@@ -2435,6 +2435,73 @@ fn project_sources(
     }
 }
 
+fn clone_destination(
+    frame: &mut Frame,
+    mut body: Rect,
+    picker: &ProjectPicker,
+    pointer: &crate::app::NewTabPointer,
+    ink: &Ink,
+) -> bool {
+    let Some(destination) = picker.destination() else {
+        return false;
+    };
+    if body.height >= 2 {
+        let title = format!("Clone {}", destination.repository);
+        let title = middle_ellipsis(&title, usize::from(body.width));
+        write(
+            frame,
+            take_top(&mut body, 1),
+            &title,
+            Style::default().bold(),
+        );
+    }
+    if body.height >= 2
+        && let Some(error) = &destination.error
+    {
+        write(frame, take_top(&mut body, 1), error, ink.secondary);
+    }
+    let actions = picker.clone_actions(destination);
+    let parent = picker
+        .clone_parent(destination)
+        .unwrap_or_else(|_| destination.parent.clone());
+    let shown = std::env::var_os("HOME")
+        .and_then(|home| parent.strip_prefix(home).ok())
+        .map_or(parent.clone(), |relative| Path::new("~").join(relative));
+    let path = shown.to_string_lossy().replace(char::is_control, "�");
+    let rows = picker.visible_rows(usize::from(body.height));
+    for index in rows.clone() {
+        let row = line(body, body.y + (index - rows.start) as u16);
+        let (label, hint) = if index == 0 {
+            let hint = if row.width < 28 {
+                ""
+            } else if actions == 1 {
+                "Default"
+            } else {
+                "Once"
+            };
+            let width = usize::from(row.width).saturating_sub(hint.len() + 9);
+            (format!("Use {}", middle_ellipsis(&path, width)), hint)
+        } else if index < actions {
+            ("Set as default and clone".into(), "")
+        } else {
+            let child = &destination.folders[index - actions];
+            if destination.parent.parent() == Some(child.as_path()) {
+                ("../".into(), "Parent")
+            } else {
+                let name = child
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .replace(char::is_control, "�");
+                (format!("{name}/"), "›")
+            }
+        };
+        option(frame, row, &label, hint, index == picker.selected, ink);
+        pointer.add(row, crate::app::NewTabHit::Row(index));
+    }
+    true
+}
+
 fn hosted_status(frame: &mut Frame, body: Rect, picker: &ProjectPicker, ink: &Ink) -> bool {
     let Some(lines) = picker.source_status() else {
         return false;
@@ -2474,6 +2541,23 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
             picker.source_hint(),
             ink.secondary,
         );
+    }
+    if clone_destination(frame, body, picker, &picker.pointer, ink) {
+        let actions = picker_footer(
+            frame,
+            panel.footer,
+            "↑↓ choose  Ctrl+U clear",
+            picker.source_action(),
+            "Esc back",
+            ink,
+        );
+        picker
+            .pointer
+            .add(actions.accept, crate::app::NewTabHit::Accept);
+        picker
+            .pointer
+            .add(actions.back, crate::app::NewTabHit::Back);
+        return;
     }
     let status = if picker.pending {
         "Opening project..."

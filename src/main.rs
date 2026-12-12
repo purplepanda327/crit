@@ -127,8 +127,10 @@ AGENT SETTINGS
 PROJECT SOURCES
   In New tab or Open project, Tab switches between Local, GitHub and GitLab.
   Enter signs in with gh or glab for this profile. For a company GitLab server,
-  enter its hostname first. Pick a repository to clone it or open its local
-  copy. A clean matching branch can fast-forward when opened from the provider.
+  enter its hostname first. An existing clone opens directly. A clean matching
+  branch can fast-forward when opened from the provider. For a new clone,
+  Enter accepts the projects folder. Browse or paste another parent to use
+  it once or choose Set as default and clone to save it for this profile.
   After a successful handoff, Crit also pushes committed changes to matching
   tracked branches on your own personal GitHub repositories or the signed-in
   GitLab host. Use crit github status or crit gitlab status for the last result.

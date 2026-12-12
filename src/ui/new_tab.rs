@@ -350,7 +350,9 @@ fn folder_page(
     );
     let y = area.y + heading + 1 + u16::from(area.height >= 6);
     let body = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
-    if super::hosted_status(frame, body, folder, ink) {
+    if super::clone_destination(frame, body, folder, &picker.pointer, ink)
+        || super::hosted_status(frame, body, folder, ink)
+    {
         return;
     }
     let rows = folder.visible_rows(usize::from(area.bottom().saturating_sub(y)));

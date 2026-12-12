@@ -1,5 +1,5 @@
 use super::*;
-use crate::hosting::{Account, Provider, Task, Update};
+use crate::hosting::{Account, Destination, Operation, Provider, Task, Update};
 
 pub(super) struct Hosted {
     provider: Provider,
@@ -12,6 +12,7 @@ enum View {
     SignIn,
     Authorizing { host: String, code: Option<String> },
     Ready(Account),
+    Destination(Box<Destination>),
     Opening,
     Opened(PathBuf),
     Error(String),
@@ -22,9 +23,52 @@ impl ProjectPicker {
         self.hosted.as_ref().map(|remote| remote.provider)
     }
 
+    pub fn destination(&self) -> Option<&Destination> {
+        match &self.hosted.as_deref()?.view {
+            View::Destination(destination) => Some(destination),
+            _ => None,
+        }
+    }
+
+    pub fn clone_parent(&self, destination: &Destination) -> Result<PathBuf> {
+        let input = self.input.trim();
+        if input.is_empty() {
+            Ok(destination.parent.clone())
+        } else {
+            project_path(input, &destination.parent)
+        }
+    }
+
+    pub fn clone_actions(&self, destination: &Destination) -> usize {
+        if self
+            .clone_parent(destination)
+            .is_ok_and(|path| path == self.base)
+        {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub(super) fn back_from_destination(&mut self) -> bool {
+        if self.destination().is_none() {
+            return false;
+        }
+        self.input.clear();
+        let provider = self.source().unwrap();
+        if let Err(error) = self.start_hosted(provider, Task::List, View::Loading) {
+            self.hosted.as_mut().unwrap().view = View::Error(error.to_string());
+        }
+        true
+    }
+
     pub fn source_hint(&self) -> &'static str {
         match self.hosted.as_deref() {
             None => "Filter or enter a path",
+            Some(Hosted {
+                view: View::Destination(_),
+                ..
+            }) => "Type a parent folder or browse below",
             Some(Hosted {
                 provider: Provider::GitLab,
                 view: View::SignIn,
@@ -43,6 +87,12 @@ impl ProjectPicker {
         }
         match self.hosted.as_ref().map(|remote| &remote.view) {
             Some(View::SignIn) => "Enter sign in",
+            Some(View::Destination(destination))
+                if self.selected < self.clone_actions(destination) =>
+            {
+                "Enter clone"
+            }
+            Some(View::Destination(_)) => "Enter browse",
             Some(View::Error(_)) => "Enter retry",
             Some(View::Ready(_)) | None => "Enter open",
             _ => "",
@@ -79,13 +129,14 @@ impl ProjectPicker {
                 vec!["No repositories for this account".into()]
             }
             View::Ready(_) if self.row_count() == 0 => vec!["No matching repositories".into()],
-            View::Ready(_) => return None,
+            View::Ready(_) | View::Destination(_) => return None,
         })
     }
 
     pub fn account_name(&self) -> Option<&str> {
         match &self.hosted.as_deref()?.view {
             View::Ready(account) => Some(&account.user),
+            View::Destination(destination) => Some(&destination.account.user),
             _ => None,
         }
     }
@@ -156,12 +207,37 @@ impl ProjectPicker {
                         .context("Invalid repository")?
                         .to_owned();
                     let task = Task::Open {
+                        operation: Operation::Locate,
                         root: self.base.clone(),
                         account: account.clone(),
                         repository,
                     };
                     self.start_hosted(provider, task, View::Opening)?;
                 }
+            }
+            View::Destination(destination) => {
+                let actions = self.clone_actions(destination);
+                let (operation, root) = if self.selected < actions {
+                    (
+                        Operation::Clone {
+                            make_default: self.selected == 1,
+                        },
+                        self.clone_parent(destination)?,
+                    )
+                } else {
+                    let Some(path) = destination.folders.get(self.selected - actions) else {
+                        return Ok(None);
+                    };
+                    (Operation::Browse, path.clone())
+                };
+                let task = Task::Open {
+                    operation,
+                    root,
+                    account: destination.account.clone(),
+                    repository: destination.repository.clone(),
+                };
+                self.input.clear();
+                self.start_hosted(provider, task, View::Opening)?;
             }
             View::Error(_) => self.start_hosted(provider, Task::List, View::Loading)?,
             View::Authorizing { .. } | View::Opening => (),
@@ -192,6 +268,13 @@ impl ProjectPicker {
             Update::Repositories { account, names } => {
                 remote.view = View::Ready(account);
                 return self.set_list(names);
+            }
+            Update::Destination(destination) => {
+                self.input.clear();
+                self.selected = 0;
+                self.submit_after_search = false;
+                self.viewport.set((0, 1));
+                remote.view = View::Destination(destination);
             }
             Update::Opened(path) => {
                 remote.view = View::Opened(path);

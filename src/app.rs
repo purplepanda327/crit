@@ -238,6 +238,14 @@ impl ProjectPicker {
     }
 
     pub fn row_count(&self) -> usize {
+        if let Some(destination) = self.destination() {
+            return self.clone_actions(destination)
+                + if self.input.trim().is_empty() {
+                    destination.folders.len()
+                } else {
+                    0
+                };
+        }
         self.matches.len() + usize::from(self.shows_terminal())
     }
 
@@ -4262,6 +4270,11 @@ impl App {
             return Ok(());
         }
         if key.code == KeyCode::Esc && !matches!(modal, Modal::Cleanup(_)) {
+            if let Modal::OpenProject(picker) = &mut modal
+                && picker.back_from_destination()
+            {
+                self.modal = Some(modal);
+            }
             return Ok(());
         }
         let mut retain = true;
@@ -6552,6 +6565,7 @@ fn choose_project(
                     continue;
                 }
                 match key.code {
+                    KeyCode::Esc if picker.back_from_destination() => continue,
                     KeyCode::Esc | KeyCode::F(10) => return Ok(None),
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(None);

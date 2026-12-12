@@ -393,6 +393,12 @@ impl App {
                 if matches!(picker.step, NewTabStep::Destinations) {
                     return;
                 }
+                if let NewTabStep::Folder(folder) = &mut picker.step
+                    && folder.back_from_destination()
+                {
+                    self.modal = Some(Modal::NewTab(picker));
+                    return;
+                }
                 picker.step = NewTabStep::Destinations;
                 picker.folder_request = self.new_request();
             }

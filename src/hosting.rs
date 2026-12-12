@@ -217,10 +217,26 @@ impl Provider {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Locate,
+    Browse,
+    Clone { make_default: bool },
+}
+
+pub(crate) struct Destination {
+    pub repository: String,
+    pub account: Account,
+    pub parent: PathBuf,
+    pub folders: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
 pub(crate) enum Task {
     List,
     Login(String),
     Open {
+        operation: Operation,
         root: PathBuf,
         repository: String,
         account: Account,
@@ -234,6 +250,7 @@ pub(crate) enum Update {
         account: Account,
         names: Vec<PathBuf>,
     },
+    Destination(Box<Destination>),
     Opened(PathBuf),
     Error(String),
 }
@@ -257,12 +274,11 @@ pub(crate) fn start(provider: Provider, task: Task, request: Weak<()>, tx: &Sync
             let client = Client(Some(&token));
             let result = match task {
                 Task::Open {
+                    operation,
                     root,
                     repository,
                     account,
-                } => client
-                    .open(provider, &root, &repository, &account)
-                    .map(Update::Opened),
+                } => client.open(provider, operation, root, repository, account),
                 task => client.repositories(provider, task, send),
             };
             send(result.unwrap_or_else(|error| Update::Error(error.to_string())));

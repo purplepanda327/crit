@@ -28,7 +28,9 @@ Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each
 
 Press **Ctrl+Shift+T** and type to search **Local**, or press **Tab** for **GitHub** and **Shift+Tab** for **GitLab**. You can also click a source. On first use, press **Enter** to sign in for this Crit profile with GitHub CLI (`gh`) or GitLab CLI (`glab`). For a company GitLab, type its hostname before pressing **Enter**. Local browsing works without either CLI.
 
-Select a repository to open a matching clone or download it into your projects folder. Crit compares the host and full repository path, including the owner or group. It can find a renamed folder and recognize SSH and HTTPS copies. A clean branch tracking the same branch on `origin` can fast-forward. If you have multiple matching clones, choose one in **Local**.
+Select a repository to open a matching clone. For a new clone, press **Enter** to use your projects folder (`~/code` on macOS). You can also browse or paste another parent folder. **Use** applies to this clone only. **Set as default and clone** saves that folder for this profile’s Local, GitHub and GitLab pickers. Crit remembers one-off locations when you reopen a hosted repository.
+
+Crit compares the host and full repository path, including the owner or group. It can find a renamed folder and recognize SSH and HTTPS copies. A clean branch tracking the same branch on `origin` can fast-forward. If you have multiple matching clones, choose one in **Local**.
 
 **Moving a chat with F2 also moves your saved work.** Pair the devices and run `crit link project` once in each copy of the Git repository. Crit sends unpushed commits, saved edits and new files directly between devices. Git-ignored untracked files stay local. This works without a hosting account or Git remote. If both devices have independent work, Crit opens a separate worktree on the receiving device.
 

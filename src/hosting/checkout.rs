@@ -144,45 +144,131 @@ impl Provider {
     }
 }
 
+impl Destination {
+    fn new(parent: PathBuf, repository: String, account: Account, error: Option<String>) -> Self {
+        let mut folders = Vec::new();
+        if let Ok(entries) = fs::read_dir(&parent) {
+            for entry in entries.take(4096).flatten() {
+                if !entry.file_name().as_encoded_bytes().starts_with(b".")
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                {
+                    folders.push(entry.path());
+                }
+            }
+            folders.sort();
+        }
+        if let Some(up) = parent.parent() {
+            folders.insert(0, up.to_owned());
+        }
+        Self {
+            parent,
+            repository,
+            account,
+            folders,
+            error,
+        }
+    }
+}
+
 impl Client<'_> {
     pub(super) fn open(
         &self,
         provider: Provider,
-        root: &Path,
-        name: &str,
-        account: &Account,
-    ) -> Result<PathBuf> {
-        ensure!(valid_repository(provider, name), "Invalid repository name");
+        operation: Operation,
+        root: PathBuf,
+        name: String,
+        account: Account,
+    ) -> Result<Update> {
+        ensure!(valid_repository(provider, &name), "Invalid repository name");
         ensure!(
-            provider.account()?.as_ref() == Some(account),
+            provider.account()?.as_ref() == Some(&account),
             "Account changed. Reopen the picker"
         );
         let remote = Remote {
             host: account.host.clone(),
             name: name.to_ascii_lowercase(),
         };
-        fs::create_dir_all(root).context("Cannot create the projects directory")?;
-        let root = root.canonicalize()?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut found = None;
-        for path in worktree::projects(&root, home.as_deref()) {
-            ensure!(!self.cancelled(), "Cancelled");
-            if Remote::read(&path, false).as_ref() == Some(&remote) {
-                ensure!(found.is_none(), "Multiple clones. Select one in Local");
-                found = Some(path);
+        let locations = provider.directory()?.join("checkouts");
+        let record = locations.join(worktree::digest(remote.url().as_bytes()));
+        let mut error = None;
+        match operation {
+            Operation::Locate => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let mut found = None;
+                for path in worktree::projects(&root, home.as_deref()) {
+                    ensure!(!self.cancelled(), "Cancelled");
+                    if Remote::read(&path, false).as_ref() == Some(&remote) {
+                        ensure!(found.is_none(), "Multiple clones. Select one in Local");
+                        found = Some(path);
+                    }
+                }
+                // A one-off location should not expand local project discovery. Recheck
+                // its origin every time, since that directory may have been repurposed.
+                if found.is_none()
+                    && let Ok(data) = fs::read(&record)
+                    && let Ok(path) = serde_json::from_slice::<PathBuf>(&data)
+                    && path.is_absolute()
+                    && path.join(".git").exists()
+                    && Remote::read(&path, false).as_ref() == Some(&remote)
+                {
+                    found = Some(path);
+                }
+                if let Some(path) = found {
+                    let result = self.catch_up(provider, &path, &remote);
+                    provider.record(
+                        &remote,
+                        result.unwrap_or("Fetch failed. Kept the local checkout"),
+                    );
+                    return Ok(Update::Opened(path));
+                }
+            }
+            Operation::Browse => (),
+            Operation::Clone { make_default } => {
+                match self.clone_into(provider, &root, &name, &remote) {
+                    Ok(path) => {
+                        if fs::create_dir_all(&locations).is_ok()
+                            && let Ok(file) = tempfile::NamedTempFile::new_in(&locations)
+                            && serde_json::to_writer(file.as_file(), &path).is_ok()
+                        {
+                            let _ = file.persist(record);
+                        }
+                        if make_default {
+                            Settings::edit(&Settings::path()?, |settings, _| {
+                                settings.projects_dir = path.parent().map(Path::to_owned);
+                            })
+                            .context("Cloned, but could not save the default folder")?;
+                        }
+                        return Ok(Update::Opened(path));
+                    }
+                    Err(e) => error = Some(e.to_string()),
+                }
             }
         }
-        if let Some(path) = found {
-            let result = self.catch_up(provider, &path, &remote);
-            provider.record(
-                &remote,
-                result.unwrap_or("Fetch failed. Kept the local checkout"),
-            );
-            return Ok(path);
-        }
+        Ok(Update::Destination(Box::new(Destination::new(
+            root, name, account, error,
+        ))))
+    }
 
+    fn clone_into(
+        &self,
+        provider: Provider,
+        root: &Path,
+        name: &str,
+        remote: &Remote,
+    ) -> Result<PathBuf> {
+        ensure!(!self.cancelled(), "Cancelled");
+        fs::create_dir_all(root).context("Cannot create the projects directory")?;
+        let root = root.canonicalize()?;
         let leaf = name.rsplit('/').next().unwrap();
         let mut path = root.join(leaf);
+        for candidate in [&path, &root.join(name.replace('/', "--"))] {
+            if candidate.join(".git").exists()
+                && !candidate.is_symlink()
+                && Remote::read(candidate, false).as_ref() == Some(remote)
+            {
+                return Ok(candidate.to_owned());
+            }
+        }
         if path.symlink_metadata().is_ok() {
             path = root.join(name.replace('/', "--"));
         }
@@ -195,7 +281,7 @@ impl Client<'_> {
         let staging = tempfile::Builder::new()
             .prefix(".crit-clone-")
             .tempdir_in(&root)?;
-        let mut command = provider.transport(&root, &remote, false)?;
+        let mut command = provider.transport(&root, remote, false)?;
         command
             .args(["clone", "--quiet", "--", &remote.url()])
             .arg(staging.path());

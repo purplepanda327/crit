@@ -1001,6 +1001,29 @@ fn offload_lists_the_local_chat_and_explains_when_no_device_is_paired() {
 }
 
 #[test]
+fn offload_project_sync_switch_works_without_an_agent_or_a_git_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = Profile::new(temp.path(), "local");
+    let other = Profile::new(temp.path(), "other");
+    local.ok(&["init"]);
+    other.ok(&["init"]);
+    pair(&other, &local, "Desktop", "MacBook");
+    Window::seed(&local, "fairy", "shell");
+    let mut window = Window::open(&local);
+    window.drive(b"", "LOCAL_SHELL>");
+    let picker = window.drive(b"\x1bOQ", "s Auto-sync Off");
+    assert!(picker.contains("fairy"), "{picker}");
+    window.drive(b"s", "Auto-sync On");
+    window.close_offload();
+    window.drive(b"\x1bOQ", "Auto-sync On");
+    window.click_text("Auto-sync On");
+    window.drive(b"", "Auto-sync Off");
+    window.close_offload();
+    window.drive(b"\x1bOQ", "Auto-sync Off");
+    assert!(!local.home.join("fairy/.git").exists());
+}
+
+#[test]
 fn offload_empty_state_updates_when_devices_pair_without_agent_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let local = Profile::new(temp.path(), "local");
@@ -1301,6 +1324,141 @@ fn linked_checkouts(linux: &Profile, mac: &Profile) -> (PathBuf, PathBuf) {
     linux.ok(&["project", linux_checkout.to_str().unwrap()]);
     mac.ok(&["project", mac_checkout.to_str().unwrap()]);
     (linux_checkout, mac_checkout)
+}
+
+#[test]
+fn auto_sync_requires_matching_opt_ins_and_does_not_link_ineligible_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let desktop = Profile::new(temp.path(), "linux");
+    let laptop = Profile::new(temp.path(), "mac");
+    desktop.ok(&["init"]);
+    laptop.ok(&["init"]);
+    pair(&laptop, &desktop, "Desktop", "Laptop");
+    let notes = desktop.home.join("notes");
+    let nested = notes.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(
+        !desktop
+            .run(&["project", "--sync", desktop.home.to_str().unwrap()])
+            .status
+            .success()
+    );
+    desktop.ok(&["project", "--sync", notes.to_str().unwrap()]);
+    git(&nested, &["init", "-q", "-b", "main"]);
+    git(&nested, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    assert!(
+        !desktop
+            .run(&["project", "--sync", nested.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(desktop.config().get("projects").is_none());
+    desktop.ok(&["project", "--no-sync", notes.to_str().unwrap()]);
+    desktop.ok(&["project", "--work", nested.to_str().unwrap()]);
+    assert!(
+        !desktop
+            .run(&["project", "--sync", notes.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(
+        !desktop
+            .run(&["project", "--sync", nested.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!desktop.ok(&["status"]).contains("Auto-sync"));
+}
+
+#[test]
+fn auto_sync_uses_one_paired_route_for_both_directions_and_preserves_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let desktop = Profile::new(temp.path(), "linux");
+    let laptop = Profile::new(temp.path(), "mac");
+    let (repo, clone) = linked_checkouts(&desktop, &laptop);
+    let left = desktop.home.join("development/notes");
+    let right = laptop.home.join("code/notes");
+    for (profile, plain, git) in [(&desktop, &left, &repo), (&laptop, &right, &clone)] {
+        fs::create_dir_all(plain).unwrap();
+        for path in [plain, git] {
+            profile.ok(&["project", "--sync", path.to_str().unwrap()]);
+        }
+    }
+    fs::write(left.join("shared"), "old").unwrap();
+    fs::write(right.join("new"), vec![42; 100_000]).unwrap();
+    fs::write(left.join(".env"), "secret").unwrap();
+    fs::write(left.join("different"), "left").unwrap();
+    fs::write(right.join("different"), "right").unwrap();
+    // A same-named folder on an otherwise paired machine stays private until
+    // that machine enables this specific project too.
+    let only = laptop.home.join("code/only-one");
+    let unselected = desktop.home.join("development/only-one");
+    fs::create_dir_all(&only).unwrap();
+    fs::create_dir_all(&unselected).unwrap();
+    fs::write(unselected.join("private"), "stay here").unwrap();
+    laptop.ok(&["project", "--sync", only.to_str().unwrap()]);
+    fs::write(repo.join("file"), "committed").unwrap();
+    git(&repo, &["add", "file"]);
+    git(&repo, &["commit", "-qm", "unpublished"]);
+    fs::write(repo.join("file"), "unsaved to Git").unwrap();
+    Window::seed(&laptop, &clone, "shell");
+    let mut window = Window::open(&laptop);
+    window.drive(b"", "LOCAL_SHELL>");
+    eventually("both projects complete a round", || {
+        let status = laptop.ok(&["status"]);
+        status.contains("1 conflict") && status.contains("In sync")
+    });
+    assert_eq!(
+        git_output(&repo, &["rev-parse", "HEAD"]),
+        git_output(&clone, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join("file")).unwrap(),
+        "unsaved to Git"
+    );
+    assert!(git_output(&clone, &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(fs::read(left.join("new")).unwrap(), vec![42; 100_000]);
+    assert_eq!(fs::read_to_string(right.join("shared")).unwrap(), "old");
+    assert!(!right.join(".env").exists() && !right.join(".git").exists());
+    assert!(!only.join("private").exists());
+    assert_eq!(fs::read_to_string(left.join("different")).unwrap(), "left");
+    assert_eq!(
+        fs::read_to_string(right.join("different")).unwrap(),
+        "right"
+    );
+    drop(window);
+
+    // On reconnect compare against the established baseline, never timestamps.
+    fs::write(right.join("shared"), "changed on laptop").unwrap();
+    fs::remove_file(left.join("new")).unwrap();
+    fs::write(clone.join("file"), "laptop edit").unwrap();
+    fs::write(repo.join("file"), "desktop edit").unwrap();
+    let mut window = Window::open(&laptop);
+    window.drive(b"", "LOCAL_SHELL>");
+    eventually(
+        "one-sided edits arrive and conflicting edits stay put",
+        || {
+            let status = laptop.ok(&["status"]);
+            status.contains("2 conflicts") && status.contains("1 conflict")
+        },
+    );
+    assert_eq!(
+        fs::read_to_string(left.join("shared")).unwrap(),
+        "changed on laptop"
+    );
+    assert!(!left.join("new").exists() && right.join("new").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("file")).unwrap(),
+        "desktop edit"
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join("file")).unwrap(),
+        "laptop edit"
+    );
+    laptop.ok(&["project", "--no-sync", right.to_str().unwrap()]);
+    assert!(!laptop.ok(&["status"]).contains("code/notes"));
+    desktop.ok(&["project", "--remove", repo.to_str().unwrap()]);
+    assert!(!desktop.ok(&["status"]).contains(repo.to_str().unwrap()));
 }
 
 fn launches(profile: &Profile) -> Vec<String> {

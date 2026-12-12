@@ -503,7 +503,7 @@ impl App {
                 self.device_chats()
             }
             ChatMenuKind::Offload(filter) => {
-                self.offload_jobs(&filter.devices[filter.selected].scope)
+                self.offload_jobs(&filter.devices[filter.selected].scope, filter.sync.clone())
             }
         };
         if let Some(index) = menu
@@ -584,6 +584,14 @@ impl App {
     pub(super) fn chat_menu_key(&mut self, menu: &mut ChatMenu, key: KeyEvent) -> Result<bool> {
         if menu.is_offload() && keys::action(key) == Some(Action::OffloadJobs) {
             return Ok(false);
+        }
+        if let ChatMenuKind::Offload(filter) = &mut menu.kind
+            && key.code == KeyCode::Char('s')
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+        {
+            filter.sync.toggle(self);
+            return Ok(true);
         }
         if let Some(filter) = menu.offload_filter()
             && key.modifiers.is_empty()
@@ -667,6 +675,13 @@ impl App {
         let inside = list.contains(at);
         let actions = menu.actions.get();
         let key = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if menu
+                    .offload_filter()
+                    .is_some_and(|filter| filter.sync.hit.get().contains(at)) =>
+            {
+                KeyCode::Char('s')
+            }
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 let Some(&index) = menu
                     .visible_rows

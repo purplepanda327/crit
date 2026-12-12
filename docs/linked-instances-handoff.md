@@ -73,11 +73,28 @@ After a successful direct transfer, a signed-in profile tries to push the commit
 
 **A private project needs no hosted remote.** Start with two copies of the same Git history. For example, clone the desktop checkout over SSH once with `git clone desktop:development/my-project ~/code/my-project` on the Mac. Pair the profiles and link each copy as described below. F2 transfers the checkout at handoff time. Changes in an unsaved editor buffer and files on an unreachable device cannot be recovered from a hosting service.
 
+## Auto-sync
+
+Auto-sync starts off for every project. In each device’s local copy of the project, press **F2**, then **s**, or click **Auto-sync**. Turn it off on either device to stop future rounds. The setting lives in each Crit profile, outside your project. F2 shows the project name and the latest result. Selecting a different chat in the list keeps the switch tied to the local project you started from.
+
+Crit checks about every 20 seconds while its paired connection is active, including after reconnecting. In a MacBook-to-desktop pairing, keep Crit running on the MacBook and the desktop reachable over SSH. The existing connection can use your tailnet. No reverse SSH login or Git hosting account is required. Only currently paired devices where you enabled this project can participate. After re-pairing, turn the switch off and back on to include the new pairing.
+
+| Project | What syncs |
+| --- | --- |
+| Git | Turning sync on also links the main checkout. Both copies need the same Git history, matching origin identity and branch. Unpushed commits can fast-forward the other copy. Crit also copies saved file changes, including new files, without staging or committing them. |
+| Plain folder | Enable two folders with the same final name, such as `~/development/notes` and `~/code/notes`. Crit copies regular files in either direction. It leaves the folders outside Git. Use a distinct name for each project. |
+
+The first pass keeps different existing versions of a plain file on both devices. Later passes compare file contents with the last common version. If both sides change the same file independently, Crit leaves both versions in place and reports the conflict in F2. Reconcile the contents on both sides to clear it. Removing an individual file outside a Git commit leaves the other copy in place. A Git fast-forward includes the commit’s deletions. Separate branches, divergent commits and incompatible local edits pause Git synchronization.
+
+File sync skips hidden paths, symbolic links, hard links, nested repositories, common credential names, dependency and build folders, and files over 16 MiB. Git ignore rules apply to Git checkouts. A scan supports up to 16,384 files and 256 MiB of eligible contents. A Git transfer supports up to 64 MiB of missing history. Committed contents travel as part of Git history, including any secrets already committed. Keep private data outside synced projects. Auto-sync does not publish to GitHub or GitLab.
+
+The equivalent shell commands are `crit link project --sync [PATH]` and `crit link project --no-sync [PATH]`. Run `crit link status` to check the last result. Turning off sync retains the Git link for manual handoffs. Plain folders support file sync only. Chat handoffs still require Git.
+
 ## Link projects
 
 Link a project so that paired devices know which checkout holds it on each of them. The checkouts may be in different folders and use different remote URLs.
 
-The profile's projects folder is a starting point for the picker. For example, Linux can use `~/development` and each Mac login can use its own `~/code`. A nested checkout such as `~/code/personal/crit` can stay linked at that path. Link each project explicitly. The direct pairing between profiles controls who can use it.
+The profile's projects folder is a starting point for the picker. For example, Linux can use `~/development` and each Mac login can use its own `~/code`. A nested checkout such as `~/code/personal/crit` can stay linked at that path. For manual handoffs without auto-sync, link each project explicitly. The direct pairing between profiles controls who can use it.
 
 1. On each device, run `crit link project` inside the project, or `crit link project PATH`. From any folder or worktree of the project, Crit links its main checkout.
 2. Run `crit link status` to see the local checkout and the checkouts reported by peers with access to the project.

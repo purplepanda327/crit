@@ -1,5 +1,5 @@
 use super::{
-    DeviceId, RequestId, SnapshotId, Summary, WireSummary,
+    DeviceId, RequestId, SnapshotId, Summary, WireSummary, auto,
     ownership::{self, Grant},
     projects::{self, Project, ProjectKey, WireProject},
     requests::{Answer, Close, Move, Note, Start, View},
@@ -79,6 +79,16 @@ enum Incoming {
     },
     Projects {
         projects: Vec<WireProject>,
+    },
+    Autosync {
+        version: u64,
+        device: DeviceId,
+        key: String,
+        project: ProjectKey,
+    },
+    Autosyncs {
+        projects: Vec<ProjectKey>,
+        dial: bool,
     },
     Sync {
         version: u64,
@@ -173,6 +183,10 @@ enum Outgoing<'a> {
     },
     Projects {
         projects: &'a [Project],
+    },
+    Autosyncs {
+        projects: &'a [ProjectKey],
+        dial: bool,
     },
     Release {
         grant: &'a Grant,
@@ -289,6 +303,7 @@ enum Accepted<'a> {
     Session(Vec<u8>, Session<'a>),
     Paired(Vec<u8>),
     Transfer(sync::Accepted<'a>),
+    Autosync(&'a Dirs, Peer, ProjectKey),
     Terminal(&'a Dirs, Peer, RequestId),
 }
 
@@ -362,6 +377,15 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
             .ok()?;
             Some(Accepted::Paired(reply))
         }
+        Incoming::Autosync {
+            version: VERSION,
+            device,
+            key,
+            project,
+        } => {
+            let (_, peer) = authenticate(dirs, &device, &key)?;
+            Some(Accepted::Autosync(dirs, peer, project))
+        }
         Incoming::Sync {
             version: VERSION,
             device,
@@ -421,6 +445,7 @@ pub(super) fn serve<R: Read + AsRawFd, W: Write + AsRawFd>(
         }
         Some(Accepted::Paired(reply)) => Ok(stream.send(&reply, handshake, None)?),
         Some(Accepted::Transfer(request)) => sync::accept(request, stream, timing),
+        Some(Accepted::Autosync(dirs, peer, key)) => auto::accept(dirs, &peer, &key, stream),
         Some(Accepted::Terminal(dirs, peer, id)) => {
             // This device's end may take longer to arrive than a handshake lasts.
             let found = stream::Pairing::new(dirs, &peer)
@@ -542,6 +567,7 @@ struct Session<'a> {
     seen_jobs: bool,
     /// Running `crit link pull` processes for this peer's offers.
     pulls: Arc<AtomicUsize>,
+    auto: auto::Scheduler,
 }
 
 impl<'a> Session<'a> {
@@ -564,6 +590,7 @@ impl<'a> Session<'a> {
             stop,
             seen_jobs: false,
             pulls: Arc::default(),
+            auto: auto::Scheduler::default(),
         }
     }
 
@@ -595,6 +622,7 @@ impl<'a> Session<'a> {
         let mut ownership = self.dirs.watch_ownership();
         let mut releases = Vec::new();
         let mut next_release = Instant::now();
+        let mut next_sync = Instant::now();
         let mut offered: Vec<SnapshotId> = Vec::new();
         let mut pending = Vec::new();
         let mut config = self.dirs.watch_config();
@@ -690,6 +718,17 @@ impl<'a> Session<'a> {
                     }
                 }
                 if self.shares_projects() && writable {
+                    if next_sync <= Instant::now() {
+                        next_sync = Instant::now() + auto::INTERVAL;
+                        if let Ok(keys) = auto::offer(self.dirs, &self.peer)
+                            && !keys.is_empty()
+                        {
+                            pending.extend_from_slice(&encode(Outgoing::Autosyncs {
+                                projects: &keys,
+                                dial: self.peer.command.is_some(),
+                            })?);
+                        }
+                    }
                     if ownership.changed()?
                         || (!releases.is_empty() && next_release <= Instant::now())
                     {
@@ -750,7 +789,7 @@ impl<'a> Session<'a> {
     }
 
     /// All post-authentication message types are dispatched here.
-    fn dispatch(&self, frame: Frame<'_>, pending: &mut Vec<u8>) -> Result<bool> {
+    fn dispatch(&mut self, frame: Frame<'_>, pending: &mut Vec<u8>) -> Result<bool> {
         match decode(frame) {
             Some(Incoming::Jobs { jobs, cpus }) if jobs.len() <= MAX_JOBS => {
                 let mut jobs: Vec<_> = jobs.into_iter().map(Summary::from).collect();
@@ -764,6 +803,10 @@ impl<'a> Session<'a> {
                 } else {
                     Ok(false)
                 }
+            }
+            Some(Incoming::Autosyncs { projects, dial }) if self.shares_projects() => {
+                self.auto.start(self.dirs, &self.peer, projects, dial);
+                Ok(false)
             }
             Some(Incoming::Projects { projects }) if self.shares_projects() => {
                 let projects: Vec<_> = projects.into_iter().map(Project::from).collect();

@@ -363,7 +363,7 @@ fn discard(checkout: &Path, id: &SnapshotId) {
 
 /// Git status hides ignored files, and read-tree will overwrite them. Test just
 /// the incoming additions, including leading symlinks and file/directory conflicts.
-fn additions_fit(path: &Path, head: &str, incoming: &str) -> Result<bool> {
+pub(super) fn additions_fit(path: &Path, head: &str, incoming: &str) -> Result<bool> {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let added = checked(
         git(path).args([

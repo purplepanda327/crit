@@ -67,6 +67,31 @@ pub(crate) fn origin(path: &Path) -> Option<String> {
     Some(worktree::digest(remote.url().as_bytes()))
 }
 
+/// Explicitly selected peers compare private origins even without a provider
+/// login. A local clone's source directory is not a portable server identity.
+pub(crate) fn sync_origin(path: &Path) -> Result<Option<String>> {
+    let urls = git(path)
+        .args(["config", "--get-all", "remote.origin.url"])
+        .output()?;
+    if urls.status.code() == Some(1) {
+        return Ok(None);
+    }
+    ensure!(urls.status.success(), "Cannot check Git origin");
+    let urls = git(path)
+        .args(["remote", "get-url", "--all", "origin"])
+        .output()?;
+    let raw = std::str::from_utf8(&urls.stdout)?.trim_end_matches('\n');
+    ensure!(
+        urls.status.success() && !raw.is_empty() && !raw.contains(['\n', '\r']),
+        "Ambiguous Git origin"
+    );
+    if !raw.contains(':') || raw.starts_with("file:///") {
+        return Ok(None);
+    }
+    let remote = Remote::parse(raw).context("Unsupported Git origin")?;
+    Ok(Some(worktree::digest(remote.url().as_bytes())))
+}
+
 fn tracked(path: &Path) -> Option<String> {
     let value = |args: &[&str]| {
         let output = git(path).args(args).output().ok()?;

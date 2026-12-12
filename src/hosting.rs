@@ -1,7 +1,7 @@
 //! Profile-specific repository browsing. The provider CLIs handle their own credentials.
 //! No network work runs at startup or while browsing local files.
 mod checkout;
-pub(crate) use checkout::{after_handoff, origin, publish};
+pub(crate) use checkout::{after_handoff, origin, publish, sync_origin};
 
 use crate::{event::Event, settings::Settings};
 use anyhow::{Context, Result, bail, ensure};

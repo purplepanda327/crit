@@ -111,6 +111,7 @@ jobs:
           xvfb-run -a /usr/bin/python3 tests/dialog_strokes.py "target/$CARGO_BUILD_TARGET/debug/crit"
       - name: Verify offloading and terminal dialog outlines
         run: |
+          cargo +stable test --locked --bin crit link::auto::
           cargo +stable test --locked --bin crit offload_
           cargo +stable test --locked --bin crit popup_outlines
       - name: Test Crit and agent updates

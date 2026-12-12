@@ -1671,6 +1671,12 @@ fn remote_rows(peers: Vec<link::PeerView>) -> Vec<RemoteJob> {
 
 enum Job {
     Hosting(hosting::Provider, hosting::Task, std::sync::Weak<()>),
+    ProjectSync {
+        request: u64,
+        path: PathBuf,
+        /// None reads the existing setting without changing it.
+        enabled: Option<bool>,
+    },
     ReadWindowColors,
     OpenProject {
         request: u64,
@@ -1892,6 +1898,7 @@ impl App {
             window.publisher.is_some() && Instant::now() >= window.next_refresh
         }) {
             changed |= self.refresh_link_jobs();
+            changed |= self.refresh_project_sync();
         }
         for session in std::mem::take(&mut self.chat_strip.closed_viewers) {
             self.finish_viewer_close(session, Ok(()));
@@ -5778,6 +5785,9 @@ impl App {
             Event::HandoffPrepared { job, result } => self.handoff_prepared(job, result),
             Event::DrainOnShutdown => self.begin_shutdown_handoff(Duration::from_secs(25)),
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
+            Event::ProjectSync { request, result } => {
+                return Ok(self.project_sync_result(request, result));
+            }
             Event::LinkOffloaded { token, result } => self.link_offloaded(token, result),
             Event::ViewClosed(session) => {
                 if let Some((slot, workspace, index)) = self.find_session(session) {
@@ -6030,6 +6040,21 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
             while let Ok(job) = rx.recv() {
                 let event = match job {
                     Job::ReadWindowColors => Event::WindowColors(kitty::window_colors()),
+                    Job::ProjectSync { request, path, enabled } => {
+                        // Finding a repository's root commit can walk a long history.
+                        // Keep project opens and the hosted picker independent of F2.
+                        let events = tx.clone();
+                        if std::thread::Builder::new().name("project-sync".into()).spawn(move || {
+                            let result = match enabled {
+                                Some(enabled) => link::auto::set(&path, enabled),
+                                None => link::auto::status(&path),
+                            }.map_err(|e| e.to_string());
+                            let _ = events.send(Event::ProjectSync { request, result });
+                        }).is_ok() {
+                            continue;
+                        }
+                        Event::ProjectSync {request, result:Err("Cannot read auto-sync settings".into())}
+                    }
                     Job::Hosting(provider, task, request) => {
                         hosting::start(provider, task, request, &tx, hosted_listings.clone());
                         continue;
@@ -15315,6 +15340,33 @@ mod tests {
         }
         app.project.trees = trees;
         (app, queued, events)
+    }
+
+    #[test]
+    fn offload_sync_never_enrolls_home_or_the_project_under_a_remote_viewer() {
+        let (mut app, jobs, _events) = interaction_app();
+        let toggle = |app: &mut App| {
+            app.open_offload_jobs();
+            app.modal_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+                .unwrap();
+            assert!(jobs.try_recv().is_err());
+        };
+        if let Some(home) = std::env::var_os("HOME") {
+            app.project = Project::terminal_folder(home.into());
+            toggle(&mut app);
+        }
+        let project = tempfile::tempdir().unwrap();
+        app.project = Project::terminal(project.path()).unwrap();
+        let mut viewer = sleeping_session(&app, project.path(), 42);
+        viewer.remote_host = Some(crate::terminal::RemoteHost {
+            listed_once: true,
+            label: "MacBook".into(),
+            device: "1".repeat(32).parse().unwrap(),
+            job: "2".repeat(32).parse().unwrap(),
+            reconnect_error: None,
+        });
+        app.project.workspaces[0].sessions.push(viewer);
+        toggle(&mut app);
     }
 
     #[test]

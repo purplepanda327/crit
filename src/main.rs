@@ -66,7 +66,7 @@ USAGE
   crit link pair LABEL --code CODE (--ssh DEST | -- PROGRAM [ARGS...])
   crit link unpair LABEL
   crit link trust-work [--remove] LABEL
-  crit link project [--work|--remove] [PATH]
+  crit link project [--work|--remove|--sync|--no-sync] [PATH]
   crit link send LABEL [PATH]
   crit link serve
   crit setup profile personal|work
@@ -141,6 +141,10 @@ LINKED ENVIRONMENTS
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
   Click a chat to use it on its host. Work pairings default to job status.
   +N shows more chats from the selected device filter. F2 opens Offload jobs.
+  To auto-sync a project, open its local copy on both paired devices. In F2
+  press s or click Auto-sync. This links the Git checkout and copies changes
+  on matching branches. Plain folders match by name. Check F2 for conflicts.
+  Use crit link project --sync or --no-sync for the same switch in a shell.
 
   Use crit setup profile personal or crit setup profile work once per OS login.
   From a matching login, crit link connect SSH_DEST establishes and checks a

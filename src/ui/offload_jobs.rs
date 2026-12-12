@@ -135,6 +135,67 @@ fn rule(frame: &mut Frame, row: Rect, ink: &Ink) {
     }
 }
 
+fn project_sync(frame: &mut Frame, row: Rect, filter: &OffloadFilter, app: &App, ink: &Ink) {
+    let sync = &filter.sync;
+    let Some(path) = &sync.path else {
+        write(
+            frame,
+            row,
+            "Auto-sync unavailable · Open a local project",
+            ink.secondary,
+        );
+        return;
+    };
+    let (state, active) = match &sync.status {
+        _ if sync.saving => ("Saving…", false),
+        Some(status) if status.enabled => ("On", true),
+        Some(status) if status.available => ("Off", true),
+        Some(_) => ("Unavailable", false),
+        None if sync.error.is_some() => ("Retry", true),
+        None => ("…", true),
+    };
+    let label = if active {
+        format!("s Auto-sync {state}")
+    } else {
+        format!("Auto-sync {state}")
+    };
+    sync.hit.set(if active { row } else { Rect::default() });
+    let width = label.width() as u16;
+    let style = if active {
+        Style::default().bold()
+    } else {
+        ink.secondary
+    };
+    write(frame, field(row, 0, width), &label, style);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let detail = sync
+        .error
+        .as_deref()
+        .or_else(|| sync.status.as_ref().map(|status| status.detail.as_str()))
+        .unwrap_or_default();
+    let rest = row.width.saturating_sub(width + 2);
+    let name = if path != &app.focused().tree.path {
+        if rest >= 20 {
+            format!(
+                "Main checkout · {}",
+                middle_ellipsis(&name, usize::from((rest - 16).min(18)))
+            )
+        } else {
+            "Main checkout".into()
+        }
+    } else {
+        middle_ellipsis(&name, usize::from(rest.min(22)))
+    };
+    let text = if rest >= name.width() as u16 + 12 && !detail.is_empty() {
+        format!("{name} · {detail}")
+    } else if sync.error.is_some() || !active || detail.starts_with("Paused") {
+        detail.into()
+    } else {
+        name
+    };
+    write(frame, field(row, width + 2, rest), &text, ink.secondary);
+}
+
 pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &OffloadFilter) {
     let ink = Ink::for_window(app);
     let chrome = Chrome::new(app.window_colors);
@@ -149,7 +210,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &Offlo
     let actions_column = width >= 89;
     let stride = if stacked { 2 } else { 1 };
     let filter_rule = u16::from(bounds.height >= 12);
-    let header_rows = if stacked { 3 } else { 4 };
+    let header_rows = if stacked { 4 } else { 5 };
     let height = (header_rows + filter_rule + 3 + stride * filter.total_jobs.clamp(2, 10) as u16)
         .min(bounds.height);
     let area = Rect::new(
@@ -163,7 +224,8 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &Offlo
     let line = |y| Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
     let title = line(area.y + 1);
     write(frame, title, menu.title, Style::default().bold());
-    device_tabs(frame, line(title.y + 1), filter, app, &ink);
+    project_sync(frame, line(title.y + 1), filter, app, &ink);
+    device_tabs(frame, line(title.y + 2), filter, app, &ink);
 
     let inner = title.width;
     let action_width = if actions_column { 16 } else { 0 };
@@ -175,7 +237,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &Offlo
     };
     let state_x = inner.saturating_sub(state_width + action_width);
     let host_x = state_x.saturating_sub(host_width);
-    let mut y = title.y + 2;
+    let mut y = title.y + 3;
     if filter_rule > 0 {
         rule(frame, line(y), &ink);
         y += 1;

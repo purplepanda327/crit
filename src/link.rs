@@ -1,3 +1,4 @@
+pub(crate) mod auto;
 mod connect;
 mod ownership;
 mod projects;
@@ -823,6 +824,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                     println!("  {label}: {}", path.as_deref().unwrap_or("not linked"));
                 }
             }
+            auto::print_status(&dirs)?;
             Ok(())
         }
         Some("init") => {
@@ -1020,31 +1022,55 @@ pub fn cli(args: &[OsString]) -> Result<()> {
                 listen,
             )
         }
+        Some("__autosync") if (2..=65).contains(&args.len()) => {
+            let device = args.next().unwrap()?.parse()?;
+            let keys = args
+                .map(|arg| arg?.to_owned().try_into())
+                .collect::<Result<Vec<_>>>()?;
+            auto::dial(&dirs()?, &device, &keys)
+        }
         Some("project") => {
             let mut remove = false;
             let mut work = false;
+            let mut sync = None;
             let mut path = None;
             for arg in args {
                 match arg? {
-                    "--remove" if !remove && !work => remove = true,
-                    "--work" if !work && !remove => work = true,
+                    "--remove" if !remove && !work && sync.is_none() => remove = true,
+                    "--work" if !work && !remove && sync.is_none() => work = true,
+                    flag @ ("--sync" | "--no-sync") if !remove && !work && sync.is_none() => {
+                        sync = Some(flag == "--sync");
+                    }
                     value if path.is_none() && !value.starts_with('-') => path = Some(value),
-                    _ => bail!("usage: crit link project [--work | --remove] [PATH]"),
+                    _ => bail!(
+                        "usage: crit link project [--work | --remove | --sync | --no-sync] [PATH]"
+                    ),
                 }
             }
             let path = std::path::absolute(path.unwrap_or("."))?;
             let dirs = dirs()?;
-            if remove {
+            if let Some(enabled) = sync {
+                let status = auto::set(&path, enabled)?;
+                if status.enabled {
+                    println!("Auto-sync on · {}", status.detail);
+                } else {
+                    println!("Auto-sync off");
+                }
+            } else if remove {
                 // A checkout that was deleted is still unlinked by the path it was linked at.
                 let path = match projects::identify(&path) {
                     Ok(project) => project.path,
                     Err(_) => path
+                        .canonicalize()
+                        .unwrap_or(path)
                         .into_os_string()
                         .into_string()
                         .ok()
                         .context("a linked project's path must be UTF-8")?,
                 };
-                dirs.unlink_project(&path)?;
+                if !auto::forget(&dirs, &path)? {
+                    dirs.unlink_project(&path)?;
+                }
                 println!("Unlinked {path}");
             } else {
                 let project = projects::identify(&path)?;

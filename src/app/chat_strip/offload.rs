@@ -20,6 +20,88 @@ pub(crate) struct OffloadFilter {
     pub selected: usize,
     pub total_jobs: usize,
     pub hits: std::cell::RefCell<Vec<(Rect, usize)>>,
+    pub sync: Box<ProjectSync>,
+}
+
+/// This switch is for the local project behind F2, independent of job and
+/// device selection. Inventory refreshes must retain its pending request.
+#[derive(Clone)]
+pub(crate) struct ProjectSync {
+    pub path: Option<PathBuf>,
+    pub status: Option<link::auto::Status>,
+    pub error: Option<String>,
+    pub saving: bool,
+    pub hit: Cell<Rect>,
+    request: Option<u64>,
+    toggle_after_read: bool,
+    refresh: Instant,
+}
+
+impl ProjectSync {
+    fn open(app: &mut App) -> Box<Self> {
+        let mut control = Box::new(Self {
+            path: app.sync_target().map(Path::to_owned),
+            status: None,
+            error: None,
+            saving: false,
+            hit: Cell::default(),
+            request: None,
+            toggle_after_read: false,
+            refresh: Instant::now(),
+        });
+        let request = app.new_request();
+        control.request(&app.jobs, request, None);
+        control
+    }
+
+    fn request(&mut self, jobs: &SyncSender<Job>, request: u64, enabled: Option<bool>) {
+        let Some(path) = &self.path else { return };
+        self.refresh = Instant::now() + Duration::from_secs(5);
+        if jobs
+            .try_send(Job::ProjectSync {
+                request,
+                path: path.clone(),
+                enabled,
+            })
+            .is_ok()
+        {
+            self.request = Some(request);
+            self.saving = enabled.is_some();
+            self.error = None;
+        } else {
+            self.error = Some("Busy, try again".into());
+        }
+    }
+
+    pub(super) fn toggle(&mut self, app: &mut App) {
+        if self.path.as_deref() != app.sync_target() || self.saving {
+            return;
+        }
+        let enabled = match &self.status {
+            Some(status) if status.available || status.enabled => Some(!status.enabled),
+            Some(_) => return,
+            // F2 and s can arrive together, before the initial read completes.
+            None if self.request.is_some() => {
+                self.toggle_after_read = true;
+                return;
+            }
+            None => None,
+        };
+        let request = app.new_request();
+        self.request(&app.jobs, request, enabled);
+    }
+}
+
+impl Modal {
+    fn project_sync(&mut self) -> Option<&mut ProjectSync> {
+        let Self::ChatMenu(menu) = self else {
+            return None;
+        };
+        let ChatMenuKind::Offload(filter) = &mut menu.kind else {
+            return None;
+        };
+        Some(&mut filter.sync)
+    }
 }
 
 impl OffloadFilter {
@@ -61,12 +143,94 @@ impl ChatMenuRow {
 }
 
 impl App {
-    pub(in crate::app) fn open_offload_jobs(&mut self) {
-        self.refresh_link_jobs();
-        self.modal = Some(Modal::ChatMenu(self.offload_jobs(&Scope::All)));
+    fn sync_target(&self) -> Option<&Path> {
+        if self
+            .focused_session()
+            .is_some_and(|pane| pane.remote_host.is_some())
+        {
+            return None;
+        }
+        let path = if self.project.repository.is_some() {
+            self.project.main_checkout()?
+        } else {
+            self.focused().tree.path.as_path()
+        };
+        (path.parent().is_some() && std::env::var_os("HOME").as_deref() != Some(path.as_os_str()))
+            .then_some(path)
     }
 
-    pub(super) fn offload_jobs(&self, requested: &Scope) -> ChatMenu {
+    pub(in crate::app) fn refresh_project_sync(&mut self) -> bool {
+        let Some(Modal::ChatMenu(menu)) = &self.modal else {
+            return false;
+        };
+        let Some(filter) = menu.offload_filter() else {
+            return false;
+        };
+        if filter.sync.path.as_deref() != self.sync_target() {
+            // A pane closed or focus moved while F2 was open.
+            let scope = filter.devices[filter.selected].scope.clone();
+            let sync = ProjectSync::open(self);
+            self.modal = Some(Modal::ChatMenu(self.offload_jobs(&scope, sync)));
+            return true;
+        }
+        if filter.sync.path.is_none()
+            || filter.sync.request.is_some()
+            || filter
+                .sync
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.enabled && s.available)
+            || Instant::now() < filter.sync.refresh
+        {
+            return false;
+        }
+        let request = self.new_request();
+        if let Some(sync) = self.modal.as_mut().and_then(Modal::project_sync) {
+            sync.request(&self.jobs, request, None);
+            return sync.error.is_some();
+        }
+        false
+    }
+
+    pub(in crate::app) fn project_sync_result(
+        &mut self,
+        request: u64,
+        result: Result<link::auto::Status, String>,
+    ) -> bool {
+        let target = self.sync_target().map(Path::to_owned);
+        let Some(sync) = self.modal.as_mut().and_then(Modal::project_sync) else {
+            return false;
+        };
+        if sync.request != Some(request) || sync.path != target {
+            return false;
+        }
+        sync.request = None;
+        sync.saving = false;
+        let toggle = std::mem::take(&mut sync.toggle_after_read);
+        match result {
+            Ok(status) => sync.status = Some(status),
+            Err(error) => sync.error = Some(error),
+        }
+        if toggle
+            && let Some(status) = &sync.status
+            && (status.available || status.enabled)
+        {
+            let enabled = !status.enabled;
+            let next = self.new_request();
+            if let Some(sync) = self.modal.as_mut().and_then(Modal::project_sync) {
+                sync.request(&self.jobs, next, Some(enabled));
+            }
+        }
+        true
+    }
+
+    pub(in crate::app) fn open_offload_jobs(&mut self) {
+        self.refresh_link_jobs();
+        let sync = ProjectSync::open(self);
+        self.modal = Some(Modal::ChatMenu(self.offload_jobs(&Scope::All, sync)));
+    }
+
+    pub(super) fn offload_jobs(&self, requested: &Scope, sync: Box<ProjectSync>) -> ChatMenu {
         let mut devices = vec![
             OffloadDevice {
                 scope: Scope::All,
@@ -176,6 +340,7 @@ impl App {
             selected: filter,
             total_jobs: self.local_link_jobs().len() + self.remote_jobs.len(),
             hits: Default::default(),
+            sync,
         };
         ChatMenu::new(
             ChatMenuKind::Offload(filter),
@@ -249,7 +414,7 @@ impl App {
 
     pub(super) fn filtered_offload(&self, menu: &ChatMenu, index: usize) -> ChatMenu {
         let filter = menu.offload_filter().unwrap();
-        let mut next = self.offload_jobs(&filter.devices[index].scope);
+        let mut next = self.offload_jobs(&filter.devices[index].scope, filter.sync.clone());
         if let Some(old) = menu.rows.get(menu.selected)
             && let Some(at) = next.rows.iter().position(|row| row.choice == old.choice)
         {
@@ -262,6 +427,119 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offload_sync_preserves_the_local_target_and_ignores_stale_results() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, jobs, _events) = crate::app::tests::interaction_app();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fairy");
+        app.project = Project::terminal_folder(path.clone());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let next = |expected| {
+            let Job::ProjectSync {
+                request,
+                path: root,
+                enabled,
+            } = jobs.try_recv().unwrap()
+            else {
+                panic!("expected a sync request")
+            };
+            assert_eq!(path, root);
+            assert_eq!(enabled, expected);
+            request
+        };
+        let complete = |request, enabled| Event::ProjectSync {
+            request,
+            result: Ok(link::auto::Status {
+                enabled,
+                available: true,
+                detail: "Paused · both changed".into(),
+            }),
+        };
+        app.open_offload_jobs();
+        let read = next(None);
+        // F2 + s can arrive before the worker replies. Changing filters and
+        // rebuilding the inventory must not lose or redirect the user's choice.
+        app.modal_key(key(KeyCode::Char('s'))).unwrap();
+        app.modal_key(key(KeyCode::Right)).unwrap();
+        app.refresh_chat_menu(false);
+        assert!(jobs.try_recv().is_err());
+        assert!(app.handle(complete(read, false)).unwrap());
+        let enable = next(Some(true));
+        app.modal_key(key(KeyCode::Char('s'))).unwrap();
+        assert!(jobs.try_recv().is_err());
+        assert!(app.handle(complete(enable, true)).unwrap());
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| {
+            ui::draw_window(f, &mut app, false);
+        })
+        .unwrap();
+        let Some(Modal::ChatMenu(menu)) = &app.modal else {
+            panic!()
+        };
+        let sync = &menu.offload_filter().unwrap().sync;
+        let row = sync.hit.get();
+        let line: String = (row.x..row.right())
+            .map(|x| term.backend().buffer()[(x, row.y)].symbol())
+            .collect();
+        assert!(
+            line.contains("s Auto-sync On") && line.contains("fairy") && line.contains("Paused"),
+            "{line}"
+        );
+        app.chat_menu_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 3,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        })
+        .unwrap();
+        let disable = next(Some(false));
+        app.modal_key(key(KeyCode::Esc)).unwrap();
+        app.open_offload_jobs();
+        let read = next(None);
+        assert!(!app.handle(complete(disable, false)).unwrap());
+        app.handle(Event::ProjectSync {
+            request: read,
+            result: Err("Cannot read setting".into()),
+        })
+        .unwrap();
+        assert!(app.alert.is_none());
+        let Some(Modal::ChatMenu(menu)) = &app.modal else {
+            panic!()
+        };
+        assert_eq!(
+            menu.offload_filter().unwrap().sync.error.as_deref(),
+            Some("Cannot read setting")
+        );
+    }
+
+    #[test]
+    fn offload_sync_targets_main_checkout_and_rejects_a_changed_project() {
+        let (mut app, jobs, _events) = crate::app::tests::interaction_app();
+        let main = app.project.workspaces[0].tree.clone();
+        app.project.trees = vec![main.clone()];
+        app.project.active = 1;
+        app.open_offload_jobs();
+        let Job::ProjectSync { request, path, .. } = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(path, main.path);
+        let toggle = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        app.modal_key(toggle).unwrap();
+        app.project = Project::terminal_folder(PathBuf::from("/"));
+        assert!(!app.project_sync_result(
+            request,
+            Ok(link::auto::Status {
+                enabled: false,
+                available: true,
+                detail: String::new(),
+            })
+        ));
+        app.refresh_project_sync();
+        app.modal_key(toggle).unwrap();
+        assert!(jobs.try_recv().is_err());
+    }
 
     #[test]
     fn offload_device_filters_keep_reported_states_and_fit_a_short_terminal() {

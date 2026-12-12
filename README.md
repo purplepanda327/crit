@@ -36,6 +36,8 @@ Crit compares the host and full repository path, including the owner or group. I
 
 **Moving a chat with F2 also moves your saved work.** Pair the devices and run `crit link project` once in each copy of the Git repository. Crit sends unpushed commits, saved edits and new files directly between devices. Git-ignored untracked files stay local. This works without a hosting account or Git remote. If both devices have independent work, Crit opens a separate worktree on the receiving device.
 
+**To keep a project in sync**, open its local copy on each paired device and press **F2**, then **s**, or click **Auto-sync**. Crit links Git checkouts for you. Plain folders can sync too when both have the same folder name. Crit checks the paired connection about every 20 seconds and shows conflicts in F2. [See what travels and how to pause sync](docs/linked-instances-handoff.md#auto-sync).
+
 Signing in also enables background pushes after a successful handoff for your own personal GitHub repositories and tracked projects on the signed-in GitLab host. Only committed changes on an existing matching upstream branch are eligible. See [project matching, private transfers and account settings](docs/linked-instances-handoff.md#project-sources).
 
 ### Start a workspace

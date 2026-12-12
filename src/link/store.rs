@@ -848,6 +848,15 @@ impl Dirs {
 
     pub fn link_classified_project(&self, project: Project, work: bool) -> Result<Option<String>> {
         let _lock = self.config_lock()?;
+        self.link_project_locked(project, work)
+    }
+
+    /// The caller holds config_lock across validation and enrollment.
+    pub(super) fn link_project_locked(
+        &self,
+        project: Project,
+        work: bool,
+    ) -> Result<Option<String>> {
         let mut config = self.initialized()?;
         if config.work {
             ensure!(

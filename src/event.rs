@@ -131,6 +131,10 @@ pub enum Event {
     /// A pass over the sandbox ended: what it removed, or why the sandbox could not be read.
     SandboxCleaned(Result<CleanReport, String>),
     LinkedJobsChanged,
+    ProjectSync {
+        request: u64,
+        result: Result<crate::link::auto::Status, String>,
+    },
     HandoffPrepared {
         job: crate::link::JobId,
         result: Result<Option<crate::link::HandoffClaim>, String>,

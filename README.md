@@ -26,7 +26,7 @@ To check now, run `crit settings` in a separate terminal, dismiss it with **Esc*
 
 **Agent CLIs** get a separate check at workspace launch or reconnect. Crit checks installed OMP, Codex CLI, Claude Code, Gemini CLI and OpenCode commands on `PATH`, including agents hidden in the profile. Shells and the picker open while checks run. Crit waits only for agents it needs to start or restore. Existing chats keep running. Start a fresh session to use a new CLI.
 
-For Homebrew installs, Crit uses `brew outdated` and upgrades the owning formula or cask, including third-party taps. Outside Homebrew, OMP handles its own installation when `update.auto` is enabled. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Update failures and manual upgrade notices go to a private log. Run `crit artifacts` to find it.
+For Homebrew installs, Crit uses `brew outdated` and upgrades the owning formula or cask, including formulae from third-party taps. Outside Homebrew, OMP handles its own installation when `update.auto` is enabled. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Update failures and manual upgrade notices go to a private log. Run `crit artifacts` to find it.
 
 ### Open a local or hosted project
 
@@ -60,7 +60,7 @@ Crit starts and resumes all five coding agents in YOLO mode. OMP gets `--auto-ap
 
 To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Ghostty on macOS, run `crit setup ghostty` once. In a Ghostty tab, plain `crit` takes over that tab’s shortcuts. **⌘T** or **Ctrl+Shift+T** opens a Crit tab, **Ctrl+Tab** switches tabs, and **⌘W** opens Crit’s close confirmation. **F12** returns shortcuts to Ghostty and toggles them back. Quitting Crit restores the previous bindings. **⌘C**, **⌘V**, and font-size shortcuts keep their Ghostty behavior. If macOS prompts to control Ghostty, allow it to activate the tab’s key table. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
 
-If you installed the terminal bindings before this release, rerun `crit setup ghostty` or `crit setup kitty` and reload the terminal configuration to pick up the new session shortcut.
+If you installed the terminal bindings before the new-session shortcut was added, rerun `crit setup ghostty` or `crit setup kitty` and reload the terminal configuration to pick up the new session shortcut.
 
 ## Open and manage sessions
 

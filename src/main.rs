@@ -301,7 +301,7 @@ SCRATCH SPACE
   and ending the agents frees none of it. Crit sets TMPDIR, TMP and TEMP in
   each pane to its workspace's scratch folder, including in shells. Linux
   skips RAM-backed filesystems when choosing a location automatically.
-  macOS accepts writable private locations without checking backing. OMP and
+  macOS accepts an owned, non-symlink directory without checking backing. OMP and
   OpenCode also get a system-prompt note telling the agent to keep clones,
   virtualenvs, builds and downloads there, never under /tmp. Crit's own
   helpers (the updaters, Ask Crit, Git, Docker) use the sandbox too.
@@ -374,8 +374,8 @@ AGENT RUNTIME
 UPDATES
   Crit opens the newest verified build on your machine. It checks GitHub in
   the background and saves new builds for the next window. A source install
-  can fetch its first release on launch. For an immediate check, open
-  crit settings in a separate terminal and press Esc. Run crit --version
+  can fetch its first release on launch. For an immediate check, run
+  crit settings in a separate terminal; it checks on open. Press Esc to close. Run crit --version
   to see the build selected for a new launch. Live windows keep their build.
   Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
 

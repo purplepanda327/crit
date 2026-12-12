@@ -117,20 +117,20 @@ Crit checks about every 20 seconds while connected and checks again after reconn
 
 | Project | What Crit compares |
 | --- | --- |
-| Git | Shared root commit, same checked-out branch and matching `origin`. Supported HTTPS and Git SSH URLs for the same host and full path match, including private servers. Local directory origins and absent origins both count as no server. Folder names can differ. |
-| Plain folder | The same final folder name, including case. For example, enable `~/development/notes` and `~/code/notes`. Use a distinct name for each project. Crit leaves the folders outside Git. |
+| Git | Shared root commit, same checked-out branch and matching `origin`. Supported HTTPS and Git SSH URLs for the same host and full path match, including private servers. Local directory origins and absent origins both count as no server. Other forms, such as `host:path` or `http://`, make the project ineligible, and a port number counts as part of the host. Folder names can differ. |
+| Plain folder | The same final folder name, including case. For example, enable `~/development/notes` and `~/code/notes`. Use a distinct name for each project. The folder must not be inside a Git checkout or a hidden folder. Crit leaves the folders outside Git. |
 
-In a Git worktree, the switch targets the repository’s **main checkout**, whatever branch is checked out there. Crit links that checkout when you enable sync. Use [Send a checkout](#send-a-checkout) to transfer a different worktree. Plain folders support file sync only. Chat handoff requires Git.
+In a Git worktree, the switch targets the repository’s **main checkout**, whatever branch is checked out there. Crit links that checkout when you enable sync, unless another clone of the project is already linked; enable sync in that clone instead. Use [Send a checkout](#send-a-checkout) to transfer a different worktree. Plain folders support file sync only. Chat handoff requires Git.
 
 The setting lives in `$XDG_CONFIG_HOME/crit/auto-sync.json` (usually `~/.config/crit/auto-sync.json`), outside the project. A project can sync with **all eligible peers** that were paired when you enabled it and also have the matching project enabled. After adding or replacing a pairing, turn sync off and back on for that project to include the new peer.
 
 ### What travels
 
-Crit fast-forwards missing commits before comparing saved files. If the laptop is five commits behind and has an unrelated untracked draft, it can receive the five commits and send the draft back in the same round. An untracked file that would be overwritten by different incoming contents blocks the fast-forward. If one side commits exactly the edits already mirrored on the other side, Crit can advance the second copy without rewriting those files.
+Crit fast-forwards missing commits before comparing saved files. If the laptop is five commits behind and has an unrelated untracked draft, it can receive the five commits and send the draft back in the same round. Any untracked or ignored file at a path the incoming commits add blocks the fast-forward, even with identical contents. Staged changes and edits to tracked files also block it, unless they match the incoming commits exactly. A blocked fast-forward pauses the whole round. If one side commits exactly the edits already mirrored on the other side, Crit can advance the second copy without rewriting those files.
 
-Crit copies eligible saved file changes in either direction without staging, committing or pushing them. On the first pass, files unique to one plain folder can travel to the other. Different versions of the same file stay in place. Later passes compare contents with the last common version. For matching Git revisions, a clean file can also receive the other side’s saved edit on the first pass.
+Crit copies eligible saved file changes in either direction without staging, committing or pushing them. On the first pass, files unique to one plain folder can travel to the other. Different versions of the same file stay in place. Later passes compare contents with the last common version, which Crit keeps until the checked-out commit changes or sync is turned off and on again. For matching Git revisions, a clean file can also receive the other side’s saved edit on the first pass.
 
-**File deletions outside Git commits stay local.** When a previously shared file disappears on just one side, Crit keeps the other copy and flags a conflict. A Git fast-forward applies the commit’s deletions.
+**File deletions outside Git commits stay local.** When a previously shared file disappears on just one side, Crit keeps the other copy and flags a conflict. Once Crit no longer has the last common version, a file present on only one side counts as new and is copied back. A Git fast-forward applies the commit’s deletions.
 
 File sync skips hidden paths, symbolic and hard links, nested repositories, common credential names, dependency and build folders, and files over 16 MiB. Git ignore rules apply in Git checkouts. A scan supports up to 16,384 eligible files and 256 MiB of contents, with a limit of 65,536 directory entries examined. Missing Git history travels in a bundle of up to 64 MiB. **Committed contents travel with Git history**, including secrets already committed. Keep private data outside synced projects.
 
@@ -273,7 +273,7 @@ To keep a host available when its terminal closes, start its workspace with `cri
 
 A paired profile receives a job’s Crit ID, state, work classification, and short description. If you set a pane label, that is the description; otherwise it uses the program and project labels plus the workspace label if it differs. Do not put secrets in those labels. Linked jobs and their descriptions are not sent to the model used by Ask Crit.
 
-For each linked Git project it can access, a peer receives the ID of its first commit and the path of its checkout. Auto-sync advertises project identifiers to eligible paired peers. When two enabled selections match, the devices can exchange file names, content hashes and eligible contents, plus missing commits for Git projects.
+For each linked Git project it can access, a peer receives the ID of its first commit and the path of its checkout. Auto-sync advertises project identifiers to eligible paired peers. When two enabled selections match, the devices exchange the branch name, current commit ID and a hash of the origin URL, plus file names, sizes, content hashes and eligible contents, and missing commits for Git projects.
 
 Opening a dedicated agent’s terminal sends its visible screen and subsequent output across the link. Keys typed on the peer go to the host. A manual or shutdown handoff gives the receiving peer the checkout and the agent’s chat files. Automatic placement of a new chat sends its checkout when a peer is selected.
 

@@ -1874,6 +1874,18 @@ fn verify_explicit_repo_after_restore(already_open: bool) {
 }
 
 #[test]
+fn startup_reports_a_broken_scratch_lease_without_tmp_usage() {
+    let home = tempfile::tempdir().unwrap();
+    // A directory in place of the lease file prevents Crit from locking its scratch root.
+    std::fs::create_dir_all(home.path().join("sandbox/.crit-lock")).unwrap();
+    let mut crit = Crit::start(home.path(), home.path(), &["--fresh"], &[]);
+    crit.drive(b"", |screen| screen.contains("Cannot use scratch at"));
+    let message = crit.screen.screen().contents();
+    assert!(!message.contains("/tmp is RAM-backed"), "{message}");
+    crit.drive(b"\r", |screen| screen.contains("New terminal"));
+}
+
+#[test]
 fn startup_recovery_warning_blocks_input_until_dismissed_and_preserves_snapshot() {
     let home = tempfile::tempdir().unwrap();
     let home_path = home.path().canonicalize().unwrap();

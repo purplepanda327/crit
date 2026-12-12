@@ -295,11 +295,9 @@ SCRATCH SPACE
   crit sandbox clean runs a pass now; --all requires every Crit window
   using the sandbox to be closed. Unmarked workspace-like directories are
   preserved, not guessed to be disposable. Cleanup failures return nonzero.
-  A startup warning says when a RAM-backed /tmp holds over 1 GiB. Files an
-  agent writes to a literal /tmp/... path despite the note still land in RAM,
-  and Crit never deletes them: it did not make them. Without a usable
-  sandbox, scratch stays in the default temp folder, and a warning says why
-  when that is in RAM.
+  On Linux, if /tmp is RAM-backed, crit sandbox status also shows its usage
+  and your largest entries there. Crit leaves files written directly to /tmp
+  alone. If sandbox setup fails and scratch stays in RAM, Crit warns you.
 
 AGENT RUNTIME
   Crit passes these flags when it opens or resumes a chat, including when

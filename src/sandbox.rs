@@ -41,9 +41,6 @@ const TMPFS_MAGIC: u32 = 0x0102_1994;
 #[cfg(target_os = "linux")]
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
 
-/// How full a RAM-backed `/tmp` may be before startup says so.
-const TMP_WARNING_BYTES: u64 = 1 << 30;
-
 /// How many of the largest entries in a RAM-backed `/tmp` `crit sandbox status` lists.
 #[cfg(target_os = "linux")]
 const TMP_LISTED: usize = 8;
@@ -131,22 +128,9 @@ enum Backing {
 }
 
 impl Sandbox {
-    /// Picks this window's root, making it when needed: the first candidate that works (see
-    /// `candidates`). Startup warnings go to `warnings`: a RAM-backed `/tmp` holding over 1 GiB,
-    /// a `CRIT_SANDBOX` that cannot be used, and why there is no sandbox when scratch then stays
-    /// in RAM.
+    /// Picks the first usable scratch root and reports setup problems. Usage of
+    /// RAM-backed `/tmp` is available on demand through `crit sandbox status`.
     pub fn open(warnings: &mut Vec<String>) -> Option<Self> {
-        let tmp = Path::new(TMP);
-        let tmp_is_ram = is_ram(tmp);
-        if tmp_is_ram
-            && let Ok(used) = used_bytes(tmp)
-            && used > TMP_WARNING_BYTES
-        {
-            warnings.push(format!(
-                "/tmp is RAM-backed and holds {}; crit sandbox status lists its largest entries.",
-                size(used)
-            ));
-        }
         let mut reasons = Vec::new();
         let found = candidates(|name| std::env::var_os(name), &mut reasons);
         let Some(path) = choose(&found, true, &mut reasons) else {
@@ -179,7 +163,7 @@ impl Sandbox {
         };
         Some(Self(Arc::new(Root {
             path,
-            tmp_is_ram,
+            tmp_is_ram: is_ram(Path::new(TMP)),
             lease: Some(lease),
             active: Default::default(),
         })))
@@ -690,24 +674,17 @@ fn is_ram(path: &Path) -> bool {
     backing(path).is_ok_and(|backing| backing == Backing::Ram)
 }
 
-/// The space in use on the filesystem that holds `path`.
 #[cfg(not(target_os = "linux"))]
 fn is_ram(_path: &Path) -> bool {
     // No POSIX memory-backing query. Status describes the backing as unknown.
     false
 }
 
+/// The space in use on the filesystem that holds `path`.
+#[cfg(target_os = "linux")]
 fn used_bytes(path: &Path) -> io::Result<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let stats = statfs(path)?;
-        Ok(stats.f_blocks.saturating_sub(stats.f_bfree) * stats.f_frsize as u64)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (total, free, _) = filesystem_space(path)?;
-        Ok(total.saturating_sub(free))
-    }
+    let stats = statfs(path)?;
+    Ok(stats.f_blocks.saturating_sub(stats.f_bfree) * stats.f_frsize as u64)
 }
 
 #[cfg(target_os = "linux")]

@@ -2,11 +2,7 @@ use super::store::Subscription;
 use anyhow::{Context, Result};
 use std::{
     io::{self, Read, Write},
-    net::Shutdown,
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -15,13 +11,13 @@ use std::{
 pub(super) const MAX_LINE: usize = 64 * 1024;
 
 pub(super) struct Stop {
-    reader: UnixStream,
+    reader: io::PipeReader,
     stopped: AtomicBool,
 }
 
 impl Stop {
-    pub fn new() -> io::Result<(Self, UnixStream)> {
-        let (reader, writer) = UnixStream::pair()?;
+    pub fn new() -> io::Result<(Self, io::PipeWriter)> {
+        let (reader, writer) = io::pipe()?;
         Ok((
             Self {
                 reader,
@@ -31,9 +27,11 @@ impl Stop {
         ))
     }
 
-    pub fn cancel(&self, writer: &UnixStream) {
+    pub fn cancel(&self, writer: io::PipeWriter) {
         self.stopped.store(true, Ordering::Release);
-        let _ = writer.shutdown(Shutdown::Write);
+        // Closing the only writer wakes poll even if the worker has not
+        // entered it yet. Cancellation cannot get lost in a failed shutdown.
+        drop(writer);
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -446,6 +444,7 @@ impl Drop for DialChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     #[test]

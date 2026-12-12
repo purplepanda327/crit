@@ -515,10 +515,11 @@ impl App {
                 // owner can establish the outcome, even if its reply goes missing.
                 if result.is_err()
                     && let Some(path) = &local_fallback
-                    && matches!(&self.modal, Some(Modal::NewTab(p)) if p.opening == Some(token))
+                    && let Some(Modal::NewTab(picker)) = &self.modal
+                    && picker.opening == Some(token)
                 {
                     if let Err(error) =
-                        self.queue_open_path(token, path.clone(), Some(program), true)
+                        self.queue_open_path(token, path.clone(), picker.explicit_choice(), true)
                     {
                         self.launch_failed(token, "This device", &format!("{error:#}"));
                     }
@@ -1551,13 +1552,16 @@ impl App {
         match purpose {
             Purpose::Launch {
                 token,
-                program,
                 local_fallback,
+                ..
             } if !ok => {
                 if let Some(path) = local_fallback
-                    && matches!(&self.modal, Some(Modal::NewTab(p)) if p.opening == Some(token))
+                    && let Some(Modal::NewTab(picker)) = &self.modal
+                    && picker.opening == Some(token)
                 {
-                    if let Err(error) = self.queue_open_path(token, path, Some(program), true) {
+                    if let Err(error) =
+                        self.queue_open_path(token, path, picker.explicit_choice(), true)
+                    {
                         self.launch_failed(token, "This device", &format!("{error:#}"));
                     }
                 } else {

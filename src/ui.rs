@@ -1788,7 +1788,7 @@ fn draw_workspace(
         {
             frame.render_widget(
                 Paragraph::new(format!(
-                    " Exited ({}) · Ctrl+Shift+P → New agent / shell session",
+                    " Exited ({}) · Ctrl+Shift+N for a new session",
                     session.message.as_deref().unwrap_or("finished")
                 ))
                 .style(chrome.fg(AMBER)),
@@ -1866,7 +1866,7 @@ fn draw_workspace(
         return (body, scrollbar);
     } else {
         frame.render_widget(
-            Paragraph::new("No session open. Choose “New agent / shell session” from the ⋯ menu.")
+            Paragraph::new("No session open. Press Ctrl+Shift+N to start one here.")
                 .style(chrome.fg(MUTED))
                 .wrap(Wrap { trim: false }),
             body,
@@ -1906,7 +1906,7 @@ fn draw_pane_header(
         if session.state == AgentState::Exited && session.remote_host.is_none() {
             title.push(Span::styled(
                 format!(
-                    "  Exited ({}) · Ctrl+Shift+P → New agent / shell session",
+                    "  Exited ({}) · Ctrl+Shift+N for a new session",
                     session.message.as_deref().unwrap_or("finished")
                 ),
                 chrome.fg(AMBER),
@@ -3041,7 +3041,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                     None => "in a new tab next to",
                 };
                 let detail = format!(
-                    "Choose a program next. The worktree opens {outcome} {}. Docker starts only on a check request.",
+                    "The worktree opens {outcome} {}. Docker starts only on a check request.",
                     app.focused().label()
                 );
                 frame.render_widget(

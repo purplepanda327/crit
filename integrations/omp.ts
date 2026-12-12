@@ -36,8 +36,8 @@ export default function (pi) {
   }
 
   let active;
-  let blocked = 0;
-  let blockedMessage;
+  // A cancelled tool can reply after a new turn has opened its own prompts.
+  const prompts = new Map();
   let failure;
   let idleTimer;
   let rootSession;
@@ -73,7 +73,7 @@ export default function (pi) {
       // A previously durable chat can be briefly unavailable while relocated.
       // Unknown evidence preserves it; only a new selection clears old history.
     }
-    if (blocked > 0) return reporter.report("blocked", blockedMessage, current, identity);
+    if (prompts.size) return reporter.report("blocked", [...prompts.values()].at(-1), current, identity);
     if (failure) return reporter.report("blocked", failure, current, identity);
     return reporter.report(active === true ? "working" : active === false ? "idle" : "unknown", undefined, current, identity);
   }
@@ -82,8 +82,7 @@ export default function (pi) {
     if (!root(ctx, true)) return;
     const generation = ++epoch;
     cancelIdle();
-    blocked = 0;
-    blockedMessage = undefined;
+    prompts.clear();
     failure = undefined;
     const idle = ctx.isIdle?.();
     active = typeof idle === "boolean" ? !idle : undefined;
@@ -101,42 +100,41 @@ export default function (pi) {
     if (!root(ctx)) return;
     epoch++;
     cancelIdle();
+    prompts.clear();
     failure = undefined;
     active = true;
     void publish(ctx);
   });
   pi.on("tool_approval_requested", (event, ctx) => {
-    if (!root(ctx)) return;
+    if (!root(ctx) || (event.sessionId && event.sessionId !== rootSession)) return;
     cancelIdle();
-    blocked += 1;
-    blockedMessage = event.reason || `${event.toolName || "Tool"} approval`;
+    prompts.set(`approval:${event.approvalId ?? event.toolCallId}`, event.reason || `${event.toolName || "Tool"} approval`);
     void publish(ctx);
   });
-  pi.on("tool_approval_resolved", (_event, ctx) => {
-    if (!root(ctx)) return;
-    blocked = Math.max(0, blocked - 1);
-    if (!blocked) blockedMessage = undefined;
+  pi.on("tool_approval_resolved", (event, ctx) => {
+    if (!root(ctx) || (event.sessionId && event.sessionId !== rootSession)) return;
+    if (!prompts.delete(`approval:${event.approvalId ?? event.toolCallId}`)) return;
     void publish(ctx);
   });
   pi.on("tool_execution_start", (event, ctx) => {
     if (event.toolName !== "ask" || !root(ctx)) return;
     cancelIdle();
-    blocked += 1;
-    blockedMessage = event.args?.questions?.find((q) => typeof q?.question === "string")?.question || "Waiting for user input";
+    const question = event.args?.questions?.find((q) => typeof q?.question === "string")?.question;
+    prompts.set(`ask:${event.toolCallId}`, question || "Waiting for user input");
     void publish(ctx);
   });
   pi.on("tool_execution_end", (event, ctx) => {
-    if (event.toolName !== "ask" || !root(ctx)) return;
-    blocked = Math.max(0, blocked - 1);
-    if (!blocked) blockedMessage = undefined;
+    if (event.toolName !== "ask" || !root(ctx) || !prompts.delete(`ask:${event.toolCallId}`)) return;
     void publish(ctx);
   });
   pi.on("agent_end", async (event, ctx) => {
     if (!root(ctx)) return;
+    if (event.willContinue === true) return publish(ctx);
     const generation = epoch;
-    if (event.willContinue !== true) await checks?.finishLifecycle(ctx.cwd);
+    await checks?.finishLifecycle(ctx.cwd);
     if (generation !== epoch) return;
-    if (active !== true || event.willContinue === true) return publish(ctx);
+    prompts.clear();
+    if (active !== true) return publish(ctx);
     cancelIdle();
     active = false;
     const assistant = Array.isArray(event.messages)

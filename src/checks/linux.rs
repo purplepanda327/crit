@@ -268,10 +268,10 @@ fn connect(dir: &Path, t: &worktree::Worktree, owner: &Owner) -> Result<UnixStre
         if let Ok(s) = connect_socket(dir) {
             return Ok(s);
         }
-        if let Some(child) = local.as_mut() {
-            if let Some(exit) = child.try_wait()? {
-                bail!("check guardian failed: {exit}; inspect crit check status")
-            }
+        if let Some(child) = local.as_mut()
+            && let Some(exit) = child.try_wait()?
+        {
+            bail!("check guardian failed: {exit}; inspect crit check status")
         }
         ensure!(
             start(pid).ok() == Some(ticks),
@@ -298,16 +298,17 @@ fn call(
         match connect_socket(&dir) {
             Ok(s) => s,
             Err(e) => {
-                if matches!(action, "release" | "cancel") {
-                    if let Some(v) = load(&dir)? {
-                        if v.active.is_none() && v.queue.is_empty() && v.phase == Phase::Stopped {
-                            return Ok(Reply {
-                                view: v,
-                                error: None,
-                                worker: 0,
-                            });
-                        }
-                    }
+                if matches!(action, "release" | "cancel")
+                    && let Some(v) = load(&dir)?
+                    && v.active.is_none()
+                    && v.queue.is_empty()
+                    && v.phase == Phase::Stopped
+                {
+                    return Ok(Reply {
+                        view: v,
+                        error: None,
+                        worker: 0,
+                    });
                 }
                 return Err(e).context("no live check coordinator; inspect crit check status");
             }
@@ -368,10 +369,10 @@ pub fn statuses() -> Result<Vec<View>> {
     let mut result = vec![];
     for entry in fs::read_dir(root()?)? {
         let p = entry?.path();
-        if p.is_dir() {
-            if let Some(v) = observed(&p)? {
-                result.push(v)
-            }
+        if p.is_dir()
+            && let Some(v) = observed(&p)?
+        {
+            result.push(v)
         }
     }
     Ok(result)
@@ -719,14 +720,14 @@ fn operation(dir: &Path, entry: &Entry, action: &str) -> Result<Child> {
     let _ = fs::remove_file(dir.join("operation.json"));
     let parent = std::process::id();
     let exe = Path::new("/proc/self/exe");
-    let mut c = Command::new(&exe);
+    let mut c = Command::new(exe);
     c.arg("__pane")
         .arg("--parent")
         .arg(parent.to_string())
         .arg("--parent-start")
         .arg(start(parent)?.to_string())
         .arg("--")
-        .arg(&exe)
+        .arg(exe)
         .arg("__checks")
         .arg("operation")
         .arg(action)
@@ -1216,10 +1217,10 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
                     .chain(v.queue.iter())
                     .any(|e| e.owner.same(o) && e.automatic)
         });
-        if let Some(e) = v.active.as_ref() {
-            if disconnected.iter().any(|o| e.owner.same(o)) {
-                cancelled_owner = Some(e.owner.clone());
-            }
+        if let Some(e) = v.active.as_ref()
+            && disconnected.iter().any(|o| e.owner.same(o))
+        {
+            cancelled_owner = Some(e.owner.clone());
         }
         let queued_before = v.queue.len();
         v.queue
@@ -1267,74 +1268,69 @@ fn run_worker(dir: &Path, path: &Path, parent: u32, parent_start: u64) -> Result
             rebuild = false;
             save(dir, &v)?;
         }
-        if let Some((child, action)) = op.as_mut() {
-            if let Some(exit) = child.try_wait()? {
-                let action = action.clone();
-                op = None;
-                operation_identity = None;
-                let result = fs::read(dir.join("operation.json"))
-                    .ok()
-                    .and_then(|b| {
-                        serde_json::from_slice::<std::result::Result<compose::Environment, String>>(
-                            &b,
-                        )
+        if let Some((child, action)) = op.as_mut()
+            && let Some(exit) = child.try_wait()?
+        {
+            let action = action.clone();
+            op = None;
+            operation_identity = None;
+            let result = fs::read(dir.join("operation.json"))
+                .ok()
+                .and_then(|b| {
+                    serde_json::from_slice::<std::result::Result<compose::Environment, String>>(&b)
                         .ok()
-                    })
-                    .unwrap_or_else(|| {
-                        Err(format!("runtime worker exited {exit} without a result"))
-                    });
-                match (action.as_str(), result) {
-                    ("up" | "status", Ok(env)) => {
-                        let health_error = if action == "status" {
-                            v.environment.as_ref().and_then(|expected| {
-                                startup_health(expected, &env)
-                                    .err()
-                                    .map(|error| error.to_string())
-                            })
-                        } else {
-                            None
-                        };
-                        let monitor_error =
-                            monitor.as_mut().and_then(|monitor| monitor.failed(false));
-                        let changed = monitor
-                            .as_mut()
-                            .is_some_and(|monitor| std::mem::take(&mut monitor.startup_changed));
-                        v.environment = Some(env);
-                        if let Some(error) = health_error.or(monitor_error) {
-                            v.error = Some(error);
-                            v.phase = Phase::Stopping;
-                        } else if cancelled {
-                            v.phase = Phase::Stopping;
-                        } else if changed {
-                            let owner = v.active.as_ref().context("startup owner missing")?;
-                            op = Some((operation(dir, owner, "status")?, "status".into()));
-                            v.phase = Phase::Starting;
-                        } else {
-                            v.phase = Phase::Active;
-                        }
+                })
+                .unwrap_or_else(|| Err(format!("runtime worker exited {exit} without a result")));
+            match (action.as_str(), result) {
+                ("up" | "status", Ok(env)) => {
+                    let health_error = if action == "status" {
+                        v.environment.as_ref().and_then(|expected| {
+                            startup_health(expected, &env)
+                                .err()
+                                .map(|error| error.to_string())
+                        })
+                    } else {
+                        None
+                    };
+                    let monitor_error = monitor.as_mut().and_then(|monitor| monitor.failed(false));
+                    let changed = monitor
+                        .as_mut()
+                        .is_some_and(|monitor| std::mem::take(&mut monitor.startup_changed));
+                    v.environment = Some(env);
+                    if let Some(error) = health_error.or(monitor_error) {
+                        v.error = Some(error);
+                        v.phase = Phase::Stopping;
+                    } else if cancelled {
+                        v.phase = Phase::Stopping;
+                    } else if changed {
+                        let owner = v.active.as_ref().context("startup owner missing")?;
+                        op = Some((operation(dir, owner, "status")?, "status".into()));
+                        v.phase = Phase::Starting;
+                    } else {
+                        v.phase = Phase::Active;
                     }
-                    ("down", Ok(_)) => {
-                        v.environment = None;
-                        save_execs(dir, &[])?;
-                        if std::mem::take(&mut rebuild) {
-                            v.phase = Phase::Starting;
-                        } else {
-                            v.active = None;
-                            cancelled_owner = None;
-                            v.phase = Phase::Stopped;
-                        }
-                    }
-                    (_, Err(e)) => {
-                        v.phase = Phase::Blocked;
-                        v.error = Some(match v.error.take() {
-                            Some(previous) => format!("{previous}; {action} failed: {e}"),
-                            None => e,
-                        });
-                    }
-                    _ => {}
                 }
-                save(dir, &v)?;
+                ("down", Ok(_)) => {
+                    v.environment = None;
+                    save_execs(dir, &[])?;
+                    if std::mem::take(&mut rebuild) {
+                        v.phase = Phase::Starting;
+                    } else {
+                        v.active = None;
+                        cancelled_owner = None;
+                        v.phase = Phase::Stopped;
+                    }
+                }
+                (_, Err(e)) => {
+                    v.phase = Phase::Blocked;
+                    v.error = Some(match v.error.take() {
+                        Some(previous) => format!("{previous}; {action} failed: {e}"),
+                        None => e,
+                    });
+                }
+                _ => {}
             }
+            save(dir, &v)?;
         }
         if op.is_none() {
             if v.phase == Phase::Stopping {

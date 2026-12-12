@@ -158,7 +158,7 @@ const requests: Request[] = [
       },
     ],
     note:
-      'The split picker offers New worktree for a separate checkout and Split terminal for a shell in the same folder beside whatever the pane runs. Ctrl+Shift+, opens the split picker by hand. Ctrl+Shift+L cycles full, vertical and horizontal layouts; returning to full width keeps the focused session.',
+      'Ctrl+Shift+, opens a shell beside the focused session. To open a separate checkout, search for Split in the command palette and choose New worktree.',
   },
   {
     id: 'logs',
@@ -274,7 +274,7 @@ const boundaries = [
 const guide = [
   {
     q: 'Which tools does Crit launch?',
-    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. At startup, the window owning the saved workspace handles Codex updates and checks OpenCode according to its update policy. OMP, native Claude and the Gemini npm CLI handle their own checks. Crit reports available upgrades for supported system packages. Release metadata requests honor environment proxies and NO_PROXY. If an update fails, startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
+    a: 'Crit can launch OMP, Codex, Claude Code, Gemini CLI, OpenCode and shells. Choose the agents for each profile with crit settings. Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Crit installs supported upgrades automatically, respects update restrictions and reports upgrades that require a manual install. Release metadata requests honor environment proxies and NO_PROXY. If an update fails, startup continues with the installed version. Esc quits the startup screen without replacing the saved workspace.',
   },
   {
     q: 'Which agents run in YOLO mode?',
@@ -318,7 +318,7 @@ const steps = [
   },
   {
     title: 'Open a terminal and start it',
-    body: 'Run it from any folder. On first launch, choose New terminal or open a folder. Press F2 to offload a chat.',
+    body: 'Crit opens your current checkout or a shell in the launch folder. Later launches restore your workspace. Press F2 to offload a chat.',
     command: 'crit',
   },
   {
@@ -346,7 +346,7 @@ const prerequisites = [
   ['tmux', 'for persistent sessions with crit attach'],
 ];
 ---
-<PreviewLayout title="Fieldnotes" theme="fieldnotes" description="Crit gives every branch its own worktree, tab and agent, with a shell available from the split menu. Field notes on a worktree-first terminal for coding agents and your shell.">
+<PreviewLayout title="Fieldnotes" theme="fieldnotes" description="Crit gives every branch its own worktree, tab and agent, with a shell one shortcut away. Field notes on a worktree-first terminal for coding agents and your shell.">
   <div class="fn" id="top">
     <header class="fn-masthead fn-wrap">
       <a class="fn-brand" href="#top">
@@ -364,7 +364,7 @@ const prerequisites = [
         <p class="fn-kicker"><span>№ 02 · Field notes</span><span>A terminal for coding agents &amp; your shell</span></p>
         <div class="fn-hero-main">
           <h1 id="hero-title" class="fn-h1">A little room to <em>branch out.</em></h1>
-          <p class="fn-deck">Crit is a worktree-first terminal workspace. Each branch gets its own checkout, its own tab and its own agent session, and a shell is available from the split menu. It is the room around the tools you already run, not another editor and not another agent.</p>
+          <p class="fn-deck">Crit is a worktree-first terminal workspace. Each branch gets its own checkout, its own tab and its own agent session, and one shortcut opens a shell. It is the room around the tools you already run, not another editor and not another agent.</p>
           <div class="fn-cta">
             <a class="fn-button" href="#install">Install from a checkout <span aria-hidden="true">↓</span></a>
             <a class="fn-link" href="#notes">Read the field notes</a>
@@ -373,7 +373,7 @@ const prerequisites = [
         <aside class="fn-hero-margin" aria-label="In brief">
           <ol class="fn-notes">
             <li><b>a.</b><span>Every branch gets a Git worktree of its own, and every worktree a tab.</span></li>
-            <li><b>b.</b><span>The split menu’s Split terminal opens a shell beside the agent, which keeps running. Ctrl+D closes one tier at a time, like Kitty.</span></li>
+            <li><b>b.</b><span>Ctrl+Shift+, opens a shell beside the agent, which keeps running. Ctrl+D closes one tier at a time, like Kitty.</span></li>
             <li><b>c.</b><span>F1 asks through OMP; Ctrl+Shift+P opens manual controls. F2 opens the offload picker.</span></li>
             <li><b>d.</b><span>Optional demand-started Compose checks: one project runtime, exclusive FIFO turns.</span></li>
           </ol>
@@ -389,7 +389,7 @@ const prerequisites = [
         />
         <ol class="fn-legend">
           <li><span class="fn-legend-num">1</span><span>Independent sessions have their own tabs. Paired terminals share a tab. The mark beside the name shows a baseline-aligned braille spinner (<code>⢲</code>) while working, a blinking <code>◆</code> for a decision, and a green <code>✓</code> for an unread completed turn. Viewing the tab in the focused window clears its check automatically; a turn finishing while already visible is read immediately. Short names stay compact; long branch names scroll through a bounded slot.</span></li>
-          <li><span class="fn-legend-num">2</span><span>An agent and a shell share the worktree. <kbd>Ctrl+Shift+,</kbd>, then <b>Split terminal</b>, opens the shell beside the agent; the agent keeps working.</span></li>
+          <li><span class="fn-legend-num">2</span><span>An agent and a shell share the worktree. <kbd>Ctrl+Shift+,</kbd> opens the shell beside the agent, which keeps working.</span></li>
           <li><span class="fn-legend-num">3</span><span>Two coding worktrees side by side; one shared checking runtime. The login branch owns it while the CI branch waits in the FIFO queue.</span></li>
         </ol>
       </figure>
@@ -409,8 +409,8 @@ const prerequisites = [
           </figure>
         </div>
         <aside class="fn-margin" aria-label="Shortcuts for rooms">
-          <p><kbd>Ctrl+Shift+T</kbd><br />Use ↑/↓ for the destination and ←/→ for the program. Enter opens Home immediately. Folder, branch and worktree details stay in the same panel. Esc goes back.</p>
-          <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Split side by side, or top and bottom. Choose New worktree for a separate checkout or Split terminal for a shell in the same folder. Choose Open worktree in New tab to open a registered checkout.</p>
+          <p><kbd>Ctrl+Shift+T</kbd><br />Type or paste a project name or path and press Enter. Use ←/→ to change the program. Folder, branch and worktree details stay in the same panel. Esc goes back.</p>
+          <p><kbd>Ctrl+Shift+,</kbd> <kbd>Ctrl+Shift+.</kbd><br />Open a shell beside or below the current session. Search for Split in the command palette to create a separate worktree. Choose Open worktree in New tab to open a registered checkout.</p>
           <p><kbd>F2</kbd><br />Choose a local chat to send to another device, or bring a paired device’s chat here. Each row names its current host.</p>
           <p><kbd>Ctrl+Shift+Q</kbd><br />Close only, close and delete the worktree, or cancel. No is selected by default.</p>
           <p>Worktrees live under <code>.crit-worktrees/</code> beside the repository, one directory per branch.</p>
@@ -478,9 +478,9 @@ const prerequisites = [
         <div class="fn-num"><span class="fn-num-big">03</span><span class="fn-num-label">The shell</span></div>
         <div class="fn-main">
           <h2 id="shell-title" class="fn-h2">The shell is never far.</h2>
-          <p class="fn-lead">Agents are good company until you need to run one command yourself. Crit’s split menu opens a shell beside the agent in the same worktree.</p>
+          <p class="fn-lead">Agents are good company until you need to run one command yourself. The split shortcut opens a shell beside the agent in the same worktree.</p>
           <div class="fn-prose">
-            <p>Inside an agent session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens the split menu. Choose <b>Split terminal</b> for a shell in the same worktree beside the agent, which keeps running exactly where you left it. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that fails stays on screen with its exit status.</p>
+            <p>Inside an agent session, <kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd> opens a shell in the same worktree. The agent keeps running. <kbd>Ctrl+D</kbd> is not remapped: it goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; in a shell it stays end of input. A pane whose program ends closes like a Kitty window: a split’s survivor takes the full width, an empty tab closes, the last tab closes Crit. An agent that fails stays on screen with its exit status.</p>
           </div>
           <dl class="fn-ledger" aria-label="What Ctrl+D does">
             {ledger.map(([where, what]) => (
@@ -497,7 +497,7 @@ const prerequisites = [
           </figure>
         </div>
         <aside class="fn-margin" aria-label="Session shortcuts">
-          <p><kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd><br />Choose Split terminal for a shell beside the focused agent.</p>
+          <p><kbd>Ctrl+Shift+,</kbd> or <kbd>Ctrl+Shift+.</kbd><br />Open a shell beside or below the focused agent.</p>
           <p><kbd>Ctrl+Shift+[</kbd> <kbd>Ctrl+Shift+]</kbd><br />Previous / next session or split pane.</p>
           <p><kbd>Ctrl+Shift+1…9</kbd> <kbd>Ctrl+Shift+0</kbd><br />Focus session 1 to 10.</p>
           <p><kbd>F12</kbd><br />Toggle Crit shortcuts and native Kitty shortcuts. Persistent, not a one-shot prefix.</p>

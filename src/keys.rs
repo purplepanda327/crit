@@ -3,7 +3,8 @@ use std::io::{self, Write};
 
 pub const HELP: &str = "Crit shortcuts
   F12                    Toggle Crit shortcuts / pane keys (persistent)
-  Ctrl+Shift+T (⌘T in Ghostty)  New tab (↑/↓ destination, ←/→ program, Enter open)
+  Ctrl+Shift+N (⌘N in Ghostty)  New session here with the default program
+  Ctrl+Shift+T (⌘T in Ghostty)  New tab (type a project or path, ←/→ program)
   Ctrl+Shift+Q            Close tab: Yes / Yes, delete worktree / No
   Ctrl+Tab / Ctrl+Shift+Right  Next session (wraps into the next open project)
   Ctrl+Shift+Tab / Ctrl+Shift+Left  Previous session
@@ -11,8 +12,8 @@ pub const HELP: &str = "Crit shortcuts
   Ctrl+Shift+W            Close focused session
   Ctrl+Shift+[ / ]        Previous / next session or split pane
   Ctrl+Shift+1..9 / 0     Focus session 1..10
-  Ctrl+Shift+,            Split side by side
-  Ctrl+Shift+.            Split top and bottom
+  Ctrl+Shift+,            Split with a shell side by side
+  Ctrl+Shift+.            Split with a shell top and bottom
   Ctrl+Shift+L            Cycle full / vertical / horizontal layout
   F1                     Ask Crit in natural language when OMP is enabled
   F1 then /setting       Edit the agents for this profile (also: crit settings)
@@ -41,7 +42,7 @@ non-main worktree with no active or blocked check runtime using it; the branch s
 Ordinary folders stay.
 Deletion shows progress or a persistent refusal; Enter goes back and Esc dismisses.
 Branch labels follow external Git switches and renames without restarting sessions.
-Split offers New worktree and Split terminal.
+Use Split in the command palette to open a worktree beside a Git checkout.
 New worktree asks for a branch name.
 Split terminal opens a shell in the same folder, including outside Git, whatever
 the focused pane runs. No branch or checkout is created. Closing a split session
@@ -85,6 +86,7 @@ pub enum Action {
     Find,
     OffloadJobs,
     Quit,
+    NewSessionHere,
     NewTab,
     CloseWorktree,
     CloseSession,
@@ -121,6 +123,7 @@ pub fn action(key: KeyEvent) -> Option<Action> {
         Char(c) if ctrl && shift => match c.to_ascii_lowercase() {
             'p' => Some(Palette),
             'f' => Some(Find),
+            'n' => Some(NewSessionHere),
             't' => Some(NewTab),
             'q' => Some(CloseWorktree),
             'w' => Some(CloseSession),

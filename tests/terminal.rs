@@ -349,10 +349,8 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 s.contains(&ready)
             });
             drive_until(&mut writer, &rx, &mut screen, split_key, |s| {
-                s.contains("Split terminal")
-            });
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[B\r", |s| {
                 !s.contains("Split terminal")
+                    && s.lines().skip(1).any(|line| line.contains("shell #"))
             });
             let destination = home.path().join("shared-split-cwd");
             let command = format!(
@@ -585,9 +583,13 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 linked.is_dir(),
                 "closing the tab must retain the dirty checkout"
             );
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b[44;6u", |contents| {
-                contents.contains("Split terminal")
-            });
+            drive_until(
+                &mut writer,
+                &rx,
+                &mut screen,
+                b"\x1b[112;6usplit side\r",
+                |contents| contents.contains("Split terminal"),
+            );
             drive_until(&mut writer, &rx, &mut screen, b"\r", |contents| {
                 contents.contains("New worktree in split") && !agent_picker(contents)
             });
@@ -888,6 +890,10 @@ impl Crit {
         command.env_remove("CODEX_HOME");
         command.env_remove("CODEX_SQLITE_HOME");
         command.env_remove("CLAUDE_CONFIG_DIR");
+        command.env_remove("DISABLE_AUTOUPDATER");
+        command.env_remove("DISABLE_UPDATES");
+        command.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        command.env_remove("OPENCODE_DISABLE_AUTOUPDATE");
         command.env_remove("GEMINI_CLI_HOME");
         command.env("PATH", &bin);
         command.env("PS1", "CRIT_TEST> ");
@@ -1401,8 +1407,9 @@ fn trackpad_operates_the_command_split_and_settings_pickers() {
         screen.contains("Split side by side")
     });
     crit.click_text("Split side by side");
-    crit.drive(b"", |screen| screen.contains("Split terminal"));
-    crit.click_text("Split terminal");
+    crit.drive(b"", |screen| {
+        screen.contains("shell #") && !screen.contains("Split terminal")
+    });
     crit.drive(b"", |screen| screen.matches("CRIT_TEST>").count() == 2);
     crit.drive(b"\x1b[112;6usetting", |screen| {
         screen.contains("Agent settings (/setting)")
@@ -1472,6 +1479,7 @@ fn selected_tab_emphasizes_the_complete_session_label() {
         let agent = r#"#!/bin/sh
 case "$1" in
     --version) echo "codex-cli 0.0.0-test"; exit 0;;
+    update) exit 0;;
     usage) echo "[]"; exit 0;;
     features) exit 0;;
 esac
@@ -1632,8 +1640,7 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
             let pair_tab = tab_strip(&crit.screen.screen().contents());
             assert!(pair_tab.contains(cwd.file_name().unwrap().to_str().unwrap()));
             assert!(!pair_tab.contains("shell #"));
-            crit.drive(split_key, |screen| screen.contains("Split terminal"));
-            crit.drive(b"\x1b[B\r", |screen| {
+            crit.drive(split_key, |screen| {
                 !screen.contains("Split terminal")
                     && screen.lines().skip(1).any(|line| line.contains("shell #"))
             });
@@ -1792,7 +1799,7 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
 }
 
 #[test]
-fn empty_workspace_keeps_native_shortcuts_in_the_picker_and_new_shell() {
+fn empty_workspace_keeps_native_shortcuts_in_the_automatic_shell() {
     let home = tempfile::tempdir().unwrap();
     seed_snapshot(
         home.path(),
@@ -1800,9 +1807,6 @@ fn empty_workspace_keeps_native_shortcuts_in_the_picker_and_new_shell() {
     );
     let mut crit = Crit::start(home.path(), home.path(), &[], &[]);
     crit.drive(b"", |screen| {
-        screen.contains("New terminal") && screen.contains("Pane keys")
-    });
-    crit.drive(b"\r", |screen| {
         screen.contains("CRIT_TEST>") && screen.contains("Pane keys")
     });
 }
@@ -1985,7 +1989,10 @@ fn slash_settings_applies_to_new_tabs_without_an_omp_agent() {
         home.path(),
         home.path(),
         &["--fresh", "--agent", "shell"],
-        &[("omp", "#!/bin/sh\n: > \"$HOME/omp-started\"\nexit 1\n")],
+        &[(
+            "omp",
+            "#!/bin/sh\n[ \"$1\" = update ] && exit 0\n: > \"$HOME/omp-started\"\nexit 1\n",
+        )],
     );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
     crit.drive(b"\x1bOP/settings\r", |screen| {
@@ -2021,13 +2028,160 @@ fn slash_settings_applies_to_new_tabs_without_an_omp_agent() {
     assert!(!home.path().join("omp-started").exists());
 }
 
+const RECONNECT_TMUX: &str = r#"#!/bin/sh
+case "$5" in
+  display-message) echo 0 ;;
+  start-server)
+    [ -f "$HOME/updated" ] || exit 1
+    echo "joined existing workspace"
+    exec /bin/sleep 30 ;;
+  *) exit 2 ;;
+esac
+"#;
+
 #[test]
-fn native_opencode_auto_update_never_launches_a_second_checker() {
+fn reconnect_checks_installed_agents_even_in_a_shell_only_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let config = home.join(".config/crit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"enabled":[]}"#).unwrap();
+    let omp = r#"#!/bin/sh
+[ "$*" = update ] || exit 1
+/bin/sleep 0.05
+echo updated >> "$HOME/updated"
+"#;
+    for args in [&[][..], &["resume"][..], &["attach"][..]] {
+        let mut crit = Crit::start(home, home, args, &[("omp", omp), ("tmux", RECONNECT_TMUX)]);
+        crit.drive(b"", |s| s.contains("joined existing workspace"));
+        let marker = home.join("updated");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "updated\n");
+        std::fs::remove_file(marker).unwrap();
+    }
+}
+
+#[test]
+fn relaunch_retries_a_probe_interrupted_before_install() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let opencode = r#"#!/bin/sh
+set -eu
+case "$*" in
+  --version)
+    echo probe >> "$HOME/log"
+    if [ ! -f "$HOME/probing" ]; then
+        : > "$HOME/probing"
+        while [ ! -f "$HOME/release" ]; do /bin/sleep 0.02; done
+    fi
+    echo 2.0.0-test ;;
+  upgrade) echo upgrade >> "$HOME/log"; : > "$HOME/updated" ;;
+  *) exit 1 ;;
+esac
+"#;
+    let mut first = Crit::start(
+        home,
+        home,
+        &["--fresh", "--agent", "shell"],
+        &[("opencode", opencode)],
+    );
+    let checking = |s: &str| s.contains("Checking for updates...");
+    first.drive(b"", checking);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !home.join("probing").exists() {
+        assert!(Instant::now() < deadline, "probe never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut next = Crit::start(home, home, &["attach"], &[("tmux", RECONNECT_TMUX)]);
+    next.drive(b"", checking);
+    let pid = first._child.0.process_id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as _, libc::SIGKILL) }, 0);
+    first._child.0.wait().unwrap();
+    std::fs::write(home.join("release"), "").unwrap();
+    next.drive(b"", |s| s.contains("joined existing workspace"));
+    assert_eq!(
+        std::fs::read_to_string(home.join("log")).unwrap(),
+        "probe\nprobe\nupgrade\n"
+    );
+}
+
+#[test]
+fn relaunch_waits_for_an_install_that_outlived_its_window() {
+    let omp = r#"#!/bin/sh
+set -eu
+[ "$*" = update ]
+[ ! -d /dev/fd/0 ] || exit 2
+echo started >> "$HOME/installs"
+remaining=500
+while [ ! -e "$HOME/finish" ]; do
+    [ "$remaining" -gt 0 ] || exit 9
+    remaining=$((remaining - 1))
+    /bin/sleep 0.02
+done
+echo done >> "$HOME/installs"
+: > "$HOME/updated"
+"#;
+    for abrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let installs = home.join("installs");
+        let args = ["--fresh", "--agent", "shell"];
+        let checking = |s: &str| s.contains("Checking for updates...");
+        let mut first = Crit::start(home, home, &args, &[("omp", omp)]);
+        first.drive(b"", checking);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !installs.exists() {
+            assert!(Instant::now() < deadline, "installer never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if abrupt {
+            let pid = first._child.0.process_id().unwrap();
+            assert_eq!(unsafe { libc::kill(pid as _, libc::SIGKILL) }, 0);
+        } else {
+            first.writer.write_all(b"\x1b").unwrap();
+            first.writer.flush().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = first._child.0.try_wait().unwrap() {
+                assert_eq!(status.success(), !abrupt);
+                break;
+            }
+            assert!(Instant::now() < deadline, "quit blocked on the installer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(first);
+        let lease = std::fs::File::open(home.join(".local/state/crit/agent-updates")).unwrap();
+        assert!(matches!(
+            lease.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        let mut next = Crit::start(home, home, &["attach"], &[("tmux", RECONNECT_TMUX)]);
+        next.drive(b"", checking);
+        std::fs::write(home.join("finish"), "").unwrap();
+        next.drive(b"", |s| s.contains("joined existing workspace"));
+        assert_eq!(
+            std::fs::read_to_string(installs).unwrap(),
+            "started\ndone\n"
+        );
+        // The attached client must not keep the old update lock.
+        lease.try_lock().unwrap();
+    }
+}
+
+#[test]
+fn opencode_auto_update_runs_even_for_a_shell_launch() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".config/opencode");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("opencode.json"), r#"{"update":"auto"}"#).unwrap();
-    let probe = "#!/bin/sh\n: > \"$HOME/check-ran\"\nexit 1\n";
+    let probe = r#"#!/bin/sh
+case "$1" in
+    --version) echo 2.0.0-test ;;
+    upgrade) : > "$HOME/check-ran" ;;
+    *) exit 1 ;;
+esac
+"#;
     let mut crit = Crit::start(
         home.path(),
         home.path(),
@@ -2035,7 +2189,7 @@ fn native_opencode_auto_update_never_launches_a_second_checker() {
         &[("opencode", probe)],
     );
     crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
-    assert!(!home.path().join("check-ran").is_file());
+    assert!(home.path().join("check-ran").is_file());
 }
 
 #[test]
@@ -2070,10 +2224,17 @@ esac
 printf 'AGENT-VERSION=updated\n'
 exec /bin/sleep 30
 "#;
-    for kind in ["omp", "opencode"] {
+    for kind in ["omp", "claude", "opencode"] {
         for restore in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let home_path = home.path().canonicalize().unwrap();
+            let config = home_path.join(".config/crit");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(
+                config.join("settings.json"),
+                r#"{"enabled":["omp","claude","opencode"]}"#,
+            )
+            .unwrap();
             std::fs::write(home_path.join("new-agent"), new).unwrap();
             std::fs::set_permissions(
                 home_path.join("new-agent"),
@@ -2107,11 +2268,6 @@ exec /bin/sleep 30
             let direct = ["--fresh", "--agent", kind];
             let args = if restore { &[][..] } else { &direct[..] };
             let mut crit = Crit::start(&home_path, &home_path, args, &[(kind, old)]);
-            if kind == "omp" {
-                crit.drive(b"", |screen| screen.contains("AGENT-VERSION=old"));
-                assert!(!home_path.join("updater-started").exists());
-                continue;
-            }
             let deadline = Instant::now() + Duration::from_secs(5);
             while !home_path.join("updater-started").exists() {
                 assert!(Instant::now() < deadline, "{kind}, restore={restore}");
@@ -2445,6 +2601,7 @@ fn claude_managed_and_shell_chats_resume_in_their_own_folders() {
 
     let fixture = r#"#!/bin/sh
 set -eu
+[ "$1" = update ] && exit 0
 /bin/stty sane
 hook=''
 resumed=''
@@ -2527,8 +2684,7 @@ done
         }
     };
     wait_for_resume(0, "019d1234-4321-7345-b001-a234567890ab");
-    crit.drive(b"\x1b[44;6u", |s| s.contains("Split terminal"));
-    crit.drive(b"\x1b[F\r", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"\x1b[44;6u", |s| s.contains("CRIT_TEST>"));
     crit.drive(b"cd 'shell folder' && claude\r", |s| {
         s.contains("CLAUDE-READY-shell")
     });
@@ -2558,9 +2714,10 @@ done
 
 #[cfg(target_os = "linux")]
 #[test]
-fn profile_launches_agents_with_unattended_permissions_and_skips_disabled_tools() {
+fn profile_updates_disabled_tools_without_launching_their_chats() {
     let plain = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "codex-cli 0.0.0-dev"; exit 0; fi
+[ "$1" = update ] && exit 0
 [ -t 0 ] && [ -t 1 ] || exit 1
 case "${0##*/}" in
     codex) [ "$#" = 3 ] && [ "$1" = -c ] && [ "$2" = 'tui.terminal_title=["app-name","thread-id"]' ] && [ "$3" = --dangerously-bypass-approvals-and-sandbox ] || exit 1 ;;
@@ -2571,7 +2728,13 @@ printf '%s\n' "$PWD" > "$HOME/launched-in"
 echo "READY-${0##*/}"
 exec /bin/sleep 30
 "#;
-    let disabled = "#!/bin/sh\necho \"$0 $*\" >> \"$HOME/disabled-ran\"\nexit 1\n";
+    let disabled = r#"#!/bin/sh
+case "$1" in
+    --version) echo 2.0.0-test ;;
+    update|upgrade) : > "$0.updated" ;;
+    *) echo "$0 $*" >> "$HOME/disabled-ran"; exit 1 ;;
+esac
+"#;
     for kind in ["codex", "claude", "gemini"] {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().canonicalize().unwrap();
@@ -2632,6 +2795,8 @@ exec /bin/sleep 30
             folder.to_str().unwrap()
         );
         assert!(!path.join("disabled-ran").exists());
+        assert!(path.join("bin/omp.updated").exists());
+        assert!(path.join("bin/opencode.updated").exists());
     }
 }
 

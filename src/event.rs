@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub enum ClipboardTarget {
     Session(u64),
     Dialog(u64),
+    /// A single read in a picker, superseded by an edit or another read.
+    Picker(u64),
 }
 
 pub enum Event {

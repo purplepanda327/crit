@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -225,6 +225,11 @@ impl super::Runtime {
         }
         protocol::validate_inventory(&mut jobs, self.work)?;
         if !self.work {
+            // Validation sorts by ID. A tab reorder alone does not require
+            // another read of the mixed profile's work classifications.
+            if self.published == jobs {
+                return Ok(());
+            }
             self.dirs.classify_jobs(&mut jobs)?;
         }
         if self.published != jobs {
@@ -291,7 +296,7 @@ fn monitor(
             break;
         }
     }
-    for (_, _, worker) in peers.values() {
+    for (_, _, worker) in peers.values_mut() {
         if let Some(worker) = worker {
             worker.cancel();
         }
@@ -313,14 +318,14 @@ fn redial(dirs: &Dirs, peer: &Peer, timing: Timing, now: &dyn Fn() -> SystemTime
 
 struct Worker {
     stop: Arc<Stop>,
-    writer: UnixStream,
+    writer: Option<std::io::PipeWriter>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     fn start(name: &str, run: impl FnOnce(&Stop) + Send + 'static) -> Result<Self> {
         let (stop, writer) =
-            Stop::new().with_context(|| format!("creating {name} cancellation socket"))?;
+            Stop::new().with_context(|| format!("creating {name} cancellation pipe"))?;
         let stop = Arc::new(stop);
         let child_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
@@ -329,13 +334,15 @@ impl Worker {
             .with_context(|| format!("starting {name} thread"))?;
         Ok(Self {
             stop,
-            writer,
+            writer: Some(writer),
             thread: Some(thread),
         })
     }
 
-    fn cancel(&self) {
-        self.stop.cancel(&self.writer);
+    fn cancel(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            self.stop.cancel(writer);
+        }
     }
 }
 

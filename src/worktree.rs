@@ -165,7 +165,11 @@ fn checkout_root(path: &Path) -> Result<Option<PathBuf>> {
 
 // A one-shot, bounded search keeps the launcher responsive without indexing
 // dependency trees or following directory symlinks outside this profile's projects folder.
-pub fn projects(root: &Path, _home: Option<&Path>) -> Vec<PathBuf> {
+pub fn projects(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    scan_projects(root, home, 32_768)
+}
+
+fn scan_projects(root: &Path, _home: Option<&Path>, mut remaining: usize) -> Vec<PathBuf> {
     let Ok(root) = fs::canonicalize(root) else {
         return Vec::new();
     };
@@ -174,8 +178,7 @@ pub fn projects(root: &Path, _home: Option<&Path>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = VecDeque::from([(root, 0)]);
     let mut queued = 1;
-    let mut entries_seen = 0;
-    'scan: while let Some((directory, depth)) = pending.pop_front() {
+    while let Some((directory, depth)) = pending.pop_front() {
         // A stale .git marker must not hide every project beneath this folder.
         if directory.join(".git").exists()
             && git(&directory)
@@ -188,17 +191,17 @@ pub fn projects(root: &Path, _home: Option<&Path>) -> Vec<PathBuf> {
             found.push(directory);
             continue;
         }
-        if depth == 4 {
+        // A large sibling may exhaust the entry budget. Still check the Git
+        // markers of directories we already found, without scanning their contents.
+        if depth == 4 || remaining == 0 || queued >= 2_048 {
             continue;
         }
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
-        for entry in entries.flatten() {
-            entries_seen += 1;
-            if entries_seen > 32_768 {
-                break 'scan;
-            }
+        for entry in entries.take(remaining) {
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             if name.as_bytes().starts_with(b".")
                 || matches!(
@@ -221,9 +224,10 @@ pub fn projects(root: &Path, _home: Option<&Path>) -> Vec<PathBuf> {
             {
                 continue;
             }
-            if queued < 2_048 {
-                pending.push_back((path, depth + 1));
-                queued += 1;
+            pending.push_back((path, depth + 1));
+            queued += 1;
+            if queued == 2_048 {
+                break;
             }
         }
     }
@@ -1097,6 +1101,27 @@ mod tests {
             projects(directory.path(), Some(directory.path())),
             vec![linked, repository.root],
         );
+    }
+
+    #[test]
+    fn project_search_finishes_queued_folders_at_the_scan_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut expected = Vec::new();
+        for name in ["a", "b", "c"] {
+            let directory = root.join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::write(directory.join("unrelated"), "").unwrap();
+        }
+        // Use enumeration order so the first directory would consume the
+        // remaining budget before its queued siblings were visited.
+        for entry in fs::read_dir(&root).unwrap().skip(1) {
+            let folder = entry.unwrap().path();
+            checked(git(&folder).args(["init", "-q"]), "init project").unwrap();
+            expected.push(folder);
+        }
+        expected.sort();
+        assert_eq!(scan_projects(&root, None, 3), expected);
     }
 
     #[cfg(target_os = "macos")]

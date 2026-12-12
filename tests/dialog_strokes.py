@@ -75,7 +75,11 @@ def check_dialog(binary, font):
         width, height = term.get_char_width(), term.get_char_height()
         term.set_size(62, 16)
         term.set_size_request(62 * width + 2, 16 * height + 2)
-        env = dict(HOME=root, PATH="/usr/bin:/bin", SHELL="/bin/sh", PS1="ready> ",
+        # Even a shell-only profile checks installed agents on launch.
+        tools = Path(root) / "bin"
+        tools.mkdir()
+        (tools / "git").symlink_to("/usr/bin/git")
+        env = dict(HOME=root, PATH=str(tools), SHELL="/bin/sh", PS1="ready> ",
                    TERM="xterm-256color", LANG="C.UTF-8", CRIT_NO_SELF_UPDATE="1",
                    CRIT_SANDBOX=root + "/sandbox", XDG_RUNTIME_DIR=root,
                    XDG_CONFIG_HOME=root + "/config", XDG_CACHE_HOME=root + "/cache",

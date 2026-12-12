@@ -84,13 +84,23 @@ function tuiApi(route, sessions = new Map()) {
 }
 const sessionRoute = (sessionID) => ({ type: "session", sessionID });
 
-test("OMP same-directory switches, lazy durability and child isolation", async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), "crit-resume-"));
+async function ompHost() {
   const fixture = await hook("omp.ts");
   const handlers = new Map();
   const previousOwner = process.env.OMPCODE;
-  delete process.env.OMPCODE;
-  fixture.module.default({ on: (name, handler) => handlers.set(name, handler) });
+  try {
+    delete process.env.OMPCODE;
+    fixture.module.default({ on: (name, handler) => handlers.set(name, handler) });
+    return { fixture, handlers };
+  } finally {
+    if (previousOwner === undefined) delete process.env.OMPCODE;
+    else process.env.OMPCODE = previousOwner;
+  }
+}
+
+test("OMP same-directory switches, lazy durability and child isolation", async () => {
+  const { fixture, handlers } = await ompHost();
+  const directory = await mkdtemp(path.join(tmpdir(), "crit-resume-"));
   let id = "first";
   let file = path.join(directory, "first.jsonl");
   const ctx = { hasUI: true, isIdle: () => true,
@@ -103,9 +113,17 @@ test("OMP same-directory switches, lazy durability and child isolation", async (
     await handlers.get("session_switch")({ reason: "new" }, ctx);
     assert.equal(fixture.reports.at(-1).identity, null);
     const count = fixture.reports.length;
+    const previous = { sessionId: "first", approvalId: "request", reason: "Previous session" };
+    await handlers.get("tool_approval_requested")(previous, ctx);
     await handlers.get("session_start")({}, { ...ctx, hasUI: false });
     await handlers.get("agent_start")({}, { ...ctx, sessionManager: { getSessionId: () => "child" } });
     assert.equal(fixture.reports.length, count);
+    const current = { ...previous, sessionId: "second", reason: "Current session" };
+    await handlers.get("tool_approval_requested")(current, ctx);
+    await handlers.get("tool_approval_resolved")(previous, ctx);
+    assert.equal(fixture.reports.at(-1).state, "blocked");
+    await handlers.get("tool_approval_resolved")(current, ctx);
+    assert.equal(fixture.reports.at(-1).state, "idle");
     await writeFile(file, "durable-second");
     await handlers.get("agent_end")({ willContinue: true }, ctx);
     assert.equal(fixture.reports.at(-1).identity, file);
@@ -126,10 +144,56 @@ test("OMP same-directory switches, lazy durability and child isolation", async (
     assert.equal(fixture.reports.at(-1).state, "working", "an older finishing turn cannot overwrite a new one");
     await handlers.get("session_shutdown")({}, ctx);
   } finally {
-    if (previousOwner === undefined) delete process.env.OMPCODE;
-    else process.env.OMPCODE = previousOwner;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("OMP clears unanswered prompts on final ends and ignores late replies from cancelled tools", async (t) => {
+  const { fixture, handlers } = await ompHost();
+  const ctx = { hasUI: true, isIdle: () => true, sessionManager: { getSessionId: () => "root" } };
+  const emit = (name, data = {}) => handlers.get(name)(data, ctx);
+  const latest = () => fixture.reports.at(-1);
+  const approval = { approvalId: "old", reason: "Confirm" };
+  const ask = { toolName: "ask", toolCallId: "old", args: { questions: [{ question: "Which file?" }] } };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await emit("session_start");
+  emit("tool_approval_requested", approval);
+  await emit("agent_end");
+  assert.equal(latest().state, "idle", "end without a matching start");
+  emit("agent_start");
+  emit("tool_approval_requested", approval);
+  emit("tool_execution_start", ask);
+  await emit("agent_end", { willContinue: true });
+  assert.equal(latest().message, "Which file?");
+  await emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] });
+  t.mock.timers.tick(250);
+  assert.equal(latest().state, "idle");
+
+  emit("agent_start");
+  assert.equal(latest().state, "working");
+  emit("tool_approval_requested", { approvalId: "new", reason: "Run tests?" });
+  emit("tool_approval_resolved", approval);
+  assert.equal(latest().message, "Run tests?");
+  emit("tool_execution_start", { toolName: "ask", toolCallId: "new" });
+  emit("tool_execution_end", ask);
+  assert.equal(latest().message, "Waiting for user input");
+  emit("tool_execution_end", { toolName: "ask", toolCallId: "new" });
+  assert.equal(latest().message, "Run tests?");
+  emit("tool_approval_resolved", { approvalId: "new" });
+  assert.equal(latest().state, "working");
+
+  emit("tool_execution_start", ask);
+  await emit("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "Quota exceeded" }] });
+  assert.equal(latest().message, "Quota exceeded");
+  emit("tool_approval_requested", approval);
+  emit("agent_start");
+  assert.equal(latest().state, "working", "fresh starts clear old prompts even without an end");
+  const oldEnd = emit("agent_end");
+  emit("agent_start");
+  emit("tool_approval_requested", approval);
+  await oldEnd;
+  await emit("agent_end", { willContinue: true });
+  assert.equal(latest().message, "Confirm", "a finishing turn cannot clear a newer prompt");
 });
 
 test("V2 TUI root boundaries, plugin overlays, reconnect, selection and disposal", async () => {
@@ -215,11 +279,116 @@ test("V2 TUI hydration replays terminal permission events and rejects incomplete
   host.api.client.session.message = { get: async () => ({ content: [{ type: "tool", id: "call", state: { status: "completed" } }] }) };
   snapshot({ data: [request] }); await settle();
   assert.equal(fixture.reports.at(-1).state, "idle");
+  host.api.client.permission.request.list = async () => ({ data: [
+    { ...request, source: { type: "tool", messageID: "msg" } },
+  ] });
+  host.api.client.session.message = { get: async () => ({ content: [{ type: "tool", state: { status: "completed" } }] }) };
+  host.fire("server.connected", {}); await settle();
+  assert.equal(fixture.reports.at(-1).message, "shell", "missing tool IDs cannot prove that a prompt ended");
+  host.fire("permission.replied", { sessionID: "root", requestID: request.id });
+  assert.equal(fixture.reports.at(-1).state, "idle");
   host.api.client.session.active = async () => { throw Error("disconnected"); };
   host.fire("server.connected", {}); await settle();
   assert.equal(fixture.reports.at(-1).state, "unknown");
   await dispose();
 });
+
+async function openCodePromptHost(file, run) {
+  const previousArgs = process.argv;
+  process.argv = ["node", "opencode", "run", "hello"];
+  try {
+    const fixture = await hook(file, "root");
+    const sessions = new Map([["root", { id: "root" }], ["other", { id: "other" }]]);
+    const host = file === "opencode.js" ? serverContext("/workspace", sessions) : tuiApi(sessionRoute("root"), sessions);
+    const dispose = await fixture.module.default.setup(host.ctx ?? host.api);
+    try {
+      await settle();
+      await run(host.emit ?? host.fire, () => fixture.reports.at(-1));
+    } finally { await dispose(); }
+  } finally { process.argv = previousArgs; }
+}
+
+for (const file of ["opencode.js", "opencode-tui.js"]) {
+  const root = { sessionID: "root" };
+  test(`${file} scopes global forms to the current location`, () =>
+    openCodePromptHost(file, async (emit, latest) => {
+      const here = { directory: "/workspace" };
+      const elsewhere = { directory: "/workspace", workspaceID: "other" };
+      const form = { id: "f", sessionID: "global", title: "Pick a model" };
+      await emit("session.execution.started", root);
+      await emit("form.created", { form }, { directory: "/other" });
+      await emit("form.created", { form }, elsewhere);
+      await emit("form.created", { form });
+      assert.equal(latest().state, "working");
+      await emit("form.created", { form }, here);
+      assert.equal(latest().message, form.title);
+      await emit("form.cancelled", form, elsewhere);
+      assert.equal(latest().state, "blocked");
+      await emit("form.replied", form, here);
+      assert.equal(latest().state, "working");
+    }));
+
+  test(`${file} clears interrupted prompts and uses the form's unambiguous session`, () =>
+    openCodePromptHost(file, async (emit, latest) => {
+      await emit("session.created");
+      await emit("session.execution.started", root);
+      await emit("session.status", root);
+      await emit("form.created", root);
+      assert.equal(latest().state, "working");
+      await emit("permission.asked", { ...root, id: "p", title: "Confirm" });
+      assert.equal(latest().state, "blocked");
+      await emit("session.execution.interrupted", root);
+      assert.equal(latest().state, "idle");
+      await emit("form.created", { form: { ...root, id: "f", title: "Choose" } });
+      assert.equal(latest().message, "Choose");
+      await emit("session.execution.failed", root);
+      assert.equal(latest().message, "Agent error");
+      await emit("session.execution.started", root);
+      assert.equal(latest().state, "working");
+      await emit("form.created", { sessionID: "other", form: { ...root, id: "f", title: "Conflicting" } });
+      assert.equal(latest().state, "working");
+      await emit("form.created", { ...root, form: { id: "f", title: "Choose a branch" } });
+      assert.equal(latest().message, "Choose a branch");
+      await emit("form.created", { ...root, form: { sessionID: "other", id: "f", title: "Conflicting" } });
+      await emit("session.created", { sessionID: "child", parentID: "root" });
+      await emit("form.cancelled", { sessionID: "child", id: "f" });
+      await emit("form.replied", { ...root, id: "f", form: { sessionID: "other" } });
+      assert.equal(latest().message, "Choose a branch");
+      await emit("session.execution.interrupted", root);
+      assert.equal(latest().state, "idle");
+    }));
+
+  test(`${file} only clears prompts belonging to the exact completed tool call`, () =>
+    openCodePromptHost(file, async (emit, latest) => {
+      const tool = { ...root, assistantMessageID: "m", id: "call" };
+      const source = { type: "tool", messageID: "m", id: "call" };
+      await emit("session.execution.started", root);
+      for (const [origin, event] of [
+        [undefined, root],
+        [{ type: "tool" }, root],
+        [{ type: "tool", id: "call" }, { ...root, id: "call" }],
+        [{ type: "tool", messageID: "m" }, { ...root, assistantMessageID: "m" }],
+        [{ ...source, type: "other" }, tool],
+        [{ ...source, id: "" }, { ...tool, id: "" }],
+      ]) {
+        await emit("permission.asked", { ...root, id: "p", title: "Confirm", source: origin });
+        await emit("session.tool.failed", event);
+        assert.equal(latest().message, "Confirm", JSON.stringify(event));
+        await emit("permission.replied", { ...root, requestID: "p" });
+        assert.equal(latest().state, "working");
+      }
+      for (const type of ["session.tool.success", "session.tool.failed"]) {
+        await emit("form.created", { ...root, form: { id: "f", title: "Choose", source } });
+        await emit(type, { ...tool, sessionID: undefined, form: root });
+        await emit(type, { ...tool, sessionID: "other" });
+        await emit(type, { ...tool, assistantMessageID: "earlier" });
+        await emit(type, { ...tool, id: "other" });
+        assert.equal(latest().message, "Choose");
+        await emit(type, tool);
+        assert.equal(latest().state, "working");
+      }
+    }));
+}
 
 test("V2 execution errors survive idle until the next execution", async () => {
   const fixture = await hook("opencode-tui.js");
@@ -232,6 +401,27 @@ test("V2 execution errors survive idle until the next execution", async () => {
   assert.equal(fixture.reports.at(-1).message, "Quota exceeded");
   host.fire("session.execution.started", { sessionID: "root" });
   assert.equal(fixture.reports.at(-1).state, "working");
+  await dispose();
+});
+
+test("OpenCode global form snapshots only apply to the selected location", async () => {
+  const fixture = await hook("opencode-tui.js", "root");
+  const host = tuiApi(sessionRoute("root"), new Map([["root", { id: "root" }]]));
+  const data = [{ id: "f", sessionID: "global", title: "Choose a model" }];
+  host.api.client.form.list = async () => ({ data, location: { directory: "/other" } });
+  const dispose = await fixture.module.default.setup(host.api);
+  await settle();
+  assert.notEqual(fixture.reports.at(-1).message, "Choose a model");
+  host.api.client.form.list = async () => ({ data, location: host.api.location });
+  host.fire("server.connected", {});
+  await settle();
+  assert.equal(fixture.reports.at(-1).message, "Choose a model");
+  host.fire("location.shutdown", {}, { directory: "/other" });
+  assert.equal(fixture.reports.at(-1).message, "Choose a model");
+  host.api.location = undefined;
+  host.fire("form.created", { form: data[0] }, { directory: "/workspace" });
+  await settle();
+  assert.notEqual(fixture.reports.at(-1).message, "Choose a model");
   await dispose();
 });
 

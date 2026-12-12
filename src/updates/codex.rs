@@ -1,28 +1,19 @@
 use super::{
-    Check, UPDATE_DEADLINE, UpdateProcess, command_version, locate, package_version, release_json,
-    release_version,
+    Check, UpdateLease, command_version, installer, package_version, release_json, release_version,
 };
 use anyhow::{Context, Result, ensure};
 use semver::Version;
-use std::{
-    ffi::OsStr,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 const PACKAGE: &str = "@openai/codex";
 
-pub(super) fn check(path: &Path) -> Result<Check> {
+pub(super) fn check(lease: &UpdateLease, path: &Path) -> Result<Check> {
     // Check the running CLI, since npm's launcher and optional native binary can be out of sync.
-    // Project-local npm binaries follow the project's dependency and lockfile.
-    if path.ends_with("node_modules/.bin/codex") {
-        return Ok(Check::Ready);
+    if let Some(check) = installer::brew(lease, path, &["codex"], true)? {
+        return Ok(check);
     }
     let installed = command_version(path)?;
     if !installed.pre.is_empty() || installed == Version::new(0, 0, 0) {
-        return Ok(Check::Ready);
-    }
-    if let Some(brew) = homebrew_owner(path) {
-        update_cask(path, &installed, &brew)?;
         return Ok(Check::Ready);
     }
     let npm_package = package_version(path, PACKAGE, "codex").is_some();
@@ -51,42 +42,8 @@ pub(super) fn check(path: &Path) -> Result<Check> {
         Version::parse(tag).context("invalid Codex release version")?
     };
     let prefix = npm_package.then(|| npm_global_prefix(path)).flatten();
-    update_if_needed(path, &installed, &published, prefix.as_deref())?;
+    update_if_needed(lease, path, &installed, &published, prefix.as_deref())?;
     Ok(Check::Ready)
-}
-
-/// Use the Homebrew installation that owns the selected binary, including custom prefixes.
-fn homebrew_owner(path: &Path) -> Option<PathBuf> {
-    let binary = path.canonicalize().ok()?;
-    let cask = binary
-        .ancestors()
-        .find(|dir| dir.ends_with("Caskroom/codex"))?;
-    Some(cask.parent()?.parent()?.join("bin/brew"))
-}
-
-fn update_cask(path: &Path, installed: &Version, brew: &Path) -> Result<()> {
-    let info = UpdateProcess::probe_json(brew, &["info", "--json=v2", "--cask", "codex"])?;
-    let cask = info["casks"]
-        .as_array()
-        .and_then(|casks| casks.iter().find(|cask| cask["token"] == "codex"))
-        .context("Homebrew did not report its Codex cask")?;
-    if cask["pinned"] == true
-        || !cask["outdated"]
-            .as_bool()
-            .context("missing Homebrew update status")?
-    {
-        return Ok(());
-    }
-    let published = Version::parse(
-        cask["version"]
-            .as_str()
-            .context("missing Codex cask version")?,
-    )?;
-    if published.pre.is_empty() && published.cmp_precedence(installed).is_gt() {
-        UpdateProcess::spawn_at(brew, &["upgrade", "--cask", "codex"], UPDATE_DEADLINE)?.wait()?;
-        verify_update(path, &published)?;
-    }
-    Ok(())
 }
 
 fn npm_platform_release(manifest: &serde_json::Value, published: &Version) -> Result<Version> {
@@ -110,21 +67,12 @@ fn npm_platform_release(manifest: &serde_json::Value, published: &Version) -> Re
     Ok(release)
 }
 
-/// npm on Unix keeps global packages in PREFIX/lib/node_modules. Updating this exact
-/// prefix matters when both /usr and the user's home contain an installation.
-fn npm_global_prefix(path: &Path) -> Option<PathBuf> {
-    let entry = path.canonicalize().ok()?;
-    let layout = Path::new("lib/node_modules/@openai/codex/bin/codex.js");
-    if !entry.ends_with(layout) {
-        return None;
-    }
-    entry
-        .ancestors()
-        .nth(layout.components().count())
-        .map(Path::to_owned)
+fn npm_global_prefix(path: &Path) -> Option<std::path::PathBuf> {
+    installer::npm_prefix(path, "@openai/codex/bin/codex.js")
 }
 
 fn update_if_needed(
+    lease: &UpdateLease,
     path: &Path,
     installed: &Version,
     published: &Version,
@@ -133,37 +81,13 @@ fn update_if_needed(
     if !published.pre.is_empty() || !published.cmp_precedence(installed).is_gt() {
         return Ok(());
     }
-    let mut process = if let Some(prefix) = prefix {
-        let npm = locate("npm")?.context("npm is required to update this Codex installation")?;
-        let target = format!("{PACKAGE}@{published}");
-        UpdateProcess::spawn_at(
-            &npm,
-            &[
-                OsStr::new("install"),
-                OsStr::new("--global"),
-                OsStr::new("--include=optional"),
-                OsStr::new("--prefix"),
-                prefix.as_os_str(),
-                OsStr::new(&target),
-            ],
-            UPDATE_DEADLINE,
-        )?
-    } else {
-        // Codex selects its installer for standalone releases and other package managers.
-        UpdateProcess::spawn_at(path, &["update"], UPDATE_DEADLINE)?
-    };
-    process.wait()?;
-    verify_update(path, published)
-}
-
-fn verify_update(path: &Path, published: &Version) -> Result<()> {
-    let actual = command_version(path)?;
-    ensure!(
-        !actual.cmp_precedence(published).is_lt(),
-        "{} still reports {actual} after updating to {published}",
-        path.display()
-    );
-    Ok(())
+    if let Some(prefix) = prefix {
+        return installer::npm_install(lease, path, PACKAGE, prefix, published);
+    }
+    // Codex selects its installer for standalone releases and other package managers.
+    let _writer = installer::writer(path);
+    lease.install(path, &["update"])?.wait()?;
+    installer::verify_update(path, published)
 }
 
 #[cfg(test)]
@@ -203,14 +127,15 @@ esac
             )
             .unwrap();
         };
+        let lease = UpdateLease::test();
         offer("0.174.0", false, false);
-        check(&cli).unwrap();
+        check(&lease, &cli).unwrap();
         offer("0.175.0", true, true);
-        check(&cli).unwrap();
+        check(&lease, &cli).unwrap();
         assert!(!brew.with_extension("calls").exists());
         offer("0.175.0", true, false);
-        check(&cli).unwrap();
-        check(&cli).unwrap();
+        check(&lease, &cli).unwrap();
+        check(&lease, &cli).unwrap();
         assert_eq!(
             fs::read_to_string(brew.with_extension("calls")).unwrap(),
             "upgrade\n"
@@ -218,7 +143,7 @@ esac
         fs::write(cli.with_extension("version"), "0.174.0").unwrap();
         fs::write(brew.with_extension("skip"), "").unwrap();
         assert!(
-            check(&cli)
+            check(&lease, &cli)
                 .err()
                 .unwrap()
                 .to_string()
@@ -262,8 +187,9 @@ esac
         fs::write(&version, "0.173.0").unwrap();
         let old = command_version(&cli).unwrap();
         let new = Version::new(1, 0, 0);
-        update_if_needed(&cli, &old, &new, None).unwrap();
-        update_if_needed(&cli, &command_version(&cli).unwrap(), &new, None).unwrap();
+        let lease = UpdateLease::test();
+        update_if_needed(&lease, &cli, &old, &new, None).unwrap();
+        update_if_needed(&lease, &cli, &command_version(&cli).unwrap(), &new, None).unwrap();
         assert_eq!(
             fs::read_to_string(cli.with_extension("calls")).unwrap(),
             "yes\n"
@@ -271,7 +197,7 @@ esac
         fs::write(&version, old.to_string()).unwrap();
         fs::write(cli.with_extension("skip"), "").unwrap();
         assert!(
-            update_if_needed(&cli, &old, &new, None)
+            update_if_needed(&lease, &cli, &old, &new, None)
                 .unwrap_err()
                 .to_string()
                 .contains("still reports 0.173.0")

@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 pub(crate) const HELP: &str = "crit attach [--fresh] [--repo PATH] [--agent NAME]
   Open a persistent Crit workspace or reconnect to the running one.
@@ -28,6 +29,34 @@ fn tmux(label: &str) -> Command {
         .env_remove("TMUX")
         .env_remove("TMUX_PANE");
     cmd
+}
+
+/// A running workspace skips normal startup. Keep its panes intact and
+/// update the executables used by future launches. A Rex client is already
+/// registered here, so a detach must be able to cancel the wait.
+fn on_reconnect(listener: Option<&viewer::Listener>) -> Result<bool> {
+    let mut checks = crate::updates::start(None);
+    let mut announced = false;
+    loop {
+        for message in checks.poll() {
+            eprintln!("crit: {message}");
+        }
+        if !checks.is_running() {
+            return Ok(true);
+        }
+        if !announced {
+            eprintln!("Checking for updates...");
+            announced = true;
+        }
+        let interval = Duration::from_millis(80);
+        if let Some(listener) = listener {
+            if listener.wait_for_detach(interval)? {
+                return Ok(false);
+            }
+        } else {
+            std::thread::sleep(interval);
+        }
+    }
 }
 
 fn tmux_clients(label: &str) -> Result<Option<usize>> {
@@ -172,6 +201,7 @@ pub(crate) fn open(mode: OpenMode, args: &[OsString], outer_keys: bool) -> Resul
         .args(["start-server", ";"])
         .args(["set", "-gw", "window-size", "largest", ";"]);
     if existing_tmux.is_some() {
+        on_reconnect(None)?;
         // resize-window can leave a window-specific override in an existing workspace.
         client
             .args(["set", "-wu", "-t", "=crit:", "window-size", ";"])

@@ -71,17 +71,18 @@ USAGE
   crit keys
   crit sandbox [status|clean [--all]]
 
-Crit restores your saved workspace on startup. With no saved workspace, choose
-New terminal or any folder. F1 opens Ask Crit. Ctrl+D goes to the focused pane:
+Crit restores your saved workspace on startup. With nothing saved, it opens
+the current checkout or a shell in the launch folder. Use --fresh to choose.
+F1 opens Ask Crit. Ctrl+D goes to the focused pane.
 OMP and OpenCode quit on it, a shell reads end of input. When a shell or agent
 ends, or Ctrl+Shift+W closes a pane, the pane closes like a Kitty window: a
 split's other pane goes full width, an emptied tab closes, and the last tab
 closes Crit, however the program ended. An agent that ends within a second of
-starting stays open for inspection. Use New agent / shell session in the command palette to
-start another session in the same workspace.
-Ctrl+Shift+T opens New tab. Up/Down chooses a destination and Left/Right
-changes the program. Enter opens Home immediately. For a folder, new branch,
-or existing worktree, choose the location or enter the branch name to open it.
+starting stays open for inspection. Ctrl+Shift+N starts another session here.
+Use New agent / shell session in the command palette to choose its program.
+Ctrl+Shift+T opens New tab. Type or paste a project name or path and press
+Enter. Up/Down chooses a destination and Left/Right changes the program.
+Enter opens the selected destination or asks for the folder, branch or worktree.
 Esc goes back one screen and closes the launcher from the destination list.
 In the folder picker, type to filter or enter a path. Page Up and Page Down
 move by one visible page, and Enter opens the highlighted match or explicit path.
@@ -96,14 +97,13 @@ Run crit desktop for Crit's graphical window. In a terminal, Crit can join a loc
 Rex server using Rex Rune, or keep a workspace in tmux. Closing a
 Rex Rune window or detaching tmux (Ctrl+B then d) leaves its agents running.
 Run crit resume to reconnect, or crit detach to disconnect this profile's clients.
-Ctrl+Shift+, or . opens a split picker:
-New worktree creates a separate checkout; Split terminal opens a shell in the
-same folder. Open inactive checkouts through the existing-worktree picker.
+Ctrl+Shift+, or Ctrl+Shift+. opens a shell beside or below the focused session.
+Use Split in the command palette for a new Git worktree.
 F12 switches between Crit shortcuts and sending keys through to the pane.
-In Ghostty on macOS, run `crit setup ghostty` once. Cmd+T and Ctrl+Shift+T
-open Crit tabs, Ctrl+Tab switches tabs, and Cmd+W opens the close prompt.
-F12 and quitting Crit restore the terminal's shortcuts. In Kitty, run
-`crit setup kitty` once to enable window-scoped mappings.
+In Ghostty on macOS, Cmd+T and Ctrl+Shift+T open Crit tabs, Cmd+N starts a
+session here and Cmd+W opens the close prompt. F12 and quitting Crit restore
+the terminal's shortcuts. To install or refresh these bindings, run
+`crit setup ghostty` or `crit setup kitty` and reload your terminal config.
 
 MACOS
   Crit can reopen a Codex chat started from a shell on macOS. Shell tracking
@@ -348,46 +348,36 @@ UPDATES
   Offline launches use the last available build. Run crit --version to see it.
   Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
 
-  The window owning the saved workspace (see RESTORE) checks enabled agents
-  at startup and displays Checking for updates... while it waits.
-  Crit waits for the checks and any necessary installs before restoring or
-  launching agents, so those panes use the updated executables immediately.
-  OMP uses its own startup check, update.auto setting and release channel.
-  Native and npm Claude installations manage their own updates. Gemini's
-  package-manager CLI handles its release checks and automatic updates.
-  For Homebrew or supported Linux system packages, Crit checks the package
-  manager's release or local package index and reports available upgrades.
-  Standalone Gemini binaries get a release notice. Crit leaves these installs
-  with their owners and honors disabled native update notifications.
-  For stable Codex, Crit checks the release offered by its installer.
-  Homebrew casks update through their own brew and respect pins. Global npm
-  installations update at their existing prefix. Other supported installs
-  check the GitHub release and use codex update. Crit verifies the CLI
-  version after installing. Development and prerelease builds retain their
-  selected channel.
-  For OpenCode 2, an explicit auto policy hands updates to OpenCode. An
-  explicit notify or disable policy (including autoupdate: false) lets Crit
-  check for releases and report them without installing. Setting
-  OPENCODE_DISABLE_AUTOUPDATE=1 skips Crit’s release check as well.
-  With no explicit policy, Crit checks @opencode/cli npm release metadata and
-  its platform package before running opencode upgrade VERSION for a newer
-  version of the same major. An npm-installed OpenCode's version is read from
-  its package manifest without starting its runtime; other installs use
-  --version. Custom and prerelease builds keep their native upgrade check.
-  Release metadata requests have 15 seconds. Updater banners stay out of the
-  UI. A failed check or update shows an error dialog and startup continues
-  with the installed version. A missing tool is not a failure.
-  Esc quits the startup screen without replacing the saved workspace; an
-  installer already running is left to finish. Every updater has 10 minutes,
-  even after Crit quits: one still running then is stopped with
-  everything it started (and killed 30 seconds later if it keeps running).
-  A running Crit reports that it timed out. Version probes have a 15-second
-  deadline. Crit supplies the watchdog when coreutils timeout is unavailable.
+  Opening or reconnecting to a workspace checks all five agents on PATH,
+  including agents hidden in this profile. Overlapping launches in the same
+  profile share a check. Crit waits for updates before opening or restoring
+  panes. Running sessions keep their processes. Missing tools and project
+  dependencies in node_modules/.bin are skipped.
+
+  Crit runs omp update and claude update for their native installations.
+  Stable global npm installs of Codex and Gemini update at their existing
+  prefix. Homebrew installs of Claude, Gemini and Codex use their own brew
+  and respect pins. Standalone Codex uses codex update. Standalone Gemini
+  and supported Linux system packages of Claude and Gemini get notices.
+  Crit respects Claude and Gemini settings that disable automatic updates.
+
+  For stable OpenCode 2, Crit checks the launcher and platform package
+  before running opencode upgrade VERSION for a newer release of the same
+  major. This includes the auto policy. Notify and disable policies only
+  report available releases. OPENCODE_DISABLE_AUTOUPDATE=1 skips the check.
+  Custom and prerelease builds keep their native upgrade check.
+  Release metadata requests and version probes have 15 seconds each. Crit
+  reports failures and continues with the installed version.
+  Esc quits the startup screen and leaves the saved workspace untouched.
+  Installers already running can finish. Reopening Crit waits for them.
+  Crit's watchdog stops an installer after 10 minutes and gives it another
+  30 seconds to exit before forcing it to quit.
 
 PROJECTS
-  Run crit from any folder, including a Git checkout, to choose New terminal
-  or a project. New terminal starts your shell in the launch folder; it needs
-  no Git repository and does not create one. It is the first, selected row.
+  With nothing to restore, plain crit opens the launch folder. In Git it
+  opens the checkout with your default program. Outside Git or if the default
+  program is missing, it opens your shell. Run crit --fresh for the chooser.
+  New terminal starts your shell in the launch folder without creating a repo.
   Explicit --repo or --agent can open any existing folder directly, with the
   requested agent or shell. With a saved workspace, that folder opens as an
   extra tab after the restore. No Git initialization is required, including
@@ -404,7 +394,8 @@ PROJECTS
   projects_dir to use another folder. An empty or missing projects folder
   offers no suggested repositories. You can still open an explicit path.
   Use Up/Down and Enter; no manual cd needed.
-  Typing or pasting filters project names and paths, ignoring case.
+  Type or paste directly in New tab to search. Exact project names come
+  first. Enter waits for an unfinished search. Editing cancels that Enter.
   Up/Down keeps the filter; Enter opens the highlighted match. Ctrl+U clears
   the filter and restores New terminal on the startup screen.
   Discovery is a bounded, one-shot search up to four directory levels deep,
@@ -415,15 +406,16 @@ PROJECTS
   Absolute paths, ~, and paths containing / open directly. Other relative folders
   open when no detected project matches; paths use the displayed base folder.
   A folder outside Git opens as a workspace named after the folder and can run
-  any enabled agent or shell. Home is preselected in New tab. Enter starts a
-  fresh session there. A plain Home folder gets a new tab each time. A Git
+  any enabled agent or shell. Home is selected unless a linked project offers
+  automatic placement. Press Enter on Home to start a fresh session there.
+  A plain Home folder gets a new tab each time. A Git
   Home folder gets a new session in its checkout tab.
   Opening a Git folder opens only its checkout, not every branch/worktree.
   Ask to open an existing worktree or switch to a named project.
   Already open projects and shell/agent sessions stay alive when switching.
   Branch labels refresh automatically after git switch, checkout, or branch rename,
   including background tabs. Detached checkouts are labeled detached HEAD.
-  From an ordinary folder, use New tab → Open folder to open a Git project.
+  From an ordinary folder, type a Git project name or path in New tab.
   Git worktrees and shared check environments require a Git project. Compose commands
   can manage an ordinary folder with its own Docker Compose file.
   New worktrees use the focused checkout's current HEAD, not another project.
@@ -431,8 +423,9 @@ PROJECTS
   cannot reopen canceled dialogs or replace newer ones. Failed worktree creation
   restores its input only while its original workspace is focused and no newer
   dialog is open.
-  The split picker offers New worktree and Split terminal.
-  New worktree asks for a branch, then a program, and leaves the first pane alone.
+  The split shortcuts open a shell directly. Press the other split shortcut
+  to change direction or the same one again to return to full width.
+  In Git, Split in the command palette also offers New worktree.
   Split terminal starts a shell in the same folder, whatever the focused pane
   runs, without creating a branch, worktree, or Docker environment: a terminal
   beside the agent. Ctrl+D in the agent then leaves the terminal at full

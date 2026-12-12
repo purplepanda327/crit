@@ -327,9 +327,14 @@ fn builtin_update_watchdog_reaps_adopted_processes_and_preserves_exit_status() {
             .code()
     };
 
+    let started = std::time::Instant::now();
     assert_eq!(
         run("5000", "(/bin/sleep 0.05; echo ok > done) & exit 23"),
         Some(23)
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "completed installer waited for the watchdog deadline"
     );
     assert!(dir.path().join("done").exists());
 

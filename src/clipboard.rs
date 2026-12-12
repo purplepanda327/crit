@@ -20,6 +20,8 @@ const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct Clipboard {
     #[cfg(not(target_os = "linux"))]
     requests: std::cell::OnceCell<SyncSender<Request>>,
+    #[cfg(test)]
+    test_reads: Option<SyncSender<ClipboardTarget>>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -29,6 +31,15 @@ enum Request {
 }
 
 impl Clipboard {
+    #[cfg(test)]
+    pub(crate) fn capture_reads(reads: SyncSender<ClipboardTarget>) -> Self {
+        Self {
+            test_reads: Some(reads),
+            #[cfg(not(target_os = "linux"))]
+            requests: Default::default(),
+        }
+    }
+
     pub(crate) fn copy(&self, text: String, _events: &SyncSender<Event>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -42,6 +53,10 @@ impl Clipboard {
     }
 
     pub(crate) fn paste(&self, target: ClipboardTarget, events: &SyncSender<Event>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(reads) = &self.test_reads {
+            return reads.try_send(target).context("test clipboard is busy");
+        }
         #[cfg(target_os = "linux")]
         {
             let tx = events.clone();
@@ -385,6 +400,7 @@ mod tests {
         .unwrap();
         let clipboard = Clipboard {
             requests: std::cell::OnceCell::from(worker),
+            ..Default::default()
         };
         let text = "É界\n\n";
         clipboard.copy(text.to_owned(), &tx).unwrap();

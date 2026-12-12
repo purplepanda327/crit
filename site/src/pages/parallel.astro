@@ -18,7 +18,7 @@ const heroFacts = [
 ];
 
 const laneKeys = [
-  ['Ctrl+Shift+T', 'New tab · ↑/↓ destination, ←/→ program, Enter open'],
+  ['Ctrl+Shift+T', 'New tab · type a project or path, ←/→ program'],
   ['Ctrl+Tab', 'Next tab, on into the next open project'],
   ['Ctrl+Shift+,', 'Split side by side'],
   ['Ctrl+Shift+.', 'Split top and bottom'],
@@ -108,7 +108,7 @@ const steps = [
   },
   {
     title: 'Start it anywhere',
-    body: 'The first time, choose New terminal or open a folder. F2 opens the job offload picker. Subsequent launches restore your saved workspace.',
+    body: 'Crit opens your current checkout or a shell in the launch folder. Later launches restore your workspace. F2 opens the job offload picker.',
     command: 'crit',
   },
   {
@@ -218,7 +218,7 @@ const needs = [
           <ul class="pl-notes">
             <li><h3>From the focused HEAD</h3><p>New worktrees start from the checkout in front of you, unless you name another base.</p></li>
             <li><h3>Beside the repository</h3><p>Checkouts live under <code>.crit-worktrees/</code> next to the repository, one directory per branch.</p></li>
-            <li><h3>Open a new tab</h3><p>Keep the profile’s default program or change it with ←/→. Enter opens Home immediately. For a folder or worktree, choose the path or branch in the same panel. Esc goes back.</p></li>
+            <li><h3>Open a new tab</h3><p>Type a project name or paste its path. Use ←/→ to change the program. For a folder or worktree, choose the path or branch in the same panel. Esc goes back.</p></li>
             <li><h3>Switching keeps things running</h3><p>Click a chat tab to return to its live terminal. Press F2 to move a chat to a paired device.</p></li>
           </ul>
           <ul class="pl-keys" aria-label="Lane shortcuts">
@@ -233,7 +233,7 @@ const needs = [
             <p class="pl-num" aria-hidden="true">02</p>
             <p class="pl-kicker">The shell</p>
             <h2 id="shell-title" class="pl-h2">One key closes one tier. The rest keeps going.</h2>
-            <p class="pl-lead">Ctrl+D goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; a split’s survivor takes the full width; an empty tab closes. Open the split menu with Ctrl+Shift+, or Ctrl+Shift+. and choose Split terminal for a shell beside the agent, which keeps running while you use it. An agent that fails stays on screen with its exit status, so a crash is never silently closed.</p>
+            <p class="pl-lead">Ctrl+D goes to whatever has focus, as in Kitty. OMP and OpenCode quit on it and their pane closes; a split’s survivor takes the full width; an empty tab closes. Ctrl+Shift+, opens a shell beside the agent. Ctrl+Shift+. opens it below. An agent that fails stays on screen with its exit status, so a crash is never silently closed.</p>
           </header>
           <div class="pl-shell-grid">
             <div class="pl-caps-art">
@@ -250,7 +250,7 @@ const needs = [
               <dl class="pl-ledger">
                 {ctrlD.map(([where, what]) => <div><dt>{where}</dt><dd>{what}</dd></div>)}
               </dl>
-              <p class="pl-shell-back">Moving around is its own move: the split menu’s <b>Split terminal</b> opens a shell, <kbd>Ctrl+Shift+[</kbd> and <kbd>Ctrl+Shift+]</kbd> step through sessions, and <kbd>Ctrl+Shift+1</kbd> to <kbd>9</kbd> jump straight to one.</p>
+              <p class="pl-shell-back"><kbd>Ctrl+Shift+N</kbd> starts another session here. <kbd>Ctrl+Shift+[</kbd> and <kbd>Ctrl+Shift+]</kbd> step through sessions, and <kbd>Ctrl+Shift+1</kbd> to <kbd>9</kbd> jump straight to one.</p>
             </div>
           </div>
         </div>
@@ -417,7 +417,7 @@ const needs = [
                   <h3 class="pl-mini">Good to know</h3>
                   <ul>
                     <li>OMP, Codex, Claude Code, Gemini CLI and OpenCode open in YOLO mode, including restored chats. Codex also disables its own sandbox, and OpenCode honors explicit deny rules. In a Crit shell, you can override the default by passing a permission flag when you open a chat.</li>
-                    <li>The window owning the saved workspace checks enabled agents at startup. Crit handles Codex updates and respects OpenCode’s update policy. OMP, native Claude and the Gemini npm CLI use their own updaters. Supported system packages get an upgrade notice. If a check or install fails, Crit shows the reason and opens the installed version.</li>
+                    <li>Each workspace launch checks all five installed agent CLIs, including those disabled in the profile. Crit installs supported upgrades automatically, respects update restrictions and reports upgrades that require a manual install. If a check or install fails, Crit shows the reason and opens the installed version.</li>
                     <li><code>crit desktop</code> opens the Linux window with GTK 3, VTE 2.91 and Python PyGObject.</li>
                     <li><code>crit --help</code> carries the full notes on projects, restore, Ask Crit and Docker.</li>
                   </ul>

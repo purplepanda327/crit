@@ -38,20 +38,20 @@ if (args[1] === "acquire") {
   if (state.wait) {
     state.queued = true; save(state);
     process.on("SIGTERM", () => { const s = read(); s.queued = false; s.cancelled = true; save(s); process.exit(0); });
-    process.stderr.write("Waiting for exclusive check turn\\n");
+    fs.writeSync(2, "Waiting for exclusive check turn\\n");
     setInterval(() => {}, 60000);
   } else {
     state.active = true; save(state);
-    process.stdout.write(JSON.stringify({ phase: "active", endpoint: "http://127.0.0.1:4321" }));
+    fs.writeSync(1, JSON.stringify({ phase: "active", endpoint: "http://127.0.0.1:4321" }));
   }
 } else if (args[1] === "release") {
   if (!args.includes("--automatic")) process.exit(11);
-  if (state.failRelease) { process.stderr.write("temporarily unavailable"); process.exit(13); }
+  if (state.failRelease) { fs.writeSync(2, "temporarily unavailable"); process.exit(13); }
   state.releases++; state.active = false; state.queued = false; save(state);
-  process.stdout.write(JSON.stringify(state));
+  fs.writeSync(1, JSON.stringify(state));
 } else if (args[1] === "status") {
-  if (state.fail) { process.stderr.write("bad health: " + "x".repeat(80000)); process.exitCode = 2; }
-  else process.stdout.write(JSON.stringify(state));
+  if (state.fail) { fs.writeSync(2, "bad health: " + "x".repeat(80000)); process.exitCode = 2; }
+  else fs.writeSync(1, JSON.stringify(state));
 } else process.exit(12);
 `);
   await chmod(bin, 0o700);

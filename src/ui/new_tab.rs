@@ -115,7 +115,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                         ("This checkout · automatic host", "Jobs / CPU")
                     }
                     NewTabDestination::Home => ("Home", "~"),
-                    NewTabDestination::Folder => ("Open folder", "›"),
+                    NewTabDestination::Folder => ("Open folder", "Type or paste"),
                     NewTabDestination::NewWorktree => ("New branch", "›"),
                     NewTabDestination::ExistingWorktree => ("Open worktree", "›"),
                     NewTabDestination::HostCheckout(host)

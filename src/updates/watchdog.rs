@@ -1,20 +1,22 @@
-//! Detached deadline keeper for systems without coreutils timeout.
+//! Detached deadline keeper. The watchdog alone inherits the installer's update lock on stdin.
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 #[cfg(target_os = "linux")]
-use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus, sync::mpsc};
+use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
 
-#[cfg(not(target_os = "linux"))]
 pub(super) fn command(
     deadline: Duration,
     grace: Duration,
     path: &std::path::Path,
     arguments: &[impl AsRef<std::ffi::OsStr>],
 ) -> Result<Command> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    let exe = "/proc/self/exe";
+    #[cfg(any(not(target_os = "linux"), test))]
     let exe = crate::platform::running_executable()?;
     let deadline = deadline.as_millis().to_string();
     let grace = grace.as_millis().to_string();
@@ -96,23 +98,26 @@ fn run_linux(
     if unsafe { libc::getpgrp() != libc::getpid() && libc::setpgid(0, 0) != 0 } {
         return Err(io::Error::last_os_error().into());
     }
-    let mut signals = signal_hook::iterator::Signals::new([libc::SIGCHLD])?;
-    let signal_handle = signals.handle();
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("update-child-exit".into())
-        .spawn(move || {
-            for _ in signals.forever() {
-                if matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_))) {
-                    break;
-                }
-            }
-        })?;
+    // An inherited SIG_IGN would discard the installer's exit status.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let leader = Command::new(program)
         .args(arguments)
+        .stdin(Stdio::null())
         .spawn()
         .with_context(|| format!("start {program:?}"))?
         .id() as libc::pid_t;
+    // This is a dedicated single-threaded process. Block SIGCHLD after spawn
+    // so the installer keeps its own mask. The first waitpid below also picks
+    // up exits that happened before the signal was blocked.
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    // libtest has other threads which can receive SIGCHLD. Exercise the
+    // polling fallback there and the single-threaded path in binary tests.
+    let mut wait_for_signal = !cfg!(test)
+        && unsafe {
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGCHLD);
+            libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) == 0
+        };
     let end = Instant::now() + deadline;
     let kill_at = end + grace;
     // KILL is asynchronous. Allow time to reap descendants, but never keep
@@ -146,7 +151,8 @@ fn run_linux(
             if !expired && !grace.is_zero() {
                 // Give nested package-manager helpers their whole cleanup period,
                 // including those whose parent traps TERM and keeps waiting for them.
-                signal_handle.add_signal(libc::SIGTERM)?;
+                // The supervisor must survive its own group-wide stop request.
+                unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
                 if unsafe { libc::kill(0, libc::SIGTERM) } != 0 {
                     return Err(io::Error::last_os_error().into());
                 }
@@ -163,14 +169,33 @@ fn run_linux(
                 reap_by
             }
         };
-        let _ = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
+        // Wait directly for the kernel. Relaying SIGCHLD through a socket can
+        // lose the wakeup and stall a completed update until its deadline.
+        let remaining = next.saturating_duration_since(Instant::now());
+        let timeout = libc::timespec {
+            tv_sec: remaining.as_secs() as _,
+            tv_nsec: remaining.subsec_nanos().into(),
+        };
+        if wait_for_signal
+            && unsafe { libc::sigtimedwait(&signals, std::ptr::null_mut(), &timeout) } < 0
+            && !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN | libc::EINTR)
+            )
+        {
+            wait_for_signal = false;
+        }
+        if !wait_for_signal {
+            // A restricted host may lack sigtimedwait. Keep enforcing the deadline.
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
     }
     let status = status.context("missing updater exit status")?;
     if expired {
         std::process::exit(124);
     }
     if let Some(signal) = status.signal() {
-        // Propagate the child's actual termination, as the external watchdog does.
+        // Propagate the child's actual termination.
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
@@ -193,6 +218,7 @@ fn run_posix(
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let leader = Command::new(program)
         .args(arguments)
+        .stdin(Stdio::null())
         .process_group(0)
         .spawn()
         .with_context(|| format!("start {program:?}"))?
@@ -258,7 +284,6 @@ fn run_posix(
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn watchdog_process_fixture() {
         let Ok(args) = std::env::var("CRIT_WATCHDOG_TEST_ARGS") else {

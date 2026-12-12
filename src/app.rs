@@ -6,6 +6,7 @@ mod new_tab_pointer;
 mod offload;
 #[cfg(test)]
 mod popup_tests;
+mod project_search;
 mod resize;
 mod services;
 #[cfg(target_os = "macos")]
@@ -89,6 +90,40 @@ pub enum Confirm {
     },
 }
 
+pub struct PickerPaste {
+    request: u64,
+    submit: bool,
+}
+
+impl PickerPaste {
+    const EMPTY: &str = "The clipboard contained no usable text.";
+
+    fn start(slot: &mut Option<Self>) -> ClipboardTarget {
+        // A startup chooser's late reply can reach the running workspace.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        *slot = Some(Self {
+            request,
+            submit: false,
+        });
+        ClipboardTarget::Picker(request)
+    }
+
+    fn defer_enter(slot: &mut Option<Self>, key: KeyCode) -> bool {
+        let Some(paste) = slot else { return false };
+        match key {
+            KeyCode::Enter => {
+                paste.submit = true;
+                return true;
+            }
+            KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace => *slot = None,
+            // Navigation, including changing programs, can still precede Enter.
+            _ => paste.submit = false,
+        }
+        false
+    }
+}
+
 pub struct ProjectPicker {
     pub base: PathBuf,
     pub terminal_path: Option<PathBuf>,
@@ -97,6 +132,9 @@ pub struct ProjectPicker {
     pub selected: usize,
     pub searching: bool,
     pub pending: bool,
+    // Enter on a search term can arrive before the worker returns the matches.
+    submit_after_search: bool,
+    pending_paste: Option<PickerPaste>,
     request: u64,
     search_text: Vec<String>,
     matches: Vec<usize>,
@@ -125,6 +163,8 @@ impl ProjectPicker {
             selected: 0,
             searching: true,
             pending: false,
+            submit_after_search: false,
+            pending_paste: None,
             request,
             search_text: Vec::new(),
             matches: Vec::new(),
@@ -133,7 +173,8 @@ impl ProjectPicker {
         })
     }
 
-    fn set_projects(&mut self, projects: Vec<PathBuf>) {
+    fn set_projects(&mut self, projects: Vec<PathBuf>) -> bool {
+        let submit = self.submit_after_search;
         self.search_text.clear();
         self.search_text.extend(
             projects
@@ -143,9 +184,11 @@ impl ProjectPicker {
         self.projects = projects;
         self.searching = false;
         self.filter();
+        submit
     }
 
     fn filter(&mut self) {
+        self.submit_after_search = false;
         self.pointer.invalidate();
         let query = self.input.trim().to_lowercase();
         self.matches.clear();
@@ -155,6 +198,22 @@ impl ProjectPicker {
                 .enumerate()
                 .filter_map(|(index, text)| text.contains(&query).then_some(index)),
         );
+        // A parent directory can match every project. Prefer names, keeping
+        // discovery order for ties so the highlighted folder stays predictable.
+        if !query.is_empty() {
+            self.matches.sort_by_key(|&index| {
+                let name = self.search_text[index].rsplit('/').next().unwrap_or("");
+                if name == query {
+                    0
+                } else if name.starts_with(&query) {
+                    1
+                } else if name.contains(&query) {
+                    2
+                } else {
+                    3
+                }
+            });
+        }
         self.selected = 0;
     }
 
@@ -183,15 +242,48 @@ impl ProjectPicker {
         first..(first + height).min(count)
     }
 
-    fn paste(&mut self, text: &str) {
+    fn paste(&mut self, text: &str) -> bool {
+        self.pending_paste = None;
+        self.submit_after_search = false;
         if self.pending {
-            return;
+            return false;
         }
         let previous_len = self.input.len();
         paste_input(&mut self.input, text, 4096);
         if self.input.len() != previous_len {
             self.filter();
         }
+        !self.input[previous_len..].trim().is_empty()
+    }
+
+    /// The startup chooser runs before the main App owns keyboard input.
+    fn chooser_key(
+        &mut self,
+        key: KeyEvent,
+        clipboard: &clipboard::Clipboard,
+        tx: &SyncSender<Event>,
+    ) -> Result<Option<ProjectSelection>> {
+        if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter {
+            return Ok(None);
+        }
+        if !self.pending
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            self.submit_after_search = false;
+            let target = PickerPaste::start(&mut self.pending_paste);
+            if let Err(error) = clipboard.paste(target, tx) {
+                self.pending_paste = None;
+                return Err(error);
+            }
+            return Ok(None);
+        }
+        if PickerPaste::defer_enter(&mut self.pending_paste, key.code) {
+            return Ok(None);
+        }
+        self.key(key)
     }
 
     fn key(&mut self, key: KeyEvent) -> Result<Option<ProjectSelection>> {
@@ -223,6 +315,9 @@ impl ProjectPicker {
                     let path = project_path(input, &self.base)?;
                     if explicit {
                         Some(path)
+                    } else if self.searching {
+                        self.submit_after_search = true;
+                        return Ok(None);
                     } else if let Some(selected) = selected {
                         Some(selected.clone())
                     } else if path.is_dir() {
@@ -242,10 +337,12 @@ impl ProjectPicker {
             | KeyCode::BackTab
             | KeyCode::Home
             | KeyCode::End => {
+                self.submit_after_search = false;
                 let count = self.row_count();
                 navigate(key, &mut self.selected, count);
             }
             KeyCode::PageDown => {
+                self.submit_after_search = false;
                 let (first, height) = self.viewport.get();
                 let count = self.row_count();
                 self.selected = (self.selected + height).min(count.saturating_sub(1));
@@ -253,6 +350,7 @@ impl ProjectPicker {
                     .set(((first + height).min(count.saturating_sub(height)), height));
             }
             KeyCode::PageUp => {
+                self.submit_after_search = false;
                 let (first, height) = self.viewport.get();
                 self.selected = self.selected.saturating_sub(height);
                 self.viewport.set((first.saturating_sub(height), height));
@@ -543,6 +641,7 @@ pub enum Modal {
     NewWorktree {
         input: String,
         request: u64,
+        pending_paste: Option<PickerPaste>,
         /// When set, the created worktree opens as the second pane of this layout.
         split: Option<LayoutMode>,
         repository: worktree::Repository,
@@ -579,6 +678,15 @@ pub enum Modal {
 }
 
 impl Modal {
+    fn picker_paste(&mut self) -> Option<&mut Option<PickerPaste>> {
+        match self {
+            Self::NewTab(picker) => Some(&mut picker.pending_paste),
+            Self::OpenProject(picker) => Some(&mut picker.pending_paste),
+            Self::NewWorktree { pending_paste, .. } => Some(pending_paste),
+            _ => None,
+        }
+    }
+
     fn picker_pointer(&self) -> Option<&NewTabPointer> {
         match self {
             Self::NewTab(picker) => Some(&picker.pointer),
@@ -865,6 +973,9 @@ impl Project {
     /// Any folder: a Git checkout when present, otherwise an ordinary workspace.
     fn open(path: &Path) -> Result<Self> {
         let path = folder(path)?;
+        if matches!(updates::locate("git"), Ok(None)) {
+            return Ok(Self::terminal_folder(path));
+        }
         let repository = worktree::discover_optional(&path)?;
         Self::from_folder(path, repository)
     }
@@ -1116,6 +1227,7 @@ impl Project {
     }
 
     fn close_workspace(&mut self, index: usize) {
+        let replacing = self.layout == LayoutMode::Full && index == self.active;
         // Closing the focused primary leaves its visible peer, not the next tab in order.
         let promoted = self
             .secondary
@@ -1145,6 +1257,9 @@ impl Project {
             self.secondary = None;
             self.secondary_session = None;
             self.focus_secondary = false;
+        }
+        if replacing && let Some(open) = self.workspaces.get(self.active) {
+            self.restore_terminal_split(self.active, open.selected);
         }
     }
 
@@ -1181,13 +1296,18 @@ impl Project {
             self.focus_secondary = false;
             return;
         }
-        open.selected = if open.selected == session {
+        let replacing = open.selected == session;
+        open.selected = if replacing {
             session.min(open.sessions.len().saturating_sub(1))
         } else {
             shift(open.selected)
         };
         if workspace == self.active {
             self.secondary_session = self.secondary_session.map(shift);
+            if replacing && self.layout == LayoutMode::Full {
+                let selected = open.selected;
+                self.restore_terminal_split(workspace, selected);
+            }
         }
     }
 }
@@ -2046,6 +2166,58 @@ impl App {
         }
     }
 
+    fn begin_clipboard_read(&mut self) -> Option<ClipboardTarget> {
+        let target = self.clipboard_target()?;
+        if !matches!(target, ClipboardTarget::Dialog(_)) {
+            return Some(target);
+        }
+        // A second paste supersedes both the first read and any Enter on the old query.
+        let pending = match self.modal.as_mut()? {
+            Modal::OpenProject(folder) => {
+                folder.submit_after_search = false;
+                &mut folder.pending_paste
+            }
+            Modal::NewTab(picker) => {
+                if let NewTabStep::Folder(folder) = &mut picker.step {
+                    folder.submit_after_search = false;
+                }
+                &mut picker.pending_paste
+            }
+            Modal::NewWorktree { pending_paste, .. } => pending_paste,
+            _ => return Some(target),
+        };
+        Some(PickerPaste::start(pending))
+    }
+
+    fn paste_picker(&mut self, text: &str, submit: bool) -> Result<()> {
+        let inserted = match &mut self.modal {
+            Some(Modal::OpenProject(picker)) if !picker.pending => picker.paste(text),
+            Some(Modal::NewTab(picker)) if picker.clipboard_request().is_some() => {
+                picker.paste(text, &self.jobs)?
+            }
+            Some(Modal::NewWorktree {
+                input,
+                pending_paste,
+                ..
+            }) => {
+                *pending_paste = None;
+                let before = input.len();
+                paste_input(input, text, 256);
+                !input[before..].trim().is_empty()
+            }
+            _ => return Ok(()),
+        };
+        // Empty or filtered-out text must never accept the previous selection.
+        if submit && inserted {
+            self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;
+        } else if !submit && !inserted {
+            // If the clipboard answered first, the next Enter must not
+            // accept a destination that the user was trying to replace.
+            self.show_error(PickerPaste::EMPTY);
+        }
+        Ok(())
+    }
+
     fn saved_session(
         &self,
         pane: &Session,
@@ -2784,7 +2956,7 @@ impl App {
                 self.spawn(index, agent.as_str(), None)?;
             } else {
                 self.refresh_settings()?;
-                self.spawn(index, self.default_agent().as_str(), None)?;
+                self.spawn(index, self.local_default_agent().as_str(), None)?;
             }
             return self.select_workspace(index, None);
         }
@@ -2876,7 +3048,7 @@ impl App {
     fn ensure_session(&mut self, index: usize) -> Result<()> {
         if self.project.workspaces[index].sessions.is_empty() {
             self.refresh_settings()?;
-            self.spawn(index, self.default_agent().as_str(), None)?;
+            self.spawn(index, self.local_default_agent().as_str(), None)?;
         }
         Ok(())
     }
@@ -3012,6 +3184,9 @@ impl App {
     }
 
     fn split(&mut self, layout: LayoutMode) -> Result<()> {
+        if self.project.repository.is_none() {
+            return self.quick_split(layout);
+        }
         if !self.project.tiled && self.project.layout == layout {
             self.full_width();
             return Ok(());
@@ -3021,6 +3196,20 @@ impl App {
             selected: 0,
             pointer: NewTabPointer::default(),
         });
+        Ok(())
+    }
+
+    fn quick_split(&mut self, layout: LayoutMode) -> Result<()> {
+        if self.project.tiled || self.project.layout == LayoutMode::Full {
+            self.split_terminal(layout)?;
+        } else if self.project.layout == layout {
+            self.full_width();
+        } else {
+            // Changing direction should keep both live processes and their focus.
+            self.project.layout = layout;
+            self.project.remember_terminal_split();
+            self.workspace_changed();
+        }
         Ok(())
     }
 
@@ -3070,6 +3259,20 @@ impl App {
             .unwrap_or_else(|| self.settings.default_agent())
     }
 
+    // Never substitute another provider for a missing default or change an
+    // explicit --agent choice. A fresh install can always open a working shell.
+    fn local_default_agent(&self) -> AgentKind {
+        let program = self.default_agent();
+        if program != AgentKind::Shell
+            && self.agent_override != Some(program)
+            && matches!(updates::locate(program.as_str()), Ok(None))
+        {
+            AgentKind::Shell
+        } else {
+            program
+        }
+    }
+
     fn refresh_settings(&mut self) -> Result<()> {
         self.settings = Settings::read_from(&self.settings_path)?;
         Ok(())
@@ -3093,6 +3296,9 @@ impl App {
 
     fn choose_agent(&mut self, target: AgentTarget) -> Result<()> {
         let (choices, selected) = self.program_choices()?;
+        if let [only] = choices.as_slice() {
+            return self.accept_agent(target, *only);
+        }
         self.modal = Some(Modal::ChooseAgent {
             choices,
             selected,
@@ -3100,6 +3306,24 @@ impl App {
             folder: None,
         });
         Ok(())
+    }
+
+    fn queue_worktree(
+        &self,
+        repository: &worktree::Repository,
+        branch: &str,
+        split: Option<LayoutMode>,
+        agent: AgentKind,
+    ) -> Result<()> {
+        self.jobs
+            .try_send(Job::Create {
+                repository: repository.clone(),
+                branch: branch.to_owned(),
+                base: None,
+                agent: Some(agent),
+                split,
+            })
+            .context("command queue is busy")
     }
 
     fn accept_agent(&mut self, target: AgentTarget, agent: AgentKind) -> Result<()> {
@@ -3110,15 +3334,27 @@ impl App {
                 branch,
                 split,
             } => {
-                self.jobs
-                    .try_send(Job::Create {
-                        repository,
-                        branch,
-                        base: None,
-                        agent: Some(agent),
-                        split,
+                self.queue_worktree(&repository, &branch, split, agent)?;
+                let origin = project_slots(&self.project, &self.saved_projects)
+                    .filter(|(_, project)| {
+                        project.common_dir() == Some(repository.common_dir.as_path())
                     })
-                    .context("command queue is busy")?;
+                    .flat_map(|(_, project)| &project.workspaces)
+                    .find(|workspace| workspace.tree.path == repository.root)
+                    .map(|workspace| workspace.tree.id.clone())
+                    .unwrap_or_else(|| repository.root.to_string_lossy().into_owned());
+                let request = self.new_request();
+                self.pending_creations.push_back((
+                    repository.common_dir.clone(),
+                    origin,
+                    Modal::NewWorktree {
+                        pending_paste: None,
+                        request,
+                        repository,
+                        input: branch,
+                        split,
+                    },
+                ));
             }
             AgentTarget::Checkout { project, tree } => {
                 self.open_checkout(&project, &tree, Some(agent))?
@@ -3607,15 +3843,14 @@ impl App {
                 )?));
             }
             OpenWorktree => self.list_worktrees(self.git_repository()?.clone(), None)?,
-            SwitchProject => {
-                if self.saved_projects.is_empty() {
-                    self.show_error("No other project open. F1 → ask to open a project.");
-                } else {
-                    self.modal = Some(Modal::SwitchProject { selected: 0 });
-                }
-            }
+            SwitchProject => match self.saved_projects.len() {
+                0 => self.run_command(OpenProject)?,
+                1 => self.switch_project(0, None)?,
+                _ => self.modal = Some(Modal::SwitchProject { selected: 0 }),
+            },
             NewWorktree => {
                 self.modal = Some(Modal::NewWorktree {
+                    pending_paste: None,
                     request: self.new_request(),
                     repository: self.focused_repository()?,
                     input: String::new(),
@@ -3726,6 +3961,8 @@ impl App {
                     self.show_error(
                         "No published check endpoints. Request the project check environment first.",
                     );
+                } else if let [(_, url)] = urls.as_slice() {
+                    self.open_link(url.clone())?;
                 } else {
                     self.modal = Some(Modal::Preview { urls, selected: 0 });
                 }
@@ -3805,6 +4042,14 @@ impl App {
                 self.modal = Some(Modal::Commands(CommandPalette::new(self.new_request())));
             }
             Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit(Default::default()))),
+            Action::NewSessionHere => {
+                self.refresh_settings()?;
+                self.spawn(
+                    self.focused_index(),
+                    self.local_default_agent().as_str(),
+                    None,
+                )?;
+            }
             Action::NewTab => {
                 self.modal = Some(Modal::NewTab(NewTabPicker::new(self)?));
             }
@@ -3889,8 +4134,8 @@ impl App {
                     self.select_session(selected);
                 }
             }
-            Action::SplitVertical => self.split(LayoutMode::Vertical)?,
-            Action::SplitHorizontal => self.split(LayoutMode::Horizontal)?,
+            Action::SplitVertical => self.quick_split(LayoutMode::Vertical)?,
+            Action::SplitHorizontal => self.quick_split(LayoutMode::Horizontal)?,
             Action::CycleLayout if self.project.tiled => {
                 self.project.tiled = false;
                 self.workspace_changed();
@@ -3994,6 +4239,11 @@ impl App {
     fn modal_key(&mut self, key: KeyEvent) -> Result<()> {
         // A held Enter can open a dialog. Only a fresh press accepts its choice.
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Enter {
+            return Ok(());
+        }
+        if let Some(pending) = self.modal.as_mut().and_then(Modal::picker_paste)
+            && PickerPaste::defer_enter(pending, key.code)
+        {
             return Ok(());
         }
         let Some(mut modal) = self.modal.take() else {
@@ -4215,6 +4465,7 @@ impl App {
                     if key.code == KeyCode::Enter {
                         if *selected == 0 {
                             self.modal = Some(Modal::NewWorktree {
+                                pending_paste: None,
                                 request: self.new_request(),
                                 repository: self.focused_repository()?,
                                 input: String::new(),
@@ -4327,47 +4578,16 @@ impl App {
             }
             return Err(error);
         }
-        if !retain
-            && let Some(Modal::ChooseAgent { folder, .. }) = &mut self.modal
-            && let Modal::OpenProject(picker) = modal
-        {
-            *folder = Some(picker);
-            return Ok(());
-        }
-        if !retain
-            && let Modal::ChooseAgent {
-                target:
-                    AgentTarget::NewWorktree {
-                        repository,
-                        branch,
-                        split,
-                    },
-                ..
-            } = &modal
-        {
-            let origin = project_slots(&self.project, &self.saved_projects)
-                .filter(|(_, project)| {
-                    project.common_dir() == Some(repository.common_dir.as_path())
-                })
-                .flat_map(|(_, project)| &project.workspaces)
-                .find(|workspace| workspace.tree.path == repository.root)
-                .map(|workspace| workspace.tree.id.clone())
-                .unwrap_or_else(|| repository.root.to_string_lossy().into_owned());
-            let request = self.new_request();
-            self.pending_creations.push_back((
-                repository.common_dir.clone(),
-                origin,
-                Modal::NewWorktree {
-                    request,
-                    repository: repository.clone(),
-                    input: branch.clone(),
-                    split: *split,
-                },
-            ));
-            return Ok(());
-        }
         if retain {
             self.modal = Some(modal);
+        } else if let Modal::OpenProject(picker) = modal {
+            match &mut self.modal {
+                Some(Modal::ChooseAgent { folder, .. }) => *folder = Some(picker),
+                Some(Modal::Loading { retry, .. }) => {
+                    *retry = Some(NavigationRetry::Folder(picker))
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -4467,8 +4687,13 @@ impl App {
                         KeyCode::Char('v' | 'V') => {
                             // The text belongs to what has focus now, not to whatever has
                             // focus when the read finishes.
-                            if let Some(target) = self.clipboard_target() {
-                                self.clipboard.paste(target, &self.tx)?;
+                            if let Some(target) = self.begin_clipboard_read()
+                                && let Err(error) = self.clipboard.paste(target, &self.tx)
+                            {
+                                return self.handle(Event::ClipboardText {
+                                    target,
+                                    result: Err(format!("{error:#}")),
+                                });
                             }
                             return Ok(false);
                         }
@@ -4507,6 +4732,16 @@ impl App {
                 } else if self.modal.is_some() {
                     self.modal_key(key)?;
                 } else if let Some(action) = action {
+                    if key.kind == KeyEventKind::Repeat
+                        && matches!(
+                            action,
+                            Action::NewSessionHere
+                                | Action::SplitVertical
+                                | Action::SplitHorizontal
+                        )
+                    {
+                        return Ok(scroll_drag || split_drag || selected);
+                    }
                     self.action(action)?;
                 } else if self
                     .focused_session()
@@ -4543,10 +4778,12 @@ impl App {
                         Some(Modal::Intent(dialog)) if dialog.editable() => {
                             paste_input(&mut dialog.input, &text, 4096);
                         }
-                        Some(Modal::NewWorktree { input, .. }) => paste_input(input, &text, 256),
                         Some(Modal::Rename { input, .. }) => paste_input(input, &text, 96),
-                        Some(Modal::OpenProject(picker)) => picker.paste(&text),
-                        Some(Modal::NewTab(picker)) => picker.paste(&text),
+                        Some(
+                            Modal::OpenProject(_) | Modal::NewTab(_) | Modal::NewWorktree { .. },
+                        ) => {
+                            self.paste_picker(&text, false)?;
+                        }
                         Some(Modal::Find(find)) => {
                             find.edit(|query| paste_input(query, &text, 256))
                         }
@@ -4954,6 +5191,26 @@ impl App {
                 clipboard::copy_encoded(&ty, &data).context("forwarding a pane's OSC 52 copy")?;
                 return Ok(false);
             }
+            Event::ClipboardText {
+                target: ClipboardTarget::Picker(request),
+                result,
+            } => {
+                let Some(paste) = self
+                    .modal
+                    .as_mut()
+                    .and_then(Modal::picker_paste)
+                    .and_then(|pending| pending.take_if(|paste| paste.request == request))
+                else {
+                    return Ok(false);
+                };
+                if self.alert.is_some() || !self.interaction_visible || self.passthrough_keys() {
+                    return Ok(false);
+                }
+                match result {
+                    Err(error) => self.show_error(error),
+                    Ok(text) => self.paste_picker(&text, paste.submit)?,
+                }
+            }
             Event::ClipboardText { target, result } => match result {
                 Err(error) => self.show_error(error),
                 Ok(text) => {
@@ -5138,8 +5395,12 @@ impl App {
                 };
                 if let Some(picker) = picker
                     && picker.request == request
+                    && picker.set_projects(projects)
+                    && self.alert.is_none()
+                    && self.interaction_visible
+                    && matches!(self.modal, Some(Modal::NewTab(_) | Modal::OpenProject(_)))
                 {
-                    picker.set_projects(projects);
+                    self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;
                 }
             }
             Event::ProjectOpened {
@@ -5483,9 +5744,12 @@ impl App {
 }
 
 fn project_path(input: &str, base: &Path) -> Result<PathBuf> {
-    if input == "~" || input.starts_with("~/") {
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
-        Ok(PathBuf::from(home).join(input.strip_prefix("~/").unwrap_or("")))
+    if let Ok(relative) = Path::new(input).strip_prefix("~") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .context("An absolute HOME is required to open ~")?;
+        Ok(home.join(relative))
     } else {
         Ok(base.join(input))
     }
@@ -5709,13 +5973,16 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
         .spawn(move || {
             // Polls list a repository again only after something Git would list changed.
             let mut listing_cache = worktree::ListingCache::default();
+            let searches = project_search::Searches::default();
             while let Ok(job) = rx.recv() {
                 let event = match job {
                     Job::ReadWindowColors => Event::WindowColors(kitty::window_colors()),
                     Job::Projects { request, base } => {
-                        let home = std::env::var_os("HOME").map(PathBuf::from);
-                        let projects = worktree::projects(&base, home.as_deref());
-                        Event::Projects { request, projects }
+                        if searches.submit(request, &base, &tx, project_search::scan).is_ok() {
+                            continue;
+                        }
+                        // Keep search usable even when no thread could start.
+                        Event::Projects { request, projects: project_search::scan(&base) }
                     }
                     Job::IntentTargets {
                         request,
@@ -6124,6 +6391,7 @@ fn choose_project(
     };
     let mut error = startup_error.map(str::to_owned);
     let mut picker = ProjectPicker::new(settings.project_root(&base), jobs, 0)?;
+    let clipboard = clipboard::Clipboard::default();
     let mut dialogs = crate::dialog_size::DialogSizes::default();
     picker.terminal_path = Some(launch_path.clone());
     let mut interaction_visible = true;
@@ -6167,6 +6435,49 @@ fn choose_project(
             continue;
         }
         let event = match event {
+            Event::ClipboardText {
+                target: ClipboardTarget::Picker(request),
+                result,
+            } => {
+                let Some(paste) = picker
+                    .pending_paste
+                    .take_if(|paste| paste.request == request)
+                else {
+                    continue;
+                };
+                if !interaction_visible || error.is_some() {
+                    continue;
+                }
+                let text = match result {
+                    Err(message) => {
+                        error = Some(message);
+                        continue;
+                    }
+                    Ok(text) => text,
+                };
+                if !picker.paste(&text) {
+                    if !paste.submit {
+                        error = Some(PickerPaste::EMPTY.into());
+                    }
+                    continue;
+                }
+                if !paste.submit {
+                    continue;
+                }
+                Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                )))
+            }
+            Event::Projects { request, projects } if picker.request == request => {
+                if !picker.set_projects(projects) || !interaction_visible || error.is_some() {
+                    continue;
+                }
+                Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                )))
+            }
             Event::Input(crossterm::event::Event::Mouse(mouse))
                 if interaction_visible && error.is_none() =>
             {
@@ -6207,7 +6518,7 @@ fn choose_project(
                         }
                     }
                     _ if !interaction_visible => {}
-                    _ => match picker.key(key) {
+                    _ => match picker.chooser_key(key, &clipboard, tx) {
                         Ok(Some(ProjectSelection::Terminal)) => {
                             return Ok(Some((Project::terminal(&launch_path)?, true)));
                         }
@@ -6233,7 +6544,9 @@ fn choose_project(
             Event::Input(crossterm::event::Event::Paste(text))
                 if interaction_visible && error.is_none() =>
             {
-                picker.paste(&text);
+                if !picker.pending && !picker.paste(&text) {
+                    error = Some(PickerPaste::EMPTY.into());
+                }
             }
             Event::Input(crossterm::event::Event::Resize(..)) => picker.pointer.invalidate(),
             Event::WindowColors(_) => {}
@@ -6248,9 +6561,6 @@ fn choose_project(
                 *window_focused = false;
                 picker.pointer.invalidate();
                 redraw = false;
-            }
-            Event::Projects { request, projects } if picker.request == request => {
-                picker.set_projects(projects);
             }
             Event::ProjectOpened {
                 request, result, ..
@@ -6853,6 +7163,26 @@ pub enum RestoreMode {
     Fresh,
 }
 
+/// With nothing to restore, plain Crit can use its launch directory straight
+/// away. An explicit fresh start and recovery still offer the project picker.
+fn initial_project(
+    path: &Path,
+    direct_start: bool,
+    mode: RestoreMode,
+    recovering: bool,
+) -> Option<Result<(Project, bool)>> {
+    if direct_start {
+        return Some(Project::open(path).map(|project| (project, false)));
+    }
+    if mode != RestoreMode::Default || recovering {
+        return None;
+    }
+    Some(Project::open(path).map(|project| {
+        let shell = project.repository.is_none();
+        (project, shell)
+    }))
+}
+
 pub fn run(
     path: &Path,
     agent: Option<AgentKind>,
@@ -6893,12 +7223,14 @@ pub fn run(
         },
     )?;
     let fresh = restore_mode == RestoreMode::Fresh;
+    let mut recovering = false;
     let mut store = match restore::Store::open_for_window() {
         Ok(None) if restore_mode == RestoreMode::Resume => {
             anyhow::bail!("the saved workspace is already open in another Crit window");
         }
         Ok(store) => store,
         Err(error) => {
+            recovering = true;
             warnings.push(format!(
                 "Workspace restoration/saving unavailable: {error:#}. This window will not replace the saved workspace."
             ));
@@ -6911,7 +7243,7 @@ pub fn run(
         &mut terminal,
         &output,
         &rx,
-        updates::start(store.is_some(), &settings),
+        updates::start(Some(path)),
         &mut warnings,
         &mut window_focused,
     )? {
@@ -6924,6 +7256,7 @@ pub fn run(
         match store.as_ref().map(restore::Store::load).transpose() {
             Ok(snapshot) => snapshot.flatten(),
             Err(error) => {
+                recovering = true;
                 warnings.push(format!(
                     "Saved workspace could not be loaded: {error:#}. Original state retained; saving disabled. Use --fresh to replace it."
                 ));
@@ -6969,6 +7302,7 @@ pub fn run(
         None => (None, Vec::new()),
     };
     if !skipped.is_empty() {
+        recovering = true;
         // Keep the file as it was before the first checkpoint replaces it. A snapshot only
         // loads through a store, so both exist here.
         let kept = match (&store, &snapshot) {
@@ -7002,8 +7336,8 @@ pub fn run(
     let (project, saved_projects, start_shell) = if let Some((project, saved)) = restored {
         (project, saved, false)
     } else {
-        let selection = match direct_start.then(|| Project::open(path)) {
-            Some(Ok(project)) => Ok(Some((project, false))),
+        let selection = match initial_project(path, direct_start, restore_mode, recovering) {
+            Some(Ok(selection)) => Ok(Some(selection)),
             result => {
                 warnings.extend(
                     result
@@ -7118,7 +7452,7 @@ pub fn run(
         };
         if let Err(error) = launched {
             warnings.push(format!(
-                "{error:#}. F1 → ask to start another agent or shell."
+                "{error:#}. Use New agent / shell session in Ctrl+Shift+P to choose a program."
             ));
         }
     }
@@ -10235,7 +10569,7 @@ mod tests {
             let status: String = (0..40)
                 .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
                 .collect();
-            assert!(status.contains("Ctrl+Shift+P") && status.contains("Exited (status 1)"));
+            assert!(status.contains("Ctrl+Shift+N") && status.contains("Exited (status 1)"));
             assert_eq!(terminal.backend().buffer()[(right, 11)].symbol(), "Z");
         }
     }
@@ -10422,6 +10756,7 @@ mod tests {
 
         // An open dialog takes the text instead, exactly as a native paste would.
         app.modal = Some(Modal::NewWorktree {
+            pending_paste: None,
             request: app.new_request(),
             input: String::new(),
             split: None,
@@ -10492,6 +10827,7 @@ mod tests {
         app.project.active = 0;
         app.alert = None;
         app.modal = Some(Modal::NewWorktree {
+            pending_paste: None,
             request: app.new_request(),
             input: String::new(),
             split: None,
@@ -10562,6 +10898,7 @@ mod tests {
         let (mut app, queued, _events) = interaction_app();
         // A failed creation would bring back the branch dialog.
         app.modal = Some(Modal::NewWorktree {
+            pending_paste: None,
             request: app.new_request(),
             input: "taken".into(),
             split: None,
@@ -10638,6 +10975,452 @@ mod tests {
         ));
 
         assert!(app.pending_creations.is_empty());
+    }
+
+    #[test]
+    fn plain_start_opens_the_launch_folder_and_preserves_explicit_chooser_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let automatic = || {
+            initial_project(&path, false, RestoreMode::Default, false)
+                .unwrap()
+                .unwrap()
+        };
+        let (folder, shell) = automatic();
+        assert!(shell);
+        assert_eq!(folder.path(), path);
+        assert!(initial_project(&path, false, RestoreMode::Fresh, false).is_none());
+        assert!(initial_project(&path, false, RestoreMode::Resume, false).is_none());
+        assert!(initial_project(&path, false, RestoreMode::Default, true).is_none());
+        assert!(
+            worktree::git(&path)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (repo, shell) = automatic();
+        assert!(!shell);
+        assert_eq!(repo.path(), path);
+        assert!(repo.repository.is_some());
+    }
+
+    #[test]
+    fn local_folder_opens_without_git_but_reports_git_failures() {
+        if let Some(path) = std::env::var_os("CRIT_TEST_GIT_PATH") {
+            let path = PathBuf::from(path);
+            if path.join("git").exists() {
+                let error = Project::open(&path).err().expect("Git failed");
+                assert!(format!("{error:#}").contains("Git fixture failed"));
+                return;
+            }
+            assert!(Project::open(&path.join("missing")).is_err());
+            for direct in [false, true] {
+                let (project, shell) = initial_project(&path, direct, RestoreMode::Default, false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(project.path(), path);
+                assert!(project.repository.is_none());
+                assert!(project.main_checkout().is_none());
+                assert_eq!(shell, !direct, "direct starts keep the requested program");
+            }
+            return;
+        }
+
+        // Isolate PATH from other tests, including ones that run Git concurrently.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let run = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tests::local_folder_opens_without_git_but_reports_git_failures",
+                ])
+                .env("PATH", &path)
+                .env("CRIT_TEST_GIT_PATH", &path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        run();
+        let git = path.join("git");
+        std::fs::write(&git, "#!/bin/sh\necho 'Git fixture failed' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        run();
+    }
+
+    #[test]
+    fn typing_a_project_in_new_tab_waits_for_search_then_reuses_the_live_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap();
+        let (mut app, jobs, _events) = interaction_app();
+        let mut session = sleeping_session(&app, &path, 9);
+        session.kind = "codex".into();
+        app.project = Project::terminal(&path).unwrap();
+        app.project.workspaces[0].sessions.push(session);
+        app.action(Action::NewTab).unwrap();
+        for ch in path.file_name().unwrap().to_str().unwrap().chars() {
+            app.modal_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .unwrap();
+        }
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected search");
+        };
+        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+        app.handle(Event::Projects {
+            request,
+            projects: vec![path.join("other"), path.clone()],
+        })
+        .unwrap();
+        let Job::OpenProject {
+            path: picked,
+            agent,
+            fresh_tab,
+            request,
+        } = jobs.try_recv().unwrap()
+        else {
+            panic!("expected opening");
+        };
+        assert_eq!(picked, path);
+        assert_eq!(agent, None);
+        assert!(!fresh_tab);
+        app.handle(Event::ProjectOpened {
+            request,
+            result: Ok(Project::terminal(&path).unwrap()),
+            agent,
+            fresh_tab,
+        })
+        .unwrap();
+        assert!(app.modal.is_none());
+        assert_eq!(app.focused().sessions.len(), 1);
+        assert_eq!(app.focused_session().unwrap().id, 9);
+    }
+
+    fn ctrl_shift_key(c: char) -> Event {
+        Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )))
+    }
+
+    // Capture the actual shortcut's read and deliver its reply at a deterministic time.
+    fn start_paste(app: &mut App) -> ClipboardTarget {
+        let (reads, pending) = mpsc::sync_channel(1);
+        app.clipboard = clipboard::Clipboard::capture_reads(reads);
+        app.handle(ctrl_shift_key('V')).unwrap();
+        pending.try_recv().unwrap()
+    }
+
+    #[test]
+    fn new_tab_enter_waits_for_clipboard_and_search_before_opening_a_folder() {
+        for linked in [false, true] {
+            let (mut app, jobs, _events) = interaction_app();
+            app.handle(ctrl_shift_key('T')).unwrap();
+            if linked {
+                let Some(Modal::NewTab(picker)) = &mut app.modal else {
+                    panic!()
+                };
+                picker.hosts.push(link::Host {
+                    device: "a".repeat(32).parse().unwrap(),
+                    label: "Peer".into(),
+                    reachable: true,
+                    capacity: None,
+                });
+                picker.selected = picker.destinations.len();
+                picker.destinations.push(NewTabDestination::SendCheckout(0));
+            }
+            let target = start_paste(&mut app);
+            if linked {
+                app.handle(key_event(KeyCode::Right)).unwrap();
+            }
+            app.handle(key_event(KeyCode::Enter)).unwrap();
+            assert!(jobs.try_recv().is_err());
+            assert!(matches!(&app.modal, Some(Modal::NewTab(picker))
+                if picker.opening.is_none() && picker.error.is_none()));
+
+            app.handle(Event::ClipboardText {
+                target,
+                result: Ok("crit".into()),
+            })
+            .unwrap();
+            let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+                panic!()
+            };
+            app.handle(Event::Projects {
+                request,
+                projects: vec!["/projects/crit".into()],
+            })
+            .unwrap();
+            assert!(
+                matches!(jobs.try_recv(), Ok(Job::OpenProject { path, fresh_tab: false, .. })
+                if path == Path::new("/projects/crit"))
+            );
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn picker_edits_escape_and_retries_supersede_clipboard_reads_and_enter() {
+        let (mut app, jobs, _events) = interaction_app();
+        app.action(Action::NewTab).unwrap();
+        for edit in [
+            key_event(KeyCode::Char('p')),
+            Event::Input(crossterm::event::Event::Paste("r".into())),
+            key_event(KeyCode::Esc),
+        ] {
+            let target = start_paste(&mut app);
+            app.handle(key_event(KeyCode::Enter)).unwrap();
+            app.handle(edit).unwrap();
+            assert!(
+                !app.handle(Event::ClipboardText {
+                    target,
+                    result: Ok("/stale".into())
+                })
+                .unwrap()
+            );
+        }
+        assert!(matches!(jobs.try_recv(), Ok(Job::Projects { .. })));
+        assert!(matches!(&app.modal, Some(Modal::NewTab(picker))
+            if matches!(picker.step, NewTabStep::Destinations)));
+        let old = start_paste(&mut app);
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        let target = start_paste(&mut app);
+        assert_ne!(old, target);
+        app.handle(Event::ClipboardText {
+            target: old,
+            result: Err("stale error".into()),
+        })
+        .unwrap();
+        assert!(app.alert.is_none());
+        app.handle(Event::ClipboardText {
+            target,
+            result: Ok("/retry".into()),
+        })
+        .unwrap();
+        assert!(matches!(jobs.try_recv(), Ok(Job::Projects { .. })));
+        assert!(matches!(&app.modal, Some(Modal::NewTab(picker))
+            if picker.opening.is_none() && picker.error.is_none()
+            && matches!(&picker.step, NewTabStep::Folder(folder) if folder.input == "/retry")));
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::OpenProject { path, .. }) if path == Path::new("/retry"))
+        );
+    }
+
+    #[test]
+    fn empty_picker_paste_before_enter_does_not_launch_the_selected_destination() {
+        for native in [false, true] {
+            let (mut app, jobs, _events) = interaction_app();
+            app.action(Action::NewTab).unwrap();
+            let Some(Modal::NewTab(picker)) = &mut app.modal else {
+                panic!()
+            };
+            picker.destinations[0] = NewTabDestination::Automatic;
+            let event = if native {
+                Event::Input(crossterm::event::Event::Paste(" \t".into()))
+            } else {
+                Event::ClipboardText {
+                    target: start_paste(&mut app),
+                    result: Ok(String::new()),
+                }
+            };
+            app.handle(event).unwrap();
+            assert!(app.alert.is_some());
+            app.handle(key_event(KeyCode::Enter)).unwrap();
+            assert!(app.alert.is_none() && jobs.try_recv().is_err());
+            assert!(matches!(&app.modal, Some(Modal::NewTab(picker)) if picker.opening.is_none()));
+        }
+    }
+
+    #[test]
+    fn changing_program_cancels_enter_while_search_is_pending() {
+        let (mut app, jobs, _events) = interaction_app();
+        app.action(Action::NewTab).unwrap();
+        app.handle(key_event(KeyCode::Char('p'))).unwrap();
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        let Some(Modal::NewTab(picker)) = &mut app.modal else {
+            panic!()
+        };
+        picker.programs = vec![AgentKind::Omp, AgentKind::Shell];
+        picker.program = 0;
+        picker.select_program(1);
+        app.handle(Event::Projects {
+            request,
+            projects: vec!["/projects/p".into()],
+        })
+        .unwrap();
+        assert!(jobs.try_recv().is_err());
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::OpenProject {
+                agent: Some(AgentKind::Shell),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn failed_or_empty_picker_paste_does_not_open_the_previous_selection() {
+        for result in [
+            Ok(String::new()),
+            Ok(" \t\n".into()),
+            Err("clipboard failed".into()),
+        ] {
+            let (mut app, jobs, _events) = interaction_app();
+            app.action(Action::NewTab).unwrap();
+            let target = start_paste(&mut app);
+            app.handle(key_event(KeyCode::Enter)).unwrap();
+            let failed = result.is_err();
+            app.handle(Event::ClipboardText { target, result }).unwrap();
+            assert_eq!(app.alert.is_some(), failed);
+            assert!(jobs.try_recv().is_err());
+            assert!(matches!(&app.modal, Some(Modal::NewTab(picker))
+                if picker.opening.is_none() && picker.pending_paste.is_none()));
+        }
+    }
+
+    #[test]
+    fn open_project_paste_supersedes_a_previous_submit_while_searching() {
+        let (mut app, jobs, _events) = interaction_app();
+        app.run_command(IntentCommand::OpenProject).unwrap();
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!()
+        };
+        app.handle(key_event(KeyCode::Char('p'))).unwrap();
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        let target = start_paste(&mut app);
+        app.handle(Event::Projects {
+            request,
+            projects: vec!["/previous".into(), "/picked".into()],
+        })
+        .unwrap();
+        app.handle(Event::ClipboardText {
+            target,
+            result: Ok("ic".into()),
+        })
+        .unwrap();
+        assert!(matches!(&app.modal, Some(Modal::OpenProject(picker)) if picker.input == "pic"));
+        let target = start_paste(&mut app);
+        app.handle(key_event(KeyCode::Enter)).unwrap();
+        app.handle(Event::ClipboardText {
+            target,
+            result: Ok("ked".into()),
+        })
+        .unwrap();
+        assert!(matches!(&app.modal, Some(Modal::ChooseAgent {
+            target: AgentTarget::OpenProject { path }, ..
+        }) if path == Path::new("/picked")));
+    }
+
+    #[test]
+    fn editing_or_leaving_search_cancels_enter_and_stale_clipboard_reads() {
+        let (mut app, jobs, _events) = interaction_app();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.action(Action::NewTab).unwrap();
+        let target = app.clipboard_target().unwrap();
+        app.handle(Event::Input(crossterm::event::Event::Paste("proj".into())))
+            .unwrap();
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected search");
+        };
+        app.modal_key(key(KeyCode::Enter)).unwrap();
+        app.modal_key(key(KeyCode::Char('e'))).unwrap();
+        app.handle(Event::Projects {
+            request,
+            projects: vec!["/project".into()],
+        })
+        .unwrap();
+        assert!(jobs.try_recv().is_err());
+        assert!(matches!(&app.modal, Some(Modal::NewTab(picker))
+            if matches!(&picker.step, NewTabStep::Folder(f) if f.input == "proje")));
+        app.modal_key(key(KeyCode::Esc)).unwrap();
+        assert_ne!(app.clipboard_target(), Some(target));
+        app.modal_key(key(KeyCode::Char('p'))).unwrap();
+        let Job::Projects { request, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected search");
+        };
+        app.modal_key(key(KeyCode::Enter)).unwrap();
+        app.modal_key(key(KeyCode::Esc)).unwrap();
+        app.handle(Event::Projects {
+            request,
+            projects: vec!["/project".into()],
+        })
+        .unwrap();
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn fresh_session_and_split_shortcuts_keep_live_panes_and_ignore_auto_repeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _jobs, _events) = interaction_app();
+        app.project = Project::terminal(directory.path()).unwrap();
+        app.ensure_session(0).unwrap();
+        let send = |app: &mut App, c, kind| {
+            app.handle(Event::Input(crossterm::event::Event::Key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char(c),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                    kind,
+                ),
+            )))
+            .unwrap();
+            assert!(app.modal.is_none());
+        };
+        send(&mut app, ',', KeyEventKind::Press);
+        let pair = app.project.terminal_split().unwrap();
+        send(&mut app, ',', KeyEventKind::Repeat);
+        assert_eq!(app.project.layout, LayoutMode::Vertical);
+        send(&mut app, '.', KeyEventKind::Press);
+        assert_eq!(app.project.layout, LayoutMode::Horizontal);
+        assert_eq!(app.focused_session().unwrap().id, pair.secondary);
+        assert_eq!(app.focused().sessions.len(), 2);
+        send(&mut app, 'N', KeyEventKind::Press);
+        send(&mut app, 'N', KeyEventKind::Repeat);
+        assert_eq!(app.focused().sessions.len(), 3);
+        assert_eq!(app.project.layout, LayoutMode::Full);
+        assert_eq!(
+            app.focused_session().unwrap().launch_cwd,
+            app.focused().tree.path
+        );
+        app.handle(ctrl_shift_key('W')).unwrap();
+        app.handle(key_event(KeyCode::Char('y'))).unwrap();
+        assert_eq!(app.focused().sessions.len(), 2);
+        assert_eq!(app.focused_session().unwrap().id, pair.secondary);
+        let restored = app.project.terminal_split().unwrap();
+        assert_eq!(restored.layout, LayoutMode::Horizontal);
+        assert_eq!(restored.primary, pair.primary);
+        assert_eq!(restored.secondary, pair.secondary);
+    }
+
+    #[test]
+    fn closing_a_standalone_workspace_returns_to_its_neighbors_split() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _jobs, _events) = interaction_app();
+        for id in 1..=3 {
+            let session = sleeping_session(&app, directory.path(), id);
+            app.project.workspaces[usize::from(id == 3)]
+                .sessions
+                .push(session);
+        }
+        app.project.layout = LayoutMode::Vertical;
+        app.project.secondary = Some(0);
+        app.project.secondary_session = Some(1);
+        app.project.focus_secondary = true;
+        app.project.split_ratio = 6_000;
+        app.focus_workspace(1);
+        assert_eq!(app.project.layout, LayoutMode::Full);
+        app.handle(exited(3, true)).unwrap();
+        assert_eq!(app.project.layout, LayoutMode::Vertical);
+        assert_eq!(app.project.split_ratio, 6_000);
+        assert_eq!(app.project.secondary_session, Some(1));
+        assert_eq!(app.focused_session().unwrap().id, 2);
     }
 
     #[test]
@@ -10983,9 +11766,86 @@ mod tests {
     }
 
     #[test]
+    fn shell_only_profile_skips_program_prompts_and_keeps_failed_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, jobs, _events) = interaction_app();
+        app.settings_path = dir.path().join("settings.json");
+        Settings {
+            enabled: Vec::new(),
+            ..Settings::default()
+        }
+        .write_to(&app.settings_path)
+        .unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+
+        // With no other project, Switch project goes straight to folder search.
+        app.run_command(IntentCommand::SwitchProject).unwrap();
+        assert!(matches!(jobs.try_recv(), Ok(Job::Projects { .. })));
+        app.handle(Event::Input(crossterm::event::Event::Paste("/gone".into())))
+            .unwrap();
+        app.modal_key(enter).unwrap();
+        let Job::OpenProject {
+            request,
+            agent,
+            fresh_tab,
+            ..
+        } = jobs.try_recv().unwrap()
+        else {
+            panic!("expected folder open");
+        };
+        assert_eq!(agent, Some(AgentKind::Shell));
+        app.handle(Event::ProjectOpened {
+            request,
+            agent,
+            fresh_tab,
+            result: Err("no such folder".into()),
+        })
+        .unwrap();
+        assert!(matches!(&app.modal, Some(Modal::OpenProject(picker)) if picker.input == "/gone"));
+
+        app.modal = None;
+        app.alert = None;
+        app.run_command(IntentCommand::NewWorktree).unwrap();
+        app.handle(Event::Input(crossterm::event::Event::Paste("ta".into())))
+            .unwrap();
+        let target = start_paste(&mut app);
+        app.modal_key(enter).unwrap();
+        assert!(jobs.try_recv().is_err());
+        app.handle(Event::ClipboardText {
+            target,
+            result: Ok("ken".into()),
+        })
+        .unwrap();
+        let Job::Create {
+            repository,
+            branch,
+            agent,
+            split,
+            ..
+        } = jobs.try_recv().unwrap()
+        else {
+            panic!("expected worktree creation");
+        };
+        assert_eq!(branch, "taken");
+        assert_eq!(agent, Some(AgentKind::Shell));
+        app.handle(Event::Created {
+            project: repository.common_dir,
+            source: repository.root,
+            result: Err("already exists".into()),
+            preparation_error: None,
+            agent,
+            split,
+        })
+        .unwrap();
+        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input == "taken"));
+        assert!(app.pending_creations.is_empty());
+    }
+
+    #[test]
     fn picker_reloads_profile_and_preserves_an_enabled_cli_override() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _, _) = interaction_app();
+        app.project = Project::terminal(dir.path()).unwrap();
         app.settings_path = dir.path().join("settings.json");
         app.agent_override = Some(AgentKind::Claude);
         for (enabled, expected) in [
@@ -10999,20 +11859,26 @@ mod tests {
             }
             .write_to(&app.settings_path)
             .unwrap();
+            app.modal = None;
             app.run_command(IntentCommand::NewSession).unwrap();
-            let Some(Modal::ChooseAgent {
-                choices, selected, ..
-            }) = &app.modal
-            else {
-                panic!("expected agent picker");
-            };
-            assert_eq!(choices[*selected], expected);
-            assert!(
-                choices
-                    .iter()
-                    .copied()
-                    .eq(enabled.iter().copied().chain([AgentKind::Shell]))
-            );
+            if enabled.is_empty() {
+                assert!(app.modal.is_none());
+                assert_eq!(app.focused_session().unwrap().kind, "shell");
+            } else {
+                let Some(Modal::ChooseAgent {
+                    choices, selected, ..
+                }) = &app.modal
+                else {
+                    panic!("expected agent picker");
+                };
+                assert_eq!(choices[*selected], expected);
+                assert!(
+                    choices
+                        .iter()
+                        .copied()
+                        .eq(enabled.iter().copied().chain([AgentKind::Shell]))
+                );
+            }
             app.action(Action::NewTab).unwrap();
             let Some(Modal::NewTab(launcher)) = &app.modal else {
                 panic!("expected new tab");
@@ -11761,6 +12627,7 @@ mod tests {
             })
             .unwrap();
         app.modal = Some(Modal::NewWorktree {
+            pending_paste: None,
             request: app.new_request(),
             input: "typed-branch".into(),
             split: Some(LayoutMode::Vertical),
@@ -11806,6 +12673,7 @@ mod tests {
         let (mut app, queued, _events) = interaction_app();
         let submit = |app: &mut App| {
             app.modal = Some(Modal::NewWorktree {
+                pending_paste: None,
                 request: app.new_request(),
                 input: "existing-branch".into(),
                 split: Some(LayoutMode::Horizontal),
@@ -11928,6 +12796,7 @@ mod tests {
             "hidden shortcuts must not open invisible dialogs"
         );
         app.modal = Some(Modal::NewWorktree {
+            pending_paste: None,
             request: app.new_request(),
             input: "kept".into(),
             split: None,
@@ -12189,6 +13058,42 @@ mod tests {
     fn picker(base: &Path) -> ProjectPicker {
         let (tx, _rx) = mpsc::sync_channel(1);
         ProjectPicker::new(base.to_path_buf(), &tx, 0).unwrap()
+    }
+
+    #[test]
+    fn startup_chooser_waits_for_clipboard_instead_of_starting_a_terminal() {
+        let mut picker = picker(Path::new("/projects"));
+        picker.terminal_path = Some("/launch".into());
+        let (reads, replies) = mpsc::sync_channel(1);
+        let clipboard = clipboard::Clipboard::capture_reads(reads);
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let paste = KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            picker
+                .chooser_key(paste, &clipboard, &tx)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            picker
+                .chooser_key(enter, &clipboard, &tx)
+                .unwrap()
+                .is_none()
+        );
+        let ClipboardTarget::Picker(request) = replies.recv().unwrap() else {
+            panic!()
+        };
+        let pending = picker.pending_paste.take().unwrap();
+        assert!(pending.submit && request == pending.request);
+        assert!(picker.paste("/projects/chosen"));
+        assert!(
+            matches!(picker.chooser_key(enter, &clipboard, &tx).unwrap(),
+            Some(ProjectSelection::Folder(p)) if p == Path::new("/projects/chosen"))
+        );
     }
 
     #[test]

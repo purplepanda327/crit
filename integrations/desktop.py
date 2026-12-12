@@ -458,12 +458,15 @@ class Desktop:
         self.close_dialog = None
         self.indicator_timer = 0
         self.closing = False
+        self.held_launch_keys = set()
         self.window = Gtk.Window(title="Crit")
         self.window.set_name("crit-window")
         self.window.set_default_size(1080, 650)
         self.window.set_size_request(300, 200)
         self.window.connect("delete-event", self.close)
         self.window.connect("key-press-event", self.window_key)
+        self.window.connect("key-release-event", self.release_launch_key)
+        self.window.connect("focus-out-event", lambda *_: self.held_launch_keys.clear())
         self.window.connect("destroy", lambda *_: Gtk.main_quit())
         self.window.connect("map", self.sync_tab_indicators)
         self.window.connect("unmap", self.sync_tab_indicators)
@@ -656,6 +659,10 @@ class Desktop:
         except ProcessLookupError:
             pass  # VTE will deliver child-exited.
 
+    def release_launch_key(self, _window, event):
+        self.held_launch_keys.discard(event.hardware_keycode)
+        return False
+
     def window_key(self, _window, event):
         modifiers = event.state & Gtk.accelerator_get_default_mod_mask()
         control_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
@@ -684,6 +691,16 @@ class Desktop:
         if modifiers == control_shift and key == Gdk.KEY_t and self.new_tab.get_sensitive():
             self.new_tab.clicked()
             return True
+        if modifiers == control_shift and self.model and not self.model["modal"] and not self.model["native_keys"]:
+            code = {Gdk.KEY_n: 110, Gdk.KEY_comma: 44, Gdk.KEY_less: 44,
+                    Gdk.KEY_period: 46, Gdk.KEY_greater: 46}.get(key)
+            if code is not None:
+                # These shortcuts start processes. VTE's escape sequence
+                # would turn each key repeat into a fresh press.
+                if event.hardware_keycode not in self.held_launch_keys:
+                    self.held_launch_keys.add(event.hardware_keycode)
+                    self.term.feed_child(f"\x1b[{code};6u".encode("ascii"))
+                return True
         if modifiers == control_shift and key == Gdk.KEY_v:
             self.term.paste_clipboard()
             return True

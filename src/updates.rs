@@ -1,29 +1,23 @@
 mod codex;
+mod installer;
 mod policy;
 mod watchdog;
 pub(crate) use watchdog::run as watchdog;
 
-use crate::{intent::Agent, settings::Settings};
+use crate::{intent::Agent, restore};
 use anyhow::{Context, Result};
 use semver::Version;
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::{
     env,
     ffi::{CString, OsStr},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::{
-        ffi::OsStrExt,
-        process::{CommandExt, ExitStatusExt},
-    },
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-
-const TOOLS: [Agent; 4] = [Agent::Codex, Agent::OpenCode, Agent::Claude, Agent::Gemini];
 
 /// How long an updater may run, even after Crit has quit. One still running by then has hung, as
 /// `opencode upgrade` has: left waiting in epoll for hours, holding its runtime's memory and waking
@@ -36,6 +30,60 @@ const DIAGNOSTIC_BYTES: u64 = 4096;
 const CHECK_DEADLINE: Duration = Duration::from_secs(15);
 
 const OPENCODE_PACKAGE: &str = "@opencode/cli";
+
+/// Each worker owns a reference while it can still start an installer, even if
+/// the window drops its checks during a probe.
+#[derive(Clone)]
+struct UpdateLease {
+    file: Arc<File>,
+    // Left behind only if this window dies before completing the probe.
+    probe: Option<PathBuf>,
+}
+
+impl UpdateLease {
+    fn install(&self, path: &Path, arguments: &[impl AsRef<OsStr>]) -> Result<UpdateProcess> {
+        // The detached watchdog has no input. Pass the locked file description
+        // as its stdin so the lock survives Crit exiting, without making any
+        // descriptor inheritable by concurrent launches. It gives the installer
+        // /dev/null and drops the lock on exit, including at the deadline.
+        let installer = UpdateProcess::supervised(
+            path,
+            arguments,
+            UPDATE_DEADLINE,
+            STOP_GRACE,
+            self.file.try_clone()?.into(),
+            None,
+        )?;
+        // The detached watchdog now owns this install, even if Crit quits.
+        self.probe_finished();
+        Ok(installer)
+    }
+
+    fn probe_finished(&self) {
+        if let Some(path) = &self.probe {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn native(&self, path: &Path, arguments: &[&str]) -> Result<Check> {
+        let writer = installer::writer(path);
+        let mut process = self.install(path, arguments)?;
+        if writer.is_some() {
+            process.wait()?;
+            Ok(Check::Ready)
+        } else {
+            Ok(Check::Running(process))
+        }
+    }
+
+    #[cfg(test)]
+    fn test() -> Self {
+        Self {
+            file: Arc::new(tempfile::tempfile().unwrap()),
+            probe: None,
+        }
+    }
+}
 
 // A private, automatically removed file captures both streams without pipe
 // backpressure, updater banners, or unbounded in-memory output buffers.
@@ -74,34 +122,51 @@ impl UpdateProcess {
         let Some(path) = locate(program).with_context(|| format!("find {program}"))? else {
             return Ok(None);
         };
-        Self::spawn_at(&path, &[argument], deadline).map(Some)
-    }
-
-    fn spawn_at(path: &Path, arguments: &[impl AsRef<OsStr>], deadline: Duration) -> Result<Self> {
-        Self::supervised(path, arguments, deadline, STOP_GRACE, None)
+        Self::supervised(
+            &path,
+            &[argument],
+            deadline,
+            STOP_GRACE,
+            Stdio::null(),
+            None,
+        )
+        .map(Some)
     }
 
     fn probe(path: &Path, arguments: &[impl AsRef<OsStr>]) -> Result<Self> {
-        Self::supervised(path, arguments, CHECK_DEADLINE, Duration::ZERO, None)
+        Self::supervised(
+            path,
+            arguments,
+            CHECK_DEADLINE,
+            Duration::ZERO,
+            Stdio::null(),
+            None,
+        )
     }
 
     /// A package manager can emit warnings on stderr alongside valid JSON on stdout.
     fn probe_json(path: &Path, arguments: &[&str]) -> Result<serde_json::Value> {
+        let stdout = Self::probe_output(path, arguments)?;
+        serde_json::from_reader(stdout).context("read package metadata")
+    }
+
+    fn probe_output(path: &Path, arguments: &[&str]) -> Result<File> {
         let mut stdout = tempfile::tempfile()?;
         Self::supervised(
             path,
             arguments,
             CHECK_DEADLINE,
             Duration::ZERO,
+            Stdio::null(),
             Some(stdout.try_clone()?),
         )?
         .wait()?;
         anyhow::ensure!(
             stdout.metadata()?.len() <= 1024 * 1024,
-            "package metadata too large"
+            "update probe output too large"
         );
         stdout.rewind()?;
-        serde_json::from_reader(stdout).context("read package metadata")
+        Ok(stdout)
     }
 
     fn supervised(
@@ -109,6 +174,7 @@ impl UpdateProcess {
         arguments: &[impl AsRef<OsStr>],
         deadline: Duration,
         grace: Duration,
+        stdin: Stdio,
         stdout: Option<File>,
     ) -> Result<Self> {
         let context = || {
@@ -122,33 +188,11 @@ impl UpdateProcess {
                     .join(" ")
             )
         };
-        #[cfg(target_os = "linux")]
-        let mut command = if let Some(timeout) = locate("timeout").ok().flatten() {
-            let mut command = Command::new(timeout);
-            if grace.is_zero() {
-                command.arg("--signal=KILL");
-            } else {
-                command.arg(format!("--kill-after={}s", grace.as_secs_f64()));
-            }
-            command.arg(format!("{}s", deadline.as_secs_f64()));
-            command
-        } else {
-            let mut command = Command::new("/proc/self/exe");
-            command.args([
-                "__update-watchdog",
-                &deadline.as_millis().to_string(),
-                &grace.as_millis().to_string(),
-            ]);
-            command
-        };
-        #[cfg(not(target_os = "linux"))]
         let mut command = watchdog::command(deadline, grace, path, arguments)?;
-        #[cfg(target_os = "linux")]
-        command.arg(path).args(arguments);
         let output = tempfile::tempfile().context("capture updater output")?;
         let started = Instant::now();
         let child = command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(match stdout {
                 Some(file) => file,
                 None => output.try_clone()?,
@@ -206,13 +250,8 @@ impl UpdateProcess {
         if status.success() {
             return Ok(());
         }
-        // How `timeout` ends at the deadline: exit status 124 once the updater has stopped or,
-        // when it had to be killed, 137, or SIGKILL itself where `timeout` kills its whole
-        // process group, itself included, as GNU's does. Before the deadline, these statuses are
-        // the updater's own.
-        if self.started.elapsed() >= self.deadline
-            && (matches!(status.code(), Some(124 | 137)) || status.signal() == Some(libc::SIGKILL))
-        {
+        // Before the deadline, status 124 is the updater's own.
+        if self.started.elapsed() >= self.deadline && status.code() == Some(124) {
             return Err(Failure::TimedOut(self.deadline));
         }
         let detail = self
@@ -230,7 +269,6 @@ enum Check {
     Running(UpdateProcess),
     Ready,
     Available(String),
-    Missing,
 }
 
 /// Background release checks and the installers they start. Dropping this never interrupts an
@@ -239,38 +277,120 @@ enum Check {
 pub struct Checks {
     pending: Option<mpsc::Receiver<(&'static str, Result<Check, String>)>>,
     updaters: Vec<(String, Result<UpdateProcess, String>)>,
+    // Independent of workspace ownership. Two simultaneous launches share one pass.
+    lease: Option<Arc<File>>,
 }
 
-/// Checks every owning-window launch, without waiting for either the network or an agent runtime.
-/// Other windows leave the installed tools alone.
-pub fn start(owns_workspace: bool, settings: &Settings) -> Checks {
-    if !owns_workspace || !TOOLS.iter().any(|agent| settings.allows(*agent)) {
-        return Checks::default();
-    }
+type UpdateSender = mpsc::Sender<(&'static str, Result<Check, String>)>;
+
+/// Launcher preferences govern starting chats, not maintaining installed programs.
+pub fn start(project: Option<&Path>) -> Checks {
     let (tx, rx) = mpsc::channel();
     let mut checks = Checks {
         pending: Some(rx),
         ..Checks::default()
     };
-    for agent in TOOLS {
-        if !settings.allows(agent) {
+    // A concurrent installer may temporarily remove the executable it is replacing.
+    let begin = || -> Result<()> {
+        let directory = restore::state_directory()?.join("agent-updates");
+        let file = Arc::new(restore::private_directory(&directory)?);
+        match file.try_lock() {
+            Ok(()) => {
+                if dispatch(&directory, &file, &tx, project, false) {
+                    checks.lease = Some(file);
+                } else {
+                    checks.pending = None;
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                let project = project.map(Path::to_owned);
+                std::thread::Builder::new()
+                    .name("wait-for-agent-updates".into())
+                    .spawn(move || {
+                        // Serialize survivors too. Only the first retries probes
+                        // interrupted by a window closing before installer startup.
+                        if let Err(error) = file.lock() {
+                            let _ = tx.send(("Agent", Err(error.to_string())));
+                        } else {
+                            dispatch(&directory, &file, &tx, project.as_deref(), true);
+                        }
+                    })?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    };
+    if let Err(error) = begin() {
+        checks
+            .updaters
+            .push(("Agent".into(), Err(format!("lock updates: {error:#}"))));
+    }
+    checks
+}
+
+fn dispatch(
+    directory: &Path,
+    file: &Arc<File>,
+    tx: &UpdateSender,
+    project: Option<&Path>,
+    interrupted_only: bool,
+) -> bool {
+    let mut started = false;
+    for agent in Agent::ALL_AGENTS {
+        let (name, program) = (agent.label(), agent.as_str());
+        let probe = directory.join(format!("{program}.pending"));
+        if interrupted_only && !probe.is_file() {
             continue;
         }
-        let (name, program) = (agent.label(), agent.as_str());
-        let tx = tx.clone();
+        let path = match locate(program) {
+            Ok(Some(path))
+                if !path
+                    .parent()
+                    .is_some_and(|dir| dir.ends_with("node_modules/.bin")) =>
+            {
+                path
+            }
+            Ok(_) => {
+                if interrupted_only {
+                    let _ = fs::remove_file(probe);
+                }
+                continue;
+            }
+            Err(error) => {
+                started = true;
+                let _ = tx.send((name, Err(format!("find {program}: {error}"))));
+                continue;
+            }
+        };
+        started = true;
+        // The marker contains no user data. Only a probe interrupted by process
+        // exit should survive the lease, never a failed or running installer.
+        if let Err(error) = File::create_new(&probe)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            let _ = tx.send((name, Err(format!("track update: {error}"))));
+            continue;
+        }
+        let worker = UpdateLease {
+            file: file.clone(),
+            probe: Some(probe.clone()),
+        };
+        let project = project.map(Path::to_owned);
+        let results = tx.clone();
         if let Err(error) = std::thread::Builder::new()
             .name(format!("{program}-update"))
             .spawn(move || {
-                let outcome = check_and_update(agent).map_err(|error| format!("{error:#}"));
-                let _ = tx.send((name, outcome));
+                let outcome = check_and_update(&worker, agent, &path, project.as_deref())
+                    .map_err(|error| format!("{error:#}"));
+                worker.probe_finished();
+                let _ = results.send((name, outcome));
             })
         {
-            checks
-                .updaters
-                .push((name.to_owned(), Err(error.to_string())));
+            let _ = fs::remove_file(&probe);
+            let _ = tx.send((name, Err(error.to_string())));
         }
     }
-    checks
+    started
 }
 
 impl Checks {
@@ -297,6 +417,7 @@ impl Checks {
         Self {
             updaters,
             pending: None,
+            lease: None,
         }
     }
 
@@ -309,7 +430,7 @@ impl Checks {
                     self.updaters.push((name.to_owned(), Ok(process)));
                 }
                 Ok((_, Ok(Check::Available(message)))) => messages.push(message),
-                Ok((_, Ok(Check::Ready | Check::Missing))) => {}
+                Ok((_, Ok(Check::Ready))) => {}
                 Ok((name, Err(error))) => {
                     self.updaters.push((name.to_owned(), Err(error)));
                 }
@@ -337,70 +458,85 @@ impl Checks {
             ));
             false
         });
+        if !self.is_running() {
+            self.lease = None;
+        }
         messages
     }
 }
 
-fn check_and_update(agent: Agent) -> Result<Check> {
-    let program = agent.as_str();
-    let Some(path) = locate(program).with_context(|| format!("find {program}"))? else {
-        return Ok(Check::Missing);
-    };
+fn check_and_update(
+    lease: &UpdateLease,
+    agent: Agent,
+    path: &Path,
+    project: Option<&Path>,
+) -> Result<Check> {
     match agent {
-        Agent::Codex => codex::check(&path),
-        Agent::Claude | Agent::Gemini => policy::check_managed(agent, &path),
-        Agent::OpenCode => check_opencode(&path, policy::opencode()?, release_json),
-        _ => Ok(Check::Ready),
+        // The native updater resolves the configured stable/canary channel.
+        Agent::Omp => lease.native(path, &["update"]),
+        Agent::Codex => codex::check(lease, path),
+        Agent::Claude | Agent::Gemini => policy::check_managed(lease, agent, path, project),
+        Agent::OpenCode => check_opencode(lease, path, policy::opencode()?, release_json),
+        Agent::Shell => Ok(Check::Ready),
     }
 }
 
 fn check_opencode(
+    lease: &UpdateLease,
     path: &Path,
     policy: Option<policy::OpenCode>,
     release: impl Fn(&str) -> Result<serde_json::Value>,
 ) -> Result<Check> {
-    if matches!(
-        policy,
-        Some(policy::OpenCode::Auto | policy::OpenCode::NoNetwork)
-    ) {
+    if policy == Some(policy::OpenCode::NoNetwork) {
         return Ok(Check::Ready);
     }
-    let argument = "upgrade";
     let installed = installed_version(path)?;
     if installed.major != 2 || !installed.pre.is_empty() {
-        if policy.is_some() {
-            return Ok(Check::Ready); // OpenCode checks its own preview channel.
-        }
-        // Custom builds and preview versions do not identify an npm dist-tag. Let the native
-        // updater resolve their channel rather than guessing or moving them to stable.
-        return UpdateProcess::spawn_at(path, &[argument], UPDATE_DEADLINE).map(Check::Running);
-    }
-    let metadata = release("https://registry.npmjs.org/@opencode%2Fcli/latest")?;
-    let published = release_version(&metadata, OPENCODE_PACKAGE)?;
-    if published.major == installed.major && published.cmp_precedence(&installed).is_gt() {
-        // The launcher can be published before its native binary. Do not start an installer
-        // until the exact dependency for this machine is available.
-        let platform_package = platform_package(env::consts::OS, env::consts::ARCH);
-        check_platform_dependency(&metadata, &platform_package)?;
-        let platform = release(&format!(
-            "https://registry.npmjs.org/{}/{published}",
-            platform_package.replace('/', "%2F")
-        ))?;
-        anyhow::ensure!(
-            release_version(&platform, &platform_package)? == published,
-            "OpenCode platform release does not match launcher version {published}"
-        );
         if matches!(
             policy,
             Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
         ) {
-            return Ok(Check::Available(format!(
-                "OpenCode {published} is available (installed {installed}). Run `opencode upgrade {published}` to install it."
-            )));
+            return Ok(Check::Ready);
         }
+        // Custom builds and preview versions do not identify an npm dist-tag. Let the native
+        // updater resolve their channel rather than guessing or moving them to stable.
+        return lease.native(path, &["upgrade"]);
     }
-    update_if_newer(path, argument, &installed, &published)
-        .map(|process| process.map_or(Check::Ready, Check::Running))
+    let metadata = release("https://registry.npmjs.org/@opencode%2Fcli/latest")?;
+    let published = release_version(&metadata, OPENCODE_PACKAGE)?;
+    if !published.pre.is_empty()
+        || published.major != installed.major
+        || !published.cmp_precedence(&installed).is_gt()
+    {
+        return Ok(Check::Ready);
+    }
+    // The launcher can be published before its native binary. Do not start an installer
+    // until the exact dependency for this machine is available.
+    let platform_package = platform_package(env::consts::OS, env::consts::ARCH);
+    check_platform_dependency(&metadata, &platform_package)?;
+    let platform = release(&format!(
+        "https://registry.npmjs.org/{}/{published}",
+        platform_package.replace('/', "%2F")
+    ))?;
+    anyhow::ensure!(
+        release_version(&platform, &platform_package)? == published,
+        "OpenCode platform release does not match launcher version {published}"
+    );
+    if matches!(
+        policy,
+        Some(policy::OpenCode::Notify | policy::OpenCode::Disable)
+    ) {
+        return Ok(Check::Available(format!(
+            "OpenCode {published} is available (installed {installed}). Run `opencode upgrade {published}` to install it."
+        )));
+    }
+    let _writer = installer::writer(path);
+    // Pin the exact release we compared in case the feed changes during installation.
+    lease
+        .install(path, &["upgrade", &published.to_string()])?
+        .wait()?;
+    installer::verify_update(path, &published)?;
+    Ok(Check::Ready)
 }
 
 fn release_version(metadata: &serde_json::Value, package: &str) -> Result<Version> {
@@ -466,10 +602,11 @@ fn installed_version(path: &Path) -> Result<Version> {
 }
 
 fn command_version(path: &Path) -> Result<Version> {
-    let mut process = UpdateProcess::probe(path, &["--version"])?;
-    process.wait().context("read installed version")?;
-    let output = process.diagnostic()?;
-    parse_version(output.strip_prefix("codex-cli ").unwrap_or(&output))
+    let mut output = String::new();
+    UpdateProcess::probe_output(path, &["--version"])?.read_to_string(&mut output)?;
+    let text = output.trim();
+    let text = text.strip_prefix("codex-cli ").unwrap_or(text);
+    parse_version(text.strip_suffix(" (Claude Code)").unwrap_or(text))
 }
 
 fn release_json(url: &str) -> Result<serde_json::Value> {
@@ -491,21 +628,6 @@ fn release_json(url: &str) -> Result<serde_json::Value> {
         .limit(1024 * 1024)
         .read_to_string()?;
     serde_json::from_str(&body).context("read release metadata")
-}
-
-fn update_if_newer(
-    path: &Path,
-    argument: &str,
-    installed: &Version,
-    published: &Version,
-) -> Result<Option<UpdateProcess>> {
-    if published.major != installed.major || !published.cmp_precedence(installed).is_gt() {
-        return Ok(None);
-    }
-    // Pin the version we compared. The native installer still selects its installation method
-    // and registry, but cannot downgrade or cross a major if its feed changes during the check.
-    let target = published.to_string();
-    UpdateProcess::spawn_at(path, &[argument, &target], UPDATE_DEADLINE).map(Some)
 }
 
 /// Where `program` is, found the way spawning it finds it: a path with a slash as it is, a name in
@@ -582,6 +704,218 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn startup_updates_all_installed_agents_once_across_overlapping_launches() {
+        // Run with a private PATH in a child. Never launch an actual installed updater.
+        if let Some(home) = env::var_os("CRIT_TEST_UPDATE_HOME") {
+            assert_eq!(env::var_os("PATH").unwrap(), Path::new(&home).join("bin"));
+            let project = env::var_os("CRIT_TEST_PROJECT").map(PathBuf::from);
+            let mut primary = start(project.as_deref());
+            let mut secondary = start(project.as_deref());
+            assert!(primary.lease.is_some() && secondary.lease.is_none());
+            assert!(secondary.poll().is_empty() && secondary.is_running());
+            assert_eq!(finish(&mut primary), Vec::<String>::new());
+            assert_eq!(finish(&mut secondary), Vec::<String>::new());
+            return;
+        }
+        for entry in ["dist/index.js", "bundle/gemini.js"] {
+            check_installed_agents(entry);
+        }
+    }
+
+    fn check_installed_agents(entry: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        // A package's owning prefix is resolved through symlinks, including TMPDIR.
+        let home = &dir.path().canonicalize().unwrap();
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let script = |path: PathBuf, content: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{content}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        for name in ["omp", "claude"] {
+            if name == "claude" && entry == "bundle/gemini.js" {
+                // This legacy Claude launcher and Gemini share a global npm prefix.
+                let cli = home.join("lib/node_modules/@anthropic-ai/claude-code/cli.js");
+                script(
+                    cli.clone(),
+                    r#"[ "$*" = update ]
+/bin/mkdir "$HOME/npm-writer"
+/bin/sleep 0.1
+echo claude >> "$HOME/calls"
+/bin/rmdir "$HOME/npm-writer""#,
+                );
+                std::os::unix::fs::symlink(cli, bin.join(name)).unwrap();
+                continue;
+            }
+            script(
+                bin.join(name),
+                &format!(
+                    r#"[ "$*" = update ]
+echo {name} >> "$HOME/calls""#
+                ),
+            );
+        }
+        script(
+            bin.join("opencode"),
+            r#"case "$*" in
+  --version) echo 2.0.0-test ;;
+  upgrade) echo opencode >> "$HOME/calls" ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        let codex = home.join("Caskroom/codex/0.1.0/bin/codex");
+        let gemini = home.join("lib/node_modules/@google/gemini-cli");
+        for (name, target) in [("codex", codex), ("gemini", gemini.join(entry))] {
+            script(
+                target.clone(),
+                r#"[ "$*" = --version ]
+echo "startup warning" >&2
+if [ -f "$0.updated" ]; then echo 0.2.0; else echo 0.1.0; fi"#,
+            );
+            std::os::unix::fs::symlink(target, bin.join(name)).unwrap();
+        }
+        fs::write(
+            gemini.join("package.json"),
+            serde_json::json!({"name":"@google/gemini-cli","version":"0.1.0","bin":{"gemini":entry}}).to_string(),
+        )
+        .unwrap();
+        script(
+            bin.join("brew"),
+            r#"case "$*" in
+  'info --json=v2 --cask codex') echo '{"casks":[{"token":"codex","outdated":true,"version":"0.2.0"}]}' ;;
+  'upgrade --cask codex') echo codex >> "$HOME/calls"; : > "$HOME/bin/codex.updated" ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        script(
+            bin.join("npm"),
+            r#"case "$*" in
+  'view @google/gemini-cli@latest version --json') echo '"0.2.0"' ;;
+  "install --global --include=optional --prefix $HOME @google/gemini-cli@0.2.0")
+    /bin/mkdir "$HOME/npm-writer"
+    /bin/sleep 0.1
+    echo gemini >> "$HOME/calls"; : > "$HOME/bin/gemini.updated"
+    /bin/rmdir "$HOME/npm-writer" ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        let mut launch = std::process::Command::new(env::current_exe().unwrap());
+        launch
+            .args([
+                "--exact",
+                "updates::tests::startup_updates_all_installed_agents_once_across_overlapping_launches",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", &bin)
+            .env("CRIT_TEST_UPDATE_HOME", home)
+            .current_dir(home);
+        let result = launch.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        let mut agents: Vec<_> = calls.lines().collect();
+        agents.sort_unstable();
+        assert_eq!(agents, ["claude", "codex", "gemini", "omp", "opencode"]);
+
+        // A different --repo can opt out of the caller's automatic updates.
+        let project = home.join("target");
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::create_dir_all(project.join(".gemini")).unwrap();
+        fs::write(
+            project.join(".claude/settings.local.json"),
+            r#"{"env":{"DISABLE_AUTOUPDATER":"1"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.join(".gemini/settings.json"),
+            r#"{"general":{"enableAutoUpdate":false,"enableAutoUpdateNotification":false}}"#,
+        )
+        .unwrap();
+        fs::remove_file(home.join("calls")).unwrap();
+        let result = launch.env("CRIT_TEST_PROJECT", project).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        let mut agents: Vec<_> = calls.lines().collect();
+        agents.sort_unstable();
+        assert_eq!(agents, ["omp", "opencode"]);
+        launch.env_remove("CRIT_TEST_PROJECT");
+
+        // Provider settings still apply. Codex now reports the current version.
+        fs::create_dir(home.join(".gemini")).unwrap();
+        fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"general":{"enableAutoUpdate":false,"enableAutoUpdateNotification":false}}"#,
+        )
+        .unwrap();
+        fs::remove_file(home.join("calls")).unwrap();
+        let result = launch
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("DISABLE_UPDATES", "true")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read_to_string(home.join("calls")).unwrap(), "omp\n");
+    }
+
+    #[test]
+    fn empty_path_skips_workers_but_still_waits_for_an_active_install() {
+        if let Some(home) = env::var_os("CRIT_TEST_EMPTY_PATH") {
+            assert_eq!(env::var_os("PATH").unwrap(), home);
+            let home = Path::new(&home);
+            let idle = start(None);
+            assert!(!idle.is_running() && idle.lease.is_none());
+
+            // A worker can still start an installer after its window has gone.
+            // Simulate an executable being replaced while its probe is running.
+            let path = home.join("opencode");
+            fs::write(
+                &path,
+                r#"#!/bin/sh
+set -eu
+case "$*" in
+  --version)
+    : > "$HOME/probing"
+    while [ ! -e "$HOME/go" ]; do /bin/sleep 0.01; done
+    echo 2.0.0-test ;;
+  upgrade) : > "$HOME/updated" ;;
+  *) exit 2 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let first = start(None);
+            wait_for(&home.join("probing"));
+            drop(first);
+            fs::rename(&path, home.join("hidden")).unwrap();
+            let mut waiting = start(None);
+            assert!(waiting.poll().is_empty() && waiting.is_running());
+            fs::rename(home.join("hidden"), &path).unwrap();
+            fs::write(home.join("go"), "").unwrap();
+            assert!(finish(&mut waiting).is_empty());
+            assert!(home.join("updated").is_file());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "updates::tests::empty_path_skips_workers_but_still_waits_for_an_active_install",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .env("CRIT_TEST_EMPTY_PATH", dir.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
     }
 
     #[test]
@@ -732,7 +1066,7 @@ exit 9"#,
 
     #[test]
     fn ending_like_a_timeout_before_the_deadline_is_a_plain_failure() {
-        // `timeout` passes the updater's exit status on, and dies of the signal that killed it.
+        // The watchdog passes on the updater's exit status or terminating signal.
         let directory = tempfile::tempdir().unwrap();
         let exiting = directory.path().join("exiting.sh");
         fs::write(&exiting, "exit 124").unwrap();
@@ -761,73 +1095,63 @@ exit 9"#,
         let binary = dir.path().join("opencode");
         fs::write(
             &binary,
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.4.2; else : > \"$0.upgraded\"; fi\n",
+            r#"#!/bin/sh
+case "$*" in
+  --version) if [ -f "$0.upgraded" ]; then echo 2.4.3; else echo 2.4.2; fi ;;
+  "upgrade 2.4.3") : > "$0.upgraded" ;;
+  *) exit 1 ;;
+esac
+"#,
         )
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         let platform = platform_package(env::consts::OS, env::consts::ARCH);
         let requests = std::cell::RefCell::new(Vec::new());
-        let result = check_opencode(&binary, mode, |url| {
+        let release = |url: &str| {
             requests.borrow_mut().push(url.to_owned());
             Ok(if url.ends_with("/latest") {
                 serde_json::json!({"name":OPENCODE_PACKAGE, "version":"2.4.3","optionalDependencies":{&platform:"2.4.3"}})
             } else {
                 serde_json::json!({"name":platform,"version":"2.4.3"})
             })
-        }).unwrap();
+        };
+        let lease = UpdateLease::test();
+        let result = check_opencode(&lease, &binary, mode, release).unwrap();
         assert!(matches!(result, Check::Available(s) if s.contains("opencode upgrade 2.4.3")));
-        assert_eq!(requests.into_inner().len(), 2);
+        assert_eq!(requests.borrow().len(), 2);
         assert!(!binary.with_extension("upgraded").exists());
-        for policy in [policy::OpenCode::NoNetwork, policy::OpenCode::Auto] {
-            assert!(matches!(
-                check_opencode(&binary, Some(policy), |_| panic!(
-                    "unexpected network request"
-                ))
-                .unwrap(),
-                Check::Ready
-            ));
-        }
+        check_opencode(&lease, &binary, Some(policy::OpenCode::NoNetwork), |_| {
+            panic!("unexpected network request")
+        })
+        .unwrap();
+        check_opencode(&lease, &binary, Some(policy::OpenCode::Auto), release).unwrap();
+        assert!(binary.with_extension("upgraded").exists());
     }
 
     #[test]
-    fn current_newer_installed_or_other_major_never_starts_an_upgrade() {
+    fn stable_opencode_only_offers_and_installs_newer_stable_releases_in_its_major() {
         let directory = tempfile::tempdir().unwrap();
         let updater = directory.path().join("updater");
         fs::write(
             &updater,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.installed\"\n",
+            r#"#!/bin/sh
+if [ "$*" = --version ]; then echo 2.2.0+local; else : > "$0.installed"; fi
+"#,
         )
         .unwrap();
         fs::set_permissions(&updater, fs::Permissions::from_mode(0o755)).unwrap();
-        let installed = Version::parse("2.2.0+local").unwrap();
-        for candidate in ["2.2.0", "2.2.0+rebuilt", "2.1.9", "3.0.0"] {
-            assert!(
-                update_if_newer(
-                    &updater,
-                    "upgrade",
-                    &installed,
-                    &Version::parse(candidate).unwrap()
-                )
-                .unwrap()
-                .is_none(),
-                "{candidate}"
-            );
+        let lease = UpdateLease::test();
+        for candidate in ["2.2.0", "2.2.0+rebuilt", "2.1.9", "3.0.0", "2.3.0-rc.1"] {
+            for mode in [policy::OpenCode::Auto, policy::OpenCode::Notify] {
+                let result = check_opencode(&lease, &updater, Some(mode), |url| {
+                    assert!(url.ends_with("/latest"));
+                    Ok(serde_json::json!({"name": OPENCODE_PACKAGE, "version": candidate}))
+                })
+                .unwrap();
+                assert!(matches!(result, Check::Ready), "{candidate} {mode:?}");
+            }
         }
         assert!(!updater.with_extension("installed").exists());
-
-        let mut upgrade = update_if_newer(
-            &updater,
-            "upgrade",
-            &installed,
-            &Version::parse("2.2.1").unwrap(),
-        )
-        .unwrap()
-        .unwrap();
-        upgrade.wait().unwrap();
-        assert_eq!(
-            fs::read(updater.with_extension("installed")).unwrap(),
-            b"upgrade\n2.2.1\n"
-        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
@@ -97,6 +98,22 @@ impl Listener {
         })
     }
 
+    /// Before run registers SIGCHLD, the only writer is a detach request.
+    pub(super) fn wait_for_detach(&self, timeout: Duration) -> io::Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: self.receiver.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as i32) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(fd.revents & libc::POLLIN != 0)
+    }
+
     pub(super) fn run(mut self, cmd: &mut Command) -> Result<()> {
         let wake = OpenOptions::new()
             .write(true)
@@ -138,4 +155,17 @@ impl Listener {
             }
         }
     }
+}
+
+#[test]
+fn detach_can_wake_a_reconnecting_viewer_before_the_client_starts() {
+    let state = tempfile::tempdir().unwrap();
+    let listener = Listener::new(state.path()).unwrap();
+    assert!(!listener.wait_for_detach(Duration::ZERO).unwrap());
+    let path = state.path().to_owned();
+    let waiter = std::thread::spawn(move || detach(&path).unwrap());
+    assert!(listener.wait_for_detach(Duration::from_secs(3)).unwrap());
+    drop(listener);
+    assert!(waiter.join().unwrap());
+    assert!(!active(state.path()).unwrap());
 }

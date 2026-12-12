@@ -100,8 +100,8 @@ def main() -> None:
             "j=$((j+1)); done; i=$((i+1)); done"
         )
         run('i=0; while [ $i -lt 400 ]; do echo "日本語 $i 😀 café"; i=$((i+1)); done')
-        # A side-by-side split, focus moves between its panes, the worktree pane on and off.
-        for keys in (b"\x1b[44;6u", b"\x1b[B\r", b"\x1b[91;6u", b"\x1b[93;6u", b"\x1bOQ", b"\x1bOQ"):
+        # Open a shell beside the first, switch focus and toggle the jobs panel.
+        for keys in (b"\x1b[44;6u", b"\x1b[91;6u", b"\x1b[93;6u", b"\x1bOQ", b"\x1b"):
             os.write(fd, keys)
             pump(0.6)
         run(f"cat {shlex.quote(str(replay))}")

@@ -1995,8 +1995,7 @@ done
     // Two live panes in one real viewer: the split gutters leave 88 of its
     // 180 columns for the chat. The host keeps its 184-column PTY.
     viewer.resize_to(30, 180);
-    viewer.drive(b"\x1b[44;6u", "Split terminal");
-    viewer.drive(b"\x1b[B\r", "LOCAL_SHELL>");
+    viewer.drive(b"\x1b[44;6u", "LOCAL_SHELL>");
     viewer.wait_for_frame(
         b"",
         "split chat footer and separate shell",

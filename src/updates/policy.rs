@@ -1,6 +1,7 @@
-#[cfg(target_os = "linux")]
 use super::locate;
-use super::{Check, UpdateProcess, release_json, release_version};
+use super::{
+    Check, UpdateLease, UpdateProcess, installer, package_version, release_json, release_version,
+};
 use crate::intent::Agent;
 use anyhow::{Context, Result};
 use semver::Version;
@@ -84,63 +85,77 @@ pub(super) fn opencode_in(dir: &Path) -> Result<Option<OpenCode>> {
     Ok(None)
 }
 
-// Native/npm Claude and the Gemini CLI package already own their update checks.
-// Only inspect distributions that don't offer a usable built-in updater. Leave
-// development checkouts, wrappers and ephemeral package runners to their owner.
-pub(super) fn check_managed(agent: Agent, path: &Path) -> Result<Check> {
+const GEMINI: &str = "@google/gemini-cli";
+
+pub(super) fn check_managed(
+    lease: &UpdateLease,
+    agent: Agent,
+    path: &Path,
+    project: Option<&Path>,
+) -> Result<Check> {
     let binary = path.canonicalize()?;
-    let brew_name = binary.ancestors().find_map(|dir| {
-        let parent = dir.parent()?.file_name()?.to_str()?;
-        let name = dir.file_name()?.to_str()?;
-        match (agent, parent, name) {
-            (Agent::Claude, "Caskroom", "claude-code" | "claude-code@latest")
-            | (Agent::Gemini, "Cellar", "gemini-cli") => Some(name),
-            _ => None,
-        }
-    });
-    #[cfg(target_os = "linux")]
-    let system =
-        path.parent() == Some(Path::new("/usr/bin")) || path.parent() == Some(Path::new("/bin"));
-    #[cfg(not(target_os = "linux"))]
-    let system = false;
-    let standalone = agent == Agent::Gemini && executable_image(&binary);
-    if brew_name.is_none() && !system && !standalone {
+    if binary.starts_with("/nix/store") {
         return Ok(Check::Ready);
     }
-    if agent == Agent::Claude {
-        let (disabled, brew_updates) = claude_policy()?;
-        if disabled || (brew_name.is_some() && brew_updates) {
-            return Ok(Check::Ready);
-        }
-    } else if !gemini_notifications()? {
+    let (install, notify) = if agent == Agent::Claude {
+        let enabled = claude_updates(project)?;
+        (enabled, enabled)
+    } else {
+        gemini_policy(project)?
+    };
+    if !install && !notify {
         return Ok(Check::Ready);
     }
-    if let Some(name) = brew_name {
-        let kind = if agent == Agent::Claude {
-            "cask"
-        } else {
-            "formula"
-        };
-        let info = release_json(&format!("https://formulae.brew.sh/api/{kind}/{name}.json"))?;
-        let version = if kind == "cask" {
-            &info["version"]
-        } else {
-            &info["versions"]["stable"]
-        };
-        let latest = Version::parse(
-            version
-                .as_str()
-                .context("missing Homebrew release version")?,
-        )?;
-        return compare(agent, path, &latest, &format!("brew upgrade {name}"));
-    }
+
     #[cfg(target_os = "linux")]
-    if system && let Some(check) = system_package(agent, path, locate)? {
+    if matches!(path.parent(), Some(dir) if dir == Path::new("/usr/bin") || dir == Path::new("/bin"))
+        && let Some(check) = system_package(agent, path, locate)?
+    {
+        return Ok(if notify { check } else { Check::Ready });
+    }
+    let packages: &[&str] = if agent == Agent::Claude {
+        &["claude-code", "claude-code@latest"]
+    } else {
+        &["gemini-cli"]
+    };
+    if let Some(check) = installer::brew(lease, path, packages, install)? {
         return Ok(check);
     }
-    if standalone && !binary.starts_with("/nix/store") {
+    if agent == Agent::Claude {
+        // Native and legacy npm installs know their own release channel and pins.
+        return lease.native(path, &["update"]);
+    }
+    if let Some(prefix) = installer::npm_prefix(path, "@google/gemini-cli/dist/index.js")
+        .or_else(|| installer::npm_prefix(path, "@google/gemini-cli/bundle/gemini.js"))
+        && let Some(installed) = package_version(path, GEMINI, "gemini")
+    {
+        if !installed.pre.is_empty() {
+            return Ok(Check::Ready);
+        }
+        // Use the configured registry, even for a non-default npm prefix.
+        let npm = locate("npm")?.context("npm is required to update Gemini CLI")?;
+        let metadata = UpdateProcess::probe_json(
+            &npm,
+            &["view", "@google/gemini-cli@latest", "version", "--json"],
+        )?;
+        let latest = Version::parse(
+            metadata
+                .as_str()
+                .context("missing Gemini release version")?,
+        )?;
+        if latest.pre.is_empty() && latest.cmp_precedence(&installed).is_gt() {
+            if install {
+                installer::npm_install(lease, path, GEMINI, &prefix, &latest)?;
+            } else if notify {
+                return Ok(Check::Available(format!(
+                    "Gemini CLI {latest} is available (installed {installed}). Run `npm install -g @google/gemini-cli@{latest}` to install it."
+                )));
+            }
+        }
+    } else if notify && executable_image(&binary) {
+        // A standalone Gemini binary has no in-place updater.
         let info = release_json("https://registry.npmjs.org/@google%2Fgemini-cli/latest")?;
-        let latest = release_version(&info, "@google/gemini-cli")?;
+        let latest = release_version(&info, GEMINI)?;
         return compare(
             agent,
             path,
@@ -173,11 +188,11 @@ fn native_image_magic(header: [u8; 4]) -> bool {
     )
 }
 
-fn claude_policy() -> Result<(bool, bool)> {
+fn claude_updates(project: Option<&Path>) -> Result<bool> {
     let names = [
         "DISABLE_AUTOUPDATER",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-        "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE",
+        "DISABLE_UPDATES",
     ];
     let mut values = names.map(|name| env::var(name).is_ok_and(|s| enabled(&s)));
     let user =
@@ -186,9 +201,14 @@ fn claude_policy() -> Result<(bool, bool)> {
     if let Some(dir) = user {
         files.push(dir.join("settings.json"));
     }
-    if let Ok(cwd) = env::current_dir() {
-        files.push(cwd.join(".claude/settings.json"));
-        files.push(cwd.join(".claude/settings.local.json"));
+    let cwd = env::current_dir().ok();
+    for dir in cwd
+        .as_deref()
+        .into_iter()
+        .chain(project.filter(|p| Some(*p) != cwd.as_deref()))
+    {
+        files.push(dir.join(".claude/settings.json"));
+        files.push(dir.join(".claude/settings.local.json"));
     }
     for path in files {
         if let Some(settings) = config(&path)? {
@@ -197,11 +217,12 @@ fn claude_policy() -> Result<(bool, bool)> {
             }
         }
     }
-    Ok((values[0] || values[1], values[2]))
+    Ok(!values.into_iter().any(|flag| flag))
 }
 
-fn gemini_notifications() -> Result<bool> {
-    let mut enabled = true;
+fn gemini_policy(project: Option<&Path>) -> Result<(bool, bool)> {
+    let mut install = true;
+    let mut notify = true;
     let mut files = vec![
         env_path("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
             .unwrap_or_else(|| Path::new(GEMINI_SYSTEM_DIR).join("system-defaults.json")),
@@ -209,7 +230,8 @@ fn gemini_notifications() -> Result<bool> {
     if let Some(home) = env_path("GEMINI_CLI_HOME").or_else(|| env_path("HOME")) {
         files.push(home.join(".gemini/settings.json"));
     }
-    if let Ok(cwd) = env::current_dir() {
+    let cwd = env::current_dir().ok();
+    if let Some(cwd) = &cwd {
         files.push(cwd.join(".gemini/settings.json"));
     }
     files.push(
@@ -217,13 +239,25 @@ fn gemini_notifications() -> Result<bool> {
             .unwrap_or_else(|| Path::new(GEMINI_SYSTEM_DIR).join("settings.json")),
     );
     for file in files {
-        if let Some(flag) =
-            config(&file)?.and_then(|v| v["general"]["enableAutoUpdateNotification"].as_bool())
-        {
-            enabled = flag;
+        if let Some(settings) = config(&file)? {
+            let general = &settings["general"];
+            install = general["enableAutoUpdate"].as_bool().unwrap_or(install);
+            notify = general["enableAutoUpdateNotification"]
+                .as_bool()
+                .unwrap_or(notify);
         }
     }
-    Ok(enabled)
+    // An explicit --repo can further restrict the policies of the calling environment.
+    if let Some(dir) = project.filter(|p| Some(*p) != cwd.as_deref())
+        && let Some(settings) = config(&dir.join(".gemini/settings.json"))?
+    {
+        let general = &settings["general"];
+        install &= general["enableAutoUpdate"].as_bool().unwrap_or(true);
+        notify &= general["enableAutoUpdateNotification"]
+            .as_bool()
+            .unwrap_or(true);
+    }
+    Ok((install, notify))
 }
 
 fn read_command(path: &Path, args: &[&str]) -> Result<String> {

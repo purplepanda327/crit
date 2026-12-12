@@ -172,6 +172,33 @@ fn workbox_enrollment_is_explicit_and_saved_activity_is_canonical() {
 }
 
 #[test]
+fn reordering_mixed_jobs_skips_classification_but_marking_work_does_not() {
+    let (_temp, dirs) = dirs();
+    init(&dirs, false);
+    let mut runtime = Runtime::start(&dirs.config, &dirs.state, true, || {})
+        .unwrap()
+        .unwrap();
+    let first = published(CALLER, false);
+    let second = published(OTHER, false);
+    runtime
+        .publish(vec![first.clone(), second.clone()])
+        .unwrap();
+    // An unreadable classification file makes an accidental reread observable.
+    let marks = dirs.root.join("work-jobs.json");
+    fs::write(&marks, "invalid").unwrap();
+    runtime
+        .publish(vec![second.clone(), first.clone()])
+        .unwrap();
+    assert!(runtime.publish(vec![first.clone(), first.clone()]).is_err());
+    let work = published(CALLER, true);
+    assert!(runtime.publish(vec![second.clone(), work.clone()]).is_err());
+    fs::remove_file(marks).unwrap();
+    runtime.publish(vec![second.clone(), work.clone()]).unwrap();
+    runtime.publish(vec![first, second.clone()]).unwrap();
+    assert_eq!(dirs.saved_activity().unwrap(), [work, second]);
+}
+
+#[test]
 fn windows_share_only_their_profiles_inventory_and_route_requests_to_the_owner() {
     let (temp, dirs) = dirs();
     init(&dirs, false);

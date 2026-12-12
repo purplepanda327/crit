@@ -47,8 +47,11 @@ pub struct NewTabPicker {
     /// The paired devices that can host this project.
     pub hosts: Vec<link::Host>,
     pub(crate) pointer: NewTabPointer,
+    pub(super) pending_paste: Option<PickerPaste>,
     explicit_program: bool,
     base: PathBuf,
+    project_root: PathBuf,
+    folder_request: u64,
     repository: Option<worktree::Repository>,
     origin: String,
     /// The project's main checkout, by which paired devices know the project.
@@ -103,7 +106,10 @@ impl NewTabPicker {
             opening: None,
             error: None,
             pointer: Default::default(),
+            pending_paste: None,
             explicit_program: false,
+            project_root: app.settings.project_root(&base),
+            folder_request: app.new_request(),
             base,
             repository,
             origin: app.focused().tree.id.clone(),
@@ -112,6 +118,12 @@ impl NewTabPicker {
 
     pub fn select_program(&mut self, index: usize) {
         if self.opening.is_none() && index < self.programs.len() && index != self.program {
+            if let NewTabStep::Folder(picker) = &mut self.step {
+                picker.submit_after_search = false;
+            }
+            if let Some(paste) = &mut self.pending_paste {
+                paste.submit = false;
+            }
             self.program = index;
             self.explicit_program = true;
             self.error = None;
@@ -124,28 +136,56 @@ impl NewTabPicker {
             return None;
         }
         match &self.step {
+            NewTabStep::Destinations => Some(self.folder_request),
             NewTabStep::Branch { request, .. } => Some(*request),
             NewTabStep::Folder(picker) => Some(picker.request),
             _ => None,
         }
     }
 
-    pub(super) fn paste(&mut self, text: &str) {
+    fn browse_folders(&mut self, jobs: &SyncSender<Job>) -> Result<()> {
+        let folder = ProjectPicker::new(self.project_root.clone(), jobs, self.folder_request)?;
+        self.selected = self
+            .destinations
+            .iter()
+            .position(|d| *d == NewTabDestination::Folder)
+            .expect("every launcher has a folder destination");
+        self.step = NewTabStep::Folder(Box::new(folder));
+        self.pointer.invalidate();
+        Ok(())
+    }
+
+    pub(super) fn paste(&mut self, text: &str, jobs: &SyncSender<Job>) -> Result<bool> {
+        self.pending_paste = None;
         if self.opening.is_some() {
-            return;
+            return Ok(false);
         }
-        match &mut self.step {
+        if matches!(self.step, NewTabStep::Destinations) && !text.trim().is_empty() {
+            self.browse_folders(jobs)?;
+        }
+        let inserted = match &mut self.step {
             NewTabStep::Folder(picker) => picker.paste(text),
-            NewTabStep::Branch { input, .. } => paste_input(input, text, 256),
-            _ => return,
-        }
+            NewTabStep::Branch { input, .. } => {
+                let previous = input.len();
+                paste_input(input, text, 256);
+                !input[previous..].trim().is_empty()
+            }
+            _ => return Ok(false),
+        };
         self.pointer.invalidate();
         self.error = None;
+        Ok(inserted)
+    }
+
+    pub(super) fn explicit_choice(&self) -> Option<AgentKind> {
+        self.explicit_program.then_some(self.programs[self.program])
     }
 
     fn open_path(&mut self, app: &mut App, path: PathBuf, fresh_tab: bool) -> Result<()> {
         let request = app.new_request();
-        app.queue_open_path(request, path, Some(self.programs[self.program]), fresh_tab)?;
+        // Reopening a folder with the default program should return to the live
+        // session, just like choosing the same checkout in the worktree list.
+        app.queue_open_path(request, path, self.explicit_choice(), fresh_tab)?;
         self.opening = Some(request);
         self.pointer.invalidate();
         Ok(())
@@ -168,6 +208,14 @@ impl NewTabPicker {
             };
             self.select_program((self.program + offset) % count);
             return Ok(Outcome::Stay);
+        }
+        if matches!(self.step, NewTabStep::Destinations)
+            && let KeyCode::Char(c) = key.code
+            && !c.is_control()
+            && !c.is_whitespace()
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            self.browse_folders(&app.jobs)?;
         }
         match &mut self.step {
             NewTabStep::Destinations => {
@@ -202,12 +250,7 @@ impl NewTabPicker {
                             self.open_path(app, project_path("~", &self.base)?, true)?;
                         }
                         NewTabDestination::Folder => {
-                            let request = app.new_request();
-                            self.step = NewTabStep::Folder(Box::new(ProjectPicker::new(
-                                app.settings.project_root(&self.base),
-                                &app.jobs,
-                                request,
-                            )?));
+                            self.browse_folders(&app.jobs)?;
                         }
                         NewTabDestination::NewWorktree => {
                             self.step = NewTabStep::Branch {
@@ -281,14 +324,12 @@ impl NewTabPicker {
                         ),
                         "The original workspace closed or moved. Reopen New tab in the desired checkout."
                     );
-                    app.accept_agent(
-                        AgentTarget::NewWorktree {
-                            repository,
-                            branch: branch.to_owned(),
-                            split: None,
-                        },
-                        self.programs[self.program],
-                    )?;
+                    let program = if self.explicit_program {
+                        self.programs[self.program]
+                    } else {
+                        app.local_default_agent()
+                    };
+                    app.queue_worktree(&repository, branch, None, program)?;
                     self.pointer.invalidate();
                     return Ok(Outcome::Creating);
                 } else {
@@ -313,15 +354,7 @@ impl NewTabPicker {
                         .as_ref()
                         .context("Open a Git project first")?
                         .common_dir;
-                    let opened = project_slots(&app.project, &app.saved_projects)
-                        .find(|(_, p)| p.common_dir() == Some(project.as_path()))
-                        .is_some_and(|(_, p)| {
-                            p.workspaces
-                                .iter()
-                                .any(|ws| ws.tree.id == tree.id && !ws.sessions.is_empty())
-                        });
-                    let program =
-                        (self.explicit_program || !opened).then_some(self.programs[self.program]);
+                    let program = self.explicit_program.then_some(self.programs[self.program]);
                     app.open_checkout(project, tree, program)?;
                     return Ok(Outcome::Opened);
                 }
@@ -352,6 +385,7 @@ impl App {
                     return;
                 }
                 picker.step = NewTabStep::Destinations;
+                picker.folder_request = self.new_request();
             }
             self.modal = Some(Modal::NewTab(picker));
             return;

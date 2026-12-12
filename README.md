@@ -20,13 +20,19 @@ When testing local edits, run `CRIT_NO_SELF_UPDATE=1 cargo run -- --repo .` to o
 
 In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
 
+Each workspace launch or reconnect checks all five agent CLIs on `PATH`, including those disabled in the profile. Crit waits for updates before starting or restoring panes. Overlapping launches share the check. Existing chats keep running. Crit skips missing tools and project-local npm commands, respects provider update restrictions and Homebrew pins, and reports upgrades that need manual installation. See `crit --help` for details by installer.
+
 Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.
 
 Crit starts and resumes all five coding agents in YOLO mode. OMP gets `--auto-approve`, OpenCode gets `--auto`, Claude Code skips permission prompts, and Gemini automatically approves tool calls. Codex skips approvals and disables its own sandbox. The same defaults apply when you open an enabled agent’s standard chat interface by name in a Crit shell. An explicit permission flag takes precedence. OpenCode honors explicit deny rules, and a custom remote Codex server controls its own permissions.
 
 To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Ghostty on macOS, run `crit setup ghostty` once. In a Ghostty tab, plain `crit` takes over that tab’s shortcuts. **⌘T** or **Ctrl+Shift+T** opens a Crit tab, **Ctrl+Tab** switches tabs, and **⌘W** opens Crit’s close confirmation. **F12** returns shortcuts to Ghostty and toggles them back. Quitting Crit restores the previous bindings. **⌘C**, **⌘V**, and font-size shortcuts keep their Ghostty behavior. If macOS prompts to control Ghostty, allow it to activate the tab’s key table. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
 
+If you installed the terminal bindings before this release, rerun `crit setup ghostty` or `crit setup kitty` and reload the terminal configuration to pick up the new session shortcut.
+
 ## Open and manage sessions
+
+Plain `crit` restores your workspace. With nothing saved, it starts your default program in the current Git checkout, or a shell if the program is missing or you’re outside Git. Use `crit --fresh` to choose a different starting folder for a new saved workspace.
 
 New agent panes use background CPU priority. They can use spare cores and yield when other programs need CPU time. The OS allocates memory on demand. Managed Compose checks use only the resource limits a project specifies.
 
@@ -36,7 +42,9 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 
 | Action | How |
 | --- | --- |
-| Open a tab | Press **Ctrl+Shift+T**. Use **↑/↓** for the destination and **←/→** for the program, then **Enter**. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. Choose a named device to pick the host yourself. |
+| Start another session here | **Ctrl+Shift+N** (**⌘N** in Ghostty) uses the default program. To choose a program, use **New agent / shell session** in the command palette. |
+| Open a tab | Press **Ctrl+Shift+T**, type or paste a project name or path, then press **Enter**. An open checkout returns to its existing session. **↑/↓** browses destinations and **←/→** changes the program. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. |
+| Split the terminal | **Ctrl+Shift+,** opens a shell beside the focused session. **Ctrl+Shift+.** opens one below. Switch direction to keep both panes or repeat the shortcut for full width. To split into a new worktree, use **Split** in the command palette. |
 | See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. See [Linked environments](docs/linked-instances-handoff.md). |
 | Move a chat between devices | Press **F2** for all reported jobs. Click a device name or use **←/→** to filter. Choose a job with **↑/↓** and **Enter**. A local chat offers destinations. A remote chat offers to move here. |
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |

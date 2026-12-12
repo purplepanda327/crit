@@ -233,8 +233,12 @@ impl Rex {
             "TMPDIR",
             "CODEX_HOME",
             "CODEX_SQLITE_HOME",
+            "PI_CODING_AGENT_DIR",
+            "PI_CONFIG_FILES",
             "CLAUDE_CONFIG_DIR",
             "GEMINI_CLI_HOME",
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
             "CRIT_NO_SELF_UPDATE",
         ] {
             match std::env::var_os(key) {
@@ -247,6 +251,19 @@ impl Rex {
                 None => {
                     cmd.args(["-u", key]);
                 }
+            }
+        }
+        // A long-running Rex server may predate the caller's updater opt-outs.
+        for key in [
+            "DISABLE_AUTOUPDATER",
+            "DISABLE_UPDATES",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+        ] {
+            if std::env::var(key)
+                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            {
+                assignments.push(format!("{key}=1").into());
             }
         }
         cmd.args(assignments).args(super::frontend_args(args)?);
@@ -330,6 +347,7 @@ impl Rex {
         {
             return Ok(false);
         }
+        let reconnecting = block.is_some();
         let target = match (id, block) {
             (Some(id), Some(block)) => Target {
                 session_id: id.to_owned(),
@@ -362,6 +380,9 @@ impl Rex {
         client.args(["--session", &target.session_id, "--block", &target.block_id]);
         let listener = viewer::Listener::new(state)?;
         drop(profile);
+        if reconnecting && !super::on_reconnect(Some(&listener))? {
+            return Ok(true);
+        }
         listener.run(&mut client)?;
         Ok(true)
     }

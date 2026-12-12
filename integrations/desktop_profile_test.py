@@ -168,6 +168,25 @@ class TabAnimationTest(unittest.TestCase):
 
 
 class NativeToolbarTest(unittest.TestCase):
+    def test_holding_launch_keys_starts_only_one_session_per_press(self):
+        ui = object.__new__(desktop.Desktop)
+        ui.palette, ui.term, ui.held_launch_keys = None, Mock(), set()
+        ui.model = {"modal": False, "native_keys": False, "finding": False}
+        control_shift = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        for key, code in [(Gdk.KEY_N, 110), (Gdk.KEY_less, 44), (Gdk.KEY_greater, 46)]:
+            event = SimpleNamespace(state=control_shift, keyval=key, hardware_keycode=code)
+            ui.term.feed_child.reset_mock()
+            self.assertTrue(ui.window_key(None, event))
+            self.assertTrue(ui.window_key(None, event))
+            ui.term.feed_child.assert_called_once_with(f"\x1b[{code};6u".encode("ascii"))
+            ui.release_launch_key(None, event)
+            self.assertTrue(ui.window_key(None, event))
+            self.assertEqual(ui.term.feed_child.call_count, 2)
+            ui.release_launch_key(None, event)
+        ui.model["native_keys"] = True
+        self.assertFalse(ui.window_key(None, event))
+        self.assertEqual(ui.term.feed_child.call_count, 2)
+
     @patch("desktop.button")
     def test_overflow_destination_cannot_change_under_a_pressed_button(self, make_button):
         ui = object.__new__(desktop.Desktop)

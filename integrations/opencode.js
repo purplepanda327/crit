@@ -4,6 +4,10 @@ import { Plugin } from "@opencode/plugin";
 import { createReporter } from "./reporter.js";
 import { createCheckClient, CHECK_INSTRUCTIONS, CHECK_DESCRIPTION } from "./checks.js";
 
+function validID(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function ownsLocalLifecycle() {
   const args = process.argv.slice(2);
   const separator = args.indexOf("--");
@@ -75,6 +79,11 @@ export default Plugin.define({
     let error;
     const parents = new Map();
     const blockers = new Map();
+    function switchSession() {
+      epoch += 1;
+      running.clear();
+      for (const [key, request] of blockers) if (request.sessionID !== "global") blockers.delete(key);
+    }
     const running = new Set();
     let epoch = 0;
     function root(id) {
@@ -88,7 +97,8 @@ export default Plugin.define({
     function publish() {
       if (!reporter) return;
       const generation = epoch;
-      const request = selected && [...blockers.values()].find((request) => root(request.sessionID) === selected);
+      const request = selected && [...blockers.values()].find((request) =>
+        request.sessionID === "global" || root(request.sessionID) === selected);
       const working = selected && [...running].some((id) => root(id) === selected);
       return reporter.report(request ? "blocked" : error ? "blocked" : working ? "working" : state,
         request ? request.title || request.message || request.action || "Waiting for user input" : error,
@@ -101,41 +111,74 @@ export default Plugin.define({
       if (session.parentID) { if (reporter) parents.set(sessionID, session.parentID); return; }
       if (checks) await selectCheckSession(sessionID, session, checks.finishLifecycle);
       if (!reporter) return;
-      if (selected !== sessionID) { epoch += 1; blockers.clear(); running.clear(); }
+      if (selected !== sessionID) switchSession();
       selected = sessionID;
       state = "working";
       error = undefined;
       await publish();
     });
     async function event(event) {
-      const data = event.data;
-      const id = data.sessionID ?? data.form?.sessionID;
-      if (checks && ((event.type === "location.shutdown" && event.location?.directory === directory) ||
-          (id === checkSession && ["session.execution.succeeded", "session.execution.failed",
-            "session.execution.interrupted", "session.deleted", "session.idle"].includes(event.type)) ||
-          (id === checkSession && event.type === "session.status" && data.status.type === "idle"))) {
+      if (typeof event?.type !== "string") return;
+      const data = event.data ?? {};
+      const form = event.type.startsWith("form.") ? data.form : undefined;
+      const id = data.sessionID ?? form?.sessionID;
+      if (form?.sessionID != null && form.sessionID !== id) return;
+      const finished = ["session.execution.succeeded", "session.execution.failed",
+        "session.execution.interrupted"].includes(event.type);
+      const here = event.location?.directory === directory &&
+        event.location?.workspaceID === ctx.location.workspaceID;
+      if (checks && ((event.type === "location.shutdown" && here) ||
+          (checkSession && id === checkSession && (finished || event.type === "session.deleted" ||
+            event.type === "session.idle" || (event.type === "session.status" && data.status?.type === "idle"))))) {
         await checks.finishLifecycle(checkDirectory);
       }
       if (!reporter) return;
+      if (event.type === "location.shutdown" && here) {
+        blockers.clear();
+        running.clear();
+        state = "unknown";
+        error = undefined;
+        await publish();
+        return;
+      }
+      if (!validID(id)) return;
+      if (id === "global" && (!event.type.startsWith("form.") || !here)) return;
       if (event.type === "session.created") {
         if (data.parentID) parents.set(id, data.parentID);
-        else if (!event.location || event.location.directory === directory) {
-          epoch += 1;
+        else if (!event.location || here) {
+          switchSession();
           selected = id;
-          blockers.clear(); running.clear(); state = "idle"; error = undefined;
+          state = "idle"; error = undefined;
           await publish();
         }
         return;
       }
-      if (!selected || root(id) !== selected) return;
+      if (id !== "global" && (!selected || root(id) !== selected)) return;
+      // Interrupted tools can end without a final permission or form reply.
+      if (finished || event.type === "session.deleted") {
+        for (const [key, request] of blockers) if (request.sessionID === id) blockers.delete(key);
+      }
       switch (event.type) {
-        case "permission.asked": blockers.set(`permission:${data.id}`, data); break;
-        case "form.created": blockers.set(`form:${data.form.id}`, data.form); break;
-        case "permission.replied": blockers.delete(`permission:${data.requestID}`); break;
+        case "permission.asked":
+          if (!validID(data.id)) return;
+          blockers.set(`${id}:permission:${data.id}`, data);
+          break;
+        case "form.created":
+          if (!validID(form?.id)) return;
+          blockers.set(`${id}:form:${form.id}`, { ...form, sessionID: id });
+          break;
+        case "permission.replied":
+          if (!validID(data.requestID)) return;
+          blockers.delete(`${id}:permission:${data.requestID}`);
+          break;
         case "form.replied":
-        case "form.cancelled": blockers.delete(`form:${data.id}`); break;
+        case "form.cancelled":
+          if (!validID(data.id)) return;
+          blockers.delete(`${id}:form:${data.id}`);
+          break;
         case "session.tool.success":
         case "session.tool.failed":
+          if (!validID(data.assistantMessageID) || !validID(data.id)) return;
           for (const [key, request] of blockers) {
             if (request.sessionID === id && request.source?.type === "tool" &&
                 request.source.messageID === data.assistantMessageID && request.source.id === data.id) blockers.delete(key);
@@ -143,16 +186,16 @@ export default Plugin.define({
           break;
         case "session.execution.started": running.add(id); if (id === selected) { error = undefined; state = "working"; } break;
         case "session.status":
-          if (["busy", "retry"].includes(data.status.type)) {
+          if (["busy", "retry"].includes(data.status?.type)) {
             running.add(id);
             if (id === selected) { error = undefined; state = "working"; }
-          } else {
+          } else if (data.status?.type === "idle") {
             running.delete(id);
             if (id === selected && !error) state = "idle";
           }
           break;
         case "session.execution.failed":
-          if (id === selected) { error = data.error.message || "Agent error"; state = "blocked"; }
+          if (id === selected) { error = data.error?.message || "Agent error"; state = "blocked"; }
           running.delete(id);
           break;
         case "session.execution.succeeded":
@@ -162,7 +205,6 @@ export default Plugin.define({
           if (id === selected && !error) state = "idle";
           break;
         case "session.deleted":
-          for (const [key, request] of blockers) if (request.sessionID === id) blockers.delete(key);
           parents.delete(id); running.delete(id);
           if (id === selected) { epoch += 1; selected = undefined; state = "unknown"; error = undefined; }
           break;

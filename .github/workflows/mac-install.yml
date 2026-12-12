@@ -113,9 +113,10 @@ jobs:
         run: |
           cargo +stable test --locked --bin crit offload_
           cargo +stable test --locked --bin crit popup_outlines
-      - name: Test the updater
+      - name: Test Crit and agent updates
         run: |
           cargo +stable test --locked --bin crit self_update::
+          cargo +stable test --locked --bin crit updates::
       - name: Build the release executable
         env:
           CRIT_RELEASE_COMMIT: ${{ github.sha }}

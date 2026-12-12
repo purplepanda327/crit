@@ -111,29 +111,43 @@ mod tests {
         let brew = bin.join("brew");
         fs::write(&brew, r#"#!/bin/sh
 case "$*" in
-  'info --json=v2 --cask codex') echo 'brew warning' >&2; cat "$0.json" ;;
+  'info --json=v2 --cask codex') echo '{"casks":[{"token":"codex","version":"0.174.0","outdated":false}]}' ;;
+  'outdated --json=v2 --cask codex') echo 'brew warning' >&2; cat "$0.json"; exit "$(cat "$0.status")" ;;
   'upgrade --cask codex') echo upgrade >> "$0.calls"; [ -f "$0.skip" ] || echo 0.175.0 > "${0%/*}/codex.version" ;;
   *) exit 2 ;;
 esac
 "#).unwrap();
         fs::set_permissions(&brew, fs::Permissions::from_mode(0o700)).unwrap();
-        let offer = |version, outdated, pinned| {
-            fs::write(
-                brew.with_extension("json"),
-                serde_json::json!({"casks": [{
-                    "token": "codex", "version": version, "outdated": outdated, "pinned": pinned
-                }]})
-                .to_string(),
-            )
-            .unwrap();
+        let response = |status: u8, output: &str| {
+            fs::write(brew.with_extension("status"), status.to_string()).unwrap();
+            fs::write(brew.with_extension("json"), output).unwrap();
         };
         let lease = UpdateLease::test();
-        offer("0.174.0", false, false);
+        let available =
+            r#"{"casks":[{"name":"codex","current_version":"0.175.0","pinned":false}]}"#;
+        for (status, output) in [
+            (1, ""),
+            (1, "invalid"),
+            (1, r#"{"casks":[]}"#),
+            (
+                1,
+                r#"{"casks":[{"name":"other","current_version":"0.175.0"}]}"#,
+            ),
+            (2, available),
+        ] {
+            response(status, output);
+            let error = check(&lease, &cli).err().unwrap();
+            assert!(error.to_string().contains("brew warning"), "{error:#}");
+        }
+        response(0, r#"{"casks":[]}"#);
         check(&lease, &cli).unwrap();
-        offer("0.175.0", true, true);
+        response(
+            1,
+            r#"{"casks":[{"name":"codex","current_version":"0.175.0","pinned":true}]}"#,
+        );
         check(&lease, &cli).unwrap();
         assert!(!brew.with_extension("calls").exists());
-        offer("0.175.0", true, false);
+        response(1, available);
         check(&lease, &cli).unwrap();
         check(&lease, &cli).unwrap();
         assert_eq!(

@@ -20,7 +20,9 @@ When testing local edits, run `CRIT_NO_SELF_UPDATE=1 cargo run -- --repo .` to o
 
 In settings, enable the agent CLIs installed in this environment. Crit supports OMP, Codex CLI, Claude Code, Gemini CLI, and OpenCode. A terminal is always available. The first enabled agent is the default. Settings live in `$XDG_CONFIG_HOME/crit/settings.json`, or `~/.config/crit/settings.json` by default. Run the settings editor inside Workbox to configure its profile separately.
 
-Each workspace launch or reconnect checks all five agent CLIs on `PATH`, including those disabled in the profile. Shells and the project picker open while checks run. Crit waits only for the agents it needs to start or restore. When OMP has `update.auto` enabled, OMP handles its own installation. Overlapping launches share checks. Existing chats keep running. Crit skips missing tools and project-local npm commands and respects provider update restrictions and Homebrew pins. Failures and manual upgrade notices go to a private log. Run `crit artifacts` to see its location.
+Each workspace launch or reconnect checks all five agent CLIs on `PATH`, including those disabled in the profile. Shells and the project picker open while checks run. Crit waits only for the agents it needs to start or restore. Overlapping launches share checks. Existing chats keep running. Open a new tab to use an updated CLI.
+
+When OMP has `update.auto` enabled, OMP handles its own installation. For Homebrew installations of Codex, Claude and Gemini, Crit uses `brew outdated` so Homebrew can refresh its catalog on its normal schedule. Crit respects pins and provider update restrictions and skips missing tools and project-local npm commands. Failures and manual upgrade notices go to a private log. Run `crit artifacts` to see its location.
 
 Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.
 

@@ -2,6 +2,7 @@
 use super::{Check, UpdateLease, UpdateProcess, command_version, locate};
 use anyhow::{Context, Result, ensure};
 use semver::Version;
+use serde_json::Value;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -9,7 +10,7 @@ use std::{
 };
 
 // Explicit installs and CLIs delegating to the same package manager must
-// not write to its package tree concurrently. Probes still run in parallel.
+// not write to its package tree concurrently. Read-only probes can run in parallel.
 static NPM: Mutex<()> = Mutex::new(());
 static BREW: Mutex<()> = Mutex::new(());
 
@@ -99,30 +100,46 @@ pub(super) fn brew(
         return Ok(None);
     };
     let brew = prefix.join("bin/brew");
-    let (kind, group, key) = if cask {
-        ("--cask", "casks", "token")
+    let (kind, group) = if cask {
+        ("--cask", "casks")
     } else {
-        ("--formula", "formulae", "name")
+        ("--formula", "formulae")
     };
-    let info = UpdateProcess::probe_json(&brew, &["info", "--json=v2", kind, name])?;
-    let package = info[group]
+    // Unlike `info`, `outdated` refreshes stale Homebrew metadata. It may
+    // write to the same taps and cache as another agent's upgrade.
+    let _writer = BREW.lock().unwrap_or_else(|error| error.into_inner());
+    let matches =
+        |package: &Value| package["name"].as_str().and_then(|s| s.rsplit('/').next()) == Some(name);
+    let stdout = UpdateProcess::probe_output_allowing(
+        &brew,
+        &["outdated", "--json=v2", kind, name],
+        // A named query exits 1 when an update exists. Keep ordinary errors
+        // (including exit 1 with no matching result) in the private log.
+        |status, stdout| {
+            status.code() == Some(1)
+                && serde_json::from_reader::<_, Value>(stdout).is_ok_and(|info| {
+                    info[group]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(matches))
+                })
+        },
+    )?;
+    let info: Value = serde_json::from_reader(stdout).context("read Homebrew updates")?;
+    let packages = info[group]
         .as_array()
-        .and_then(|packages| packages.iter().find(|package| package[key] == name))
-        .with_context(|| format!("Homebrew did not report {name}"))?;
-    if package["pinned"] == true
-        || !package["outdated"]
-            .as_bool()
-            .context("missing Homebrew update status")?
-    {
+        .context("missing Homebrew update list")?;
+    if packages.is_empty() {
         return Ok(Some(Check::Ready));
     }
-    let version = if cask {
-        &package["version"]
-    } else {
-        &package["versions"]["stable"]
-    };
+    let package = packages
+        .iter()
+        .find(|item| matches(item))
+        .with_context(|| format!("Homebrew did not report {name}"))?;
+    if package["pinned"] == true {
+        return Ok(Some(Check::Ready));
+    }
     let published = Version::parse(
-        version
+        package["current_version"]
             .as_str()
             .context("missing Homebrew release version")?,
     )?;
@@ -136,7 +153,6 @@ pub(super) fn brew(
                 "{name} {published} is available (installed {installed}). Run `brew upgrade {kind} {name}` to install it."
             ))));
         }
-        let _writer = BREW.lock().unwrap_or_else(|error| error.into_inner());
         lease.install(&brew, &["upgrade", kind, name])?.wait()?;
         verify_update(path, &published)?;
     }
@@ -168,7 +184,7 @@ if [ -f "$0.updated" ]; then echo 0.2.0; else echo 0.1.0; fi
         let manager = bin.join("brew");
         fs::write(&manager, r#"#!/bin/sh
 case "$*" in
-  'info --json=v2 --formula gemini-cli') echo '{"formulae":[{"name":"gemini-cli","outdated":true,"versions":{"stable":"0.2.0"}}]}' ;;
+  'outdated --json=v2 --formula gemini-cli') echo '{"formulae":[{"name":"vendor/tap/gemini-cli","current_version":"0.2.0","pinned":false}]}'; exit 1 ;;
   'upgrade --formula gemini-cli') : > "${0%/*}/gemini.updated" ;;
   *) exit 2 ;;
 esac

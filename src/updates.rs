@@ -168,21 +168,35 @@ impl UpdateProcess {
     }
 
     fn probe_output(path: &Path, arguments: &[&str]) -> Result<File> {
+        Self::probe_output_allowing(path, arguments, |_, _| false)
+    }
+
+    fn probe_output_allowing(
+        path: &Path,
+        arguments: &[&str],
+        accept: impl FnOnce(ExitStatus, &File) -> bool,
+    ) -> Result<File> {
         let mut stdout = tempfile::tempfile()?;
-        Self::supervised(
+        let mut process = Self::supervised(
             path,
             arguments,
             CHECK_DEADLINE,
             Duration::ZERO,
             Stdio::null(),
             Some(stdout.try_clone()?),
-        )?
-        .wait()?;
+        )?;
+        let status = process.child.wait()?;
         anyhow::ensure!(
             stdout.metadata()?.len() <= 1024 * 1024,
             "update probe output too large"
         );
         stdout.rewind()?;
+        if !status.success() {
+            if !accept(status, &stdout) {
+                process.outcome(status)?;
+            }
+            stdout.rewind()?;
+        }
         Ok(stdout)
     }
 
@@ -868,7 +882,8 @@ if [ -f "$0.updated" ]; then echo 0.2.0; else echo 0.1.0; fi"#,
         script(
             bin.join("brew"),
             r#"case "$*" in
-  'info --json=v2 --cask codex') echo '{"casks":[{"token":"codex","outdated":true,"version":"0.2.0"}]}' ;;
+  'info --json=v2 --cask codex') echo '{"casks":[{"token":"codex","outdated":false,"version":"0.1.0"}]}' ;;
+  'outdated --json=v2 --cask codex') echo '{"casks":[{"name":"codex","current_version":"0.2.0","pinned":false}]}'; exit 1 ;;
   'upgrade --cask codex') echo codex >> "$HOME/calls"; : > "$HOME/bin/codex.updated" ;;
   *) exit 1 ;;
 esac"#,

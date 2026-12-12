@@ -2392,16 +2392,78 @@ pub fn draw_project_chooser(
     }
 }
 
+fn project_sources(
+    frame: &mut Frame,
+    row: Rect,
+    picker: &ProjectPicker,
+    pointer: &crate::app::NewTabPointer,
+    ink: &Ink,
+) {
+    use crate::hosting::Provider;
+    let sources = [None, Some(Provider::GitHub), Some(Provider::GitLab)];
+    let current = sources.iter().position(|s| *s == picker.source()).unwrap();
+    let mut x = row.x;
+    for (index, source) in sources.into_iter().enumerate() {
+        let label = source.map_or("Local", Provider::label);
+        let area = Rect::new(x, row.y, label.len() as u16, 1).intersection(row);
+        if current == index {
+            write(frame, area, label, Style::default().bold().underlined());
+        } else {
+            write(frame, area, label, ink.secondary);
+            pointer.add(
+                area,
+                crate::app::NewTabHit::Source((current + 2) % 3 == index),
+            );
+        }
+        x += label.len() as u16 + if row.width < 26 { 1 } else { 2 };
+    }
+    if row.right() >= x + 3 {
+        write(frame, Rect::new(x, row.y, 3, 1), "Tab", ink.secondary);
+        x += 5;
+        if row.right() > x
+            && let Some(user) = picker.account_name()
+        {
+            let account = middle_ellipsis(&format!("@{user}"), (row.right() - x) as usize);
+            let width = account.width() as u16;
+            write(
+                frame,
+                Rect::new(row.right() - width, row.y, width, 1),
+                &account,
+                ink.secondary,
+            );
+        }
+    }
+}
+
+fn hosted_status(frame: &mut Frame, body: Rect, picker: &ProjectPicker, ink: &Ink) -> bool {
+    let Some(lines) = picker.source_status() else {
+        return false;
+    };
+    frame.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .style(ink.secondary)
+            .wrap(Wrap { trim: true }),
+        body,
+    );
+    true
+}
+
+fn picker_project_label(picker: &ProjectPicker, path: &Path, width: usize) -> String {
+    if picker.source().is_some() {
+        return middle_ellipsis(&path.to_string_lossy(), width);
+    }
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    project_row_label(&name, path.parent(), width)
+}
+
 fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: &Ink) {
     picker.pointer.begin();
     let mut body = panel.content;
-    if body.height >= 7 {
-        write(
-            frame,
-            take_top(&mut body, 1),
-            "Type to filter projects, or enter any folder path:",
-            ink.secondary,
-        );
+    if body.height >= 5 || picker.source().is_some() {
+        project_sources(frame, take_top(&mut body, 1), picker, &picker.pointer, ink);
     }
     let input = take_top(&mut body, 1);
     input_line(frame, input, &picker.input, !picker.pending);
@@ -2409,11 +2471,7 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
         write(
             frame,
             picker::indented(input, 2),
-            if input.width < 24 {
-                "Filter or type path"
-            } else {
-                "Filter or enter a path"
-            },
+            picker.source_hint(),
             ink.secondary,
         );
     }
@@ -2430,11 +2488,15 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
     } else {
         "Detected projects"
     };
-    if body.height >= 5 || picker.pending || picker.row_count() == 0 {
+    if hosted_status(frame, body, picker, ink) {
+        body.height = 0;
+    } else if picker.source().is_none()
+        && (body.height >= 5 || picker.pending || picker.row_count() == 0)
+    {
         let row = take_top(&mut body, 1);
         frame.render_widget(Paragraph::new(status).style(ink.secondary), row);
     }
-    if body.height >= 8 {
+    if picker.source().is_none() && body.height >= 8 {
         let base = picker.base.to_string_lossy().replace(char::is_control, "�");
         let row = line(body, body.bottom() - 1);
         write(
@@ -2463,11 +2525,7 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
     for (index, path) in (rows.start.max(terminal)..rows.end)
         .zip(picker.visible_projects(rows.start.saturating_sub(terminal)))
     {
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
-        let label = project_row_label(&name, path.parent(), label_width);
+        let label = picker_project_label(picker, path, label_width);
         picker
             .pointer
             .add(line(body, y), crate::app::NewTabHit::Row(index));
@@ -2494,7 +2552,7 @@ fn project_folder(frame: &mut Frame, panel: Panel, picker: &ProjectPicker, ink: 
         frame,
         panel.footer,
         &hint,
-        if picker.pending { "" } else { "Enter open" },
+        picker.source_action(),
         "Esc cancel",
         ink,
     );

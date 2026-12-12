@@ -81,6 +81,10 @@ pub enum Event {
         request: u64,
         result: Result<Plan, String>,
     },
+    Hosting {
+        request: std::sync::Weak<()>,
+        update: crate::hosting::Update,
+    },
     Projects {
         request: u64,
         projects: Vec<PathBuf>,

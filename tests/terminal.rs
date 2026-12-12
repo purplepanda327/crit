@@ -1346,6 +1346,137 @@ fn startup_project_chooser_opens_the_clicked_terminal() {
 }
 
 #[test]
+fn hosted_picker_signs_in_per_profile_clones_and_reuses_a_renamed_checkout() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let upstream = root.join("upstream");
+    fs::create_dir(&upstream).unwrap();
+    git_output(&upstream, &["init", "-q", "-b", "main"]);
+    let commit = |value| {
+        fs::write(upstream.join("file"), value).unwrap();
+        git_output(&upstream, &["add", "file"]);
+        git_output(
+            &upstream,
+            &[
+                "-c",
+                "user.name=Alice",
+                "-c",
+                "user.email=alice@example.invalid",
+                "commit",
+                "-qm",
+                value,
+            ],
+        );
+    };
+    commit("one");
+    let projects = root.join("projects");
+    let unrelated = projects.join("app");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("keep"), "local").unwrap();
+    let settings = root.join(".config/crit");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(
+        settings.join("settings.json"),
+        r#"{"enabled":[],"projects_dir":"projects"}"#,
+    )
+    .unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    // Keep Crit::start from symlinking the real git over the test fixture.
+    fs::write(bin.join("git"), "").unwrap();
+    let cli = include_str!("fixtures/hosted-cli.sh");
+    let mut crit = Crit::start_with_env(
+        root,
+        root,
+        &["--fresh"],
+        &[
+            ("gh", cli),
+            ("glab", cli),
+            ("git", include_str!("fixtures/hosted-git.sh")),
+        ],
+        &[
+            ("TEST_GIT", git.to_str().unwrap()),
+            ("TEST_UPSTREAM", upstream.to_str().unwrap()),
+            ("GH_TOKEN", "wrong"),
+            ("GITLAB_TOKEN", "wrong"),
+            ("CI_JOB_TOKEN", "wrong"),
+        ],
+    );
+    crit.drive(b"", |s| s.contains("New terminal"));
+    assert!(!settings.join("github").exists());
+    crit.click_text("GitLab");
+    crit.drive(b"", |s| s.contains("company hostname"));
+    crit.drive(b"company.invalid\r", |s| {
+        s.contains("A123BCDE") && s.contains("company.invalid/oauth/device")
+    });
+    crit.drive(b"", |s| s.contains("company/team/app"));
+    crit.click_text("GitHub");
+    crit.drive(b"", |s| s.contains("Enter to sign in to GitHub"));
+    crit.drive(b"\r", |s| s.contains("ABCD-EFGH"));
+    crit.drive(b"", |s| {
+        s.contains("org/first") && s.contains("alice/app") && s.contains("other/app")
+    });
+    crit.drive(b"alice/app\r", |s| s.contains("CRIT_TEST>"));
+    assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "local");
+    let cloned = projects.join("alice--app");
+    assert_eq!(fs::read_to_string(cloned.join("file")).unwrap(), "one");
+    assert_eq!(
+        git_output(&cloned, &["remote", "get-url", "origin"]),
+        "https://github.com/alice/app.git"
+    );
+    drop(crit);
+
+    let renamed = projects.join("renamed");
+    fs::rename(&cloned, &renamed).unwrap();
+    git_output(
+        &renamed,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:Alice/App.git",
+        ],
+    );
+    commit("two");
+    let mut crit = Crit::start_with_env(
+        root,
+        root,
+        &["--fresh"],
+        &[],
+        &[
+            ("TEST_GIT", git.to_str().unwrap()),
+            ("TEST_UPSTREAM", upstream.to_str().unwrap()),
+        ],
+    );
+    crit.drive(b"", |s| s.contains("renamed"));
+    crit.drive(b"\r", |s| s.contains("CRIT_TEST>"));
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.click_text("GitHub");
+    crit.drive(b"", |s| s.contains("alice/app"));
+    crit.click_text("alice/app");
+    crit.drive(b"", |s| !s.contains("New tab") && s.contains("CRIT_TEST>"));
+    assert_eq!(fs::read_to_string(renamed.join("file")).unwrap(), "two");
+    assert!(!cloned.exists());
+    fs::write(renamed.join("file"), "local edit").unwrap();
+    commit("three");
+    crit.drive(b"\x1b[116;6u", new_tab_launcher);
+    crit.drive(b"\t", |s| s.contains("alice/app"));
+    crit.click_text("alice/app");
+    crit.drive(b"", |s| !s.contains("New tab") && s.contains("CRIT_TEST>"));
+    assert_eq!(
+        fs::read_to_string(renamed.join("file")).unwrap(),
+        "local edit"
+    );
+}
+
+#[test]
 fn profile_projects_dir_scopes_startup_and_new_tab_pickers() {
     let home = tempfile::tempdir().unwrap();
     let projects = home.path().join("my projects");
@@ -1752,7 +1883,8 @@ fn folder_launcher_and_standalone_picker_open_the_selected_program_in_place() {
     );
     // Restore a shell, but keep the default agent OMP: choosing Terminal must not start it.
     let mut crit = Crit::start(&home, &original, &[], &[]);
-    let folder_picker = |screen: &str| screen.contains("enter any folder path:");
+    let folder_picker =
+        |screen: &str| screen.contains("Open project") && screen.contains("Local  GitHub  GitLab");
     let launcher_folder = |screen: &str| screen.contains("Filter or enter a path");
     let terminal = |screen: &str| {
         screen.contains("CRIT_TEST> ")

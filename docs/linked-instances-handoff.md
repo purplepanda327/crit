@@ -53,6 +53,24 @@ Workbox classifies its projects as work automatically. The Air can keep personal
 
 To return a pairing to status only for work, run `crit link trust-work --remove LABEL` on either profile. This closes linked work terminals and blocks new transfers. A file or chat transfer already in progress can finish.
 
+## Project sources
+
+**Local** opens files on this device. **GitHub** and **GitLab** show repositories available to the signed-in account, including repositories you have never cloned. Switch sources with **Tab** or click a source in **Open project**. In **New tab**, **Tab** opens GitHub directly and **Shift+Tab** opens GitLab. Local startup and browsing make no requests to either service.
+
+The first time you choose a service, press **Enter** to sign in and use the code shown in the picker. GitHub uses [GitHub CLI browser login](https://cli.github.com/manual/gh_auth_login). GitLab uses [GitLab CLI device login](https://docs.gitlab.com/cli/auth/login/) and requires a server with device authorization enabled. For GitLab Self-Managed, enter the server hostname first. Each Crit profile uses separate CLI configuration under its settings folder. A shell token or an unrelated CLI login does not select your Crit account.
+
+| Account action | GitHub | GitLab |
+| --- | --- | --- |
+| Sign in from a terminal | `crit github login` | `crit gitlab login [HOST]` |
+| See the saved account and last sync result | `crit github status` | `crit gitlab status` |
+| Disconnect this profile | `crit github logout` | `crit gitlab logout` |
+
+Opening a hosted project looks for its `origin` in the same folders that Local searches. If there is no match, Crit clones over HTTPS. A name collision uses the owner or group in the new directory name. An existing checkout with a matching upstream can fast-forward on open. A dirty checkout or a branch with independent commits stays as it is.
+
+After a successful direct transfer, a signed-in profile tries to push the committed revision in the background. GitHub pushes are limited to the signed-in user's own personal repositories. GitLab pushes require the configured GitLab host. The branch must already track the same branch on `origin`, and the push destination must agree. Crit never force-pushes or publishes its snapshot. If the host is offline or refuses a push, the peer already has the files. The status command shows the result.
+
+**A private project needs no hosted remote.** Start with two copies of the same Git history. For example, clone the desktop checkout over SSH once with `git clone desktop:development/my-project ~/code/my-project` on the Mac. Pair the profiles and link each copy as described below. F2 transfers the checkout at handoff time. Changes in an unsaved editor buffer and files on an unreachable device cannot be recovered from a hosting service.
+
 ## Link projects
 
 Link a project so that paired devices know which checkout holds it on each of them. The checkouts may be in different folders and use different remote URLs.
@@ -74,11 +92,11 @@ The profile's projects folder is a starting point for the picker. For example, L
 | You link the project again from another clone | The new checkout replaces the old one: `Linked NEW (was OLD)`. |
 | The clone is shallow | Crit refuses. Run `git fetch --unshallow` first. |
 
-Devices match a project by the first commit of the branch its main checkout is on. Run `crit link project --remove [PATH]` to unlink a project. Crit remembers a project’s work classification when its checkout is unlinked.
+Devices match a project by the first commit of the branch its main checkout is on. At handoff, if both origins are recognized, the host and repository path must also agree. This keeps a fork separate from its upstream. Run `crit link project --remove [PATH]` to unlink a project. Crit remembers a project’s work classification when its checkout is unlinked.
 
 ## Send a checkout
 
-`crit link send LABEL [PATH]` copies a checkout's commits and uncommitted changes into the peer's linked checkout of the same project. Crit never clones: the peer must have linked the project.
+`crit link send LABEL [PATH]` copies a checkout's commits and uncommitted changes into the peer's linked checkout of the same project. The peer needs a linked checkout first. You can use the project picker to clone a hosted project.
 
 ```
 $ crit link send Linux
@@ -103,7 +121,7 @@ Sent crit to Linux: /home/you/development/.crit-worktrees/4b7e…/topic-8f70… 
 
 Only the device that paired with `--ssh` or a command opens connections. In the usual setup that is the MacBook, which runs no SSH server. From the desktop, `crit link send MacBook` offers the copy over the open status connection and the MacBook fetches it, so Crit must be open on the MacBook.
 
-A peer can fetch only a copy that was offered to it; the rest of the repository is not readable through the link. Neither side accepts pushes.
+A peer can fetch only the copy offered to it. Crit's direct link does not expose other branches or accept Git pushes.
 
 ## Run a job on another device
 

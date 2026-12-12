@@ -23,6 +23,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         Size::new(
             56,
             match (&picker.project_name, picker.hosts.len().min(4) as u16) {
+                _ if matches!(&picker.step, NewTabStep::Folder(folder) if folder.source().is_some()) => 17,
                 (None, _) => 11,
                 (Some(_), 0) => 14,
                 // A label and a blank line for the paired devices, and two rows for each.
@@ -115,7 +116,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                         ("This checkout · automatic host", "Jobs / CPU")
                     }
                     NewTabDestination::Home => ("Home", "~"),
-                    NewTabDestination::Folder => ("Open folder", "Type or paste"),
+                    NewTabDestination::Folder => ("Open folder", "Tab GitHub · ⇧Tab GitLab"),
                     NewTabDestination::NewWorktree => ("New branch", "›"),
                     NewTabDestination::ExistingWorktree => ("Open worktree", "›"),
                     NewTabDestination::HostCheckout(host)
@@ -149,6 +150,20 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                     &ink,
                 );
                 picker.pointer.add(line(content, y), NewTabHit::Row(idx));
+                if destination == NewTabDestination::Folder
+                    && usize::from(content.width) >= label.width() + hint.width() + 4
+                    && let Some((first, last)) = hint.split_once(" · ")
+                {
+                    let right = content.right() - 1;
+                    picker.pointer.add(
+                        Rect::new(right - hint.width() as u16, y, first.width() as u16, 1),
+                        NewTabHit::Source(false),
+                    );
+                    picker.pointer.add(
+                        Rect::new(right - last.width() as u16, y, last.width() as u16, 1),
+                        NewTabHit::Source(true),
+                    );
+                }
                 y += 1;
             }
             if host.is_some()
@@ -166,7 +181,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         }
         NewTabStep::Folder(folder) => {
             folder_page(frame, content, picker, folder, &ink);
-            "Enter open"
+            folder.source_action()
         }
         NewTabStep::Branch { input, .. } => {
             let mut y = content.y;
@@ -324,32 +339,19 @@ fn folder_page(
 ) {
     let heading = u16::from(area.height >= 2);
     if heading != 0 {
-        write(
-            frame,
-            line(area, area.y),
-            "Open folder",
-            Style::default().bold(),
-        );
+        super::project_sources(frame, line(area, area.y), folder, &picker.pointer, ink);
     }
     edit(
         frame,
         line(area, area.y + heading),
         &folder.input,
-        "Filter or enter a path",
+        folder.source_hint(),
         ink,
     );
     let y = area.y + heading + 1 + u16::from(area.height >= 6);
-    if heading != 0 && area.width >= 38 {
-        let base = folder.base.to_string_lossy().replace(char::is_control, "�");
-        let base = middle_ellipsis(&base, usize::from(area.width - 18));
-        let label = format!("From {base}");
-        let width = label.width() as u16;
-        write(
-            frame,
-            Rect::new(area.right() - width, area.y, width, 1),
-            &label,
-            ink.secondary,
-        );
+    let body = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
+    if super::hosted_status(frame, body, folder, ink) {
+        return;
     }
     let rows = folder.visible_rows(usize::from(area.bottom().saturating_sub(y)));
     if rows.is_empty() {
@@ -366,12 +368,8 @@ fn folder_page(
         return;
     }
     for (index, path) in rows.clone().zip(folder.visible_projects(rows.start)) {
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
         let row = line(area, y + (index - rows.start) as u16);
-        let label = project_row_label(&name, path.parent(), row.width.saturating_sub(3).into());
+        let label = super::picker_project_label(folder, path, row.width.saturating_sub(3).into());
         option(frame, row, &label, "", folder.selected == index, ink);
         picker.pointer.add(row, NewTabHit::Row(index));
     }

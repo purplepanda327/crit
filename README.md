@@ -24,6 +24,18 @@ Each workspace launch or reconnect checks all five agent CLIs on `PATH`, includi
 
 Project pickers use **`~/development` on Linux** and **`~/code` on macOS**. Each login resolves `~` to its own home. Run `crit settings projects-dir` to see the folder or `crit settings projects-dir ~/projects` to choose another one. This profile setting, `projects_dir`, scopes project discovery and relative paths. You can also open any checkout explicitly by path.
 
+### Open a project from another device
+
+Press **Ctrl+Shift+T** and type to search **Local**, or press **Tab** for **GitHub** and **Shift+Tab** for **GitLab**. You can also click a source. On first use, press **Enter** to sign in for this Crit profile with GitHub CLI (`gh`) or GitLab CLI (`glab`). For a company GitLab, type its hostname before pressing **Enter**. Local browsing works without either CLI.
+
+Select a repository to open a matching clone or download it into your projects folder. Crit compares the host and full repository path, including the owner or group. It can find a renamed folder and recognize SSH and HTTPS copies. A clean branch tracking the same branch on `origin` can fast-forward. If you have multiple matching clones, choose one in **Local**.
+
+**Moving a chat with F2 also moves your saved work.** Pair the devices and run `crit link project` once in each copy of the Git repository. Crit sends unpushed commits, saved edits and new files directly between devices. Git-ignored untracked files stay local. This works without a hosting account or Git remote. If both devices have independent work, Crit opens a separate worktree on the receiving device.
+
+Signing in also enables background pushes after a successful handoff for your own personal GitHub repositories and tracked projects on the signed-in GitLab host. Only committed changes on an existing matching upstream branch are eligible. See [project matching, private transfers and account settings](docs/linked-instances-handoff.md#project-sources).
+
+### Start a workspace
+
 Crit starts and resumes all five coding agents in YOLO mode. OMP gets `--auto-approve`, OpenCode gets `--auto`, Claude Code skips permission prompts, and Gemini automatically approves tool calls. Codex skips approvals and disables its own sandbox. The same defaults apply when you open an enabled agent’s standard chat interface by name in a Crit shell. An explicit permission flag takes precedence. OpenCode honors explicit deny rules, and a custom remote Codex server controls its own permissions.
 
 To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Ghostty on macOS, run `crit setup ghostty` once. In a Ghostty tab, plain `crit` takes over that tab’s shortcuts. **⌘T** or **Ctrl+Shift+T** opens a Crit tab, **Ctrl+Tab** switches tabs, and **⌘W** opens Crit’s close confirmation. **F12** returns shortcuts to Ghostty and toggles them back. Quitting Crit restores the previous bindings. **⌘C**, **⌘V**, and font-size shortcuts keep their Ghostty behavior. If macOS prompts to control Ghostty, allow it to activate the tab’s key table. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.

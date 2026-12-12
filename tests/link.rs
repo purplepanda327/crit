@@ -418,6 +418,143 @@ fn landed(sent: &Output, label: &str, branch: &str) -> PathBuf {
 }
 
 #[test]
+fn handoff_publishes_only_commits_and_an_offline_provider_never_blocks_the_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    let (receiver, sender) = linked_checkouts(&linux, &mac);
+    let upstream = temp.path().join("bare.git");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            sender.to_str().unwrap(),
+            "bare.git",
+        ],
+    );
+    git(
+        &sender,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:Alice/app.git",
+        ],
+    );
+    git(
+        &receiver,
+        &["remote", "add", "origin", "https://github.com/alice/app"],
+    );
+    let dir = mac.config.join("crit/github");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("account.json"),
+        r#"{"host":"github.com","user":"alice"}"#,
+    )
+    .unwrap();
+    let bin = mac.home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("git"), include_str!("fixtures/hosted-git.sh")).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&paths)
+        .map(|path| path.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&paths))).unwrap();
+    let transfer = |destination: &Path| {
+        let output = mac
+            .command()
+            .current_dir(&sender)
+            .args(["send", "Linux"])
+            .env("PATH", &path)
+            .env("TEST_GIT", &real_git)
+            .env("TEST_UPSTREAM", destination)
+            .output()
+            .unwrap();
+        landed(&output, "Linux", "main")
+    };
+    fs::write(sender.join("file"), "committed").unwrap();
+    git(&sender, &["add", "file"]);
+    git(&sender, &["commit", "-qm", "publish"]);
+    let head = git_output(&sender, &["rev-parse", "HEAD"]);
+    fs::write(sender.join("file"), "staged").unwrap();
+    git(&sender, &["add", "file"]);
+    fs::write(sender.join("file"), "uncommitted").unwrap();
+    fs::write(sender.join("draft"), "private").unwrap();
+    assert_eq!(transfer(&upstream), receiver);
+    assert_eq!(
+        fs::read_to_string(receiver.join("file")).unwrap(),
+        "uncommitted"
+    );
+    assert_eq!(
+        fs::read_to_string(receiver.join("draft")).unwrap(),
+        "private"
+    );
+    assert_eq!(git_output(&sender, &["show", ":file"]), "staged");
+    let status = dir.join("last-sync");
+    eventually("publish helper did not return", || status.is_file());
+    assert!(
+        fs::read_to_string(&status)
+            .unwrap()
+            .contains("Pushed committed changes")
+    );
+    assert_eq!(git_output(&upstream, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_output(&upstream, &["show", "HEAD:file"]), "committed");
+    assert_eq!(git_output(&sender, &["rev-parse", "origin/main"]), head);
+    assert_eq!(
+        git_output(&upstream, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main\n"
+    );
+    fs::remove_file(&status).unwrap();
+
+    git(&receiver, &["restore", "file"]);
+    fs::remove_file(receiver.join("draft")).unwrap();
+    fs::write(sender.join("draft"), "offline").unwrap();
+    assert_eq!(transfer(&temp.path().join("offline.git")), receiver);
+    assert_eq!(
+        fs::read_to_string(receiver.join("draft")).unwrap(),
+        "offline"
+    );
+    eventually("failed push was not recorded", || status.is_file());
+    assert!(fs::read_to_string(status).unwrap().contains("Push failed"));
+    assert_eq!(git_output(&upstream, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn fork_with_the_same_first_commit_cannot_replace_a_different_hosted_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let linux = Profile::new(temp.path(), "linux");
+    let mac = Profile::new(temp.path(), "mac");
+    let (receiver, sender) = linked_checkouts(&linux, &mac);
+    git(
+        &sender,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:alice/app.git",
+        ],
+    );
+    git(
+        &receiver,
+        &["remote", "add", "origin", "https://github.com/bob/app"],
+    );
+    fs::write(sender.join("draft"), "private").unwrap();
+    let out = send(&mac, &sender, "Linux");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("different remote repository"));
+    assert!(!receiver.join("draft").exists());
+    assert_eq!(
+        git_output(&receiver, &["for-each-ref", "refs/crit/sync"]),
+        ""
+    );
+}
+
+#[test]
 fn a_sent_checkout_lands_in_the_peers_linked_project_with_its_uncommitted_changes() {
     let temp = tempfile::tempdir().unwrap();
     let linux = Profile::new(temp.path(), "linux");
@@ -2243,6 +2380,13 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     let linux = Profile::new(temp.path(), "linux");
     let mac = Profile::new(temp.path(), "mac");
     let (linux_checkout, mac_checkout) = linked_checkouts(&linux, &mac);
+    // Neither device has a remote. Only the offload can bring the stale clone current.
+    git(&mac_checkout, &["remote", "remove", "origin"]);
+    for progress in ["first", "second", "third"] {
+        fs::write(linux_checkout.join("progress"), progress).unwrap();
+        git(&linux_checkout, &["add", "progress"]);
+        git(&linux_checkout, &["commit", "-qm", progress]);
+    }
     seed_idle_claude(&linux, &linux_checkout, Some(LINUX_CHAT));
     seed_idle_claude(&mac, &mac_checkout, Some(MAC_CHAT));
     fs::write(
@@ -2279,6 +2423,14 @@ fn jobs_move_between_paired_windows_with_their_chats() {
     eventually("the Linux job did not open on the Mac", || {
         resumes(&mac, LINUX_CHAT) == 1
     });
+    assert_eq!(
+        git_output(&mac_checkout, &["rev-parse", "HEAD"]),
+        git_output(&linux_checkout, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        fs::read_to_string(mac_checkout.join("progress")).unwrap(),
+        "third"
+    );
     let turn = claude_turn(&mac, &mac_checkout, LINUX_CHAT);
     assert_eq!(turn["cwd"], json!(mac_checkout));
     assert_eq!(

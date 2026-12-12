@@ -14,6 +14,7 @@ mod find;
 mod gemini_chat;
 #[cfg(target_os = "macos")]
 mod ghostty;
+mod hosting;
 mod integration;
 mod intent;
 mod keys;
@@ -45,6 +46,8 @@ USAGE
   crit resume
   crit settings
   crit settings projects-dir [PATH|--reset]
+  crit github [login|status|logout]
+  crit gitlab [login [HOST]|status|logout]
   crit desktop [--theme dark|light] [--fresh] [--repo PATH] [--agent NAME]
   crit attach [--fresh] [--repo PATH] [--agent NAME]
   crit detach
@@ -121,6 +124,16 @@ AGENT SETTINGS
   Run crit settings projects-dir to show the project picker's base folder.
   Supply a path to set it for this profile, or --reset for the platform default.
 
+PROJECT SOURCES
+  In New tab or Open project, Tab switches between Local, GitHub and GitLab.
+  Enter signs in with gh or glab for this profile. For a company GitLab server,
+  enter its hostname first. Pick a repository to clone it or open its local
+  copy. A clean matching branch can fast-forward when opened from the provider.
+  After a successful handoff, Crit also pushes committed changes to matching
+  tracked branches on your own personal GitHub repositories or the signed-in
+  GitLab host. Use crit github status or crit gitlab status for the last result.
+  Local changes travel directly to the peer, including when no host is set up.
+
 LINKED ENVIRONMENTS
   The top row starts on All devices. Click its device selector or run “Filter
   chats by device” from Ctrl+Shift+P to narrow the row without switching panes.
@@ -146,8 +159,9 @@ LINKED ENVIRONMENTS
   Labels are local to each profile. Run crit link status to see peer job status.
 
   Run crit link project in a Git project's checkout on each device to link
-  that project. Devices match a project by its first commit, so its folder
-  and remote URL may differ on each. crit link status lists every linked
+  that project. Crit matches shared Git history across folders. If both
+  origins are recognized, their host and repository path must agree.
+  crit link status lists every linked
   project with the checkouts that eligible peers share. crit link project --remove
   unlinks it. A peer learns the first commit's ID and the checkout's path.
 
@@ -632,6 +646,9 @@ fn run() -> Result<()> {
         Some("check") => {
             return checks::cli(&raw[1..], &std::env::current_dir().unwrap_or_default());
         }
+        Some("github") => return hosting::Provider::GitHub.cli(&raw[1..]),
+        Some("gitlab") => return hosting::Provider::GitLab.cli(&raw[1..]),
+        Some("__publish-handoff") => return hosting::publish(&raw[1..]),
         Some("link") => return link::cli(&raw[1..]),
         Some("settings" | "setting") if raw.get(1).is_some_and(|arg| arg == "projects-dir") => {
             return settings::projects_dir_cli(&raw[2..]);

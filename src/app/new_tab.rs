@@ -210,6 +210,11 @@ impl NewTabPicker {
             return Ok(Outcome::Stay);
         }
         if matches!(self.step, NewTabStep::Destinations)
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        {
+            self.browse_folders(&app.jobs)?;
+        }
+        if matches!(self.step, NewTabStep::Destinations)
             && let KeyCode::Char(c) = key.code
             && !c.is_control()
             && !c.is_whitespace()
@@ -295,12 +300,16 @@ impl NewTabPicker {
                 }
             }
             NewTabStep::Folder(folder) => {
-                let previous = (folder.selected, folder.input.len());
+                let previous = (folder.selected, folder.input.len(), folder.source());
                 let choice = match (key.code, clicked_folder) {
-                    (KeyCode::Enter, Some(path)) => Some(ProjectSelection::Folder(path)),
+                    (KeyCode::Enter, Some(path)) if folder.source().is_none() => {
+                        Some(ProjectSelection::Folder(path))
+                    }
                     _ => folder.key(key)?,
                 };
-                if previous != (folder.selected, folder.input.len()) {
+                if previous != (folder.selected, folder.input.len(), folder.source())
+                    || (folder.source().is_some() && key.code == KeyCode::Enter)
+                {
                     self.pointer.invalidate();
                 }
                 if let Some(ProjectSelection::Folder(path)) = choice {

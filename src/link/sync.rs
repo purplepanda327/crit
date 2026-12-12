@@ -316,7 +316,7 @@ fn working_tree(checkout: &Path) -> Result<String> {
 
 /// Records the checkout's commit and every uncommitted change that Git does not ignore as one
 /// commit, leaving the checkout and its index as they are.
-fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
+fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<(String, Option<String>)> {
     let head = commit(checkout, "HEAD^{commit}").context("the checkout has no commits")?;
     let tree = working_tree(checkout)?;
     let mut message = String::from("Crit snapshot\n");
@@ -324,9 +324,15 @@ fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .output()
         .context("could not read the current branch")?;
-    if branch.status.success() {
-        message.push_str("\nbranch: ");
-        message.push_str(std::str::from_utf8(&branch.stdout)?);
+    let branch = if branch.status.success() {
+        let branch = std::str::from_utf8(&branch.stdout)?.trim_end();
+        message.push_str(&format!("\nbranch: {branch}\n"));
+        Some(branch.to_owned())
+    } else {
+        None
+    };
+    if let Some(origin) = crate::hosting::origin(checkout) {
+        message.push_str(&format!("origin: {origin}\n"));
     }
     let mut record = git(checkout);
     for role in ["AUTHOR", "COMMITTER"] {
@@ -346,13 +352,45 @@ fn snapshot(checkout: &Path, id: &SnapshotId) -> Result<()> {
         ]),
         "record the snapshot",
     )?;
-    Ok(())
+    Ok((head, branch))
 }
 
 fn discard(checkout: &Path, id: &SnapshotId) {
     let _ = git(checkout)
         .args(["update-ref", "-d", &reference(id)])
         .output();
+}
+
+/// Git status hides ignored files, and read-tree will overwrite them. Test just
+/// the incoming additions, including leading symlinks and file/directory conflicts.
+fn additions_fit(path: &Path, head: &str, incoming: &str) -> Result<bool> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let added = checked(
+        git(path).args([
+            "diff",
+            "--no-renames",
+            "--diff-filter=A",
+            "--name-only",
+            "-z",
+            head,
+            incoming,
+            "--",
+        ]),
+        "inspect incoming files",
+    )?;
+    for name in added.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let mut entry = path.to_owned();
+        let mut parts = Path::new(OsStr::from_bytes(name)).components().peekable();
+        while let Some(part) = parts.next() {
+            entry.push(part);
+            match entry.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Ok(metadata) if metadata.is_dir() && parts.peek().is_some() => (),
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Opens the snapshot's branch at its commit in the project that `checkout` belongs to and
@@ -368,7 +406,18 @@ fn land(checkout: &Path, id: &SnapshotId) -> Result<Outcome> {
         "read the snapshot",
     )?;
     let short = &id.to_string()[..8];
-    let name = String::from_utf8_lossy(&message.stdout)
+    let message = String::from_utf8_lossy(&message.stdout);
+    if let Some(sent) = message
+        .lines()
+        .find_map(|line| line.strip_prefix("origin: "))
+        && let Some(local) = crate::hosting::origin(checkout)
+    {
+        ensure!(
+            sent == local,
+            "the linked checkout has a different remote repository"
+        );
+    }
+    let name = message
         .lines()
         .find_map(|line| line.strip_prefix("branch: "))
         .filter(|name| name.len() <= 255 && !name.chars().any(char::is_control))
@@ -386,12 +435,21 @@ fn land(checkout: &Path, id: &SnapshotId) -> Result<Outcome> {
         .find(|tree| tree.branch == name && tree.is_checkout());
     let tree = if let Some(open) = open {
         let status = checked(
-            git(&open.path).args(["status", "--porcelain"]),
+            git(&open.path).args(["status", "--porcelain", "--untracked-files=normal"]),
             "inspect the checkout",
         )?;
-        if status.stdout.is_empty() && behind(&open.head)? {
+        if status.stdout.is_empty()
+            && behind(&open.head)?
+            && additions_fit(&open.path, &open.head, &snapshot)?
+        {
             checked(
-                git(&open.path).args(["merge", "--ff-only", "--quiet", &parent]),
+                git(&open.path).args([
+                    "merge",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    "--quiet",
+                    &parent,
+                ]),
                 "fast-forward the checkout",
             )?;
             open
@@ -433,7 +491,7 @@ fn apply_snapshot(checkout: &Path, snapshot: &str, parent: &str) -> Result<()> {
     {
         // The index then returns to the commit, which leaves the changes uncommitted.
         for args in [
-            &["read-tree", "--reset", "-u", snapshot][..],
+            &["read-tree", "-m", "-u", parent, snapshot][..],
             &["reset", "--quiet"],
         ] {
             checked(git(checkout).args(args), "apply uncommitted changes")?;
@@ -586,6 +644,9 @@ fn land_once(
     save_landing(receipt, project, &snapshot, &interrupted)?;
     let _project = project_lock(dirs, project)?;
     let result = Outcome::of(land(checkout, id));
+    if matches!(result, Outcome::Failed { .. }) {
+        discard(checkout, id);
+    }
     save_landing(receipt, project, &snapshot, &result)?;
     Ok(result)
 }
@@ -673,6 +734,19 @@ fn authorize_project(
     Ok(())
 }
 
+fn linked_checkout<'a>(config: &'a Config, project: &ProjectKey) -> Result<&'a str> {
+    let linked = config
+        .projects
+        .iter()
+        .find(|linked| linked.key == *project)
+        .context(NOT_LINKED)?;
+    ensure!(
+        projects::identify(Path::new(&linked.path))? == *linked,
+        "the checkout at the linked path has changed"
+    );
+    Ok(&linked.path)
+}
+
 /// A download or report must still match the offer and its current authorization.
 fn transfer_checkout(
     dirs: &Dirs,
@@ -691,19 +765,15 @@ fn transfer_checkout(
             })
             .context("that snapshot is not on offer")
     };
-    let linked = |project: &ProjectKey| -> Result<&Project> {
+    let linked = |project: &ProjectKey| {
         authorize_project(config, peer, project, None)?;
-        config
-            .projects
-            .iter()
-            .find(|linked| linked.key == *project)
-            .context(NOT_LINKED)
+        linked_checkout(config, project)
     };
     Ok(match action {
-        Action::Fetch(project) => linked(project)?.path.clone(),
+        Action::Fetch(project) => linked(project)?.to_owned(),
         Action::Upload(project) => offered(Some(project))?.checkout,
         Action::Install(project, path) => {
-            let repository = worktree::discover(Path::new(&linked(project)?.path))?;
+            let repository = worktree::discover(Path::new(linked(project)?))?;
             ensure!(
                 worktree::list(&repository)?
                     .iter()
@@ -1116,7 +1186,7 @@ pub(super) fn send(
         );
         Ok(())
     };
-    snapshot(&checkout, &id)?;
+    let (head, branch) = snapshot(&checkout, &id)?;
     let outcome = authorized().and_then(|()| {
         if peer.command.is_none() {
             return offer(dirs, peer, &project, &id, files.as_deref(), work);
@@ -1149,6 +1219,11 @@ pub(super) fn send(
         );
         ownership::acknowledged(dirs, peer, grant, &project.key)?;
     }
+    if matches!(outcome, Outcome::Landed { .. })
+        && let Some(branch) = branch
+    {
+        let _ = crate::hosting::after_handoff(&checkout, &head, &branch, work);
+    }
     Ok(Sent {
         project: name,
         outcome,
@@ -1174,8 +1249,7 @@ pub(super) fn pull(
     ownership::check_work_capability(dirs, &config, peer)?;
     authorize_project(&config, peer, project, None)?;
     let outcome = Outcome::of((|| {
-        let linked = config.projects.iter().find(|linked| linked.key == *project);
-        let checkout = Path::new(&linked.context(NOT_LINKED)?.path);
+        let checkout = Path::new(linked_checkout(&config, project)?);
         let (receipt, _lock) = ownership::landing_lock(dirs, peer, id)?;
         let landed = match cached_landing(&receipt, project)? {
             Some(landed) => landed,
@@ -1416,6 +1490,41 @@ mod tests {
             "invalid chat"
         );
         assert_eq!(input, b"next\n");
+    }
+
+    #[test]
+    fn landing_preserves_ignored_and_hidden_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = dir.path().join("source");
+        let receiver = dir.path().join("peer");
+        fs::create_dir(&sender).unwrap();
+        run(&sender, &["init", "-q", "-b", "main"]);
+        run(&sender, &["commit", "--allow-empty", "-qm", "first"]);
+        run(dir.path(), &["clone", "-q", "source", "peer"]);
+        fs::write(receiver.join(".git/info/exclude"), "config.local\n").unwrap();
+        fs::write(receiver.join("config.local"), "private").unwrap();
+        fs::write(sender.join("config.local"), "incoming").unwrap();
+        let (path, _, _) = transfer(&sender, &receiver);
+        assert_ne!(path, receiver);
+        assert_eq!(
+            fs::read_to_string(receiver.join("config.local")).unwrap(),
+            "private"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("config.local")).unwrap(),
+            "incoming"
+        );
+        fs::remove_file(sender.join("config.local")).unwrap();
+        run(&receiver, &["config", "status.showUntrackedFiles", "no"]);
+        fs::write(receiver.join("untracked"), "local").unwrap();
+        fs::write(sender.join("untracked"), "new").unwrap();
+        let (path, _, _) = transfer(&sender, &receiver);
+        assert_ne!(path, receiver);
+        assert_eq!(
+            fs::read_to_string(receiver.join("untracked")).unwrap(),
+            "local"
+        );
+        assert_eq!(fs::read_to_string(path.join("untracked")).unwrap(), "new");
     }
 
     #[test]

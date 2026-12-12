@@ -1,6 +1,7 @@
 use crate::outer_keys::OuterKeys;
 mod chat_strip;
 mod cleanup;
+mod hosted;
 mod new_tab;
 mod new_tab_pointer;
 mod offload;
@@ -14,6 +15,7 @@ mod shutdown;
 use crate::{
     checks, clipboard, compose,
     event::{ClipboardTarget, Event},
+    hosting,
     integration::{self, AgentState},
     intent::{self, Agent as AgentKind, Command as IntentCommand, Plan},
     keys::{self, Action},
@@ -125,6 +127,8 @@ impl PickerPaste {
 }
 
 pub struct ProjectPicker {
+    hosted: Option<Box<hosted::Hosted>>,
+    jobs: SyncSender<Job>,
     pub base: PathBuf,
     pub terminal_path: Option<PathBuf>,
     pub input: String,
@@ -158,6 +162,8 @@ impl ProjectPicker {
         Ok(Self {
             base,
             terminal_path: None,
+            hosted: None,
+            jobs: jobs.clone(),
             input: String::new(),
             projects: Vec::new(),
             selected: 0,
@@ -174,6 +180,10 @@ impl ProjectPicker {
     }
 
     fn set_projects(&mut self, projects: Vec<PathBuf>) -> bool {
+        self.hosted.is_none() && self.set_list(projects)
+    }
+
+    fn set_list(&mut self, projects: Vec<PathBuf>) -> bool {
         let submit = self.submit_after_search;
         self.search_text.clear();
         self.search_text.extend(
@@ -224,7 +234,7 @@ impl ProjectPicker {
     }
 
     pub fn shows_terminal(&self) -> bool {
-        self.terminal_path.is_some() && self.input.trim().is_empty()
+        self.hosted.is_none() && self.terminal_path.is_some() && self.input.trim().is_empty()
     }
 
     pub fn row_count(&self) -> usize {
@@ -291,6 +301,8 @@ impl ProjectPicker {
             return Ok(None);
         }
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab => self.change_source(key.code == KeyCode::BackTab)?,
+            KeyCode::Enter if self.hosted.is_some() => return self.remote_enter(),
             KeyCode::Enter => {
                 if self.shows_terminal() && self.selected == 0 {
                     return Ok(Some(ProjectSelection::Terminal));
@@ -331,12 +343,7 @@ impl ProjectPicker {
                 };
                 return Ok(path.map(ProjectSelection::Folder));
             }
-            KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Home
-            | KeyCode::End => {
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 self.submit_after_search = false;
                 let count = self.row_count();
                 navigate(key, &mut self.selected, count);
@@ -1651,6 +1658,7 @@ fn remote_rows(peers: Vec<link::PeerView>) -> Vec<RemoteJob> {
 }
 
 enum Job {
+    Hosting(hosting::Provider, hosting::Task, std::sync::Weak<()>),
     ReadWindowColors,
     OpenProject {
         request: u64,
@@ -5376,6 +5384,25 @@ impl App {
                     }
                 }
             }
+            Event::Hosting { request, update } => {
+                let picker = match &mut self.modal {
+                    Some(Modal::NewTab(launcher)) => match &mut launcher.step {
+                        NewTabStep::Folder(folder) if launcher.opening.is_none() => {
+                            launcher.pointer.invalidate();
+                            folder.as_mut()
+                        }
+                        _ => return Ok(false),
+                    },
+                    Some(Modal::OpenProject(picker)) => picker,
+                    _ => return Ok(false),
+                };
+                if picker.hosted_update(request, update)
+                    && self.alert.is_none()
+                    && self.interaction_visible
+                {
+                    self.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))?;
+                }
+            }
             Event::Projects { request, projects } => {
                 let picker = match &mut self.modal {
                     Some(Modal::NewTab(launcher)) => match &mut launcher.step {
@@ -5977,6 +6004,10 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
             while let Ok(job) = rx.recv() {
                 let event = match job {
                     Job::ReadWindowColors => Event::WindowColors(kitty::window_colors()),
+                    Job::Hosting(provider, task, request) => {
+                        hosting::start(provider, task, request, &tx);
+                        continue;
+                    }
                     Job::Projects { request, base } => {
                         if searches.submit(request, &base, &tx, project_search::scan).is_ok() {
                             continue;
@@ -6468,6 +6499,16 @@ fn choose_project(
                     continue;
                 }
                 if !paste.submit {
+                    continue;
+                }
+                Event::Input(crossterm::event::Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                )))
+            }
+            Event::Hosting { request, update } => {
+                if !picker.hosted_update(request, update) || !interaction_visible || error.is_some()
+                {
                     continue;
                 }
                 Event::Input(crossterm::event::Event::Key(KeyEvent::new(

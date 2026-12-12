@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub(crate) enum NewTabHit {
     Row(usize),
     PreviousProgram,
+    Source(bool),
     NextProgram,
     Back,
     Accept,
@@ -83,6 +84,9 @@ impl NewTabPointer {
                 }
                 match hit? {
                     NewTabHit::Row(index) => select(index),
+                    NewTabHit::Source(back) => {
+                        Some(if back { KeyCode::BackTab } else { KeyCode::Tab })
+                    }
                     NewTabHit::PreviousProgram => Some(KeyCode::Left),
                     NewTabHit::NextProgram => Some(KeyCode::Right),
                     NewTabHit::Back => Some(KeyCode::Esc),
@@ -139,7 +143,9 @@ impl ProjectPicker {
                 return None;
             }
             self.selected = index;
-            if let Some(row) = index.checked_sub(terminal) {
+            if self.hosted.is_none()
+                && let Some(row) = index.checked_sub(terminal)
+            {
                 self.pointer
                     .folder
                     .set(Some(self.projects[self.matches[row]].clone()));

@@ -7,6 +7,7 @@ mod quit;
 mod sidebar;
 
 use picker::{Ink, Panel, footer, line, option, write};
+pub(crate) use sidebar::{Motion as SidebarMotion, TOGGLE as SIDEBAR_BUTTON};
 
 use crate::dialog_size::{DialogSizes, Layer as DialogLayer};
 use crate::tiles::{Axis, Cut};
@@ -471,6 +472,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Option<Duration> {
 }
 
 pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Option<Duration> {
+    draw_window_at(frame, app, native_palette, ANIMATION.elapsed())
+}
+
+/// Draws the window as it is `clock` into its animations.
+pub(crate) fn draw_window_at(
+    frame: &mut Frame,
+    app: &mut App,
+    native_palette: bool,
+    clock: Duration,
+) -> Option<Duration> {
     let chrome = Chrome::new(app.window_colors);
     app.dialogs.begin(DialogLayer::current(
         app.alert.is_some(),
@@ -495,6 +506,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     app.panes.clear();
     if bounds.width < 30 || bounds.height < 10 {
         app.finish_split_drag();
+        app.sidebar.motion = SidebarMotion::default();
         frame.render_widget(
             Paragraph::new("crit — enlarge terminal to at least 30×10. F12 toggles pane keys.")
                 .wrap(Wrap { trim: false }),
@@ -508,7 +520,10 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         app.acknowledge_viewed(tile.workspace, tile.session);
     }
     let sidebar = app.sidebar.columns(bounds.width);
-    let tick = draw_tabs(frame, app, native_palette, sidebar);
+    let dialog = app.alert.is_some() || app.modal.is_some();
+    let motion = &mut app.sidebar.motion;
+    let sliding = motion.begin(bounds.as_size(), sidebar, dialog, clock);
+    let (mut tick, toolbar) = draw_tabs(frame, app, native_palette, sidebar, clock);
     let content = terminal_area(bounds.as_size(), sidebar);
     split_dividers(&mut app.split_dividers, content, panes);
     if let Some(drag) = app.split_drag
@@ -536,7 +551,7 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         };
         let paint = if find_pane == Some(slot) {
             PanePaint::Find
-        } else if app.modal.is_none() && app.alert.is_none() {
+        } else if !dialog && sliding.is_none() {
             PanePaint::WithCursor
         } else {
             PanePaint::WithoutCursor
@@ -593,6 +608,14 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
             app.split_drag.is_some_and(|drag| drag.cut == d.cut),
             chrome,
         );
+    }
+    let motion = &mut app.sidebar.motion;
+    if sidebar > 0 {
+        motion.remember(frame.buffer_mut(), sidebar);
+    }
+    if let Some(edge) = sliding {
+        motion.slide(frame.buffer_mut(), edge, sidebar, toolbar);
+        tick = tick.into_iter().chain(motion.tick()).min();
     }
     if let Some(alert) = &app.alert {
         alert_dialog(
@@ -733,8 +756,15 @@ pub(crate) fn paint_tab_reveal(
 }
 
 /// Walk out from the focused workspace so offscreen tabs have no hit areas. With a `sidebar`,
-/// which lists every tab, the row names the focused chat instead.
-fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool, sidebar: u16) -> Option<Duration> {
+/// which lists every tab, the row names the focused chat instead. Returns when the next frame
+/// is due, and the column where the toolbar starts.
+fn draw_tabs(
+    frame: &mut Frame,
+    app: &mut App,
+    desktop: bool,
+    sidebar: u16,
+    clock: Duration,
+) -> (Option<Duration>, u16) {
     let cols = frame.area().width;
     let chrome = Chrome::new(app.window_colors);
     let controls = draw_toolbar(
@@ -758,7 +788,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool, sidebar: u16) -> O
         place_tabs(app, left, width)
     };
     if desktop {
-        return None;
+        return (None, width);
     }
     // Crossterm's empty SGR color sequence under NO_COLOR would reset text weight.
     let monochrome = crossterm::style::Colored::ansi_color_disabled_memoized();
@@ -776,14 +806,14 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool, sidebar: u16) -> O
         |color| Style::default().fg(color),
     );
     let tick = if sidebar > 0 {
-        sidebar::draw(frame, app, sidebar, width, palette, rule, ink)
+        sidebar::draw(frame, app, sidebar, width, palette, rule, ink, clock)
     } else {
         if show_button {
             sidebar::draw_show_button(frame.buffer_mut(), &mut app.sidebar, palette);
         }
         let active = app.focused_session().map(|s| s.id);
         app.chat_strip.paint(frame.buffer_mut(), width, active, ink);
-        layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink))
+        layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink, clock))
     };
     let buffer = frame.buffer_mut();
     if terminal_area(buffer.area.as_size(), 0).y > 1 {
@@ -800,7 +830,7 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool, sidebar: u16) -> O
         }
         buffer.set_style(Rect::new(0, 0, cols, 1), style);
     }
-    tick
+    (tick, width)
 }
 
 pub(crate) fn refresh_tab_views(app: &mut App) {
@@ -920,13 +950,13 @@ fn paint_workspace_tabs(
     layout: TabWindow,
     palette: Option<crate::kitty::WindowColors>,
     ink: impl Fn(Color) -> Style,
+    clock: Duration,
 ) -> Option<Duration> {
     let project = &app.project;
     let saved_projects = &app.saved_projects;
     let tab_views = &app.tab_views;
     let tab_motion = &mut app.tab_motion;
     let padding = if layout.spacious { 2 } else { 1 };
-    let clock = ANIMATION.elapsed();
     let mut tick = None;
     for hit in &app.tab_hits {
         if let Some((before, count)) = hit.overflow {

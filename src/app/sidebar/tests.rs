@@ -12,6 +12,7 @@ use unicode_width::UnicodeWidthStr;
 struct Window {
     app: App,
     screen: Screen<TestBackend>,
+    clock: Duration,
     _jobs: mpsc::Receiver<Job>,
     _events: mpsc::Receiver<Event>,
     _folder: tempfile::TempDir,
@@ -81,6 +82,7 @@ impl Window {
         let mut window = Self {
             app,
             screen,
+            clock: Duration::from_secs(60),
             _jobs: jobs,
             _events: events,
             _folder: folder,
@@ -89,13 +91,22 @@ impl Window {
         window
     }
 
-    fn draw(&mut self) {
+    /// One frame, this many milliseconds after the last. Returns when the next one is due.
+    fn frame(&mut self, later: u64) -> Option<Duration> {
+        self.clock += Duration::from_millis(later);
         ui::resize_sessions(&mut self.app, self.screen.size().unwrap()).unwrap();
+        let mut tick = None;
         self.screen
-            .draw(|frame| {
-                ui::draw(frame, &mut self.app);
-            })
+            .draw(|frame| tick = ui::draw_window_at(frame, &mut self.app, false, self.clock))
             .unwrap();
+        tick
+    }
+
+    /// What changed, once everything has settled.
+    fn draw(&mut self) {
+        self.frame(0);
+        self.frame(1000);
+        assert!(!self.app.navigation_animating());
     }
 
     fn pair(&mut self, peers: Vec<PeerView>) {
@@ -121,6 +132,7 @@ impl Window {
                     .map(|c| match c {
                         '\u{2800}'..='\u{28ff}' => '~',
                         '◇' => '◆',
+                        '•' => '·',
                         c => c,
                     })
                     .collect();
@@ -129,7 +141,13 @@ impl Window {
             .collect()
     }
 
-    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
+    fn mouse(&mut self, kind: MouseEventKind, at: (u16, u16)) {
+        self.point(kind, at);
+        self.draw();
+    }
+
+    /// A mouse event without a frame after it.
+    fn point(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
         self.app
             .handle(Event::Input(crossterm::event::Event::Mouse(MouseEvent {
                 kind,
@@ -138,7 +156,14 @@ impl Window {
                 modifiers: KeyModifiers::NONE,
             })))
             .unwrap();
-        self.draw();
+    }
+
+    fn resize(&mut self, width: u16, height: u16) {
+        self.app
+            .handle(Event::Input(crossterm::event::Event::Resize(width, height)))
+            .unwrap();
+        self.screen.backend_mut().resize(width, height);
+        self.screen.autoresize().unwrap();
     }
 
     fn press(&mut self, at: (u16, u16)) {
@@ -173,7 +198,7 @@ fn every_chat_is_listed_by_device_and_project_in_place_of_the_tabs() {
         &window.list()[..8],
         [
             " fixture                 +",
-            "▎~ main  claude    working",
+            "▎~ main  claude        ···",
             " ◆ other    needs approval",
             "",
             " notes                   +",
@@ -223,7 +248,7 @@ fn every_chat_is_listed_by_device_and_project_in_place_of_the_tabs() {
     assert_eq!(
         &list[start + 1..start + 10],
         [
-            " ~ My named chat   working",
+            " ~ My named chat       ···",
             "",
             " harbor",
             " ◆ release-notes   waiting",
@@ -257,10 +282,10 @@ fn a_click_opens_the_chat_and_its_answer_count_visits_each_waiting_chat() {
     let mut remote = job('a', JobState::Waiting, "codex · harbor / release-notes");
     remote.work = true;
     window.pair(vec![peer("macbook", MAC, true, vec![remote])]);
-    window.click("◆ 2 need you");
+    window.click("2 need you");
     assert_eq!(window.focused(), Some(2));
     assert!(window.app.alert.is_none());
-    window.click("◆ 2 need you");
+    window.click("2 need you");
     assert_eq!(window.app.alert.take().unwrap().title, "Status only");
     assert_eq!(window.focused(), Some(2));
 }
@@ -282,7 +307,7 @@ fn activity_order_groups_by_what_needs_you() {
             " ✓ shell  notes",
             "",
             " working",
-            "▎~ main  fixture",
+            "▎~ main  fixture       ···",
             "",
         ]
     );
@@ -566,7 +591,7 @@ fn the_device_filter_keeps_its_place_and_hides_the_other_devices() {
     assert!(window.row(0).starts_with(" « macbook ▾ "));
     let list = window.list();
     assert!(list[0].starts_with(" macbook ──"), "{list:#?}");
-    assert_eq!(list[1..4], [" harbor", " ~ docs  codex     working", ""]);
+    assert_eq!(list[1..4], [" harbor", " ~ docs  codex         ···", ""]);
     assert!(list[4..].iter().all(String::is_empty));
     // The title and the count still speak for every device.
     assert!(window.row(0).contains("│ fixture / main "));
@@ -609,7 +634,7 @@ fn work_chats_of_a_paired_device_are_labelled() {
         list[start + 1..start + 6],
         [
             " [Work]",
-            " ~ Chat            working",
+            " ~ Chat                ···",
             "",
             " harbor [Work]",
             "   docs  claude",
@@ -657,9 +682,6 @@ fn colours_follow_the_terminal_and_only_a_status_has_its_own() {
             background,
         });
         window.draw();
-        // Let the highlight finish its sweep.
-        std::thread::sleep(Duration::from_millis(400));
-        window.draw();
         let buffer = window.screen.backend().buffer();
         let width = window.app.sidebar.area.width;
         let mut status = std::collections::BTreeSet::new();
@@ -674,6 +696,7 @@ fn colours_follow_the_terminal_and_only_a_status_has_its_own() {
                 );
                 if cell.symbol() != " "
                     && cell.fg != Color::Reset
+                    && !["•", "·"].contains(&cell.symbol())
                     && blend(cell.fg, background, foreground).is_none()
                 {
                     status.insert(format!("{:?}", cell.fg));
@@ -719,7 +742,7 @@ fn colours_follow_the_terminal_and_only_a_status_has_its_own() {
 #[test]
 fn a_name_that_draws_wider_than_it_measures_stays_in_its_column() {
     let mut window = Window::new(120, 30);
-    for (pairs, ending) in [(8, " working"), (17, "")] {
+    for (pairs, ending) in [(8, " ···"), (17, "")] {
         let pane = &mut window.app.project.workspaces[0].sessions[0];
         pane.label = Some("لا".repeat(pairs));
         if ending.is_empty() {
@@ -856,4 +879,613 @@ fn a_tab_without_a_session_says_so() {
     let list = window.list();
     let at = list.iter().position(|row| row.starts_with(" notes"));
     assert_eq!(list[at.unwrap() + 1].trim(), "no session", "{list:#?}");
+}
+
+impl Window {
+    /// Adds an idle chat as the worktree at `index`. The focus stays where it is.
+    fn add_chat(&mut self, index: usize, id: u64, branch: &str) {
+        let mut tree = self.app.project.workspaces[1].tree.clone();
+        tree.id = format!("tree-{id}");
+        tree.branch = branch.into();
+        let mut work = Workspace::new(tree);
+        work.sessions
+            .push(sleeping_session(&self.app, Path::new("/"), id));
+        let project = &mut self.app.project;
+        project.workspaces.insert(index, work);
+        project.active += usize::from(project.active >= index);
+        self.app.tab_views.clear();
+    }
+
+    fn focus(&mut self, id: u64) {
+        let (slot, workspace, session) = self.app.find_session(id).unwrap();
+        self.app.focus_tab(slot, workspace, Some(session)).unwrap();
+    }
+
+    fn line(&self, text: &str) -> Option<usize> {
+        self.list().iter().position(|row| row.contains(text))
+    }
+
+    /// What a terminal shows, where a wide character covers the cell after it.
+    fn cells(&self) -> Vec<ratatui::buffer::Cell> {
+        let mut cells = self.screen.backend().buffer().content.clone();
+        for at in 1..cells.len() {
+            if cells[at - 1].symbol().width() > 1 {
+                cells[at].reset();
+            }
+        }
+        cells
+    }
+
+    /// How much of the highlight each row of the list has, from 0 to 1.
+    fn light(&self) -> Vec<f32> {
+        let buffer = self.screen.backend().buffer();
+        let tint = |y| blend(buffer[(1, y)].bg, [32; 3], [224; 3]).unwrap_or(0.0);
+        (2..buffer.area.height).map(|y| tint(y) * 8.0).collect()
+    }
+
+    /// Leaves nothing that moves on its own.
+    fn calm(&mut self) {
+        for work in self.app.all_workspaces_mut() {
+            for pane in &mut work.sessions {
+                pane.program_status = None;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sidebar_slides_and_turns_back_without_a_jump() {
+    for height in [30, 20] {
+        let mut window = Window::new(120, height);
+        window.calm();
+        for pane in window
+            .app
+            .project
+            .workspaces
+            .iter_mut()
+            .flat_map(|w| &mut w.sessions)
+        {
+            pane.parser
+                .lock()
+                .process("\r\n\r\nprompt 日本語".as_bytes());
+        }
+        window.draw();
+        let shown = window.cells();
+        let width = window.app.panes[0].body.width;
+        window.app.toggle_sidebar();
+        window.draw();
+        let hidden = window.cells();
+        assert_ne!(shown, hidden);
+        // Where the program's output starts.
+        let edge = |window: &Window| {
+            (0..height).find_map(|y| {
+                let row = window.row(y);
+                Some(row[..row.find("prompt")?].width())
+            })
+        };
+        assert_eq!(edge(&window), Some(0));
+        let mut last = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        window.app.toggle_sidebar();
+        for at in 0..8 {
+            let tick = window.frame(if at == 0 { 0 } else { 16 });
+            assert_eq!(tick, Some(Duration::from_millis(16)));
+            // Programs get their final size at once and only the picture moves.
+            assert_eq!(window.app.panes[0].body.width, width);
+            let now = edge(&window).unwrap();
+            assert!(now >= last && now <= 28, "{last} then {now}");
+            assert_eq!(window.row(0).chars().nth(1), Some('«'));
+            assert!(window.row(0).trim_end().ends_with('+'));
+            last = now;
+            seen.insert(now);
+        }
+        assert!(seen.len() > 5 && last > 14, "{seen:?}");
+        // Turning back goes on from here. Beside the sidebar a terminal has a margin.
+        window.app.toggle_sidebar();
+        window.frame(0);
+        assert_eq!(edge(&window), Some(last - 1));
+        assert_eq!(window.row(0).chars().nth(1), Some('»'));
+        assert_eq!(window.row(0).matches(['«', '»']).count(), 1);
+        window.frame(16);
+        assert!(edge(&window).unwrap() < last);
+        window.draw();
+        assert!(window.cells() == hidden, "{height} rows");
+        window.app.toggle_sidebar();
+        window.draw();
+        assert!(window.cells() == shown, "{height} rows");
+        // A dialog does not wait for it, and nor does a dragged edge slide.
+        window.app.toggle_sidebar();
+        window.app.show_alert("Title", "Text");
+        assert_eq!(window.frame(0), None);
+        window.app.alert = None;
+        assert_eq!(window.frame(0), None);
+        assert!(window.cells() == hidden, "{height} rows");
+    }
+}
+
+#[test]
+fn a_press_during_the_slide_reaches_only_what_stays_in_place() {
+    let mut window = Window::new(120, 30);
+    window.calm();
+    window.draw();
+    let left = MouseButton::Left;
+    for opening in [false, true] {
+        assert_eq!(window.app.sidebar.open, !opening);
+        window.app.toggle_sidebar();
+        window.frame(0);
+        window.frame(48);
+        // Chats, tabs, the edge and the terminals are all on their way.
+        for y in 0..30 {
+            for x in 0..114 {
+                if y > 0 || x >= 3 {
+                    window.point(MouseEventKind::Down(left), (x, y));
+                    window.point(MouseEventKind::Up(left), (x, y));
+                }
+            }
+        }
+        window.point(MouseEventKind::ScrollDown, (5, 10));
+        let app = &window.app;
+        assert!(app.modal.is_none() && app.selection.is_none() && app.mouse_capture.is_none());
+        assert!(!app.sidebar.dragging && app.sidebar.scroll == 0);
+        assert_eq!(
+            (window.focused(), window.app.sidebar.open),
+            (Some(1), opening)
+        );
+        // They work again from the first frame that has everything in place.
+        let mut last = window.cells();
+        while window.app.sidebar.motion.sliding() {
+            last = window.cells();
+            window.frame(8);
+        }
+        let settled = window.cells();
+        window.draw();
+        assert!(window.cells() == settled && last != settled);
+        window.app.toggle_sidebar();
+        window.frame(0);
+        window.frame(48);
+        window.app.toggle_sidebar();
+        window.frame(0);
+        // The button turns it back, and the toolbar works.
+        window.point(MouseEventKind::Down(left), (1, 0));
+        assert_eq!(window.app.sidebar.open, !opening);
+        window.frame(0);
+        window.point(MouseEventKind::Down(left), (1, 0));
+        window.frame(0);
+        assert!(window.app.sidebar.motion.sliding());
+        let menu = window.row(0).find('⋯').unwrap();
+        let menu = window.row(0)[..menu].width() as u16;
+        window.point(MouseEventKind::Down(left), (menu, 0));
+        assert!(window.app.modal.take().is_some());
+        window.draw();
+        assert!(!window.app.sidebar.motion.sliding());
+    }
+    window.click("other");
+    assert_eq!(window.focused(), Some(2));
+}
+
+#[test]
+fn chats_come_go_and_move_smoothly() {
+    let mut window = Window::new(120, 30);
+    window.calm();
+    window.draw();
+    assert_eq!(window.frame(0), None, "a list at rest needs no frames");
+    let shade = |window: &Window, text: &str| {
+        let y = window.line(text)? as u16 + 2;
+        let cell = &window.screen.backend().buffer()[(3, y)];
+        blend(cell.fg, [32; 3], [224; 3])
+    };
+    // A new chat fades in where the others make room for it.
+    window.add_chat(1, 7, "extra");
+    let mut last = 0.0;
+    for _ in 0..12 {
+        assert!(window.frame(16).is_some());
+        if let Some(now) = shade(&window, "extra") {
+            assert!(now >= last, "{last} then {now}");
+            last = now;
+        }
+        assert!(window.line("main") == Some(1) && window.line("other").is_some());
+    }
+    window.draw();
+    assert_eq!(window.line("extra"), Some(2));
+    assert_eq!(window.line("other"), Some(3));
+    assert!(shade(&window, "extra") > Some(0.75));
+    let settled = window.cells();
+    // One that closes fades out, and the others close the gap over it.
+    window.app.project.workspaces.remove(1);
+    window.app.tab_views.clear();
+    window.frame(0);
+    assert_eq!(window.line("extra"), Some(2));
+    window.frame(32);
+    assert!(shade(&window, "extra") < Some(0.6));
+    window.frame(64);
+    assert_eq!(
+        (window.line("extra"), window.line("other")),
+        (None, Some(2))
+    );
+    // It comes back in the middle of that.
+    window.add_chat(1, 7, "extra");
+    window.draw();
+    assert!(window.cells() == settled);
+    // The first paired device puts a heading over the others, which only move down.
+    window
+        .app
+        .set_link_peers(vec![peer("macbook", MAC, true, Vec::new())]);
+    window.frame(0);
+    window.frame(100);
+    for name in ["fixture", "notes"] {
+        let y = window.line(name).unwrap() as u16 + 2;
+        let cell = &window.screen.backend().buffer()[(1, y)];
+        assert!(blend(cell.fg, [32; 3], [224; 3]) > Some(0.65), "{name}");
+    }
+    window.pair(Vec::new());
+    assert!(window.cells() == settled);
+    // In another order every chat travels to its new place, and can be clicked on the way.
+    window.app.project.workspaces[2].sessions[0].program_status = report(State::Blocked, None);
+    window.draw();
+    window.app.toggle_sidebar_order();
+    let mut path = Vec::new();
+    for _ in 0..14 {
+        window.frame(16);
+        path.extend(window.line("other"));
+        // Nothing passes over the focused one and its highlight.
+        let lit = window.light().iter().position(|&share| share > 0.9);
+        assert!(window.list()[lit.unwrap()].contains("main"));
+    }
+    path.dedup();
+    assert_eq!(path, [3, 2, 1]);
+    window.app.toggle_sidebar_order();
+    let line = loop {
+        window.frame(16);
+        match window.line("other") {
+            Some(line @ 2) => break line,
+            _ => assert!(window.app.navigation_animating()),
+        }
+    };
+    let y = line as u16 + 2;
+    window.press((5, y));
+    assert_eq!(window.focused(), Some(2));
+}
+
+#[test]
+fn the_highlight_glides_to_the_focused_chat_and_stays_on_it() {
+    let mut window = Window::new(120, 30);
+    window.calm();
+    for id in 10..16 {
+        window.add_chat(1, id, &format!("branch-{id}"));
+    }
+    window.draw();
+    let on = |window: &Window| {
+        let light = window.light();
+        let total: f32 = light.iter().sum();
+        assert!((total - 1.0).abs() < 0.12, "{light:?}");
+        let sum: f32 = (0_u16..)
+            .zip(&light)
+            .map(|(y, share)| f32::from(y) * share)
+            .sum();
+        sum / total
+    };
+    assert_eq!(on(&window), 1.0);
+    window.focus(10);
+    let target = window.line("branch-10").unwrap() as f32;
+    let mut last = 1.0;
+    let mut between = 0;
+    for _ in 0..12 {
+        assert!(window.frame(16).is_some());
+        let now = on(&window);
+        assert!(now >= last - 0.1 && now <= target, "{last} then {now}");
+        between += usize::from(now.fract() > 0.1);
+        last = now;
+    }
+    assert!(between > 3);
+    window.frame(32);
+    assert_eq!(on(&window), target);
+    // When the list moves under it, it keeps to its chat.
+    window.add_chat(1, 20, "extra");
+    for _ in 0..14 {
+        window.frame(16);
+        assert_eq!(on(&window), window.line("branch-10").unwrap() as f32);
+    }
+    // Without known colours only the marker moves.
+    window.app.window_colors = None;
+    window.draw();
+    window.focus(1);
+    let mut path = Vec::new();
+    for _ in 0..14 {
+        window.frame(16);
+        let marked: Vec<_> = (0..28)
+            .filter(|&y| window.list()[y].starts_with('▎'))
+            .collect();
+        assert_eq!(marked.len(), 1);
+        path.extend(marked);
+    }
+    path.dedup();
+    assert!(path.len() > 4 && path.last() == Some(&1), "{path:?}");
+}
+
+#[test]
+fn working_dots_light_up_in_turn_and_give_way_to_a_percentage() {
+    let mut window = Window::new(120, 30);
+    window.draw();
+    let y = window.line("main").unwrap() as u16 + 2;
+    let mut turns = Vec::new();
+    for _ in 0..16 {
+        let tick = window.frame(125).unwrap();
+        assert!(tick <= Duration::from_millis(125));
+        let buffer = window.screen.backend().buffer();
+        let light = [23, 24, 25].map(|x| {
+            assert_eq!(buffer[(x, y)].symbol(), "•");
+            blend(buffer[(x, y)].fg, [32; 3], [144, 191, 255]).unwrap()
+        });
+        turns.push((0..3).find(|&dot| light[dot] > 0.9));
+    }
+    turns.dedup();
+    let cycle = [Some(0), Some(1), Some(2), None];
+    let start = cycle.iter().position(|turn| *turn == turns[0]).unwrap();
+    for (at, turn) in turns.iter().enumerate() {
+        assert_eq!(*turn, cycle[(start + at) % 4], "{turns:?}");
+    }
+    let pane = &mut window.app.project.workspaces[0].sessions[0];
+    pane.program_status.as_mut().unwrap().detail.progress = Some(42);
+    window.draw();
+    assert!(window.list()[1].ends_with(" 42%"));
+}
+
+#[test]
+fn a_waiting_chat_says_what_it_asks_and_scrolls_what_does_not_fit() {
+    let mut window = Window::new(120, 30);
+    let ask = |window: &mut Window, text: &str| {
+        let pane = &mut window.app.project.workspaces[1].sessions[0];
+        pane.program_status.as_mut().unwrap().detail.message = Some(text.into());
+        window.frame(0);
+    };
+    let shown = |window: &Window| window.list()[2].clone();
+    ask(&mut window, "Run\n tests?");
+    assert_eq!(shown(&window), " ◆ other        Run tests?");
+    let long = "Allow pnpm db:migrate on staging?";
+    ask(&mut window, long);
+    // It rests long enough to read its start, then goes by once and starts again.
+    assert_eq!(shown(&window), " ◆ other  Allow pnpm db:mi");
+    window.frame(2400);
+    assert_eq!(shown(&window), " ◆ other  Allow pnpm db:mi");
+    window.frame(300);
+    assert_eq!(shown(&window), " ◆ other  llow pnpm db:mig");
+    window.frame(200 * 20);
+    assert_eq!(shown(&window), " ◆ other   on staging?  ·");
+    // A new message starts at its beginning.
+    ask(&mut window, "Use the production database for this?");
+    assert_eq!(shown(&window), " ◆ other  Use the producti");
+    // A name keeps its whole length while the message has some room, and a longer one gives way.
+    window.app.project.workspaces[1].custom_name = Some("apple-pay-set".into());
+    window.app.tab_views.clear();
+    window.frame(0);
+    assert_eq!(shown(&window), " ◆ apple-pay-set  Use the");
+    window.app.project.workspaces[1].custom_name = Some("feature/apple-pay-checkout".into());
+    window.app.tab_views.clear();
+    window.frame(0);
+    let row = shown(&window);
+    assert!(
+        row.ends_with("  Use the prod") && row.contains('…'),
+        "{row}"
+    );
+    // With too little room for a message, the reason still shows.
+    window.app.sidebar.width = Some(25);
+    window.draw();
+    assert!(shown(&window).ends_with("  approval"), "{}", shown(&window));
+    // Agents that do not report through their terminal say it through their plug-in.
+    window.app.sidebar.width = None;
+    let work = &mut window.app.project.workspaces[1];
+    work.custom_name = None;
+    let pane = &mut work.sessions[0];
+    pane.program_status = None;
+    pane.state = integration::AgentState::Blocked;
+    pane.message = Some("Which file?".into());
+    window.app.tab_views.clear();
+    window.frame(0);
+    assert_eq!(shown(&window), " ◆ other       Which file?");
+    let pane = &mut window.app.project.workspaces[1].sessions[0];
+    pane.state = integration::AgentState::Working;
+    window.draw();
+    assert!(!shown(&window).contains("Which"));
+}
+
+#[test]
+fn a_waiting_mark_beats_twice_and_rests() {
+    let mut window = Window::new(120, 30);
+    window.app.project.workspaces[0].sessions[0].program_status = None;
+    window.draw();
+    let mut marks = String::new();
+    let end = window.clock + Duration::from_millis(3000);
+    let mut tick = window.frame(0).unwrap();
+    while window.clock < end {
+        tick = window.frame(tick.as_millis() as u64).unwrap();
+        let row = window.row(4);
+        let mark = row.chars().nth(1).unwrap();
+        // The count in the title keeps time with the rows.
+        assert!(window.row(0).contains(&format!("{mark} 1 needs you")));
+        marks.push(mark);
+    }
+    // Two beats in a second and a half, and a frame only when the mark changes.
+    assert!((8..10).contains(&marks.chars().count()), "{marks}");
+    assert!("◆◇◆◇◆◇◆◇◆◇".contains(&marks), "{marks}");
+}
+
+#[test]
+fn a_long_list_fades_at_its_ends_and_scrolls_smoothly() {
+    let mut window = Window::new(120, 24);
+    window.calm();
+    for id in 10..60 {
+        window.add_chat(1, id, &format!("branch-{id}"));
+    }
+    window.draw();
+    let buffer = |window: &Window| window.screen.backend().buffer().clone();
+    let shade = |window: &Window, y: u16| {
+        let row = &buffer(window);
+        (1..20).find_map(|x| {
+            (row[(x, y)].symbol() != " ").then(|| blend(row[(x, y)].fg, [32; 3], [224; 3]))
+        })
+    };
+    let faint = |shade: Option<Option<f32>>| shade.flatten().unwrap() < 0.45;
+    // At the top only the far end fades.
+    assert!(!faint(shade(&window, 2)) && faint(shade(&window, 23)));
+    let wheel = |window: &mut Window, kind| {
+        window.point(kind, (5, 10));
+    };
+    let top = window.list()[5].clone();
+    wheel(&mut window, MouseEventKind::ScrollDown);
+    let mut path = Vec::new();
+    for _ in 0..14 {
+        window.frame(16);
+        path.extend(window.list().iter().position(|row| *row == top));
+    }
+    path.dedup();
+    assert_eq!(path, [5, 4, 3, 2]);
+    assert!(faint(shade(&window, 2)) && faint(shade(&window, 23)));
+    // A chat that gets the focus stops clear of the fade, from either side.
+    for id in [30, 59, 12, 10, 58] {
+        window.focus(id);
+        window.draw();
+        let line = window.line(&format!("branch-{id}")).unwrap();
+        assert!((1..21).contains(&line), "{id} at {line}");
+    }
+    // At the far end only the near one fades.
+    for _ in 0..30 {
+        wheel(&mut window, MouseEventKind::ScrollDown);
+    }
+    window.draw();
+    assert!(faint(shade(&window, 2)) && !faint(shade(&window, 23)));
+}
+
+#[test]
+fn nothing_moves_when_the_window_opens_or_changes_size() {
+    let mut window = Window::new(120, 30);
+    window.calm();
+    window.app.sidebar.motion = Default::default();
+    assert_eq!(window.frame(0), None);
+    let settled = window.cells();
+    window.draw();
+    assert!(window.cells() == settled);
+    for (width, height) in [
+        (100, 30),
+        (100, 9),
+        (100, 10),
+        (79, 30),
+        (120, 11),
+        (160, 50),
+    ] {
+        window.resize(width, height);
+        assert_eq!(window.frame(0), None, "{width}x{height}");
+    }
+    // A slide ends with the size it began in, also when it was never drawn.
+    window.resize(120, 20);
+    window.draw();
+    window.app.toggle_sidebar();
+    window.frame(0);
+    assert!(window.frame(16).is_some());
+    window.resize(120, 30);
+    assert_eq!(window.frame(16), None);
+    assert_eq!(window.app.sidebar.area, Rect::default());
+    window.resize(20, 5);
+    window.app.toggle_sidebar();
+    window.frame(0);
+    window.resize(120, 30);
+    assert_eq!(window.frame(16), None);
+    assert_eq!(window.app.sidebar.area.width, 28);
+    // Nor does a dragged edge slide.
+    window.mouse(MouseEventKind::Down(MouseButton::Left), (27, 20));
+    for column in [36, 40, 33] {
+        window.point(MouseEventKind::Drag(MouseButton::Left), (column, 20));
+        assert_eq!(window.frame(0), None);
+        assert_eq!(window.app.sidebar.area.width, column + 1);
+    }
+}
+
+#[test]
+fn any_moment_of_a_motion_stays_within_the_sidebar() {
+    for (palette, (width, height)) in [(true, (120, 24)), (false, (80, 14)), (true, (200, 60))] {
+        let mut window = Window::new(width, height);
+        if !palette {
+            window.app.window_colors = None;
+        }
+        window.pair(vec![peer(
+            "macbook",
+            MAC,
+            true,
+            vec![job(
+                'a',
+                JobState::Waiting,
+                "codex · harbor / 日本語で相談している",
+            )],
+        )]);
+        let mut seed = 7_u64;
+        let mut roll = |sides: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % sides
+        };
+        let mut next = 10;
+        for _ in 0..400 {
+            let count = window.app.project.workspaces.len() as u64;
+            match roll(11) {
+                0 | 1 if count < 40 => {
+                    let at = roll(count + 1) as usize;
+                    window.add_chat(at.max(1), next, &format!("枝-{next}"));
+                    next += 1;
+                }
+                2 if count > 3 => {
+                    let at = 1 + roll(count - 1) as usize;
+                    if window.app.project.active != at {
+                        window.app.project.workspaces.remove(at);
+                        window.app.project.active -= usize::from(window.app.project.active > at);
+                        window.app.tab_views.clear();
+                    }
+                }
+                3 => window.app.toggle_sidebar_order(),
+                4 => window.app.toggle_sidebar(),
+                5 => {
+                    let at = roll(count) as usize;
+                    window.focus(window.app.project.workspaces[at].sessions[0].id);
+                }
+                6 => {
+                    let at = roll(count) as usize;
+                    window.app.project.workspaces[at].sessions[0].program_status = report(
+                        [State::Working, State::Blocked, State::Done][roll(3) as usize],
+                        None,
+                    );
+                }
+                7 => window.app.sidebar.scroll += roll(30) as usize,
+                8 => {
+                    let sizes = [(29, 9), (79, 30), (85, 12), (90, 23), (200, 60)];
+                    let (wide, high) = sizes[roll(5) as usize];
+                    window.resize(wide, high);
+                    window.frame(roll(90));
+                    window.resize(width, height);
+                }
+                9 => window.app.show_alert("Title", "Text"),
+                _ => window.app.sidebar.scroll = 0,
+            }
+            window.frame(roll(90));
+            let dialog = window.app.alert.take().is_some();
+            let columns = window.app.sidebar.area.width;
+            let buffer = window.screen.backend().buffer();
+            if columns > 0 && !dialog && !window.app.sidebar.motion.sliding() {
+                for y in 2..height {
+                    let edge = buffer[(columns - 1, y)].symbol();
+                    assert!(["│", "┤", "┃"].contains(&edge), "{y}: {edge:?}");
+                }
+            }
+            for (hit, _) in &window.app.sidebar.hits {
+                assert!(hit.right() <= width && hit.bottom() <= height);
+            }
+        }
+        // It ends as a window would that never moved anything.
+        window.draw();
+        let moved = window.cells();
+        let scroll = window.app.sidebar.scroll;
+        window.app.sidebar.motion = Default::default();
+        window.clock -= Duration::from_millis(1000);
+        window.frame(1000);
+        assert_eq!(window.app.sidebar.scroll, scroll);
+        assert!(window.cells() == moved);
+    }
 }

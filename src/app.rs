@@ -2590,7 +2590,7 @@ impl App {
     }
 
     fn navigation_animating(&self) -> bool {
-        self.tab_motion.revealing()
+        self.tab_motion.revealing() || self.sidebar.motion.moving()
     }
 
     /// How long until every visible pane is ready if no more output arrives.
@@ -4914,6 +4914,17 @@ impl App {
                         self.finish_split_drag();
                     }
                 }
+                // While the sidebar slides, only its button and the toolbar are where they are
+                // drawn. A press or scroll elsewhere would meet what is yet to arrive there.
+                if self.sidebar.motion.sliding()
+                    && !matches!(
+                        mouse.kind,
+                        MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved
+                    )
+                    && !ui::SIDEBAR_BUTTON.contains((mouse.column, mouse.row).into())
+                {
+                    return Ok(false);
+                }
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && let Some(divider) = self
                         .split_dividers
@@ -7116,7 +7127,7 @@ const STREAMING_GAP: Duration = Duration::from_millis(100);
 
 /// Typing and short navigation transitions get a 16 ms frame budget in the focused window.
 /// Continuous pane output runs at 33 ms once typing has been quiet for `STREAMING_GAP`.
-/// Background output uses 100 ms frames, with a brief allowance for the tab selection reveal.
+/// Background output uses 100 ms frames, with a brief allowance for those transitions.
 fn frame_interval(
     window_focused: bool,
     streaming: bool,
@@ -7686,7 +7697,7 @@ pub fn run(
             let hold = if deadline <= now {
                 Duration::ZERO
             } else {
-                app.frame_hold(panes_already_drawn && app.tab_motion.revealing())
+                app.frame_hold(panes_already_drawn && app.navigation_animating())
             };
             if hold.is_zero() {
                 if let Err(error) = draw_frame(&mut terminal, &output, size, |frame| {

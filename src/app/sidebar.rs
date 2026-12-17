@@ -2,10 +2,11 @@
 //! attention. It owns no process, and a click takes the same path as a click on a tab.
 use super::chat_strip::{ChatId, PairedDevice, job_parts};
 use super::*;
-use crate::link::JobState;
+use crate::link::{DeviceId, JobState};
 use crate::ui::TabIndicator;
 use crossterm::event::MouseEvent;
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A narrower window keeps its tab row instead.
 pub(crate) const MIN_WINDOW: u16 = 80;
@@ -46,6 +47,7 @@ pub(crate) struct Sidebar {
     /// The row last scrolled into view. Until the focus moves, the wheel decides.
     pub revealed: Option<Target>,
     pub dragging: bool,
+    pub motion: ui::SidebarMotion,
     /// The window and list of the last frame, and what each part of them does.
     pub window: u16,
     pub area: Rect,
@@ -93,14 +95,18 @@ impl Sidebar {
     }
 }
 
-/// What a row reports, and why a blocked program waits (`permission`, `question`, `auth`).
+/// What a row reports.
 #[derive(Clone, Copy)]
-pub(crate) struct Status {
+pub(crate) struct Status<'a> {
     pub mark: TabIndicator,
+    /// Why a blocked program waits (`permission`, `question`, `auth`), and what it asks.
     pub kind: Option<&'static str>,
+    pub message: Option<&'a str>,
+    /// Percent of its work that a program reports as done.
+    pub progress: Option<u8>,
 }
 
-impl Status {
+impl Status<'_> {
     /// The group a status belongs to in activity order, most urgent first.
     fn rank(status: Option<Self>) -> usize {
         match status.map(|status| status.mark) {
@@ -124,9 +130,17 @@ pub(crate) struct Row<'a> {
     pub project: Cow<'a, str>,
     /// Set for chats of a paired device.
     pub device: Option<&'a str>,
-    pub status: Option<Status>,
+    pub status: Option<Status<'a>>,
     pub active: bool,
     pub target: Target,
+    pub key: u64,
+}
+
+/// Tells the same entry in the next frame, wherever it is by then and whatever it says.
+pub(crate) fn key(parts: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    parts.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Row<'_> {
@@ -139,29 +153,55 @@ pub(crate) enum Entry<'a> {
     Device {
         name: &'a str,
         note: &'static str,
+        key: u64,
     },
     /// A project, or a state in activity order. `new` is the project `+` starts something in.
     Group {
         name: Cow<'a, str>,
         new: Option<u64>,
+        key: u64,
     },
     Row(Row<'a>),
 }
 
-fn session_status(session: &Session) -> Option<Status> {
+impl Entry<'_> {
+    pub fn key(&self) -> u64 {
+        match self {
+            Entry::Device { key, .. } | Entry::Group { key, .. } => *key,
+            Entry::Row(row) => row.key,
+        }
+    }
+}
+
+fn session_status(session: &Session) -> Option<Status<'_>> {
+    let mark = TabIndicator::for_session(session)?;
+    let detail = session.program_status.as_ref().map(|report| &report.detail);
+    let message = match detail {
+        Some(detail) => &detail.message,
+        None => &session.message,
+    };
     Some(Status {
-        mark: TabIndicator::for_session(session)?,
-        kind: session.program_status.as_ref().and_then(|r| r.detail.kind),
+        mark,
+        kind: detail.and_then(|detail| detail.kind),
+        message: message
+            .as_deref()
+            .filter(|_| matches!(mark, TabIndicator::Blocked)),
+        progress: detail.and_then(|detail| detail.progress),
     })
 }
 
-fn job_status(state: JobState) -> Option<Status> {
+fn job_status(state: JobState) -> Option<Status<'static>> {
     let mark = match state {
         JobState::Running => TabIndicator::Working,
         JobState::Waiting => TabIndicator::Blocked,
         JobState::Idle | JobState::Stopped => return None,
     };
-    Some(Status { mark, kind: None })
+    Some(Status {
+        mark,
+        kind: None,
+        message: None,
+        progress: None,
+    })
 }
 
 /// Branch and program as a row shows them. A plain folder has no branch to show.
@@ -172,7 +212,7 @@ fn named<'a>(branch: Option<&'a str>, program: Cow<'a, str>) -> (Cow<'a, str>, C
     }
 }
 
-fn add_group<'a>(entries: &mut Vec<Entry<'a>>, mut rows: Vec<Row<'a>>) {
+fn add_group<'a>(entries: &mut Vec<Entry<'a>>, device: &DeviceId, mut rows: Vec<Row<'a>>) {
     rows.sort_by(|a, b| (&a.project, &a.label, &a.detail).cmp(&(&b.project, &b.label, &b.detail)));
     let mut last = Cow::Borrowed("");
     for row in rows {
@@ -181,6 +221,7 @@ fn add_group<'a>(entries: &mut Vec<Entry<'a>>, mut rows: Vec<Row<'a>>) {
             entries.push(Entry::Group {
                 name: last.clone(),
                 new: None,
+                key: key((device, &last)),
             });
         }
         entries.push(Entry::Row(row));
@@ -251,6 +292,7 @@ impl App {
                 .or(selected)
                 .or(first)
                 .map_or(Target::Workspace(work.instance), Target::Session),
+            key: key((work.instance, first)),
         })
     }
 
@@ -291,6 +333,7 @@ impl App {
             entries.push(Entry::Device {
                 name: link::local_host_name(),
                 note: "",
+                key: key("this device"),
             });
         }
         for (slot, project) in project_slots(&self.project, &self.saved_projects) {
@@ -309,6 +352,7 @@ impl App {
                 name: name.clone(),
                 // In pane-key mode its dialog would not get the keyboard.
                 new: (!self.native_keys).then_some(project.order),
+                key: key(("project", project.order)),
             });
             for view in self.tab_views.iter().filter(|view| view.project == slot) {
                 if let Some(row) = self.tab_row(view, &name) {
@@ -324,6 +368,7 @@ impl App {
         let mut heading = Some(Entry::Group {
             name: Cow::Borrowed("other windows"),
             new: None,
+            key: key("other windows"),
         });
         for job in self.local_link_jobs() {
             if job.state == JobState::Stopped || self.local_job_session(&job.id).is_some() {
@@ -354,6 +399,7 @@ impl App {
                     device: None,
                     job: job.id.clone(),
                 }),
+                key: key(job.id.as_str()),
             }));
         }
     }
@@ -395,6 +441,7 @@ impl App {
                 device: Some(&peer.label),
                 status: job_status(job.state),
                 active: viewer.is_some() && viewer == focused,
+                key: key((&job.device, job.id.as_str())),
                 target: viewer.map_or_else(
                     || {
                         Target::Job(ChatId {
@@ -407,7 +454,7 @@ impl App {
             });
         }
         // A view that outlived its job keeps the last screen until it is closed.
-        for (_, pane) in viewers.into_iter().filter(|_| peer.reachable) {
+        for (host, pane) in viewers.into_iter().filter(|_| peer.reachable) {
             rows.push(Row {
                 label: Cow::Borrowed(pane.label.as_deref().unwrap_or("Chat")),
                 detail: Cow::Borrowed("ended"),
@@ -417,6 +464,7 @@ impl App {
                 status: None,
                 active: Some(pane.id) == focused,
                 target: Target::Session(pane.id),
+                key: key((&host.device, host.job.as_str())),
             });
         }
         entries.push(Entry::Device {
@@ -426,8 +474,9 @@ impl App {
                 (true, true) => "no live chats",
                 (true, false) => "",
             },
+            key: key(("device", &peer.id)),
         });
-        add_group(entries, rows);
+        add_group(entries, &peer.id, rows);
     }
 
     pub(super) fn toggle_sidebar(&mut self) {
@@ -439,6 +488,7 @@ impl App {
             return;
         }
         self.sidebar.open = !self.sidebar.open;
+        self.sidebar.motion.toggled = true;
         self.sidebar.dragging = false;
         self.sidebar.revealed = None;
         // Every pane changes width. Zoom and the split stay as they are.
@@ -633,6 +683,7 @@ fn by_activity(entries: Vec<Entry<'_>>) -> Vec<Entry<'_>> {
             entries.push(Entry::Group {
                 name: Cow::Borrowed(name),
                 new: None,
+                key: key(("state", name)),
             });
             entries.extend(rows.into_iter().map(Entry::Row));
         }

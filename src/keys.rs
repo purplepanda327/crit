@@ -37,7 +37,7 @@ The sidebar lists every open chat by device and project in place of the tabs. »
 left shows it and « hides it, in windows at least 80 columns wide. Click a chat
 to open it, + beside a project to start a worktree (a session in a plain folder), and “by
 project” to group by what needs you instead. “◆ 1 needs you” opens the next chat waiting
-for an answer.
+for an answer. A waiting chat shows what it asks when its program reports that.
 Drag the sidebar's edge to resize it.
 When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
 a split's other pane goes full width, and the last tab closes Crit.

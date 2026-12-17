@@ -1798,7 +1798,10 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     viewer.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
     viewer.drive(b"", "by project");
     viewer.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
-    top_with(&mut viewer, remote_title);
+    // The tabs slide back to where they were.
+    viewer.wait_for_frame(b"", "the tabs in place", patience, |screen| {
+        (Window::top_row(screen) == top).then_some(())
+    });
     viewer.click_top(remote_title);
     viewer.drive_within(b"", "claude ready on linux", patience);
     viewer.drive(b"first\r", "linux reply #1: first");

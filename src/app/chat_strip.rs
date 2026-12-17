@@ -50,9 +50,9 @@ pub(crate) struct ChatStrip {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct ChatId {
-    device: Option<DeviceId>,
-    job: JobId,
+pub(crate) struct ChatId {
+    pub(super) device: Option<DeviceId>,
+    pub(super) job: JobId,
 }
 
 pub(crate) struct ChatChip {
@@ -81,21 +81,28 @@ impl ChatChip {
     }
 }
 
-/// Job summaries may come from an older
-/// publisher. Shorten only Crit's agent/checkout format, not arbitrary paths.
-fn job_caption(name: &str) -> (Cow<'_, str>, Option<&str>) {
-    let literal = (Cow::Borrowed(name), None);
-    let Some((agent, checkout)) = name.split_once(" · ") else {
-        return literal;
-    };
+/// Splits a job summary in Crit's own `agent · project / branch` format. Anything else is a
+/// name someone chose, or comes from an older publisher.
+pub(super) fn job_parts(name: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (agent, checkout) = name.split_once(" · ")?;
     if AgentKind::from_kind(agent).is_none() || checkout.is_empty() {
-        return literal;
+        return None;
     }
-    let caption = match checkout.split_once(" / ") {
-        Some(("", _) | (_, "")) => return literal,
-        Some((project, "main" | "master" | "terminal")) => Cow::Borrowed(project),
-        Some((project, branch)) => Cow::Owned(format!("{project} ({branch})")),
-        None => Cow::Borrowed(checkout),
+    match checkout.split_once(" / ") {
+        Some(("", _) | (_, "")) => None,
+        Some((project, branch)) => Some((agent, project, Some(branch))),
+        None => Some((agent, checkout, None)),
+    }
+}
+
+/// Shorten only Crit's agent/checkout format, not arbitrary paths.
+fn job_caption(name: &str) -> (Cow<'_, str>, Option<&str>) {
+    let Some((agent, project, branch)) = job_parts(name) else {
+        return (Cow::Borrowed(name), None);
+    };
+    let caption = match branch {
+        None | Some("main" | "master" | "terminal") => Cow::Borrowed(project),
+        Some(branch) => Cow::Owned(format!("{project} ({branch})")),
     };
     (caption, Some(agent))
 }
@@ -157,6 +164,15 @@ impl ChatStrip {
         match &self.scope {
             Scope::Peer(device) => Some(device),
             _ => None,
+        }
+    }
+
+    /// Whether the filter shows this device, or a paired one.
+    pub(super) fn in_scope(&self, device: Option<&DeviceId>) -> bool {
+        match &self.scope {
+            Scope::All => true,
+            Scope::Local => device.is_none(),
+            Scope::Peer(id) => device == Some(id),
         }
     }
 
@@ -517,7 +533,7 @@ impl App {
         self.modal = Some(Modal::ChatMenu(menu));
     }
 
-    fn open_chat(&mut self, key: &ChatId) -> Result<()> {
+    pub(super) fn open_chat(&mut self, key: &ChatId) -> Result<()> {
         if let Some(device) = &key.device {
             return self.view_job(device, key.job.as_str());
         } else {

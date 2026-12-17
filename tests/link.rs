@@ -1789,13 +1789,16 @@ fn top_row_opens_named_chats_without_relaunching_or_moving_jobs() {
     });
     assert_eq!(top.matches("Local Build").count(), 1, "{top}");
     assert_eq!(top.matches("Linux:").count(), 1, "{top}");
-    assert!(top.starts_with("  All ▾"), "{top}");
+    assert!(top.starts_with(" » All ▾"), "{top}");
     assert!(top.find("Local Build") < top.find(remote_title), "{top}");
 
     let hosts = [&mac, &linux, &work];
     let before = hosts.map(launches);
-    // The gutter is not part of the filter button.
+    // The button beside the filter is not part of it: two clicks show and hide the sidebar.
     viewer.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
+    viewer.drive(b"", "by project");
+    viewer.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
+    top_with(&mut viewer, remote_title);
     viewer.click_top(remote_title);
     viewer.drive_within(b"", "claude ready on linux", patience);
     viewer.drive(b"first\r", "linux reply #1: first");

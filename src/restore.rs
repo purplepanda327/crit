@@ -42,14 +42,44 @@ pub struct Snapshot {
     pub overview_sidebar: serde::de::IgnoredAny,
     #[serde(default, skip_serializing)]
     pub overview_sizes: serde::de::IgnoredAny,
-    #[serde(default, skip_serializing)]
-    pub resource_width: serde::de::IgnoredAny,
+    /// Saved under a retired panel's name. Versions since its removal skip whatever that field
+    /// holds, but reject a snapshot with a field they do not know.
+    #[serde(
+        default,
+        rename = "resource_width",
+        deserialize_with = "saved_sidebar",
+        skip_serializing_if = "SavedSidebar::is_default"
+    )]
+    pub sidebar: SavedSidebar,
     // Keep the wire name readable by existing installations that reject unknown fields.
     #[serde(default = "default_background_agents", rename = "agent_cpu_limited")]
     pub background_agents: bool,
     // Accept old snapshots and handoff markers while keeping obsolete percentages off disk.
     #[serde(default, skip_serializing, rename = "agent_cpu_percent")]
     pub legacy_cpu_percent: serde::de::IgnoredAny,
+}
+
+/// How the list beside the terminals was left.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSidebar {
+    pub open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_activity: bool,
+}
+
+impl SavedSidebar {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The retired panel left a number here, which says nothing about this sidebar.
+fn saved_sidebar<'de, D: serde::Deserializer<'de>>(value: D) -> Result<SavedSidebar, D::Error> {
+    let value = serde_json::Value::deserialize(value)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,7 +787,7 @@ mod tests {
             native_keys: true,
             overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: Default::default(),
+            sidebar: Default::default(),
             background_agents: false,
             legacy_cpu_percent: Default::default(),
         }
@@ -780,7 +810,7 @@ mod tests {
             native_keys: false,
             overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: Default::default(),
+            sidebar: Default::default(),
             background_agents: true,
             legacy_cpu_percent: Default::default(),
         };

@@ -4,6 +4,7 @@ mod new_tab;
 mod offload_jobs;
 pub(crate) mod picker;
 mod quit;
+mod sidebar;
 
 use picker::{Ink, Panel, footer, line, option, write};
 
@@ -111,19 +112,31 @@ fn areas(app: &App, size: Size) -> ([Rect; 2], usize) {
             _ => app.project.split_ratio,
         },
         size,
+        app.sidebar.columns(size.width),
     )
 }
 
-/// Space available below the tab strip.
-pub(crate) fn terminal_area(size: Size) -> Rect {
+/// Space available below the tab strip and beside the `sidebar` columns, if any.
+pub(crate) fn terminal_area(size: Size, sidebar: u16) -> Rect {
     // Short terminals fit the divider on the tab baseline instead of spending a PTY row.
     let top = 1 + u16::from(size.height >= 24);
-    Rect::new(0, top, size.width, size.height.saturating_sub(top))
+    Rect::new(
+        sidebar,
+        top,
+        size.width - sidebar,
+        size.height.saturating_sub(top),
+    )
 }
 
-fn pane_areas(layout: LayoutMode, split: bool, split_ratio: u16, size: Size) -> ([Rect; 2], usize) {
-    let main = terminal_area(size);
-    if !split || layout == LayoutMode::Full || size.width < 60 || size.height < 16 {
+fn pane_areas(
+    layout: LayoutMode,
+    split: bool,
+    split_ratio: u16,
+    size: Size,
+    sidebar: u16,
+) -> ([Rect; 2], usize) {
+    let main = terminal_area(size, sidebar);
+    if !split || layout == LayoutMode::Full || main.width < 60 || size.height < 16 {
         return ([main, Rect::default()], 1);
     }
     match layout {
@@ -169,9 +182,17 @@ fn split_body(area: Rect) -> Rect {
     )
 }
 
+/// The body of a pane that has the whole terminal area. Beside the sidebar, an agent's text keeps
+/// one column off the edge, where a shell already has its margin.
+pub(crate) fn lone_pane_body(area: Rect, kind: &str) -> Rect {
+    let body = single_pane_body(area, kind);
+    let gutter = u16::from(area.x > 0 && body.x == area.x);
+    Rect::new(body.x + gutter, body.y, body.width - gutter, body.height)
+}
+
 /// Give shell prompts and linked views a gutter at the window edge. The same
 /// rectangle sets the wrap width and maps pointer input.
-pub(crate) fn single_pane_body(area: Rect, kind: &str) -> Rect {
+fn single_pane_body(area: Rect, kind: &str) -> Rect {
     if !matches!(kind, "shell" | "remote") {
         return area;
     }
@@ -187,7 +208,7 @@ fn pane_body(area: Rect, count: usize, session: Option<&crate::terminal::Session
     let mut body = if count > 1 {
         split_body(area)
     } else if let Some(session) = session {
-        let mut body = single_pane_body(area, &session.kind);
+        let mut body = lone_pane_body(area, &session.kind);
         if session.state == AgentState::Exited || session.remote_host.is_some() {
             // Keep execution provenance outside the mirrored screen.
             body.y += body.height.min(1);
@@ -341,7 +362,7 @@ impl VisiblePanes {
     fn new(app: &App, size: Size) -> Self {
         use crate::tiles::Tile;
         if app.project.tiled {
-            let area = terminal_area(size);
+            let area = terminal_area(size, app.sidebar.columns(size.width));
             let focus = (app.focused_index(), app.focused_session_index());
             if !app.zoomed {
                 return Self::Tiled(crate::tiles::visible(
@@ -384,7 +405,7 @@ impl VisiblePanes {
             });
             if online[0] != online[1] {
                 panes[0] = panes[usize::from(online[1])];
-                panes[0].area = terminal_area(size);
+                panes[0].area = terminal_area(size, app.sidebar.columns(size.width));
                 return Self::Standard { panes, count: 1 };
             }
         }
@@ -468,6 +489,9 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
         menu.actions.set(Default::default());
     }
     app.chrome_hits.clear();
+    app.sidebar.hits.clear();
+    app.sidebar.area = Rect::default();
+    app.sidebar.window = bounds.width;
     app.panes.clear();
     if bounds.width < 30 || bounds.height < 10 {
         app.finish_split_drag();
@@ -483,8 +507,9 @@ pub fn draw_window(frame: &mut Frame, app: &mut App, native_palette: bool) -> Op
     for tile in panes {
         app.acknowledge_viewed(tile.workspace, tile.session);
     }
-    let tick = draw_tabs(frame, app, native_palette);
-    let content = terminal_area(bounds.as_size());
+    let sidebar = app.sidebar.columns(bounds.width);
+    let tick = draw_tabs(frame, app, native_palette, sidebar);
+    let content = terminal_area(bounds.as_size(), sidebar);
     split_dividers(&mut app.split_dividers, content, panes);
     if let Some(drag) = app.split_drag
         && !app.split_dividers.iter().any(|d| d.cut == drag.cut)
@@ -707,8 +732,9 @@ pub(crate) fn paint_tab_reveal(
     (elapsed < TAB_REVEAL).then(|| (TAB_REVEAL - elapsed).min(Duration::from_millis(16)))
 }
 
-/// Walk out from the focused workspace so offscreen tabs have no hit areas.
-fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration> {
+/// Walk out from the focused workspace so offscreen tabs have no hit areas. With a `sidebar`,
+/// which lists every tab, the row names the focused chat instead.
+fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool, sidebar: u16) -> Option<Duration> {
     let cols = frame.area().width;
     let chrome = Chrome::new(app.window_colors);
     let controls = draw_toolbar(
@@ -719,7 +745,18 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
         chrome,
     );
     let width = cols - controls;
-    let layout = place_tabs(app, width);
+    let show_button = sidebar == 0 && !desktop && app.sidebar.fits(cols);
+    let layout = if sidebar > 0 {
+        refresh_tab_views(app);
+        None
+    } else {
+        let left = if show_button {
+            sidebar::TOGGLE.width
+        } else {
+            0
+        };
+        place_tabs(app, left, width)
+    };
     if desktop {
         return None;
     }
@@ -734,17 +771,27 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
             chrome.fg(color)
         }
     };
-    let active = app.focused_session().map(|s| s.id);
-    app.chat_strip.paint(frame.buffer_mut(), width, active, ink);
-    let tick = layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink));
+    let rule = line.map_or_else(
+        || Style::default().dim(),
+        |color| Style::default().fg(color),
+    );
+    let tick = if sidebar > 0 {
+        sidebar::draw(frame, app, sidebar, width, palette, rule, ink)
+    } else {
+        if show_button {
+            sidebar::draw_show_button(frame.buffer_mut(), &mut app.sidebar, palette);
+        }
+        let active = app.focused_session().map(|s| s.id);
+        app.chat_strip.paint(frame.buffer_mut(), width, active, ink);
+        layout.and_then(|layout| paint_workspace_tabs(frame, app, layout, palette, ink))
+    };
     let buffer = frame.buffer_mut();
-    if terminal_area(buffer.area.as_size()).y > 1 {
-        let style = line.map_or_else(
-            || Style::default().dim(),
-            |color| Style::default().fg(color),
-        );
+    if terminal_area(buffer.area.as_size(), 0).y > 1 {
         for x in 0..cols {
-            buffer[(x, 1)].set_symbol("─").set_style(style);
+            buffer[(x, 1)].set_symbol("─").set_style(rule);
+        }
+        if sidebar > 0 {
+            buffer[(sidebar - 1, 1)].set_symbol("┼");
         }
     } else {
         let mut style = Style::default().underlined();
@@ -756,12 +803,16 @@ fn draw_tabs(frame: &mut Frame, app: &mut App, desktop: bool) -> Option<Duration
     tick
 }
 
-fn place_tabs(app: &mut App, right: u16) -> Option<TabWindow> {
+pub(crate) fn refresh_tab_views(app: &mut App) {
     if app.tab_views.is_empty() {
         app.tab_views = workspace_views(&app.project, &app.saved_projects, &app.chat_strip);
         app.rebuild_chat_strip();
     }
-    let left = app.chat_strip.place_filter(right);
+}
+
+fn place_tabs(app: &mut App, left: u16, right: u16) -> Option<TabWindow> {
+    refresh_tab_views(app);
+    let left = app.chat_strip.place_filter(left, right);
     let layout = if app.chat_strip.is_filtered() {
         None
     } else {
@@ -951,13 +1002,18 @@ fn more_width(count: usize) -> u16 {
 const NO_LIVE_CHATS: &str = "No live chats";
 
 impl ChatStrip {
-    // Only paired windows reserve a gutter. Compact controls can drop their
-    // internal padding, not the gap from the window edge or the overflow count.
-    fn place_filter(&mut self, right: u16) -> u16 {
+    // Only paired windows reserve a gutter, where no button fills `left` already. Compact
+    // controls can drop their internal padding, not the gap from the window edge or the
+    // overflow count.
+    fn place_filter(&mut self, left: u16, right: u16) -> u16 {
         let Some(label) = self.filter_label() else {
-            return 0;
+            return left;
         };
-        let gutter = if right < 40 { 1 } else { 2 };
+        let gutter = match left {
+            0 if right < 40 => 1,
+            0 => 2,
+            _ => left,
+        };
         let available = right - gutter;
         // Reserve content before sizing long host names. At the minimum window the All
         // selector, a focused tab, overflow, and the mode/unsaved controls must coexist.
@@ -1563,7 +1619,7 @@ pub(crate) enum TabIndicator {
 }
 
 impl TabIndicator {
-    fn for_session(session: &crate::terminal::Session) -> Option<Self> {
+    pub(crate) fn for_session(session: &crate::terminal::Session) -> Option<Self> {
         use crate::program_status::State;
         if let Some(report) = &session.program_status {
             return match report.state {
@@ -1584,7 +1640,7 @@ impl TabIndicator {
         }
     }
 
-    fn priority(self) -> u8 {
+    pub(crate) fn priority(self) -> u8 {
         match self {
             Self::Blocked | Self::Error { .. } => 3,
             Self::Done => 2,
@@ -1620,26 +1676,31 @@ impl serde::Serialize for TabIndicator {
     }
 }
 
+/// The terminals that share a tab, with their indices in the workspace.
+pub(crate) fn view_sessions<'a>(
+    workspace: &'a Workspace,
+    view: &'a WorkspaceView,
+    strip: &'a ChatStrip,
+) -> impl Iterator<Item = (usize, &'a crate::terminal::Session)> {
+    let (pair, all) = match view.session {
+        Some(first) => ([Some(first), view.peer], 0..0),
+        None => ([None, None], 0..workspace.sessions.len()),
+    };
+    pair.into_iter()
+        .flatten()
+        .chain(all)
+        .filter_map(|index| Some((index, workspace.sessions.get(index)?)))
+        .filter(move |(_, session)| view.session.is_some() || strip.shows_session(session))
+}
+
 pub(crate) fn tab_indicator(
     workspace: &Workspace,
     view: &WorkspaceView,
     strip: &ChatStrip,
 ) -> Option<TabIndicator> {
-    match view.session {
-        Some(first) => workspace
-            .sessions
-            .get(first)
-            .into_iter()
-            .chain(view.peer.and_then(|i| workspace.sessions.get(i)))
-            .filter_map(TabIndicator::for_session)
-            .max_by_key(|mark| mark.priority()),
-        None => workspace
-            .sessions
-            .iter()
-            .filter(|s| strip.shows_session(s))
-            .filter_map(TabIndicator::for_session)
-            .max_by_key(|mark| mark.priority()),
-    }
+    view_sessions(workspace, view, strip)
+        .filter_map(|(_, session)| TabIndicator::for_session(session))
+        .max_by_key(|mark| mark.priority())
 }
 
 fn workspace_mark(
@@ -1648,9 +1709,12 @@ fn workspace_mark(
     strip: &ChatStrip,
     clock: Duration,
 ) -> (&'static str, Color, Option<Duration>) {
-    let Some(indicator) = tab_indicator(workspace, view, strip) else {
-        return ("", MUTED, None);
-    };
+    tab_indicator(workspace, view, strip)
+        .map_or(("", MUTED, None), |indicator| mark_frame(indicator, clock))
+}
+
+/// The glyph an indicator shows at `clock`, its colour, and how long until the next glyph.
+fn mark_frame(indicator: TabIndicator, clock: Duration) -> (&'static str, Color, Option<Duration>) {
     let (_, frames, step, ink) = indicator.appearance();
     if step.is_zero() {
         (frames[0], ink, None)
@@ -3750,7 +3814,7 @@ mod tests {
             for focus_secondary in [false, true] {
                 project.focus_secondary = focus_secondary;
                 for size in [Size::new(80, 24), Size::new(30, 10), Size::new(80, 15)] {
-                    let (_, count) = pane_areas(layout, true, project.split_ratio, size);
+                    let (_, count) = pane_areas(layout, true, project.split_ratio, size, 0);
                     if count == 2 {
                         assert_eq!(pane_target(&project, 0, count), (0, 0, false));
                         assert_eq!(pane_target(&project, 1, count), (0, 1, true));
@@ -4364,7 +4428,7 @@ mod tests {
                 LayoutMode::Horizontal,
             ] {
                 let (panes, count) =
-                    pane_areas(layout, true, crate::restore::default_split_ratio(), size);
+                    pane_areas(layout, true, crate::restore::default_split_ratio(), size, 0);
                 let top = if size.height < 24 { 1 } else { 2 };
                 assert_eq!(panes[0].y, top);
                 for area in panes.into_iter().take(count) {
@@ -4387,9 +4451,9 @@ mod tests {
         for width in [60, 61, 80, 121, 240] {
             let size = Size::new(width, 24);
             for ratio in [0, 1, scale / 4, scale / 2, 3 * scale / 4, scale, u16::MAX] {
-                let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
+                let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size, 0);
                 assert_eq!(count, 2);
-                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size), panes[0]);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
                 let [left, right] = panes.map(split_body);
                 assert_eq!(count, 2);
                 assert_eq!(panes[0].x, 0);
@@ -4433,9 +4497,9 @@ mod tests {
                 Size::new(181, 25),
                 Size::new(160, 24),
             ] {
-                let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size);
+                let (panes, count) = pane_areas(LayoutMode::Vertical, true, ratio, size, 0);
                 assert_eq!(count, 2);
-                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size), panes[0]);
+                let divider = divider(Cut::pair(Axis::Columns), terminal_area(size, 0), panes[0]);
                 let desired = u32::from(size.width) * u32::from(ratio);
                 let actual = u32::from(panes[0].width) * scale;
                 assert!(actual.abs_diff(desired) <= scale / 2);
@@ -4469,14 +4533,19 @@ mod tests {
                     {
                         continue;
                     }
-                    let baseline =
-                        pane_areas(layout, split, crate::restore::default_split_ratio(), size);
+                    let baseline = pane_areas(
+                        layout,
+                        split,
+                        crate::restore::default_split_ratio(),
+                        size,
+                        0,
+                    );
                     for ratio in [0, 2_500, 7_500, u16::MAX] {
-                        let (panes, count) = pane_areas(layout, split, ratio, size);
+                        let (panes, count) = pane_areas(layout, split, ratio, size, 0);
                         assert_eq!((panes, count), baseline);
                         assert_eq!(count, 1);
                         if count == 1 {
-                            assert_eq!(panes, [terminal_area(size), Rect::default()]);
+                            assert_eq!(panes, [terminal_area(size, 0), Rect::default()]);
                         } else {
                             assert_eq!(count, 2);
                             assert_eq!(panes[0].width, size.width);
@@ -5134,8 +5203,8 @@ mod tests {
         let mut app = chat_strip_app();
         let buffer = render_chat_strip(&mut app, 160, false);
         let filter = app.chat_strip.filter_hit.unwrap();
-        assert_eq!(filter.x, 2);
-        assert_eq!(row_text(&buffer, Rect::new(0, 0, filter.x, 1), 0), "  ");
+        assert_eq!(filter.x, 3);
+        assert_eq!(row_text(&buffer, Rect::new(0, 0, filter.x, 1), 0), " » ");
         assert_eq!(row_text(&buffer, filter, 0).trim_end(), "All ▾");
         assert_eq!(filter.right(), app.tab_hits[0].area.x);
         let mut last = app.tab_hits.last().unwrap().area.right();
@@ -5152,9 +5221,19 @@ mod tests {
             last = area.right();
         }
         assert_eq!(app.chat_strip.hits.len(), app.remote_jobs.len());
-        let hits = app.chat_strip.hits.clone();
+        // The desktop window has no sidebar to show, so a narrower gutter replaces the button.
+        let left = |area: Rect| Rect {
+            x: area.x - 1,
+            ..area
+        };
+        let hits: Vec<_> = app
+            .chat_strip
+            .hits
+            .iter()
+            .map(|&(a, t)| (left(a), t))
+            .collect();
         render_chat_strip(&mut app, 160, true);
-        assert_eq!(app.chat_strip.filter_hit, Some(filter));
+        assert_eq!(app.chat_strip.filter_hit, Some(left(filter)));
         assert_eq!(app.chat_strip.hits, hits);
         render_chat_strip(&mut app, 28, false);
         assert!(app.chat_strip.hits.is_empty());
@@ -5254,7 +5333,7 @@ mod tests {
     fn chat_strip_leaves_busy_toolbar_untouched_with_ten_cells_remaining() {
         let mut app = chat_strip_app();
         let right = 10;
-        place_tabs(&mut app, right);
+        place_tabs(&mut app, 0, right);
         let filter = app.chat_strip.filter_hit.unwrap();
         assert_eq!(filter.x, 1);
         let focus = app.tab_hits.iter().find(|hit| hit.active).unwrap().area;

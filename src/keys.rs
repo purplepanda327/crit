@@ -16,6 +16,7 @@ pub const HELP: &str = "Crit shortcuts
   Ctrl+Shift+,            Split with a shell side by side
   Ctrl+Shift+.            Split with a shell top and bottom
   Ctrl+Shift+L            Cycle full / vertical / horizontal layout
+  Ctrl+Shift+B (⌘B in Ghostty)  Show / hide the sidebar of every open chat
   F1                     Ask Crit in natural language when OMP is enabled
   F1 then /setting       Edit the agents for this profile (also: crit settings)
   Ctrl+Shift+F            Find in pane: Enter next, Shift+Enter previous, Esc close
@@ -32,6 +33,12 @@ Independent sessions in a workspace have tabs labeled with their agent or pane n
 Paired terminals share a tab. Click a tab to return to that view.
 A single pane fills the terminal below the tabs. Split panes show their names.
 The ⋯ menu opens commands, and + opens a new tab.
+The sidebar lists every open chat by device and project in place of the tabs. » at the top
+left shows it and « hides it, in windows at least 80 columns wide. Click a chat
+to open it, + beside a project to start a worktree (a session in a plain folder), and “by
+project” to group by what needs you instead. “◆ 1 needs you” opens the next chat waiting
+for an answer.
+Drag the sidebar's edge to resize it.
 When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
 a split's other pane goes full width, and the last tab closes Crit.
 An agent that ends within a second of starting, even successfully, stays open
@@ -91,6 +98,7 @@ pub enum Action {
     Palette,
     Find,
     OffloadJobs,
+    ToggleSidebar,
     Quit,
     NewSessionHere,
     NewTab,
@@ -138,6 +146,7 @@ pub fn action(key: KeyEvent) -> Option<Action> {
             ',' | '<' => Some(SplitVertical),
             '.' | '>' => Some(SplitHorizontal),
             'l' => Some(CycleLayout),
+            'b' => Some(ToggleSidebar),
             '1'..='9' => Some(FocusSession(c as usize - '1' as usize)),
             '0' => Some(FocusSession(9)),
             _ => None,

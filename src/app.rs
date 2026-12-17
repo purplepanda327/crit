@@ -12,6 +12,7 @@ mod resize;
 mod services;
 #[cfg(target_os = "macos")]
 mod shutdown;
+pub(crate) mod sidebar;
 use crate::{
     checks, clipboard, compose,
     event::{ClipboardTarget, Event},
@@ -519,6 +520,11 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Tile open panes / restore layout", IntentCommand::Tile),
     ("Rename focused pane", IntentCommand::Rename),
     ("Filter chats by device", IntentCommand::FilterChats),
+    ("Show / hide sidebar", IntentCommand::ToggleSidebar),
+    (
+        "Sidebar by project / by activity",
+        IntentCommand::SidebarOrder,
+    ),
     ("Move session to another device", IntentCommand::MoveSession),
     ("Clean linked worktrees", IntentCommand::CleanWorktrees),
     ("Start project services (Compose)", IntentCommand::ComposeUp),
@@ -1377,6 +1383,7 @@ pub struct App {
     /// Independent terminal views in project opening order, rebuilt on navigation or metadata changes.
     pub tab_views: Vec<WorkspaceView>,
     pub chrome_hits: Vec<(Rect, Action)>,
+    pub(crate) sidebar: sidebar::Sidebar,
     pub zoomed: bool,
     pub(crate) dialogs: crate::dialog_size::DialogSizes,
     pub interaction_visible: bool,
@@ -2483,7 +2490,7 @@ impl App {
             native_keys: self.native_keys,
             overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: Default::default(),
+            sidebar: self.sidebar.saved(),
             background_agents: self.background_agents,
             legacy_cpu_percent: Default::default(),
         }
@@ -3054,8 +3061,11 @@ impl App {
             );
         }
         let (cols, rows) = crossterm::terminal::size()?;
-        let area = ui::terminal_area(ratatui::layout::Size::new(cols, rows));
-        let body = ui::single_pane_body(area, kind);
+        let area = ui::terminal_area(
+            ratatui::layout::Size::new(cols, rows),
+            self.sidebar.columns(cols),
+        );
+        let body = ui::lone_pane_body(area, kind);
         let session = Session::spawn(
             self.next_session,
             kind,
@@ -3849,6 +3859,8 @@ impl App {
             }
             Rename => self.rename_focused(),
             FilterChats => self.open_chat_filter(),
+            ToggleSidebar => self.toggle_sidebar(),
+            SidebarOrder => self.toggle_sidebar_order(),
             MoveSession => {
                 let session = self.focused_session().context("No session to move")?.id;
                 self.begin_move(session)?;
@@ -4032,6 +4044,7 @@ impl App {
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::OffloadJobs => self.open_offload_jobs(),
+            Action::ToggleSidebar => self.toggle_sidebar(),
             Action::Zoom => {
                 if (self.project.tiled
                     && crate::tiles::sessions(&self.project, &self.chat_strip)
@@ -4650,6 +4663,7 @@ impl App {
             Event::Input(crossterm::event::Event::FocusLost) => {
                 self.window_focused = false;
                 self.finish_split_drag();
+                self.finish_sidebar_drag();
                 self.scroll_drag = None;
                 self.selection.take_if(|selection| {
                     selection.dragging = false;
@@ -4873,6 +4887,9 @@ impl App {
                     self.action(*action)?;
                     return Ok(true);
                 }
+                if self.drag_sidebar(mouse) {
+                    return Ok(true);
+                }
                 if let Some(drag) = self.split_drag {
                     if matches!(
                         mouse.kind,
@@ -4995,6 +5012,9 @@ impl App {
                 {
                     self.open_chat_filter();
                     return Ok(true);
+                }
+                if let Some(redraw) = self.sidebar_mouse(mouse)? {
+                    return Ok(redraw);
                 }
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                     && let Some(&(_, chip)) = self
@@ -5132,6 +5152,9 @@ impl App {
 
                 self.scroll_drag = None;
                 self.finish_split_drag();
+                self.finish_sidebar_drag();
+                self.sidebar.hits.clear();
+                self.sidebar.area = Rect::default();
                 self.split_dividers.clear();
                 self.selection = None;
                 self.tab_hits.clear();
@@ -6690,7 +6713,7 @@ fn restore_projects(
     background_agents: bool,
     sandbox: Option<&Sandbox>,
     tx: &SyncSender<Event>,
-    size: ratatui::layout::Size,
+    area: Rect,
     next_session: &mut u64,
     link_ids: &mut LinkIds,
 ) -> (Option<(Project, Vec<Project>)>, Vec<String>) {
@@ -6732,7 +6755,6 @@ fn restore_projects(
         .map_err(|error| format!("{error:#}"));
     // Reopened panes inherit the window size, agent scheduling preference and scratch location.
     let mut omp_store = None;
-    let area = ui::terminal_area(size);
     let mut spawn = |kind: &str, resume: Option<integration::Resume<'_>>, cwd: &Path| {
         if kind == "omp" && omp_panes > 1 {
             // OMP checks its auth schema before altering it. Let one local, noninteractive
@@ -6754,7 +6776,7 @@ fn restore_projects(
         }
         let id = *next_session;
         *next_session += 1;
-        let body = ui::single_pane_body(area, kind);
+        let body = ui::lone_pane_body(area, kind);
         Session::spawn(
             id,
             kind,
@@ -7414,6 +7436,11 @@ pub fn run(
         snapshot.is_none() || ownership.is_some(),
         "Cannot check saved job ownership without the workspace state directory"
     );
+    let sidebar = sidebar::Sidebar::restore(
+        snapshot.as_ref().map(|saved| &saved.sidebar),
+        desktop.is_some(),
+    );
+    let window = terminal.size()?;
     let (restored, skipped) = match &snapshot {
         Some(snapshot) => restore_projects(
             snapshot,
@@ -7423,7 +7450,7 @@ pub fn run(
             background_agents,
             sandbox.as_ref(),
             &tx,
-            terminal.size()?,
+            ui::terminal_area(window, sidebar.columns(window.width)),
             &mut next_session,
             &mut link_ids,
         ),
@@ -7551,6 +7578,7 @@ pub fn run(
         window_colors: None,
         colors_pending: false,
         chrome_hits: Vec::new(),
+        sidebar,
         zoomed: false,
 
         dialogs: Default::default(),
@@ -10183,7 +10211,7 @@ mod tests {
             native_keys: false,
             overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: Default::default(),
+            sidebar: Default::default(),
             background_agents: true,
             legacy_cpu_percent: Default::default(),
         };
@@ -10211,7 +10239,7 @@ mod tests {
             background_agents,
             Some(&sandbox),
             &tx,
-            size,
+            ui::terminal_area(size, 0),
             &mut next_session,
             &mut LinkIds::new(),
         );
@@ -10267,7 +10295,7 @@ mod tests {
             background_agents,
             None,
             &tx,
-            size,
+            ui::terminal_area(size, 0),
             &mut next_session,
             &mut LinkIds::new(),
         );
@@ -10671,7 +10699,7 @@ mod tests {
             native_keys: false,
             overview_sidebar: Default::default(),
             overview_sizes: Default::default(),
-            resource_width: Default::default(),
+            sidebar: Default::default(),
             background_agents: true,
             legacy_cpu_percent: Default::default(),
         };
@@ -12388,7 +12416,7 @@ mod tests {
     }
 
     /// A live pane running `/bin/sleep`.
-    fn sleeping_session(app: &App, directory: &Path, id: u64) -> Session {
+    pub(super) fn sleeping_session(app: &App, directory: &Path, id: u64) -> Session {
         Session::spawn(
             id,
             "shell",
@@ -12537,6 +12565,7 @@ mod tests {
             window_colors: None,
             colors_pending: false,
             chrome_hits: Vec::new(),
+            sidebar: Default::default(),
             zoomed: false,
 
             dialogs: Default::default(),
@@ -13643,6 +13672,7 @@ mod tests {
             window_colors: None,
             colors_pending: false,
             chrome_hits: Vec::new(),
+            sidebar: Default::default(),
             zoomed: false,
 
             dialogs: Default::default(),
@@ -13714,6 +13744,7 @@ mod tests {
             window_colors: None,
             colors_pending: false,
             chrome_hits: Vec::new(),
+            sidebar: Default::default(),
             zoomed: false,
 
             dialogs: Default::default(),
@@ -14540,6 +14571,7 @@ mod tests {
             window_colors: None,
             colors_pending: false,
             chrome_hits: Vec::new(),
+            sidebar: Default::default(),
             zoomed: false,
 
             dialogs: Default::default(),
@@ -14750,6 +14782,7 @@ mod tests {
             window_colors: None,
             colors_pending: false,
             chrome_hits: Vec::new(),
+            sidebar: Default::default(),
             zoomed: false,
 
             dialogs: Default::default(),

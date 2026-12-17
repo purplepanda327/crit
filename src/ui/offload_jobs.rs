@@ -199,7 +199,7 @@ fn project_sync(frame: &mut Frame, row: Rect, filter: &OffloadFilter, app: &App,
 pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu, filter: &OffloadFilter) {
     let ink = Ink::for_window(app);
     let chrome = Chrome::new(app.window_colors);
-    let bounds = super::terminal_area(frame.area().as_size());
+    let bounds = super::terminal_area(frame.area().as_size(), 0);
     let width = if bounds.width >= 64 {
         bounds.width - 4
     } else {

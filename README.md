@@ -60,7 +60,7 @@ Crit starts and resumes all five coding agents in YOLO mode. OMP gets `--auto-ap
 
 To start directly in the current folder with a shell, run `crit --repo . --agent shell`. For Ghostty on macOS, run `crit setup ghostty` once. In a Ghostty tab, plain `crit` takes over that tab’s shortcuts. **⌘T** or **Ctrl+Shift+T** opens a Crit tab, **Ctrl+Tab** switches tabs, and **⌘W** opens Crit’s close confirmation. **F12** returns shortcuts to Ghostty and toggles them back. Quitting Crit restores the previous bindings. **⌘C**, **⌘V**, and font-size shortcuts keep their Ghostty behavior. If macOS prompts to control Ghostty, allow it to activate the tab’s key table. For Kitty’s window-specific shortcuts, run `crit setup kitty` and reload the Kitty configuration.
 
-If you installed the terminal bindings before the new-session shortcut was added, rerun `crit setup ghostty` or `crit setup kitty` and reload the terminal configuration to pick up the new session shortcut.
+If you installed the terminal bindings before a shortcut was added, such as **Ctrl+Shift+B** for the sidebar, rerun `crit setup ghostty` or `crit setup kitty` and reload the terminal configuration to pick it up.
 
 ## Open and manage sessions
 
@@ -78,6 +78,7 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 | Open a tab | Press **Ctrl+Shift+T**. **↑/↓** browses destinations and **←/→** changes the program. In a linked project, **This checkout · automatic host** picks an eligible device by running jobs per CPU and opens its terminal here. |
 | Split the terminal | **Ctrl+Shift+,** opens a shell beside the focused session. **Ctrl+Shift+.** opens one below. Switch direction to keep both panes or repeat the shortcut for full width. To split into a new worktree, use **Split** in the command palette. |
 | See chats across Crit instances | Click **All ▾** in the top row to show chats on one device. Click a chat to use it on its host. Work chats show status on other devices unless the two profiles grant each other work access. See [Linked environments](docs/linked-instances-handoff.md). |
+| Keep every chat in view | Click **»** at the top left, or press **Ctrl+Shift+B** (**⌘B** in Ghostty), for a sidebar of open chats by device and project in place of the tabs. **«** hides it again. Click **by project** to group by what needs you instead. **◆ 1 needs you** opens the next chat waiting for an answer, and **+** beside a project starts a worktree, or a session in a plain folder. Drag the edge to resize it. |
 | Move a chat between devices | Press **F2** for all reported jobs. Click a device name or use **←/→** to filter. Choose a job with **↑/↓** and **Enter**. A local chat offers destinations. A remote chat offers to move here. |
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a tab or clean worktrees | **Ctrl+Shift+Q** closes the focused tab. Find **Clean linked worktrees** in **Ctrl+Shift+P** to review checkouts for removal. |

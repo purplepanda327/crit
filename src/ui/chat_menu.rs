@@ -6,7 +6,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, menu: &ChatMenu) {
     if let Some(filter) = menu.offload_filter() {
         return super::offload_jobs::draw(frame, app, menu, filter);
     }
-    let bounds = super::terminal_area(frame.area().as_size());
+    let bounds = super::terminal_area(frame.area().as_size(), 0);
     let natural = |label: &str, hint: &str| {
         2 + label.width() + if hint.is_empty() { 0 } else { 2 + hint.width() }
     };

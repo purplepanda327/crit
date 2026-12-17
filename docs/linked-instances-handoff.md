@@ -224,7 +224,7 @@ To see the host’s unsent typing, set `"linked_codex_view": "mirror"` in the vi
 
 | Situation | What happens |
 | --- | --- |
-| Crit is not open on that device | `LABEL: Crit is not open there`. Start Crit there with `crit attach` to keep it open without a terminal. |
+| Crit is not open on that device | `LABEL: Crit is not open there`. Start Crit there. Where **F10** offers **d**, it stays open without a terminal. |
 | That device runs an older Crit | It may not answer the request, or may start the agent without returning a terminal. Update Crit and restart its window on both devices. |
 | The agent is disabled in that device's settings | `LABEL: AGENT is disabled in Crit settings there`. |
 | You choose **Terminal** as the program | Choose an agent instead. Only dedicated agent panes support remote terminals. |
@@ -267,7 +267,7 @@ Git sends the checkout directly over the paired SSH connection. The conversation
 
 An eligible chat belongs to a linked checkout, has an identified conversation, and has a ready peer with project access running this version. A shutdown handoff can continue interrupted Claude Code, managed local Codex, and OMP turns. Crit checks the native Codex writer before exporting a chat. A daemon-backed or unidentifiable conversation can stay on the original host. Continue an interactive or approval prompt yourself. A resumed agent starts a new process from its saved conversation and files. External processes or commands that were already running may need inspection.
 
-To keep a host available when its terminal closes, start its workspace with `crit attach` and keep the machine awake. Use `ssh workbox` for a terminal in the company environment.
+A host whose workspace runs in tmux or Rex stays available when its terminal closes. Keep the machine awake. In Ghostty, start the workspace with `crit attach` for this. Use `ssh workbox` for a terminal in the company environment.
 
 ## What a peer learns
 

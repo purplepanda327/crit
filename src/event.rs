@@ -139,6 +139,8 @@ pub enum Event {
         job: crate::link::JobId,
         result: Result<Option<crate::link::HandoffClaim>, String>,
     },
+    /// A newer Crit build is downloaded and ready to open.
+    UpdateReady(u64),
     /// An orderly termination gives eligible chats a bounded chance to move.
     DrainOnShutdown,
     /// A checkout sent to a paired device landed there, or why it did not.

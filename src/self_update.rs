@@ -1,5 +1,6 @@
 //! Select the newest verified release at launch. Every executable has an immutable
 //! pathname because a live window uses that same path to start its private helpers.
+use crate::event::Event;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,11 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,6 +33,13 @@ const MANIFEST_LIMIT: u64 = 64 * 1024;
 const ASSET_LIMIT: u64 = 128 * 1024 * 1024;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// A check nobody waits for can take longer before the network counts as down.
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a new workspace waits to learn of a newer build, and then to receive it.
+const OPEN_CHECK: Duration = Duration::from_secs(2);
+const OPEN_DOWNLOAD: Duration = Duration::from_secs(20);
+const RECHECK: Duration = Duration::from_secs(15 * 60);
+const FIRST_RETRY: Duration = Duration::from_secs(15);
 const CHECKED_PID: &str = "CRIT_RELEASE_CHECKED_PID";
 const LEASE: &str = "CRIT_RELEASE_LEASE";
 
@@ -159,20 +171,30 @@ fn get(agent: &ureq::Agent, url: &str, timeout: Duration) -> Result<impl Read + 
     Ok(response.into_body().into_reader())
 }
 
-fn fetch(cache: &Path, target: &str, running: u64) -> Result<()> {
+/// Brings the cache up to the latest release. `newer` hears of a build about to be downloaded.
+fn fetch(
+    cache: &Path,
+    target: &str,
+    running: u64,
+    timeout: Duration,
+    newer: impl FnOnce(u64),
+) -> Result<()> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(5)
-        .timeout_connect(Some(CHECK_TIMEOUT))
+        .timeout_connect(Some(timeout))
         .user_agent(concat!("crit/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     let body = get(
         &agent,
         &format!("{PROJECT}/latest/download/crit-update.json"),
-        CHECK_TIMEOUT,
+        timeout,
     )?;
     let download = manifest(body, target)?;
+    if download.release.build > running {
+        newer(download.release.build);
+    }
     install(cache, running, &download.release, &download.asset, || {
         get(&agent, &download.url, DOWNLOAD_TIMEOUT)
     })
@@ -499,7 +521,12 @@ pub(crate) fn use_frontend_cache() {
         .and_then(|exe| cache_of(&exe))
         .or_else(|| cache_directory(false).ok());
     if let Some(cache) = cache {
-        let _ = dispatch(&cache, running_release().map_or(0, |r| r.build), false);
+        let _ = dispatch(
+            &cache,
+            running_release().map_or(0, |r| r.build),
+            false,
+            launch_args,
+        );
     }
 }
 
@@ -579,7 +606,12 @@ fn command(binary: &Path, mut args: impl Iterator<Item = OsString>) -> Command {
     command
 }
 
-fn dispatch(cache: &Path, running: u64, checked: bool) -> Result<()> {
+fn dispatch(
+    cache: &Path,
+    running: u64,
+    checked: bool,
+    args: impl Fn() -> Vec<OsString>,
+) -> Result<()> {
     for release in generations(cache)?
         .into_iter()
         .take_while(|r| r.build > running)
@@ -591,7 +623,7 @@ fn dispatch(cache: &Path, running: u64, checked: bool) -> Result<()> {
             return Ok(());
         }
         let pid = std::process::id();
-        let mut command = command(&binary, env::args_os());
+        let mut command = command(&binary, args().into_iter());
         if checked {
             command.env(CHECKED_PID, pid.to_string());
         }
@@ -609,20 +641,126 @@ pub(crate) fn use_cached() {
     if enabled()
         && let Ok(cache) = cache_directory(false)
     {
-        let _ = dispatch(&cache, running_release().map_or(0, |r| r.build), false);
+        let _ = dispatch(
+            &cache,
+            running_release().map_or(0, |r| r.build),
+            false,
+            launch_args,
+        );
     }
+}
+
+fn launch_args() -> Vec<OsString> {
+    env::args_os().collect()
+}
+
+static RESTART: OnceLock<Vec<OsString>> = OnceLock::new();
+
+/// Opens the newest build in this process's place once the workspace has saved and closed.
+pub(crate) fn restart_with(args: Vec<OsString>) {
+    let _ = RESTART.set(args);
+}
+
+/// Returns only when no restart was asked for, or nothing could start. Should the new build
+/// fail to, the workspace reopens in this one.
+pub(crate) fn restart_if_asked() -> Result<()> {
+    let Some(args) = RESTART.get() else {
+        return Ok(());
+    };
+    let executable = env::current_exe()?;
+    let args: Vec<_> = env::args_os().take(1).chain(args.iter().cloned()).collect();
+    if let Ok(cache) = cache_directory(false) {
+        let running = running_release().map_or(0, |r| r.build);
+        let _ = dispatch(&cache, running, false, || args.clone());
+    }
+    Err(command(&executable, args.into_iter()).exec())
+        .context("restarting Crit. Run crit to reopen your workspace")
+}
+
+fn newest(cache: &Path) -> Option<u64> {
+    generations(cache)
+        .ok()?
+        .into_iter()
+        .find(|release| verified(&cache.join(release.dirname())).is_ok())
+        .map(|release| release.build)
+}
+
+/// A network that is still coming up gets another try soon, one that stays away fewer.
+fn next_check(failures: u32) -> Duration {
+    match failures.checked_sub(1) {
+        None => RECHECK,
+        Some(earlier) => RECHECK.min(FIRST_RETRY * 2u32.saturating_pow(earlier)),
+    }
+}
+
+/// Keeps looking while a workspace runs, which can be for days, and tells it of each newer
+/// build that is ready to open, whichever window downloaded it.
+pub(crate) fn watch(events: SyncSender<Event>) {
+    if !enabled() {
+        return;
+    }
+    let (Some(target), Some(running)) = (target(), running_release()) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("crit-release".into())
+        .spawn(move || {
+            let mut announced = running.build;
+            let mut failures = 0u32;
+            loop {
+                let checked = cache_directory(true).and_then(|cache| {
+                    let checked = fetch(&cache, target, running.build, BACKGROUND_TIMEOUT, |_| {});
+                    if let Some(build) = newest(&cache).filter(|build| *build > announced) {
+                        announced = build;
+                        if events.send(Event::UpdateReady(build)).is_err() {
+                            return Ok(true);
+                        }
+                    }
+                    checked.map(|()| false)
+                });
+                failures = match checked {
+                    Ok(true) => return,
+                    Ok(false) => 0,
+                    Err(_) => failures.saturating_add(1),
+                };
+                std::thread::sleep(next_check(failures));
+            }
+        });
 }
 
 fn should_check() -> bool {
     enabled() && env::var(CHECKED_PID).ok().and_then(|s| s.parse().ok()) != Some(std::process::id())
 }
 
-/// A source installation with no verified release yet can still acquire
-/// its first published build and dispatch to it on the same launch.
-pub(crate) fn bootstrap() {
-    if running_release().is_none() {
-        on_open();
+/// A workspace about to start opens in the latest build, unless the network or the download is
+/// too slow. Then it opens in the newest one here, and the download finishes beside it.
+pub(crate) fn before_open() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !should_check() || ONCE.swap(true, Ordering::Relaxed) {
+        return;
     }
+    let (Some(target), Ok(cache)) = (target(), cache_directory(true)) else {
+        return;
+    };
+    let running = running_release().map_or(0, |r| r.build);
+    let (newer, progress) = mpsc::channel();
+    let directory = cache.clone();
+    let check = std::thread::Builder::new()
+        .name("crit-release".into())
+        .spawn(move || {
+            // Dropping the sender, with or without a newer build, ends the wait.
+            let _ = fetch(&directory, target, running, BACKGROUND_TIMEOUT, |build| {
+                let _ = newer.send(build);
+            });
+        });
+    if check.is_err() {
+        return;
+    }
+    if let Ok(build) = progress.recv_timeout(OPEN_CHECK) {
+        eprintln!("Getting Crit build {build}...");
+        let _ = progress.recv_timeout(OPEN_DOWNLOAD);
+    }
+    let _ = dispatch(&cache, running, true, launch_args);
 }
 
 /// The launcher already selected the newest verified executable. Refresh
@@ -637,7 +775,7 @@ pub(crate) fn refresh() -> Option<std::thread::JoinHandle<()>> {
         .name("crit-release".into())
         .spawn(move || {
             if let Ok(cache) = cache_directory(true) {
-                let _ = fetch(&cache, target, running);
+                let _ = fetch(&cache, target, running, BACKGROUND_TIMEOUT, |_| {});
             }
         })
         .ok()
@@ -651,8 +789,8 @@ pub(crate) fn on_open() {
         && let Ok(cache) = cache_directory(true)
     {
         let running = running_release().map_or(0, |r| r.build);
-        let _ = fetch(&cache, target, running);
-        let _ = dispatch(&cache, running, true);
+        let _ = fetch(&cache, target, running, CHECK_TIMEOUT, |_| {});
+        let _ = dispatch(&cache, running, true, launch_args);
     }
 }
 

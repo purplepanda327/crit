@@ -20,9 +20,9 @@ In `crit settings`, press **Space** to enable or disable an agent, **d** to make
 
 ### Updates
 
-**Crit** opens the newest verified local build and checks [GitHub Releases](https://github.com/purplepanda327/crit/releases) in the background for the next window. A source installation can fetch its first release on launch. The release workflow builds for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux.
+A workspace opens on the latest build from [GitHub Releases](https://github.com/purplepanda327/crit/releases). If GitHub or the download is slow, **Crit** opens the newest verified build you already have and finishes in the background. The release workflow builds for Apple Silicon, Intel Macs, and 64-bit ARM and x86 Linux.
 
-To check now, run `crit settings` in a separate terminal, dismiss it with **Esc**, then run `crit --version`. This shows the build a new launch will use. Live workspaces keep their current build, including for new tabs. Try the update alongside one with `crit --no-persist`, or quit with **F10** when your work is saved and run `crit resume`. To test local edits, use `CRIT_NO_SELF_UPDATE=1 cargo run --locked -- --repo .`.
+An open workspace keeps checking. **↑ Update** appears at the top right when a newer build is ready. Click it, or press **F10**, then **u**, to restart on it in the same window. Saved chats reopen and shells start over, so Crit tells you how many panes are still working and never restarts by itself. Run `crit --version` to see the build a new launch will use. To test local edits, use `CRIT_NO_SELF_UPDATE=1 cargo run --locked -- --repo .`.
 
 **Agent CLIs** get a separate check at workspace launch or reconnect. Crit checks installed OMP, Codex CLI, Claude Code, Gemini CLI and OpenCode commands on `PATH`, including agents hidden in the profile. Shells and the picker open while checks run. Crit waits only for agents it needs to start or restore. Existing chats keep running. Start a fresh session to use a new CLI.
 
@@ -70,7 +70,9 @@ New agent panes use background CPU priority. They can use spare cores and yield 
 
 Run `crit` to open your workspace. On a graphical login with Rex Rune, the `rex` CLI and a running local Rex server, Crit opens the workspace in Rex Rune. Closing that window leaves the agents running on the host. Crit uses the personal Unix socket or the local socket named by `REX_SERVER`. [Rex Rune](https://github.com/shuv1337/rex-rune) · [Rex server and CLI](https://www.superlogical.com/rex/docs/reference/cli)
 
-In a terminal-only login, Crit uses tmux when available. A terminal already inside a multiplexer, or using Crit’s native Kitty or Ghostty shortcuts without Rex, opens Crit directly. Use `crit --no-persist` to run directly in any terminal. Closing a direct window saves supported conversations for the next launch. A second plain `crit` window can work independently and shows **Unsaved** while the first owns the workspace.
+Otherwise Crit runs in its own tmux session when tmux is installed. Close the window any way you like: the agents keep running, and `crit` returns to them. They stop when the machine restarts or you log out.
+
+Crit runs directly, and stops with its window, in Ghostty on macOS, in Kitty before `crit setup kitty`, inside your own tmux or screen, and with `crit --no-persist`. Closing a direct window saves supported conversations for the next launch. A second plain `crit` window can work independently and shows **Unsaved** while the first owns the workspace.
 
 | Action | How |
 | --- | --- |
@@ -83,7 +85,7 @@ In a terminal-only login, Crit uses tmux when available. A terminal already insi
 | Hand off before shutting down | Press **F10**, then **m**, to move eligible chats to an awake device with access to their project. Inherited chats keep their job IDs and appear with **(inherited)**. |
 | Close a tab or clean worktrees | **Ctrl+Shift+Q** closes the focused tab. Find **Clean linked worktrees** in **Ctrl+Shift+P** to review checkouts for removal. |
 | Find a command | Press **Ctrl+Shift+P** and type its name. Run `crit keys` for the full shortcut list. |
-| Reopen work | Run `crit resume` to join the live workspace or reopen saved tabs and supported conversations. `crit attach` explicitly joins a persistent workspace, including one already on screen. `crit detach` disconnects its viewers and keeps its agents running. **F10** quits the hosted workspace and saves it. |
+| Reopen work | Run `crit resume` to join the live workspace or reopen saved tabs and supported conversations. `crit attach` explicitly joins a persistent workspace, including one already on screen. **F10**, then **d**, or `crit detach` disconnects its viewers and keeps its agents running. **F10**, then **y**, stops the workspace and saves it. |
 
 To view one live chat on two devices, open Crit on each paired device and select the chat in the top row. Once a dedicated Codex chat in a linked checkout has a saved turn, opening it on the second device starts a Codex frontend sized to that device’s pane. Both show the same submitted messages and streamed replies. Each frontend keeps its own unsent draft, scroll position and menus. Closing the viewing window leaves the hosted conversation running.
 

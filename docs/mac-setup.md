@@ -43,9 +43,9 @@ One SSH route supports live viewing and project sync in both directions. The bui
 
 ## Update an existing installation
 
-Crit checks for a release in the background when you open a workspace. The next new window uses the newest verified build available locally. To check immediately, run `crit settings` in another terminal, press **Esc** and run `crit --version`. Repeat on the other device. Keep your pairing and existing checkout.
+A workspace opens on the latest release when GitHub answers quickly, and otherwise on the newest verified build available locally. Run `crit --version` to see which build a new launch uses. Repeat on the other device. Keep your pairing and existing checkout.
 
-Each live workspace keeps its original Crit build. When your work is saved and jobs are idle, quit with **F10** and run `crit resume`. Detaching and reattaching keeps the old process running. To try the update separately, use `crit --no-persist` from a new terminal.
+A live workspace keeps its build until you restart it. When **↑ Update** shows at the top right and jobs are idle, click it or press **F10**, then **u**. Saved chats reopen in the same window. Closing a window and returning to it keeps the old process running.
 
 Agent checks also run at launch and reconnect, including installed agents hidden in the profile. Crit uses the Homebrew formula or cask that owns each command. For OMP installed outside Homebrew, Crit defers to OMP when `update.auto` is enabled. Check `crit artifacts` for the private update log if an expected version is missing. Start a new agent session to use an upgraded CLI.
 

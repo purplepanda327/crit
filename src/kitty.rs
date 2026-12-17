@@ -60,6 +60,22 @@ pub fn set_native(writer: &mut impl Write, native: bool) -> io::Result<()> {
     writer.flush()
 }
 
+/// `set_native` for the windows showing a workspace that runs in tmux, which hands on what is
+/// wrapped for it. A window opened later gets the saved mode from its launcher.
+pub fn set_native_through_tmux(writer: &mut impl Write, native: bool) -> io::Result<()> {
+    let mut sequence = Vec::new();
+    set_native(&mut sequence, native)?;
+    writer.write_all(b"\x1bPtmux;")?;
+    for byte in sequence {
+        if byte == b'\x1b' {
+            writer.write_all(b"\x1b")?;
+        }
+        writer.write_all(&[byte])?;
+    }
+    writer.write_all(b"\x1b\\")?;
+    writer.flush()
+}
+
 /// Restore configured spacing and normal Kitty routing.
 pub fn leave(writer: &mut impl Write) -> io::Result<()> {
     writer.write_all(b"\x1b]1337;SetUserVar=crit_keys\x07\x1b]1337;SetUserVar=crit_active\x07")?;
@@ -284,6 +300,61 @@ pub fn install() -> Result<PathBuf> {
     install_in(&directory)
 }
 
+/// tmux cannot ask Kitty for the keys plain terminal input loses, such as Shift+Enter, so the
+/// installed file has to send them. One from an older build is brought up to date first.
+pub fn maps_keys_for_tmux() -> bool {
+    let Some(pid) = env::var("KITTY_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<i32>().ok())
+    else {
+        return false;
+    };
+    let Ok(directory) = config_directory(
+        env::var_os("KITTY_CONFIG_DIRECTORY").as_deref(),
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    ) else {
+        return false;
+    };
+    match refresh_in(&directory) {
+        Ok(Some(changed)) => {
+            if changed {
+                reload(pid);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the file that `crit setup kitty` installed had to change, or `None` without one.
+fn refresh_in(directory: &Path) -> Result<Option<bool>> {
+    let managed = read_optional(&directory.join("crit.conf"))?;
+    let Some(managed) = managed.filter(|bytes| bytes.starts_with(MANAGED_HEADER)) else {
+        return Ok(None);
+    };
+    let config = read_optional(&directory.join("kitty.conf"))?.unwrap_or_default();
+    if !has_include(&config) {
+        return Ok(None);
+    }
+    let changed = managed != INTEGRATION;
+    if changed {
+        install_in(directory)?;
+    }
+    Ok(Some(changed))
+}
+
+/// Kitty rereads its configuration on SIGUSR1, which would end another program.
+fn reload(pid: i32) {
+    let name = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output();
+    if name.is_ok_and(|out| out.stdout.trim_ascii().ends_with(b"kitty")) {
+        // SAFETY: a signal to the terminal this process runs in, checked above.
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+}
+
 /// The directory Kitty reads. `KITTY_CONFIG_DIRECTORY` always wins; otherwise the first of
 /// `$XDG_CONFIG_HOME/kitty` and `~/.config/kitty` holding a `kitty.conf`, so a fresh XDG
 /// directory cannot shadow the user's real configuration. With neither, `$XDG_CONFIG_HOME/kitty`
@@ -463,6 +534,43 @@ pub(crate) fn install_include(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_change_reaches_kitty_through_tmux() {
+        let mut direct = Vec::new();
+        set_native(&mut direct, true).unwrap();
+        let mut wrapped = Vec::new();
+        set_native_through_tmux(&mut wrapped, true).unwrap();
+        let inner = wrapped
+            .strip_prefix(b"\x1bPtmux;")
+            .and_then(|rest| rest.strip_suffix(b"\x1b\\"))
+            .unwrap();
+        let text = String::from_utf8(inner.to_vec()).unwrap();
+        assert_eq!(text.replace("\x1b\x1b", "\x1b").into_bytes(), direct);
+        assert_eq!(text.matches('\x1b').count(), 2);
+    }
+
+    #[test]
+    fn only_an_installed_file_is_brought_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("crit.conf");
+        let config = dir.path().join("kitty.conf");
+        fs::write(&config, "font_size 11\n").unwrap();
+        assert_eq!(refresh_in(dir.path()).unwrap(), None);
+        assert!(!managed.exists());
+        install_in(dir.path()).unwrap();
+        assert_eq!(refresh_in(dir.path()).unwrap(), Some(false));
+        fs::write(&managed, [MANAGED_HEADER, b"map f1 no_op\n"].concat()).unwrap();
+        assert_eq!(refresh_in(dir.path()).unwrap(), Some(true));
+        assert_eq!(fs::read(&managed).unwrap(), INTEGRATION);
+        // Without the include Kitty never reads it, and another file is the user's own.
+        fs::write(&config, "font_size 11\n").unwrap();
+        assert_eq!(refresh_in(dir.path()).unwrap(), None);
+        fs::write(&config, "include crit.conf\n").unwrap();
+        fs::write(&managed, "map f1 no_op\n").unwrap();
+        assert_eq!(refresh_in(dir.path()).unwrap(), None);
+        assert_eq!(fs::read_to_string(&managed).unwrap(), "map f1 no_op\n");
+    }
 
     #[test]
     fn only_kitty_receives_window_control_sequences() {

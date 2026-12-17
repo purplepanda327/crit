@@ -94,9 +94,10 @@ interface LifecycleRow { event: string; keys?: string[]; command?: string; resul
 const lifecycle: LifecycleRow[] = [
   { event: 'Close a tab', keys: ['Ctrl+Shift+Q'], result: 'Choose Yes to close only, Yes, delete worktree to remove its checkout too, or No to cancel. No is selected by default; close-only keeps the checkout and agent chat history.' },
   { event: 'Remove a worktree', keys: ['Ctrl+Shift+P'], result: 'Also available in the close-tab popup. Deletion refuses dirty, locked, or main worktrees and running Docker environments; the branch is kept. The popup shows progress or the refusal reason, and the tab closes only on success.' },
-  { event: 'Exit Crit', keys: ['F10'], result: 'Confirm to stop the workspace or press m to hand off eligible chats before quitting. Managed containers stop when the queue drains. Code and volumes stay.' },
+  { event: 'Close the window', command: 'crit', result: 'With tmux installed, agents and shells keep running and crit returns to them. Ghostty on macOS, and Kitty before crit setup kitty, run Crit directly.' },
+  { event: 'Exit Crit', keys: ['F10'], result: 'Confirm to stop the workspace, press d to leave it running, or press m to hand off eligible chats before quitting. Managed containers stop when the queue drains. Code and volumes stay.' },
   { event: 'Launch again', command: 'crit', result: 'Projects, worktrees, splits, focused panes and selected sessions reopen. Enabled agents resume their saved chats, including background tabs. Shells start fresh. Restoration never starts the checking runtime.' },
-  { event: 'Reconnect', command: 'crit attach', result: 'Start or rejoin a persistent workspace. Use crit detach to disconnect viewers and keep its processes running.' },
+  { event: 'Reconnect', command: 'crit attach', result: 'Join a workspace that is already on screen elsewhere. Use crit detach to disconnect viewers and keep its processes running.' },
   { event: 'Start clean', command: 'crit --fresh', result: 'Skips restoration and starts a new saved workspace.' },
 ];
 
@@ -372,7 +373,7 @@ const needs = [
             ))}
           </ol>
           <div class="pl-life-notes">
-            <p>Crit isn’t a background session daemon, and there’s no tmux-style reattach. Running processes, unsent input and scrollback don’t come back; the saved workspace and chats reopen in new processes, without starting containers. Unmanaged stacks are never silently stopped.</p>
+            <p>After you exit, restart or log out, running processes, unsent input and scrollback don’t come back; the saved workspace and chats reopen in new processes, without starting containers. Unmanaged stacks are never silently stopped.</p>
             <p>The saved workspace is owner-private metadata in <code>$XDG_STATE_HOME/crit/workspace.json</code>, by default <code>~/.local/state/crit/workspace.json</code>. Chat contents stay in the agents’ own stores.</p>
           </div>
         </div>

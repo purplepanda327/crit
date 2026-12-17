@@ -27,7 +27,9 @@ pub const HELP: &str = "Crit shortcuts
   Alt+Shift+arrows       Pan a linked application screen that exceeds this pane
   Palette: Tile open panes  Arrange this project’s running terminals; select again to restore
   F10                    Exit Crit (confirmation required)
+  F10 then d             Leave everything running and close this view
   F10 then m             Hand off eligible chats before quitting
+  F10 then u             Restart on a newer build once ↑ Update shows
 
 Independent sessions in a workspace have tabs labeled with their agent or pane name.
 Paired terminals share a tab. Click a tab to return to that view.
@@ -85,7 +87,8 @@ Drag a dialog's lower-right corner or use Alt+Shift+arrows to resize it.
 Esc cancels a pending project open or worktree listing without switching tabs.
 Below 30x10, UI input pauses except Esc and F12; enlarge the terminal to resume.
 F12 switches routing, not a one-shot prefix. Use crit setup ghostty or crit setup kitty for window-specific shortcuts.
-F10 stops live processes; the next launch restores saved workspaces and agent chats.
+Closing the window leaves everything running when F10 offers d, and crit returns to it.
+F10 then y stops live processes; the next launch restores saved workspaces and agent chats.
 Closed tabs/sessions stay closed. Use crit --fresh to start a new saved workspace.
 In Ask Crit: Enter sends, Esc cancels inference, Ctrl+U clears the input.
 Answer follow-up questions in the same box; ordinary terminal input is unchanged.
@@ -101,6 +104,8 @@ pub enum Action {
     OffloadJobs,
     ToggleSidebar,
     Quit,
+    /// Restart on a newer build, offered in the top row once one is ready.
+    Update,
     NewSessionHere,
     NewTab,
     CloseWorktree,

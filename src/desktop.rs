@@ -57,7 +57,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             _ => bail!("unknown desktop option {arg:?}; use crit desktop --help"),
         }
     }
-    crate::self_update::bootstrap();
+    crate::self_update::before_open();
     let lease = crate::self_update::desktop_lease()?;
     command.env("CRIT_DESKTOP_EXE_FD", lease.as_raw_fd().to_string());
     Err(command.exec()).context("starting the native Crit window with python3")

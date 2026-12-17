@@ -98,10 +98,13 @@ Ctrl+Shift+P searches commands, including Clean linked worktrees and Rename.
 Drag a divider to resize split and tiled panes.
 Resize a dialog from its lower-right corner or with Alt+Shift+arrows.
 F6 zooms or restores a pane. Ctrl+Shift+F searches its screen and scrollback.
-Run crit desktop for Crit's graphical window on Linux. In a terminal, Crit
-can join a local Rex server using Rex Rune, or keep a workspace in tmux. Closing a
-Rex Rune window or detaching tmux (Ctrl+B then d) leaves its agents running.
-Run crit resume to reconnect, or crit detach to disconnect this profile's clients.
+Run crit desktop for Crit's graphical window on Linux. In a terminal, Crit runs
+apart from its window, in tmux or on a local Rex server with Rex Rune. Closing
+the window leaves its agents running, and crit returns to them. F10 then d gives
+the shell back instead, and F10 then y stops everything. Run crit detach to
+disconnect this profile's windows. Crit runs directly, and stops with its window,
+in Ghostty on macOS, in Kitty without crit setup kitty, inside your own tmux or
+screen, without tmux installed, or with --no-persist.
 Ctrl+Shift+, or Ctrl+Shift+. opens a shell beside or below the focused session.
 Use Split in the command palette for a new Git worktree.
 F12 switches between Crit shortcuts and sending keys through to the pane.
@@ -373,11 +376,13 @@ AGENT RUNTIME
   merges that setting with cli.json and other inherited terminal preferences.
 
 UPDATES
-  Crit opens the newest verified build on your machine. It checks GitHub in
-  the background and saves new builds for the next window. A source install
-  can fetch its first release on launch. For an immediate check, run
-  crit settings in a separate terminal; it checks on open. Press Esc to close. Run crit --version
-  to see the build selected for a new launch. Live windows keep their build.
+  A workspace opens on the latest build. Crit waits up to 2 seconds for GitHub
+  and 20 for a download, then opens the newest verified build on your machine
+  and finishes in the background. While open it checks every 15 minutes, and
+  sooner after a failed check. ↑ Update appears at the top right when a newer
+  build is ready. Click it, or press F10 then u, to restart on that build in the
+  same window. Saved chats reopen and shells start over. Nothing restarts until
+  you ask. Run crit --version to see the build selected for a new launch.
   Set CRIT_NO_SELF_UPDATE=1 to run the installed binary directly.
 
   Opening or reconnecting to a workspace checks all five agents on PATH,
@@ -612,7 +617,7 @@ fn main() {
     let result = run();
     // Dropped sessions are killed by threads that must finish before Crit exits.
     terminal::join_reapers();
-    if let Err(error) = result {
+    if let Err(error) = result.and_then(|()| self_update::restart_if_asked()) {
         use std::io::Write;
         let _ = writeln!(std::io::stderr().lock(), "crit: {error:#}");
         std::process::exit(1);
@@ -653,6 +658,9 @@ fn run() -> Result<()> {
         self_update::use_frontend_cache();
     } else if !first.is_some_and(|arg| arg.starts_with("__")) && !window_check {
         self_update::use_cached();
+    }
+    if frontend {
+        attached::set_hosted();
     }
     let current_build = frontend || first == Some(CURRENT_BUILD_ARG);
     let raw = &raw[usize::from(current_build)..];
@@ -812,13 +820,14 @@ fn run() -> Result<()> {
                     agent.label()
                 );
             }
-            let outer = if outer_shortcuts && !attach {
-                outer_keys::OuterKeys::detect()
-            } else {
+            let outer = if !outer_shortcuts {
                 outer_keys::OuterKeys::None
+            } else if frontend {
+                outer_keys::OuterKeys::Hosted
+            } else {
+                outer_keys::OuterKeys::detect(attach)
             };
             if interactive {
-                self_update::bootstrap();
                 let mode = if attach {
                     attached::OpenMode::Attach
                 } else if resume {
@@ -828,13 +837,12 @@ fn run() -> Result<()> {
                         start_requested: fresh || direct_start || prefer_background,
                     }
                 };
-                if !no_persist
-                    && attached::open(mode, raw, !matches!(outer, outer_keys::OuterKeys::None))?
-                {
+                if !no_persist && attached::open(mode, raw, &outer)? {
                     return Ok(());
                 }
+                self_update::before_open();
             }
-            app::run(
+            let restart = app::run(
                 &repo()?,
                 agent,
                 outer,
@@ -848,7 +856,18 @@ fn run() -> Result<()> {
                 },
                 prefer_background,
                 settings,
-            )
+            )?;
+            if restart {
+                // The saved workspace reopens in the same window, without this launch's options.
+                let mut args = vec![OsString::from(if frontend {
+                    FRONTEND_ARG
+                } else {
+                    CURRENT_BUILD_ARG
+                })];
+                args.extend((!outer_shortcuts).then(|| "--no-kitty".into()));
+                self_update::restart_with(args);
+            }
+            Ok(())
         }
         Some("settings" | "setting") if positionals.len() == 1 => {
             if !current_build && interactive_terminal() {

@@ -76,6 +76,11 @@ pub enum LayoutMode {
 #[derive(Clone)]
 pub enum Confirm {
     Quit(std::rc::Rc<NewTabPointer>),
+    /// Reopen the workspace in a newer build.
+    Update {
+        build: u64,
+        pointer: std::rc::Rc<NewTabPointer>,
+    },
     CloseWorktree {
         selected: usize,
     },
@@ -720,7 +725,11 @@ impl Modal {
             Self::Settings(dialog) => Some(&dialog.pointer),
             Self::Commands(palette) => Some(&palette.pointer),
             Self::MoveJob(job) => Some(&job.pointer),
-            Self::Confirm(Confirm::Quit(pointer) | Confirm::Fetch { pointer, .. }) => Some(pointer),
+            Self::Confirm(
+                Confirm::Quit(pointer)
+                | Confirm::Update { pointer, .. }
+                | Confirm::Fetch { pointer, .. },
+            ) => Some(pointer),
             _ => None,
         }
     }
@@ -737,12 +746,14 @@ impl Modal {
                 job.pointer
                     .list_key(mouse, &mut job.selected, job.hosts.len(), KeyCode::Null)
             }
-            Self::Confirm(Confirm::Quit(pointer) | Confirm::Fetch { pointer, .. }) => {
-                pointer.mouse_key(mouse, |_| None).map(|key| match key {
-                    KeyCode::Enter => KeyCode::Char('y'),
-                    other => other,
-                })
-            }
+            Self::Confirm(
+                Confirm::Quit(pointer)
+                | Confirm::Update { pointer, .. }
+                | Confirm::Fetch { pointer, .. },
+            ) => pointer.mouse_key(mouse, |_| None).map(|key| match key {
+                KeyCode::Enter => KeyCode::Char('y'),
+                other => other,
+            }),
             Self::Commands(palette) => palette.pointer.list_key(
                 mouse,
                 &mut palette.selected,
@@ -1392,6 +1403,11 @@ pub struct App {
     /// polling slow down while tab activity continues on its normal clock.
     pub window_focused: bool,
     pub should_quit: bool,
+    /// The workspace runs apart from the windows that show it, and can outlive them.
+    pub hosted: bool,
+    /// A newer build that is ready to open.
+    pub update: Option<u64>,
+    restart: bool,
     settings: Settings,
     settings_path: PathBuf,
     agent_override: Option<AgentKind>,
@@ -4085,6 +4101,14 @@ impl App {
                 self.modal = Some(Modal::Commands(CommandPalette::new(self.new_request())));
             }
             Action::Quit => self.modal = Some(Modal::Confirm(Confirm::Quit(Default::default()))),
+            Action::Update => {
+                if let Some(build) = self.offered_update() {
+                    self.modal = Some(Modal::Confirm(Confirm::Update {
+                        build,
+                        pointer: Default::default(),
+                    }));
+                }
+            }
             Action::NewSessionHere => {
                 self.refresh_settings()?;
                 self.spawn(
@@ -4541,6 +4565,19 @@ impl App {
                     }
                     let confirm_key = key.kind == KeyEventKind::Press
                         && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+                    if confirm_key && matches!(confirm, Confirm::Quit(_)) {
+                        match key.code {
+                            KeyCode::Char('d' | 'D') if self.hosted => {
+                                retain = false;
+                                crate::attached::leave()?;
+                            }
+                            KeyCode::Char('u' | 'U') if self.offered_update().is_some() => {
+                                retain = false;
+                                self.restart();
+                            }
+                            _ => {}
+                        }
+                    }
                     let choice = match key.code {
                         KeyCode::Char('y' | 'Y') if confirm_key => Some(0),
                         KeyCode::Char('m' | 'M')
@@ -4571,6 +4608,7 @@ impl App {
                                 }
                             }
                             Confirm::Quit(_) => self.should_quit = true,
+                            Confirm::Update { .. } => self.restart(),
                             Confirm::CloseWorktree { .. } if choice == 0 => {
                                 retain = false;
                                 if self.focused_session().is_some() {
@@ -4638,6 +4676,26 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The newer build this window can restart on. Without its saved workspace a restart would
+    /// lose every chat here.
+    pub(crate) fn offered_update(&self) -> Option<u64> {
+        self.update.filter(|_| !self.unsaved_window)
+    }
+
+    fn restart(&mut self) {
+        self.restart = true;
+        self.should_quit = true;
+    }
+
+    /// Panes whose program is in the middle of something, which a restart would cut off.
+    pub(crate) fn working_panes(&self) -> usize {
+        project_slots(&self.project, &self.saved_projects)
+            .flat_map(|(_, project)| &project.workspaces)
+            .flat_map(|workspace| &workspace.sessions)
+            .filter(|session| session.remote_host.is_none() && ui::state_name(session) == "working")
+            .count()
     }
 
     fn handle(&mut self, event: Event) -> Result<bool> {
@@ -5819,6 +5877,7 @@ impl App {
                     return Ok(false);
                 }
             }
+            Event::UpdateReady(build) => self.update = Some(build),
             Event::HandoffPrepared { job, result } => self.handoff_prepared(job, result),
             Event::DrainOnShutdown => self.begin_shutdown_handoff(Duration::from_secs(25)),
             Event::LinkedJobsChanged => return Ok(self.refresh_link_jobs()),
@@ -7326,7 +7385,7 @@ pub fn run(
     restore_mode: RestoreMode,
     prefer_background: bool,
     settings: Settings,
-) -> Result<()> {
+) -> Result<bool> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         anyhow::bail!("Crit needs an interactive terminal; use --help for noninteractive commands");
     }
@@ -7347,7 +7406,6 @@ pub fn run(
     if let Some(publisher) = &desktop {
         publisher.start_input(tx.clone())?;
     }
-    let _release = crate::self_update::refresh();
     let jobs = start_worker(tx.clone(), sandbox.clone())?;
     let (_guard, signal_handle) = start_terminal_input(tx.clone(), outer_keys.clone())?;
     let output = FrameWriter::default();
@@ -7424,7 +7482,7 @@ pub fn run(
         &mut window_focused,
     )? {
         signal_handle.close();
-        return Ok(());
+        return Ok(false);
     }
     // Each worker retains the lease until its updater exits. No result can
     // interrupt input in a picker or a live pane.
@@ -7541,7 +7599,7 @@ pub fn run(
             Ok(Some((project, start_shell))) => (project, Vec::new(), start_shell),
             result => {
                 signal_handle.close();
-                return result.map(|_| ());
+                return result.map(|_| false);
             }
         }
     };
@@ -7599,6 +7657,9 @@ pub fn run(
         interaction_visible: true,
         window_focused,
         should_quit: false,
+        hosted: crate::attached::hosted(),
+        update: None,
+        restart: false,
         settings,
         settings_path,
         agent_override: agent,
@@ -7643,6 +7704,12 @@ pub fn run(
         app.show_alert("Startup", warnings.join("\n"));
     }
     app.request_window_colors();
+    if desktop.is_none() {
+        crate::self_update::watch(tx.clone());
+    } else {
+        // Its renderer runs from the build this process opened with.
+        let _ = crate::self_update::refresh();
+    }
     // The longest a frame stays held while panes keep repainting: a window drag resizes
     // them with every pointer move, and an app can stream output after a resize. Either
     // would otherwise freeze the screen until the resize is forgotten.
@@ -7796,6 +7863,7 @@ pub fn run(
         view.wait_for_departure(Duration::from_secs(5));
     }
     signal_handle.close();
+    let restart = app.restart;
     drop(app);
     drop(store);
     #[cfg(target_os = "linux")]
@@ -7803,7 +7871,7 @@ pub fn run(
     #[cfg(target_os = "linux")]
     checks::close_window(std::process::id()).context("checking runtime cleanup is blocked")?;
     drop(server);
-    saved.and(linked).and(ui_result)
+    saved.and(linked).and(ui_result).map(|()| restart)
 }
 
 #[cfg(test)]
@@ -9553,6 +9621,56 @@ mod tests {
         app.close_workspace();
         assert!(app.should_quit);
         assert!(app.snapshot().projects.is_empty());
+    }
+
+    #[test]
+    fn a_ready_build_is_offered_and_restarts_only_when_confirmed() {
+        let press = |app: &mut App, c| {
+            app.modal_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .unwrap()
+        };
+        let (mut app, _queued, _events) = interaction_app();
+        app.action(Action::Update).unwrap();
+        assert!(app.modal.is_none(), "nothing to restart on yet");
+        app.action(Action::Quit).unwrap();
+        press(&mut app, 'u');
+        assert!(app.modal.is_some() && !app.should_quit);
+        press(&mut app, 'n');
+
+        app.handle(Event::UpdateReady(43)).unwrap();
+        app.action(Action::Update).unwrap();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Confirm(Confirm::Update { build: 43, .. }))
+        ));
+        press(&mut app, 'n');
+        assert!(app.modal.is_none() && !app.should_quit && !app.restart);
+
+        // Without its saved workspace a restart would lose the chats in this window.
+        app.unsaved_window = true;
+        app.action(Action::Update).unwrap();
+        assert!(app.modal.is_none());
+        app.unsaved_window = false;
+
+        for (action, key) in [(Action::Update, 'y'), (Action::Quit, 'u')] {
+            (app.should_quit, app.restart) = (false, false);
+            app.action(action).unwrap();
+            press(&mut app, key);
+            assert!(app.should_quit && app.restart, "{key}");
+        }
+        (app.should_quit, app.restart) = (false, false);
+        app.action(Action::Quit).unwrap();
+        press(&mut app, 'y');
+        assert!(app.should_quit && !app.restart);
+    }
+
+    #[test]
+    fn leaving_a_workspace_running_is_only_for_one_that_outlives_its_window() {
+        let (mut app, _queued, _events) = interaction_app();
+        app.action(Action::Quit).unwrap();
+        app.modal_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.modal.is_some() && !app.should_quit);
     }
 
     /// The exit of session `session` as its wait thread reports it, long after its start.
@@ -12586,6 +12704,9 @@ mod tests {
             saved_projects: Vec::new(),
             checks: Vec::new(),
             unsaved_window: false,
+            hosted: false,
+            update: None,
+            restart: false,
             native_keys: false,
             remote_jobs: Vec::new(),
             link: None,
@@ -13693,6 +13814,9 @@ mod tests {
             saved_projects: Vec::new(),
             checks: Vec::new(),
             unsaved_window: false,
+            hosted: false,
+            update: None,
+            restart: false,
             native_keys: false,
             remote_jobs: Vec::new(),
             link: None,
@@ -13765,6 +13889,9 @@ mod tests {
             saved_projects: Vec::new(),
             checks: Vec::new(),
             unsaved_window: false,
+            hosted: false,
+            update: None,
+            restart: false,
             native_keys: false,
             remote_jobs: Vec::new(),
             link: None,
@@ -14592,6 +14719,9 @@ mod tests {
             saved_projects: vec![project("beta", 1, &["main"])],
             checks: Vec::new(),
             unsaved_window: false,
+            hosted: false,
+            update: None,
+            restart: false,
             native_keys: false,
             remote_jobs: Vec::new(),
             link: None,
@@ -14803,6 +14933,9 @@ mod tests {
             saved_projects: Vec::new(),
             checks: Vec::new(),
             unsaved_window: false,
+            hosted: false,
+            update: None,
+            restart: false,
             native_keys: false,
             remote_jobs: Vec::new(),
             link: None,

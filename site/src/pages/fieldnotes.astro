@@ -298,7 +298,7 @@ const guide = [
   },
   {
     q: 'What happens when I exit Crit?',
-    a: 'Exiting stops Crit’s agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes remain. The next launch restores saved projects, worktrees and splits. Enabled OMP, Codex, Claude Code, Gemini CLI and OpenCode panes reopen their saved chats, including background sessions. Shells start fresh. Use crit attach and detach when you want running processes to survive a disconnect. Closed tabs stay closed. Use crit --fresh to start a new saved workspace.',
+    a: 'Exiting stops Crit’s agent and shell processes and cancels its checking turns. Managed containers stop when the queue drains; code and volumes remain. The next launch restores saved projects, worktrees and splits. Enabled OMP, Codex, Claude Code, Gemini CLI and OpenCode panes reopen their saved chats, including background sessions. Shells start fresh. Closing the window is different: where Crit runs in tmux, everything keeps running and crit returns to it. Closed tabs stay closed. Use crit --fresh to start a new saved workspace.',
   },
   {
     q: 'Do I need Kitty?',
@@ -347,7 +347,7 @@ const prerequisites = [
   ['Docker Compose', 'optional, for ordinary project services or coordinated shared checks on Linux'],
   ['Ghostty on macOS or Kitty', 'optional terminal shortcut integration'],
   ['GTK 3, VTE 2.91 and Python PyGObject', 'for the optional Linux window opened by crit desktop'],
-  ['tmux', 'for persistent sessions with crit attach'],
+  ['tmux', 'to keep sessions running after their window closes'],
 ];
 ---
 <PreviewLayout title="Fieldnotes" theme="fieldnotes" description="Crit gives every branch its own worktree, tab and agent, with a shell one shortcut away. Field notes on a worktree-first terminal for coding agents and your shell.">

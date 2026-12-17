@@ -795,6 +795,20 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
     }
 }
 
+/// The file's contents once `ready`, for work that goes on beside an attached client.
+#[track_caller]
+fn file_until(path: &std::path::Path, ready: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let contents = std::fs::read_to_string(path).unwrap_or_default();
+        if ready(&contents) {
+            return contents;
+        }
+        assert!(Instant::now() < deadline, "{path:?} held {contents:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Crit on its own PTY with a throwaway `$HOME`. Only the `(name, script)` programs
 /// given can act as agents or updaters; normal paths never inject update failures.
 struct Crit {
@@ -1076,7 +1090,13 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    let env = [("TMUX_TMPDIR", home.to_str().unwrap())];
+    let theme = home.join(".config/kitty/kitty.conf");
+    std::fs::create_dir_all(theme.parent().unwrap()).unwrap();
+    std::fs::write(&theme, "foreground #ffffff\nbackground #000000\n").unwrap();
+    let env = [
+        ("TMUX_TMPDIR", home.to_str().unwrap()),
+        ("KITTY_WINDOW_ID", "1"),
+    ];
     let title = home.file_name().unwrap().to_str().unwrap();
     let mut first = Crit::start_with_env(
         home,
@@ -1130,7 +1150,9 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     first.drive(b"WIDE\r", |screen| screen.contains("WIDE-LIVE-SHELL"));
     smaller.resize(16, 90);
     wait_geometry("2 160x24");
-    first.drive(b"\x02d", |screen| screen.contains("[detached"));
+    // Ctrl+B is an agent's key, not tmux's.
+    assert_ne!(tmux_output(&["show-options", "-gv", "prefix"]), "C-b");
+    drop(first);
     smaller.drive(b"ALONE\r", |screen| screen.contains("ALONE-LIVE-SHELL"));
     wait_geometry("1 90x16");
     let state_alias = home.join("state-alias");
@@ -1150,6 +1172,124 @@ fn attach_detach_keeps_the_live_shell_and_its_environment() {
     second.drive(b"", |screen| screen.contains(title));
     second.drive(b"AGAIN\r", |screen| screen.contains("AGAIN-LIVE-SHELL"));
     wait_geometry("1 160x24");
+    // Crit hears that its window closed and another opened, so it picks up a theme that changed
+    // in between.
+    let tab = |screen: &vt100::Screen| {
+        (0..screen.size().1)
+            .map(|x| screen.cell(0, x).unwrap().bgcolor())
+            .find(|color| *color != vt100::Color::Default)
+    };
+    let black = tab(second.screen.screen());
+    assert!(black.is_some());
+    // A closed window takes its client with it, and tmux reports no focus change for that.
+    let client: i32 = tmux_output(&["list-clients", "-F", "#{client_pid}"])
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(client, libc::SIGKILL) }, 0);
+    wait_geometry("0 160x24");
+    drop(second);
+    std::fs::write(&theme, "foreground #ffffff\nbackground #400000\n").unwrap();
+    let mut second = Crit::start_with_env(home, home, &["resume"], &[], &env);
+    drive_screen_until(
+        &mut second.writer,
+        &second.rx,
+        &mut second.screen,
+        b"",
+        |screen| tab(screen).is_some_and(|color| Some(color) != black),
+    );
+    // F10 can give the shell back and leave everything running, other windows included.
+    let mut other = Crit::start_with_env(home, home, &["attach"], &[], &env);
+    other.drive(b"", |screen| screen.contains(title));
+    other.drive(b"OTHER\r", |screen| screen.contains("OTHER-LIVE-SHELL"));
+    wait_geometry("2 160x24");
+    second.drive(b"\x1b[21~", |screen| screen.contains("Leave it running"));
+    second.drive(b"d", |screen| screen.contains("Crit is still running"));
+    wait_geometry("1 160x24");
+    other.drive(b"STAYS\r", |screen| screen.contains("STAYS-LIVE-SHELL"));
+    other.drive(b"\x1b[21~", |screen| screen.contains("Leave it running"));
+    other.drive(b"d", |screen| screen.contains("Crit is still running"));
+    wait_geometry("0 160x24");
+    // A program's tmux that goes with its window, like Workbox's, does not stand in for Crit's
+    // own. Someone's own server does.
+    let inside = home.join("inside");
+    std::fs::write(
+        &inside,
+        format!(
+            "#!/bin/sh\nexec {} --no-kitty\n",
+            env!("CARGO_BIN_EXE_crit")
+        ),
+    )
+    .unwrap();
+    let private = home.join("window");
+    for server in [["-S", private.to_str().unwrap()], ["-L", "outer"]] {
+        let mut outer = Command::new(&tmux);
+        outer
+            .env("TMUX_TMPDIR", home)
+            .args(server)
+            .args(["-f", "/dev/null", "kill-server"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let outer = Server(outer);
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut window = CommandBuilder::new(&tmux);
+        window.args(server);
+        window.args([
+            "-f",
+            "/dev/null",
+            "start-server",
+            ";",
+            "set",
+            "-g",
+            "status",
+            "off",
+            ";",
+        ]);
+        window.args(["new-session", "/bin/sh", inside.to_str().unwrap()]);
+        window.cwd(home);
+        window.env_clear();
+        for (key, value) in [
+            ("HOME", home.to_str().unwrap()),
+            ("PATH", home.join("bin").to_str().unwrap()),
+            ("SHELL", "/bin/sh"),
+            ("TERM", "xterm-256color"),
+            ("LANG", "C.UTF-8"),
+            ("TMUX_TMPDIR", home.to_str().unwrap()),
+            ("XDG_RUNTIME_DIR", home.to_str().unwrap()),
+            ("CRIT_SANDBOX", home.join("sandbox").to_str().unwrap()),
+            ("CRIT_NO_SELF_UPDATE", "1"),
+        ] {
+            window.env(key, value);
+        }
+        let child = ChildGuard(pair.slave.spawn_command(window).unwrap());
+        drop(pair.slave);
+        let rx = pty::frames(pair.master.try_clone_reader().unwrap());
+        let mut writer = pair.master.take_writer().unwrap();
+        let mut screen = vt100::Parser::new(24, 160, 0);
+        if server[0] == "-S" {
+            drive_until(&mut writer, &rx, &mut screen, b"", |screen| {
+                screen.contains(title)
+            });
+            drive_until(&mut writer, &rx, &mut screen, b"NESTED\r", |screen| {
+                screen.contains("NESTED-LIVE-SHELL")
+            });
+            wait_geometry("1 160x24");
+        } else {
+            // The workspace is live elsewhere, so this window opens on its own beside it.
+            drive_until(&mut writer, &rx, &mut screen, b"", |screen| {
+                screen.contains("Unsaved")
+            });
+        }
+        drop(outer);
+        drop(child);
+        wait_geometry("0 160x24");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2369,7 +2509,6 @@ const RECONNECT_TMUX: &str = r#"#!/bin/sh
 case "$5" in
   display-message) echo 0 ;;
   start-server)
-    [ -f "$HOME/updated" ] || exit 1
     echo "joined existing workspace"
     exec /bin/sleep 30 ;;
   *) exit 2 ;;
@@ -2393,7 +2532,7 @@ echo updated >> "$HOME/updated"
         let mut crit = Crit::start(home, home, args, &[("omp", omp), ("tmux", RECONNECT_TMUX)]);
         crit.drive(b"", |s| s.contains("joined existing workspace"));
         let marker = home.join("updated");
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "updated\n");
+        file_until(&marker, |log| log == "updated\n");
         std::fs::remove_file(marker).unwrap();
     }
 }
@@ -2422,7 +2561,6 @@ esac
         &["--fresh", "--agent", "shell"],
         &[("opencode", opencode)],
     );
-    let checking = |s: &str| s.contains("Checking for updates...");
     first.drive(b"", |s| s.contains("CRIT_TEST>"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !home.join("probing").exists() {
@@ -2430,16 +2568,12 @@ esac
         std::thread::sleep(Duration::from_millis(5));
     }
     let mut next = Crit::start(home, home, &["attach"], &[("tmux", RECONNECT_TMUX)]);
-    next.drive(b"", checking);
+    next.drive(b"", |s| s.contains("joined existing workspace"));
     let pid = first._child.0.process_id().unwrap();
     assert_eq!(unsafe { libc::kill(pid as _, libc::SIGKILL) }, 0);
     first._child.0.wait().unwrap();
     std::fs::write(home.join("release"), "").unwrap();
-    next.drive(b"", |s| s.contains("joined existing workspace"));
-    assert_eq!(
-        std::fs::read_to_string(home.join("log")).unwrap(),
-        "probe\nprobe\nupgrade\n"
-    );
+    file_until(&home.join("log"), |log| log == "probe\nprobe\nupgrade\n");
 }
 
 #[test]
@@ -2495,16 +2629,18 @@ echo done >> "$HOME/installs"
             Err(std::fs::TryLockError::WouldBlock)
         ));
 
+        // The running workspace shows at once, whatever is still installing.
         let mut next = Crit::start(home, home, &["attach"], &[("tmux", RECONNECT_TMUX)]);
-        next.drive(b"", checking);
-        std::fs::write(home.join("finish"), "").unwrap();
         next.drive(b"", |s| s.contains("joined existing workspace"));
-        assert_eq!(
-            std::fs::read_to_string(installs).unwrap(),
-            "started\ndone\n"
-        );
+        assert_eq!(std::fs::read_to_string(&installs).unwrap(), "started\n");
+        std::fs::write(home.join("finish"), "").unwrap();
+        file_until(&installs, |log| log == "started\ndone\n");
         // The attached client must not keep the old update lock.
-        lease.try_lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lease.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "the client kept the update lock");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

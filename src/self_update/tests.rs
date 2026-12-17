@@ -1,10 +1,7 @@
 use super::*;
 use serde_json::json;
 use std::os::unix::ffi::OsStringExt;
-use std::sync::{
-    Barrier,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Barrier, atomic::AtomicUsize};
 
 fn release(build: u64) -> Release {
     Release::new(build, &format!("{build:040x}")).unwrap()
@@ -277,7 +274,27 @@ fn actual_offline_dispatch_selects_the_newest_good_cached_program() {
 #[test]
 fn dispatch_fixture() {
     if let Some(cache) = env::var_os("CRIT_TEST_DISPATCH_CACHE") {
-        dispatch(Path::new(&cache), 0, true).unwrap();
+        dispatch(Path::new(&cache), 0, true, launch_args).unwrap();
         panic!("verified fixture did not exec");
     }
+}
+
+#[test]
+fn a_check_that_fails_is_repeated_soon_and_then_less_often() {
+    let minutes = |failures| next_check(failures).as_secs_f64() / 60.0;
+    assert_eq!(minutes(0), 15.0);
+    assert_eq!([1, 2, 3, 4].map(minutes), [0.25, 0.5, 1.0, 2.0]);
+    assert_eq!([7, 8, u32::MAX].map(minutes), [15.0; 3]);
+}
+
+#[test]
+fn only_a_verified_build_is_announced() {
+    let cache = tempfile::tempdir().unwrap();
+    assert_eq!(newest(cache.path()), None);
+    publish(cache.path(), 12, b"twelve");
+    let broken = publish(cache.path(), 13, b"thirteen");
+    assert_eq!(newest(cache.path()), Some(13));
+    fs::set_permissions(broken.join("crit"), Permissions::from_mode(0o700)).unwrap();
+    fs::write(broken.join("crit"), b"tampered").unwrap();
+    assert_eq!(newest(cache.path()), Some(12));
 }

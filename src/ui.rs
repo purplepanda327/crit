@@ -771,6 +771,7 @@ fn draw_tabs(
         frame,
         app.native_keys,
         app.unsaved_window,
+        app.offered_update().is_some(),
         Some(&mut app.chrome_hits),
         chrome,
     );
@@ -2310,10 +2311,11 @@ fn draw_toolbar(
     frame: &mut Frame,
     native_keys: bool,
     unsaved_window: bool,
+    update: bool,
     hits: Option<&mut Vec<(Rect, Action)>>,
     chrome: Chrome,
 ) -> u16 {
-    let controls = draw_toolbar_controls(frame, native_keys, hits, chrome);
+    let controls = draw_toolbar_controls(frame, native_keys, update, hits, chrome);
     if !unsaved_window {
         return controls;
     }
@@ -2333,6 +2335,7 @@ fn draw_toolbar(
 fn draw_toolbar_controls(
     frame: &mut Frame,
     native_keys: bool,
+    update: bool,
     hits: Option<&mut Vec<(Rect, Action)>>,
     chrome: Chrome,
 ) -> u16 {
@@ -2357,7 +2360,19 @@ fn draw_toolbar_controls(
     }
     let Some(hits) = hits else { return 0 };
     let mut right = bounds.right();
-    for (label, action) in [(" + ", Action::NewTab), (" ⋯ ", Action::Palette)] {
+    let notice = if bounds.width < 60 {
+        " ↑ "
+    } else {
+        " ↑ Update "
+    };
+    let notice = update.then_some((notice, Action::Update, ACCENT));
+    for (label, action, color) in [
+        (" + ", Action::NewTab, CHROME_MUTED),
+        (" ⋯ ", Action::Palette, CHROME_MUTED),
+    ]
+    .into_iter()
+    .chain(notice)
+    {
         let width = (label.width() as u16).min(right - bounds.x);
         if width == 0 {
             break;
@@ -2369,7 +2384,7 @@ fn draw_toolbar_controls(
             bounds.y,
             label,
             usize::from(width),
-            chrome.fg(CHROME_MUTED),
+            chrome.fg(color),
         );
         hits.push((rect, action));
     }
@@ -2482,6 +2497,7 @@ pub fn draw_project_chooser(
         frame,
         native_keys,
         unsaved_window,
+        false,
         None,
         Chrome::new(standalone_palette()),
     );
@@ -3120,15 +3136,19 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                 frame,
                 &app.dialogs,
                 pointer,
-                app.offers_shutdown_handoff(),
+                &quit::Choices {
+                    leave: app.hosted,
+                    handoff: app.offers_shutdown_handoff(),
+                    update: app.offered_update(),
+                },
                 &ink,
             );
         }
         Modal::Confirm(confirm) => {
             let panel = dialog(frame, "Confirm", 76, 14, 6);
-            let message = confirmation_message(confirm, panel.content);
+            let message = confirmation_message(confirm, app.working_panes(), panel.content);
             let actions = draw_confirmation(frame, panel, &message, &ink);
-            if let Confirm::Fetch { pointer, .. } = confirm {
+            if let Confirm::Fetch { pointer, .. } | Confirm::Update { pointer, .. } = confirm {
                 register_choices(pointer, Rect::default(), 0..0, actions);
             }
         }
@@ -3429,12 +3449,30 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
     }
 }
 
-fn confirmation_message(confirm: &Confirm, area: Rect) -> Cow<'static, str> {
+fn confirmation_message(confirm: &Confirm, working: usize, area: Rect) -> Cow<'static, str> {
     let compact = area.width < 48 || area.height < 5;
     let width = usize::from(area.width);
     match confirm {
         Confirm::CloseWorktree { .. } => unreachable!("close tab has three choices"),
         Confirm::Quit(_) => unreachable!("quit has its own dialog"),
+        Confirm::Update { build, .. } => {
+            let (chats, shells) = if compact {
+                ("Saved chats reopen.", "Shells start over.")
+            } else {
+                ("Saved chats reopen in their tabs.", "Shells start over.")
+            };
+            let cut = match (working, compact) {
+                (0, _) => String::new(),
+                (count, true) => format!("\n{count} still working!"),
+                (1, _) => "\n1 pane is still working. Restarting cuts it off.".into(),
+                (count, _) => {
+                    format!("\n{count} panes are still working. Restarting cuts them off.")
+                }
+            };
+            return Cow::Owned(format!(
+                "Restart Crit on build {build}?\n{chats}\n{shells}{cut}"
+            ));
+        }
         Confirm::CloseSession => if compact {
             "End focused session?\nEmpty tab closes.\nCheck turn ends.\nFiles & volumes stay."
         } else {
@@ -4650,9 +4688,14 @@ mod tests {
     }
 
     #[test]
-    fn quit_dialog_fits_the_window_with_and_without_handoff() {
+    fn quit_dialog_fits_the_window_with_and_without_its_choices() {
         for (width, height) in [(30, 10), (44, 10), (100, 32)] {
             for handoff in [false, true] {
+                let choices = quit::Choices {
+                    leave: handoff,
+                    handoff,
+                    update: handoff.then_some(143),
+                };
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
                     .draw(|frame| {
@@ -4660,7 +4703,7 @@ mod tests {
                             frame,
                             &Default::default(),
                             &Default::default(),
-                            handoff,
+                            &choices,
                             &Ink::new(None),
                         );
                     })
@@ -4679,26 +4722,32 @@ mod tests {
                         "Keep open",
                     )
                 };
-                for label in [
-                    "Exit Crit?",
-                    stops,
-                    "Saved chats reopen",
-                    stays,
-                    "Esc",
-                    back,
-                    "Y  Exit",
-                ] {
+                let mut expected = vec!["Exit Crit?", stops, "Esc", back, "Y  Exit"];
+                if !handoff || height > 10 {
+                    expected.extend(["Saved chats reopen", stays]);
+                }
+                for label in expected {
                     assert!(
                         screen.contains(label),
                         "{label:?} missing at {width}×{height}\n{screen}"
                     );
                 }
-                let handoff_label = if width == 30 {
-                    "M  Hand off & exit"
+                let labels = if width < 100 {
+                    [
+                        "D  Leave it running",
+                        "M  Hand off & exit",
+                        "U  Restart on 143",
+                    ]
                 } else {
-                    "M  Hand off eligible chats and quit"
+                    [
+                        "D  Leave it running and close this view",
+                        "M  Hand off eligible chats and quit",
+                        "U  Restart on build 143",
+                    ]
                 };
-                assert_eq!(screen.contains(handoff_label), handoff, "{screen}");
+                for label in labels {
+                    assert_eq!(screen.contains(label), handoff, "{label}\n{screen}");
+                }
                 assert!(!screen.contains('…'), "{screen}");
             }
         }
@@ -4718,7 +4767,7 @@ mod tests {
                     Size::new(76, 14),
                     6,
                 );
-                let message = confirmation_message(&Confirm::RemoveWorktree, panel.content);
+                let message = confirmation_message(&Confirm::RemoveWorktree, 0, panel.content);
                 draw_confirmation(frame, panel, &message, &ink);
             })
             .unwrap();
@@ -4989,6 +5038,7 @@ mod tests {
                         frame,
                         native,
                         true,
+                        false,
                         interactive.then_some(&mut hits),
                         Chrome::default(),
                     );
@@ -5000,6 +5050,37 @@ mod tests {
             let label_end = row.find("Unsaved").unwrap() + "Unsaved".len();
             for (rect, _) in hits {
                 assert!(usize::from(rect.x) >= label_end);
+            }
+        }
+    }
+
+    #[test]
+    fn a_ready_update_is_offered_beside_the_controls_but_not_over_pane_keys() {
+        for (width, native, expected) in [
+            (30, false, "↑  ⋯  +"),
+            (100, false, "↑ Update  ⋯  +"),
+            (100, true, "Pane keys"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            let mut hits = Vec::new();
+            terminal
+                .draw(|frame| {
+                    draw_toolbar(
+                        frame,
+                        native,
+                        false,
+                        true,
+                        Some(&mut hits),
+                        Chrome::default(),
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(row_text(buffer, buffer.area, 0).trim(), expected);
+            let offered = hits.iter().find(|(_, action)| *action == Action::Update);
+            assert_eq!(offered.is_some(), !native);
+            if let Some((rect, _)) = offered {
+                assert_eq!(buffer[(rect.x + 1, 0)].symbol(), "↑");
             }
         }
     }
@@ -5018,6 +5099,7 @@ mod tests {
                             draw_toolbar(
                                 frame,
                                 native,
+                                false,
                                 false,
                                 interactive.then_some(&mut hits),
                                 Chrome::default()

@@ -266,7 +266,10 @@ impl Rex {
                 assignments.push(format!("{key}=1").into());
             }
         }
-        cmd.args(assignments).args(super::frontend_args(args)?);
+        // Rex Rune owns its window, so there is no Kitty to route keys for.
+        let mut frontend = super::frontend_args(args)?;
+        frontend.insert(2, "--no-kitty".into());
+        cmd.args(assignments).args(frontend);
         ensure!(
             cmd.get_args().all(|a| a.to_str().is_some()),
             "Rex requires UTF-8 paths and arguments"
@@ -380,7 +383,7 @@ impl Rex {
         client.args(["--session", &target.session_id, "--block", &target.block_id]);
         let listener = viewer::Listener::new(state)?;
         drop(profile);
-        if reconnecting && !super::on_reconnect(Some(&listener))? {
+        if reconnecting && !super::on_reconnect(&listener)? {
             return Ok(true);
         }
         listener.run(&mut client)?;

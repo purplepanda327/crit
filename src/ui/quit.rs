@@ -7,18 +7,51 @@ use ratatui::{
     style::Style,
 };
 
+/// What can be done instead of closing every session, beside staying.
+#[derive(Default)]
+pub(super) struct Choices {
+    /// The workspace can go on without its windows.
+    pub leave: bool,
+    pub handoff: bool,
+    pub update: Option<u64>,
+}
+
+impl Choices {
+    fn rows(&self, wide: bool) -> Vec<(char, String)> {
+        let mut rows = Vec::new();
+        if self.leave {
+            let label = if wide {
+                "Leave it running and close this view"
+            } else {
+                "Leave it running"
+            };
+            rows.push(('d', label.into()));
+        }
+        if self.handoff {
+            let label = if wide {
+                "Hand off eligible chats and quit"
+            } else {
+                "Hand off & exit"
+            };
+            rows.push(('m', label.into()));
+        }
+        if let Some(build) = self.update {
+            let on = if wide { "on build" } else { "on" };
+            rows.push(('u', format!("Restart {on} {build}")));
+        }
+        rows
+    }
+}
+
 pub(super) fn draw(
     frame: &mut Frame,
     dialogs: &DialogSizes,
     pointer: &NewTabPointer,
-    handoff: bool,
+    choices: &Choices,
     ink: &Ink,
 ) {
-    let area = dialogs.bounds(
-        frame.area(),
-        "Exit Crit?",
-        Size::new(48, 9 + u16::from(handoff)),
-    );
+    let count = choices.rows(false).len() as u16;
+    let area = dialogs.bounds(frame.area(), "Exit Crit?", Size::new(48, 9 + count));
     ink.draw_frame(frame, area, dialogs.cell);
 
     let pad = if area.width >= 42 { 3 } else { 2 };
@@ -30,7 +63,7 @@ pub(super) fn draw(
         Style::default().bold(),
     );
     let footer = line(body, body.bottom() - 1);
-    let actions_y = footer.y - u16::from(handoff);
+    let mut actions_y = footer.y - count;
     let first = body.y + 1;
     let show_divider = actions_y.saturating_sub(first) > 3;
     let divider = actions_y - u16::from(show_divider);
@@ -50,6 +83,7 @@ pub(super) fn draw(
     ]
     .into_iter()
     .enumerate()
+    .take(usize::from(divider.saturating_sub(details)))
     {
         let row = line(body, details + offset as u16);
         if body.width >= 41 {
@@ -73,21 +107,17 @@ pub(super) fn draw(
     }
 
     pointer.begin();
-    if handoff {
-        let label = if body.width >= 36 {
-            "Hand off eligible chats and quit"
-        } else {
-            "Hand off & exit"
-        };
+    for (key, label) in choices.rows(body.width >= 40) {
         let hit = action(
             frame,
             line(body, actions_y),
-            " M ",
-            label,
+            &format!(" {} ", key.to_ascii_uppercase()),
+            &label,
             ink.selection.bold(),
             Alignment::Left,
         );
-        pointer.add(hit, NewTabHit::Shortcut('m'));
+        pointer.add(hit, NewTabHit::Shortcut(key));
+        actions_y += 1;
     }
     let stay = if body.width >= 25 {
         "Keep open"

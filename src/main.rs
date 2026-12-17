@@ -82,7 +82,8 @@ OMP and OpenCode quit on it, a shell reads end of input. When a shell or agent
 ends, or Ctrl+Shift+W closes a pane, the pane closes like a Kitty window: a
 split's other pane goes full width, an emptied tab closes, and the last tab
 closes Crit, however the program ended. An agent that ends within a second of
-starting stays open for inspection. Ctrl+Shift+N starts another session here.
+starting stays open for inspection, unless you quit it with Ctrl+C or Ctrl+D.
+Ctrl+Shift+N starts another session here.
 Use New agent / shell session in the command palette to choose its program.
 Ctrl+Shift+T opens New tab. Type or paste a project name or path and press
 Enter. Up/Down chooses a destination and Left/Right changes the program.

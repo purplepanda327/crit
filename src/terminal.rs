@@ -8,7 +8,7 @@ use crate::{
     sandbox::Sandbox,
 };
 use anyhow::{Context, Result, bail, ensure};
-use crossterm::event::{KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use ratatui::layout::Position;
@@ -303,6 +303,8 @@ pub struct Session {
     fitted_revision: std::cell::Cell<u64>,
     view_scroll: std::cell::Cell<Option<usize>>,
     view_column: std::cell::Cell<Option<usize>>,
+    /// Ctrl+C or Ctrl+D went to the program, so an exit right after is no failed start.
+    quit_key: std::cell::Cell<bool>,
     /// While reading rewrapped history, keep its rows stable through incoming repaints.
     reading: std::cell::RefCell<Option<Box<view::ReadingScreen>>>,
     /// The size actually applied to the PTY.
@@ -665,6 +667,7 @@ impl Session {
             pid,
             fitted: std::cell::RefCell::new(None),
             fitted_revision: std::cell::Cell::new(0),
+            quit_key: std::cell::Cell::new(false),
             view_scroll: std::cell::Cell::new(None),
             view_column: std::cell::Cell::new(None),
             reading: std::cell::RefCell::new(None),
@@ -981,7 +984,15 @@ impl Session {
         let mut bytes = Vec::new();
         keys::write_key(&mut bytes, key, application_cursor, keyboard)?;
         self.send(bytes)?;
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('c' | 'd')) {
+            self.quit_key.set(true);
+        }
         Ok(scrolled)
+    }
+
+    /// Whether the user pressed a key that agents quit on.
+    pub fn asked_to_quit(&self) -> bool {
+        self.quit_key.get()
     }
 
     /// Pastes into the program, showing its live output again: returns whether the pane was

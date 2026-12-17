@@ -849,6 +849,29 @@ fn needs_you_finds_its_chat_before_the_next_frame() {
 }
 
 #[test]
+fn numbers_start_over_once_their_chats_are_closed() {
+    let mut window = Window::new(120, 30);
+    let mut next = 2;
+    for round in 0..3 {
+        for _ in 0..2 {
+            let mut pane = sleeping_session(&window.app, Path::new("/"), next);
+            pane.kind = "omp".into();
+            next += 1;
+            window.app.project.workspaces[0].sessions.push(pane);
+        }
+        window.app.tab_views.clear();
+        window.draw();
+        let list = window.list().join("\n");
+        assert!(list.contains("omp #1") && list.contains("omp #2"), "{list}");
+        assert!(!list.contains("omp #3"), "round {round}: {list}");
+        let opened = next - 2;
+        window.app.project.workspaces[0]
+            .sessions
+            .retain(|session| session.id < opened);
+    }
+}
+
+#[test]
 fn programs_in_one_worktree_stay_distinct() {
     // 28 columns: the word for the status would take the place of the names.
     let mut window = Window::new(120, 30);
@@ -863,7 +886,7 @@ fn programs_in_one_worktree_stay_distinct() {
         let list = window.list();
         let rows: Vec<_> = list.iter().filter(|row| row.contains("main")).collect();
         assert_eq!(rows.len(), 2, "{list:#?}");
-        for (row, name) in rows.iter().zip(["claude #1", "claude #7"]) {
+        for (row, name) in rows.iter().zip(["claude #1", "claude #2"]) {
             assert!(row.contains(name), "{list:#?}");
         }
         window.click(order);

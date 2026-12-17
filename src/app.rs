@@ -3582,7 +3582,8 @@ impl App {
     /// Session `id`'s program ended. A shell's pane closes like a Kitty window however it
     /// ended, and so does an agent's once it ran past `AGENT_STARTUP`, whether it quit, failed
     /// or was killed. An agent that ended at once stays open with its exit status in its header,
-    /// and so does a Docker log follower, which ends along with the stack it follows.
+    /// unless the user had pressed a key to quit it, and so does a Docker log follower, which
+    /// ends along with the stack it follows.
     fn session_exited(&mut self, id: u64, code: String, ran: Duration) -> Result<()> {
         // A session closed in Crit is gone before its program's exit is reported.
         let Some((slot, workspace, index)) = self.find_session(id) else {
@@ -3601,7 +3602,9 @@ impl App {
         session.refresh_program_status(true);
         let closes = match session.kind.as_str() {
             "shell" => true,
-            kind if AgentKind::from_kind(kind).is_some() => ran >= Self::AGENT_STARTUP,
+            kind if AgentKind::from_kind(kind).is_some() => {
+                ran >= Self::AGENT_STARTUP || session.asked_to_quit()
+            }
             _ => false,
         };
         if closes {
@@ -9733,6 +9736,36 @@ mod tests {
     }
 
     #[test]
+    fn agent_the_user_quits_as_it_starts_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        for (code, modifiers, closes) in [
+            ('d', KeyModifiers::CONTROL, true),
+            ('c', KeyModifiers::CONTROL, true),
+            ('d', KeyModifiers::NONE, false),
+        ] {
+            let (mut app, _queued, _events) = interaction_app();
+            app.project.workspaces.truncate(1);
+            for id in 1..=2 {
+                let mut session = sleeping_session(&app, directory.path(), id);
+                session.kind = "omp".into();
+                app.project.workspaces[0].sessions.push(session);
+            }
+            app.project.workspaces[0].selected = 1;
+            let key = KeyEvent::new(KeyCode::Char(code), modifiers);
+            app.handle(Event::Input(crossterm::event::Event::Key(key)))
+                .unwrap();
+            app.handle(Event::Exited {
+                session: 2,
+                code: "Success".into(),
+                ran: Duration::from_millis(400),
+            })
+            .unwrap();
+            let left: Vec<_> = app.focused().sessions.iter().map(|s| s.id).collect();
+            assert_eq!(left, if closes { vec![1] } else { vec![1, 2] }, "{key:?}");
+        }
+    }
+
+    #[test]
     fn project_switcher_tracks_highlight_across_background_project_closures() {
         let (mut app, _queued, _events) = interaction_app();
         for name in ["first", "second", "third", "fourth"] {
@@ -14137,14 +14170,14 @@ mod tests {
                         .iter()
                         .map(|v| v.title.as_str())
                         .collect::<Vec<_>>(),
-                    ["crit · omp", "crit · codex #2", "crit · codex #3"]
+                    ["crit · omp", "crit · codex #1", "crit · codex #2"]
                 );
                 assert_eq!(
                     app.tab_views
                         .iter()
                         .map(WorkspaceView::caption)
                         .collect::<Vec<_>>(),
-                    ["omp", "codex #2", "codex #3"]
+                    ["omp", "codex #1", "codex #2"]
                 );
                 assert_eq!(app.tab_hits.iter().filter(|hit| hit.active).count(), 1);
                 for _ in 0..3 {
@@ -14213,7 +14246,7 @@ mod tests {
                 .iter()
                 .all(|label| screen_row(&term, 0).contains(*label))
         );
-        assert!(labels.iter().any(|label| label.ends_with("codex #3")));
+        assert!(labels.iter().any(|label| label.ends_with("codex #2")));
 
         let mut second = Project::terminal(directory.path()).unwrap();
         second.order = 1;
@@ -14233,8 +14266,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "a-very-long-path-to-the-crit-project · omp",
+                "codex #1",
                 "codex #2",
-                "codex #3",
                 "topic · omp",
                 "claude"
             ]

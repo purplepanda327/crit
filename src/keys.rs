@@ -42,7 +42,8 @@ Drag the sidebar's edge to resize it.
 When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
 a split's other pane goes full width, and the last tab closes Crit.
 An agent that ends within a second of starting, even successfully, stays open
-for inspection. Choose New agent / shell session in the command palette to try again.
+for inspection, unless you quit it with Ctrl+C or Ctrl+D. To try again, choose
+New agent / shell session in the command palette.
 Close-tab choices use Up/Down and Enter; No is selected by default. Esc cancels.
 Yes closes only the focused instance and keeps its siblings and checkout.
 On a live linked tab, Ctrl+Shift+Q and Ctrl+Shift+W ask to end the chat on its host.

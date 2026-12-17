@@ -1447,6 +1447,16 @@ fn session_tab_name(session: &crate::terminal::Session) -> Cow<'_, str> {
     Cow::Borrowed(name)
 }
 
+/// Where session `at` comes among those of its name in its tab, as the numbers of another
+/// device's chats count. A session's ID only ever grows, so it would not start over.
+fn session_number(work: &Workspace, at: usize) -> usize {
+    let name = session_tab_name(&work.sessions[at]);
+    work.sessions[..=at]
+        .iter()
+        .filter(|session| session_tab_name(session) == name)
+        .count()
+}
+
 /// A paired split is a single view even when it is parked behind another session.
 fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> Vec<WorkspaceView> {
     let names = workspace_titles(project, saved);
@@ -1539,7 +1549,7 @@ fn workspace_views(project: &Project, saved: &[Project], strip: &ChatStrip) -> V
             let display = |at: usize| {
                 let label = session_names[at].as_ref();
                 if occurrences[label] > 1 {
-                    format!("{label} #{}", work.sessions[at].id)
+                    format!("{label} #{}", session_number(work, at))
                 } else {
                     label.to_owned()
                 }
@@ -1877,7 +1887,7 @@ fn draw_workspace(
     }
     if area.y < body.y {
         if session.is_none() && pane_count > 1 {
-            draw_pane_header(frame, None, area, focused, chrome);
+            draw_pane_header(frame, None, 0, area, focused, chrome);
         } else if let Some(session) = session.filter(|s| pane_count == 1 && s.remote_host.is_none())
         {
             frame.render_widget(
@@ -1938,7 +1948,8 @@ fn draw_workspace(
             bar
         };
         if area.y < body.y && (pane_count > 1 || session.remote_host.is_some()) {
-            draw_pane_header(frame, Some(session), area, focused, chrome);
+            let number = session_number(workspace, selected);
+            draw_pane_header(frame, Some(session), number, area, focused, chrome);
         }
         // A frozen selection owns its cells. New output can be parsed as we paint them.
         if let Some(selection) = selection.filter(|_| paint_body) {
@@ -1972,6 +1983,7 @@ fn draw_workspace(
 fn draw_pane_header(
     frame: &mut Frame,
     session: Option<&crate::terminal::Session>,
+    number: usize,
     area: Rect,
     focused: bool,
     chrome: Chrome,
@@ -1995,7 +2007,7 @@ fn draw_pane_header(
         let label = session.label.as_deref().unwrap_or(&session.kind);
         title.push(Span::styled(label, chrome.fg(color)));
         if session.label.is_none() {
-            title.push(Span::styled(format!(" #{}", session.id), chrome.fg(MUTED)));
+            title.push(Span::styled(format!(" #{number}"), chrome.fg(MUTED)));
         }
         if session.state == AgentState::Exited && session.remote_host.is_none() {
             title.push(Span::styled(

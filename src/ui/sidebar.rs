@@ -18,6 +18,11 @@ const SHORT_NAME: u16 = 8;
 /// A long message scrolls by; nobody waits for the end of an essay.
 const LONGEST_MESSAGE: usize = 160;
 
+/// Where a row's 🗑 is: under the `+` of its project, a space on each side of the glyph.
+fn trash_cell(row: Rect) -> Rect {
+    Rect::new(row.right() - 3, row.y, 3, 1)
+}
+
 /// The button that shows or hides the sidebar, at the start of the top row in both cases.
 pub(crate) const TOGGLE: Rect = Rect::new(0, 0, 3, 1);
 
@@ -346,6 +351,10 @@ fn draw_list<F: Fn(Color) -> Style>(
             }
             Entry::Row(row) => {
                 tick = sooner(tick, draw_row(buffer, line, row, at.asked, paint));
+                // Ahead of the row, whose hit covers this cell too: the first hit takes a click.
+                if let Some(trash) = &row.trash {
+                    sidebar.hits.push((trash_cell(line), trash.clone()));
+                }
                 sidebar.hits.push((line, row.target.clone()));
             }
         }
@@ -431,6 +440,11 @@ fn draw_row<F: Fn(Color) -> Style>(
     let x = area.x + INDENT;
     let mut tick = None;
     let mut end = area.right() - 1;
+    if row.trash.is_some() {
+        let cell = trash_cell(area);
+        buffer.set_string(cell.x, cell.y, " 🗑 ", paint.quiet);
+        end = cell.x;
+    }
     if let Some(status) = row.status {
         let (mut mark, color, next) = mark_frame(status.mark, paint.clock);
         tick = next;

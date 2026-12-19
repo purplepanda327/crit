@@ -349,8 +349,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 s.contains(&ready)
             });
             drive_until(&mut writer, &rx, &mut screen, split_key, |s| {
-                !s.contains("Split terminal")
-                    && s.lines().skip(1).any(|line| line.contains("shell #"))
+                s.lines().skip(1).any(|line| line.contains("shell #"))
             });
             let destination = home.path().join("shared-split-cwd");
             let command = format!(
@@ -444,19 +443,6 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
             );
             drive_screen_until(&mut writer, &rx, &mut screen, b"\x1b[9;6u", in_repo);
 
-            drive_until(
-                &mut writer,
-                &rx,
-                &mut screen,
-                b"\x1b[112;6u\x1b[H\x1b[B\x1b[B\x1b[B\rmain\r\x1b[F\r",
-                |contents| contents.contains("Enter dismiss"),
-            );
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b", |contents| {
-                !contents.contains("Enter dismiss")
-            });
-            drive_until(&mut writer, &rx, &mut screen, b"\x1b", |contents| {
-                !contents.contains("New worktree tab")
-            });
             drive_until(
                 &mut writer,
                 &rx,
@@ -583,42 +569,30 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                 linked.is_dir(),
                 "closing the tab must retain the dirty checkout"
             );
-            drive_until(
-                &mut writer,
-                &rx,
-                &mut screen,
-                b"\x1b[112;6usplit side\r",
-                |contents| contents.contains("Split terminal"),
+            // Crit has no dialog that makes a worktree. One comes from the command an agent
+            // runs when the user asks for it, and opens like any other folder.
+            let new_tree = home.path().join("new-tree-path");
+            let create = format!(
+                "\"$CRIT_BIN\" worktree create integration-split > '{}' && printf 'tree-%s\\n' made\r",
+                new_tree.display()
             );
-            drive_until(&mut writer, &rx, &mut screen, b"\r", |contents| {
-                contents.contains("New worktree in split") && !agent_picker(contents)
-            });
             drive_until(
                 &mut writer,
                 &rx,
                 &mut screen,
-                b"integration-split\r\x1b[F\r",
-                |contents| {
-                    contents
+                create.as_bytes(),
+                |contents| contents.contains("tree-made"),
+            );
+            let new_tree = std::fs::read_to_string(new_tree).unwrap();
+            let open = format!("\x1b[116;6u\x1b[H\x1b[B\r{}\r\x1b[F\r", new_tree.trim_end());
+            drive_screen_until(&mut writer, &rx, &mut screen, open.as_bytes(), |screen| {
+                selected_workspace(screen, "integration-split")
+                    && !screen
+                        .contents()
                         .lines()
-                        .nth(2)
-                        .is_some_and(|header| header.matches("shell #").count() == 2)
-                },
-            );
-            drive_screen_until(
-                &mut writer,
-                &rx,
-                &mut screen,
-                b"\x1b[112;6u\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r",
-                |screen| {
-                    selected_workspace(screen, "integration-split")
-                        && !screen
-                            .contents()
-                            .lines()
-                            .skip(1)
-                            .any(|line| line.contains("shell #"))
-                },
-            );
+                        .skip(1)
+                        .any(|line| line.contains("shell #"))
+            });
             for index in 2..=10 {
                 let previous = format!("previous-session-{index}");
                 let command = format!("printf 'previous-session-%s\\n' {index}\r");
@@ -636,7 +610,7 @@ fn interactive_startup_offers_terminal_and_preserves_explicit_shell_project_sele
                     &mut writer,
                     &rx,
                     &mut screen,
-                    b"\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B\r",
+                    b"\x1b[H\x1b[B\x1b[B\x1b[B\r",
                     agent_picker,
                 );
                 drive_until(&mut writer, &rx, &mut screen, b"\x1b[F\r", |contents| {
@@ -1776,9 +1750,7 @@ fn trackpad_operates_the_command_split_and_settings_pickers() {
         screen.contains("Split side by side")
     });
     crit.click_text("Split side by side");
-    crit.drive(b"", |screen| {
-        screen.contains("shell #") && !screen.contains("Split terminal")
-    });
+    crit.drive(b"", |screen| screen.contains("shell #"));
     crit.drive(b"", |screen| screen.matches("CRIT_TEST>").count() == 2);
     crit.drive(b"\x1b[112;6usetting", |screen| {
         screen.contains("Agent settings (/setting)")
@@ -1811,6 +1783,117 @@ fn trackpad_operates_the_command_split_and_settings_pickers() {
             .unwrap()
             .iter()
             .any(|agent| agent == "codex")
+    );
+}
+
+#[test]
+fn sidebar_lists_every_checkout_forgets_dead_ones_and_warns_before_discarding_work() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let commit = [
+        "-c",
+        "user.name=Crit Test",
+        "-c",
+        "user.email=crit@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "initial",
+    ];
+    git_output(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("tracked"), "first\n").unwrap();
+    git_output(&repo, &["add", "tracked"]);
+    git_output(&repo, &commit);
+    // One checkout with uncommitted work, and three whose directory was deleted outside Git:
+    // two on a branch, and one that holds a commit no branch has.
+    let spare = home.path().join("spare");
+    let dead = home.path().join("dead");
+    let later = home.path().join("later");
+    let gone = home.path().join("gone");
+    for (branch, path) in [
+        ("spare", &spare),
+        ("dead", &dead),
+        ("later", &later),
+        ("gone", &gone),
+    ] {
+        let path = path.to_str().unwrap();
+        git_output(&repo, &["worktree", "add", "-q", "-b", branch, path]);
+    }
+    std::fs::write(spare.join("tracked"), "edited\n").unwrap();
+    std::fs::write(spare.join("notes"), "untracked\n").unwrap();
+    git_output(&gone, &["checkout", "-q", "--detach"]);
+    std::fs::write(gone.join("tracked"), "second\n").unwrap();
+    git_output(&gone, &["add", "tracked"]);
+    git_output(&gone, &commit);
+    std::fs::remove_dir_all(&dead).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
+    let checkouts = || git_output(&repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(checkouts().matches("worktree ").count(), 5);
+
+    let mut crit = Crit::start(home.path(), &repo, &["--fresh", "--agent", "shell"], &[]);
+    crit.drive(b"", |screen| screen.contains("CRIT_TEST>"));
+    // Ctrl+Shift+B: no checkout has a tab, and each is listed under the project, except the
+    // dead one. Crit forgot it by itself: nothing was lost with it.
+    crit.drive(b"\x1b[98;6u", |screen| {
+        screen.contains("by project")
+            && screen.contains("spare")
+            && screen.contains("later")
+            && screen.contains("gone  missing")
+            && !screen.contains("dead")
+    });
+    assert_eq!(crit.screen.screen().contents().matches('🗑').count(), 3);
+    assert_eq!(checkouts().matches("worktree ").count(), 4);
+    // One that dies while Crit runs goes the same way.
+    std::fs::remove_dir_all(&later).unwrap();
+    crit.drive(b"", |screen| !screen.contains("later"));
+    assert_eq!(checkouts().matches("worktree ").count(), 3);
+    // A press is ignored until the sidebar has slid into place.
+    crit.settle();
+    let trash = |crit: &mut Crit, checkout: &str| {
+        use unicode_width::UnicodeWidthStr;
+        let screen = crit.screen.screen();
+        let (row, col) = screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .find_map(|(row, text)| {
+                let (left, _) = text.split_once('🗑')?;
+                left.contains(checkout).then(|| (row + 1, left.width() + 1))
+            })
+            .unwrap_or_else(|| panic!("no 🗑 beside {checkout:?}\n{}", screen.contents()));
+        write!(crit.writer, "\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").unwrap();
+        crit.writer.flush().unwrap();
+    };
+
+    trash(&mut crit, "spare");
+    crit.drive(b"", |screen| {
+        screen.contains("Deletes 2 uncommitted files") && screen.contains("y delete anyway")
+    });
+    assert!(spare.join("notes").exists(), "asking deletes nothing");
+    crit.drive(b"y", |screen| {
+        !screen.contains("Confirm removal") && !screen.contains("spare")
+    });
+    assert!(!spare.exists());
+    assert_eq!(checkouts().matches("worktree ").count(), 2);
+
+    // The commit that only the missing checkout holds keeps it listed until the user says so.
+    trash(&mut crit, "gone");
+    crit.drive(b"", |screen| {
+        screen.contains("Remove Git registration?")
+            && screen.contains("Drops 1 commit that no branch holds")
+            && screen.contains("y delete anyway")
+    });
+    assert_eq!(checkouts().matches("worktree ").count(), 2);
+    crit.drive(b"y", |screen| {
+        !screen.contains("Confirm removal") && !screen.contains("gone")
+    });
+    assert_eq!(checkouts().matches("worktree ").count(), 1);
+    // A checkout and its branch have independent lifetimes.
+    let branches = git_output(&repo, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches, "dead\ngone\nlater\nmain\nspare");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked")).unwrap(),
+        "first\n"
     );
 }
 
@@ -2011,8 +2094,7 @@ fn terminal_split_tabs_keep_their_pair_and_processes_across_navigation() {
             assert!(pair_tab.contains(cwd.file_name().unwrap().to_str().unwrap()));
             assert!(!pair_tab.contains("shell #"));
             crit.drive(split_key, |screen| {
-                !screen.contains("Split terminal")
-                    && screen.lines().skip(1).any(|line| line.contains("shell #"))
+                screen.lines().skip(1).any(|line| line.contains("shell #"))
             });
             let secondary = initialize(&mut crit, "secondary", &cwd);
             assert_ne!(primary.lines().next(), secondary.lines().next());

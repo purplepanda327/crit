@@ -87,7 +87,7 @@ Ctrl+Shift+N starts another session here.
 Use New agent / shell session in the command palette to choose its program.
 Ctrl+Shift+T opens New tab. Type or paste a project name or path and press
 Enter. Up/Down chooses a destination and Left/Right changes the program.
-Enter opens the selected destination or asks for the folder, branch or worktree.
+Enter opens the selected destination or asks for the folder or worktree.
 Esc goes back one screen and closes the launcher from the destination list.
 In the folder picker, type to filter or enter a path. Page Up and Page Down
 move by one visible page, and Enter opens the highlighted match or explicit path.
@@ -106,7 +106,7 @@ disconnect this profile's windows. Crit runs directly, and stops with its window
 in Ghostty on macOS, in Kitty without crit setup kitty, inside your own tmux or
 screen, without tmux installed, or with --no-persist.
 Ctrl+Shift+, or Ctrl+Shift+. opens a shell beside or below the focused session.
-Use Split in the command palette for a new Git worktree.
+For a new Git worktree, ask your agent, or ask Crit with F1.
 F12 switches between Crit shortcuts and sending keys through to the pane.
 In Ghostty on macOS, Cmd+T and Ctrl+Shift+T open Crit tabs, Cmd+N starts a
 session here and Cmd+W opens the close prompt. F12 and quitting Crit restore
@@ -307,7 +307,8 @@ SCRATCH SPACE
   skips RAM-backed filesystems when choosing a location automatically.
   macOS accepts an owned, non-symlink directory without checking backing. OMP and
   OpenCode also get a system-prompt note telling the agent to keep clones,
-  virtualenvs, builds and downloads there, never under /tmp. Crit's own
+  virtualenvs, builds and downloads there, never under /tmp, and to add a Git
+  worktree only when you ask, with crit worktree create, never in scratch. Crit's own
   helpers (the updaters, Ask Crit, Git, Docker) use the sandbox too.
   Crit tries CRIT_SANDBOX=DIR (explicitly allows any filesystem), then
   $TMPDIR/crit-USER (inside a Crit pane, the existing sandbox), then
@@ -425,7 +426,7 @@ PROJECTS
   New tab shows the destination and program together. The program starts at
   the profile default or the enabled --agent override. Left/Right cycles
   through enabled agents and Terminal. Enter on a destination opens Home
-  or lets you choose a folder, name a branch, or select a worktree.
+  or lets you choose a folder or select a worktree.
   In New tab, choosing an open checkout from Local with the default selection
   focuses its existing session. Choosing it from GitHub or GitLab starts
   another session in that checkout and leaves the existing session running.
@@ -459,15 +460,20 @@ PROJECTS
   From an ordinary folder, type a Git project name or path in New tab.
   Git worktrees and shared check environments require a Git project. Compose commands
   can manage an ordinary folder with its own Docker Compose file.
+  A worktree is made only when you ask for one: tell your agent, which runs
+  crit worktree create BRANCH, or ask Crit with F1. No dialog creates one.
   New worktrees use the focused checkout's current HEAD, not another project.
+  The sidebar lists every checkout, and Crit forgets one whose folder is gone
+  unless that would lose a commit no branch or tag holds, Git has it locked,
+  a tab is open on it, or other files now occupy its folder.
   Esc cancels pending project opens and worktree listings; late results
-  cannot reopen canceled dialogs or replace newer ones. Failed worktree creation
-  restores its input only while its original workspace is focused and no newer
-  dialog is open.
-  The split shortcuts open a shell directly. Press the other split shortcut
-  to change direction or the same one again to return to full width.
-  In Git, Split in the command palette also offers New worktree.
-  Split terminal starts a shell in the same folder, whatever the focused pane
+  cannot reopen canceled dialogs or replace newer ones. A worktree Ask Crit
+  could not create restores your request only while its original workspace is
+  focused and no newer dialog is open.
+  The split shortcuts, and Split in the command palette, open a shell directly.
+  Press the other split shortcut to change direction or the same one again to
+  return to full width.
+  A split starts a shell in the same folder, whatever the focused pane
   runs, without creating a branch, worktree, or Docker environment: a terminal
   beside the agent. Ctrl+D in the agent then leaves the terminal at full
   width. It also works in non-Git folders. Mouse clicks or Ctrl+Shift+[ / ]

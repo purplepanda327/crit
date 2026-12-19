@@ -2902,26 +2902,6 @@ fn intent_dialog(frame: &mut Frame, panel: Panel, dialog: &IntentDialog, ink: &I
     );
 }
 
-fn draw_split_picker(
-    frame: &mut Frame,
-    dialogs: &DialogSizes,
-    bounds: Rect,
-    selected: usize,
-    ink: &Ink,
-    pointer: &crate::app::NewTabPointer,
-) {
-    let panel = ink.dialog(frame, dialogs, bounds, "Split", Size::new(48, 10), 2);
-    let (visible, actions) = menu_list(
-        frame,
-        panel,
-        &["New worktree", "Split terminal"],
-        selected,
-        |&choice| (choice, ""),
-        ink,
-    );
-    register_choices(pointer, panel.content, visible, actions);
-}
-
 pub fn draw_settings(frame: &mut Frame, dialogs: &DialogSizes, dialog: &SettingsDialog) {
     settings_dialog(frame, dialogs, dialog, &standalone_ink());
 }
@@ -3042,9 +3022,6 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
         Modal::ChatMenu(menu) => chat_menu::draw(frame, app, menu),
         Modal::NewTab(picker) => new_tab::draw(frame, app, picker),
         Modal::Settings(settings) => settings_dialog(frame, &app.dialogs, settings, &ink),
-        Modal::Split {
-            selected, pointer, ..
-        } => draw_split_picker(frame, &app.dialogs, available, *selected, &ink, pointer),
         Modal::Rename { input, .. } => {
             let panel = dialog(frame, "Rename", 56, 9, 1);
             input_line(frame, panel.content, input, true);
@@ -3276,57 +3253,6 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
                         hint,
                     )
                 },
-                &ink,
-            );
-        }
-        Modal::NewWorktree { input, split, .. } => {
-            let panel = dialog(
-                frame,
-                if split.is_some() {
-                    "New worktree in split"
-                } else {
-                    "New worktree tab"
-                },
-                76,
-                13,
-                4,
-            );
-            let mut body = panel.content;
-            write(frame, take_top(&mut body, 1), "Branch name", ink.secondary);
-            let field = take_top(&mut body, 1);
-            input_line(frame, field, input, true);
-            if input.is_empty() {
-                write(
-                    frame,
-                    picker::indented(field, 2),
-                    "Existing or new branch",
-                    ink.secondary,
-                );
-            }
-            if body.height > 2 {
-                take_top(&mut body, 1);
-                let outcome = match split {
-                    Some(LayoutMode::Vertical) => "side by side with",
-                    Some(_) => "below",
-                    None => "in a new tab next to",
-                };
-                let detail = format!(
-                    "The worktree opens {outcome} {}. Docker starts only on a check request.",
-                    app.focused().label()
-                );
-                frame.render_widget(
-                    Paragraph::new(detail)
-                        .style(ink.secondary)
-                        .wrap(Wrap { trim: false }),
-                    body,
-                );
-            }
-            picker_footer(
-                frame,
-                panel.footer,
-                "Ctrl+U clear",
-                "Enter next",
-                "Esc cancel",
                 &ink,
             );
         }
@@ -4431,49 +4357,6 @@ mod tests {
         }
         let buffer = draw(&workspace, area);
         assert!(row_text(&buffer, content, content.y).trim().is_empty());
-    }
-
-    #[test]
-    fn split_picker_keeps_every_selection_and_controls_inside_available_space() {
-        let ink = Ink::new(Some(crate::kitty::WindowColors {
-            foreground: [55, 30, 20],
-            background: [245, 230, 210],
-        }));
-        for size in [Size::new(30, 10), Size::new(80, 24)] {
-            let bounds = Rect::new(0, 0, size.width, size.height);
-            let mut terminal = Terminal::new(TestBackend::new(size.width, size.height)).unwrap();
-            let mut selected_rows = Vec::new();
-            for selected in 0..2 {
-                terminal
-                    .draw(|frame| {
-                        draw_split_picker(
-                            frame,
-                            &Default::default(),
-                            bounds,
-                            selected,
-                            &ink,
-                            &Default::default(),
-                        )
-                    })
-                    .unwrap();
-                let buffer = terminal.backend().buffer();
-                let choice = ["▎ New worktree", "▎ Split terminal"][selected];
-                let row = (0..bounds.bottom())
-                    .find(|&row| row_text(buffer, bounds, row).contains(choice))
-                    .expect("selected split action must be visible");
-                selected_rows.push(row);
-                let marker = (0..bounds.width)
-                    .find(|&x| buffer[(x, row)].symbol() == "▎")
-                    .unwrap();
-                assert_eq!(Some(buffer[(marker, row)].bg), ink.selection.bg);
-                assert_eq!(Some(buffer[(marker - 1, row)].bg), ink.surface.bg);
-                assert!((row + 1..bounds.bottom()).any(|row| {
-                    let text = row_text(buffer, bounds, row);
-                    text.contains("Enter") && text.contains("Esc")
-                }));
-            }
-            assert!(selected_rows.windows(2).all(|rows| rows[0] < rows[1]));
-        }
     }
 
     #[test]

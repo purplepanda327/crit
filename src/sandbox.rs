@@ -823,9 +823,11 @@ fn read_marker(dir: &Path) -> io::Result<PathBuf> {
 
 /// The system-prompt guidance for agents whose scratch goes to `dir`. The one place for its
 /// wording: OMP gets it through `--append-system-prompt`, OpenCode through Crit's plugin.
+/// A worktree is kept out of scratch because cleaning scratch would leave Git listing a
+/// checkout whose files are gone, and is left to the user to ask for.
 fn note(dir: &Path, tmp_is_ram: bool) -> String {
     let mut note = format!(
-        "Scratch space: create every temporary clone, worktree, virtualenv, build copy, download and other scratch file under $TMPDIR ({}), which Crit keeps on disk for this workspace and cleans automatically; never under /tmp.",
+        "Scratch space: create every temporary clone, virtualenv, build copy, download and other scratch file under $TMPDIR ({}), which Crit keeps on disk for this workspace and cleans automatically; never under /tmp. Git worktrees: add one only when the user asks for it, with `\"$CRIT_BIN\" worktree create BRANCH`, which prints the new checkout's path; never under $TMPDIR or /tmp.",
         dir.display()
     );
     if tmp_is_ram {
@@ -1684,7 +1686,7 @@ mod tests {
         let note_on_disk = note(Path::new("/var/tmp/crit-u/app-0123"), false);
         assert_eq!(
             note_on_disk,
-            "Scratch space: create every temporary clone, worktree, virtualenv, build copy, download and other scratch file under $TMPDIR (/var/tmp/crit-u/app-0123), which Crit keeps on disk for this workspace and cleans automatically; never under /tmp."
+            "Scratch space: create every temporary clone, virtualenv, build copy, download and other scratch file under $TMPDIR (/var/tmp/crit-u/app-0123), which Crit keeps on disk for this workspace and cleans automatically; never under /tmp. Git worktrees: add one only when the user asks for it, with `\"$CRIT_BIN\" worktree create BRANCH`, which prints the new checkout's path; never under $TMPDIR or /tmp."
         );
         assert_eq!(
             note(Path::new("/var/tmp/crit-u/app-0123"), true),

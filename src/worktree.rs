@@ -847,7 +847,132 @@ fn add_checkout(
         .context("Git created the checkout but did not report it in the worktree list")
 }
 
+/// What deleting a checkout loses for good. Every removal also deletes the ignored files,
+/// which are not counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loss {
+    /// Paths with uncommitted changes, untracked files among them.
+    pub files: usize,
+    /// Commits that only the checkout's detached HEAD holds: no branch, tag or other ref.
+    pub commits: usize,
+}
+
+impl Loss {
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether a ref keeps `head` once the checkout that has it detached is gone.
+fn retained(repository: &Repository, head: &str) -> Result<bool> {
+    let refs = checked(
+        git(&repository.common_dir).args([
+            "for-each-ref",
+            "--contains",
+            head,
+            "--count=1",
+            "--format=%(refname)",
+        ]),
+        "check whether the detached commit is retained by a Git ref",
+    )?;
+    Ok(!refs.stdout.is_empty())
+}
+
+fn status(checkout: &Path) -> Result<Vec<u8>> {
+    let status = checked(
+        git(checkout).args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ]),
+        "check worktree for local changes",
+    )?;
+    Ok(status.stdout)
+}
+
+/// Entries of `status`. A rename or a copy names its source in a field of its own.
+fn changed_paths(status: &[u8]) -> usize {
+    let mut fields = status.split(|byte| *byte == 0).filter(|f| !f.is_empty());
+    let mut count = 0;
+    while let Some(entry) = fields.next() {
+        count += 1;
+        if entry.iter().take(2).any(|code| matches!(code, b'R' | b'C')) {
+            fields.next();
+        }
+    }
+    count
+}
+
+/// What `remove` refuses to delete and `discard` deletes. A checkout that is missing on disk
+/// has no files left to lose.
+pub fn loss(repository: &Repository, worktree: &Worktree) -> Result<Loss> {
+    let mut loss = Loss::default();
+    if worktree.branch.is_empty()
+        && !worktree.head.is_empty()
+        && !retained(repository, &worktree.head)?
+    {
+        // `--all` would count the checkout's own HEAD as a ref that keeps them.
+        let count = checked(
+            git(&repository.common_dir).args([
+                "rev-list",
+                "--count",
+                &worktree.head,
+                "--not",
+                "--glob=refs/*",
+            ]),
+            "count the commits that only the detached checkout holds",
+        )?;
+        let count = String::from_utf8_lossy(&count.stdout).trim().parse();
+        loss.commits = count.unwrap_or(1).max(1);
+    }
+    match fs::symlink_metadata(&worktree.path) {
+        // A folder that is no checkout any more has no changes of this worktree's to report.
+        Ok(_) if worktree.prunable => {}
+        Ok(_) => loss.files = changed_paths(&status(&worktree.path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {}", worktree.path.display()));
+        }
+    }
+    Ok(loss)
+}
+
+/// Removes a clean checkout and keeps its branch. It refuses one that holds what `loss`
+/// reports.
 pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
+    delete(repository, worktree, false)
+}
+
+/// Removes a checkout together with what `loss` reports. Its branch is kept all the same.
+pub fn discard(repository: &Repository, worktree: &Worktree) -> Result<()> {
+    delete(repository, worktree, true)
+}
+
+/// Forgets each checkout in `trees` whose folder is gone, as `git worktree prune` would, and
+/// returns those it forgot. One whose removal would lose something stays for the user to
+/// decide: a locked registration, or a detached commit that no branch or tag holds. `spare`
+/// exempts a checkout, and `guard` is held around each removal.
+pub fn prune<G>(
+    repository: &Repository,
+    trees: &[Worktree],
+    spare: impl Fn(&Worktree) -> bool,
+    guard: impl Fn(&Worktree) -> Result<G>,
+) -> Vec<Worktree> {
+    trees
+        .iter()
+        .filter(|tree| tree.prunable && !tree.locked && !tree.is_main && !spare(tree))
+        .filter(|tree| {
+            guard(tree)
+                .and_then(|_guard| remove(repository, tree))
+                .is_ok()
+        })
+        .cloned()
+        .collect()
+}
+
+fn delete(repository: &Repository, worktree: &Worktree, discard: bool) -> Result<()> {
     let path = canonical_path(&worktree.path)?;
     let trees = list(repository)?;
     let current = trees
@@ -860,19 +985,9 @@ pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
         current.matches_removal(worktree),
         "the checkout changed after it was selected; review it again"
     );
-    if current.branch.is_empty() && !current.head.is_empty() {
-        let reachable = checked(
-            git(&repository.common_dir).args([
-                "for-each-ref",
-                "--contains",
-                &current.head,
-                "--count=1",
-                "--format=%(refname)",
-            ]),
-            "check whether the detached commit is retained by a Git ref",
-        )?;
+    if !discard && current.branch.is_empty() && !current.head.is_empty() {
         ensure!(
-            !reachable.stdout.is_empty(),
+            retained(repository, &current.head)?,
             "this detached commit has no branch or tag; create one before removing the worktree"
         );
     }
@@ -884,12 +999,23 @@ pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
             nested.path.display()
         );
     }
-    // A checkout deleted outside Git leaves only its registration: nothing to inspect.
+    // A checkout deleted outside Git leaves only its registration: nothing to inspect. One
+    // emptied instead leaves a folder that Git will not take for a worktree, so it goes first.
+    // Only an empty folder can be removed this way.
+    if current.prunable && worktree.prunable {
+        let _ = fs::remove_dir(&current.path);
+    }
     let missing = matches!(
         fs::symlink_metadata(&current.path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
     );
+    let mut dirty = false;
     if !missing {
+        ensure!(
+            !current.prunable,
+            "{} is no longer a checkout but holds other files; move or delete it, then remove the worktree",
+            current.path.display()
+        );
         ensure!(
             !worktree.prunable,
             "the missing checkout has reappeared; review it again"
@@ -899,17 +1025,8 @@ pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
             checkout.root == current.path && checkout.common_dir == repository.common_dir,
             "the checkout directory now belongs to a different repository"
         );
-        let status = checked(
-            git(&current.path).args([
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ]),
-            "check worktree for local changes",
-        )?;
-        if !status.stdout.is_empty() {
+        dirty = !status(&current.path)?.is_empty();
+        if dirty && !discard {
             bail!(
                 "refusing to remove dirty worktree {}",
                 current.path.display()
@@ -917,14 +1034,15 @@ pub fn remove(repository: &Repository, worktree: &Worktree) -> Result<()> {
         }
         ensure_deletable(&current.path)?;
     }
-    // Git performs its own final cleanliness/lock checks. Never force, and never
-    // delete the branch: a checkout and its branch have independent lifetimes.
-    checked(
-        git(&repository.common_dir)
-            .args(["worktree", "remove", "--"])
-            .arg(&current.path),
-        "remove Git worktree",
-    )?;
+    // Git performs its own final cleanliness/lock checks. Force only past the changes that
+    // were to be discarded, never past a lock, and never delete the branch: a checkout and
+    // its branch have independent lifetimes.
+    let mut command = git(&repository.common_dir);
+    command.args(["worktree", "remove"]);
+    if dirty {
+        command.arg("--force");
+    }
+    checked(command.arg("--").arg(&current.path), "remove Git worktree")?;
     Ok(())
 }
 
@@ -1464,6 +1582,128 @@ mod tests {
         assert!(requested.path.exists());
         remove(&repo, &detached).unwrap();
         run(git(&repo.root).args(["rev-parse", "--verify", "keep-detached^{commit}"]));
+    }
+
+    #[test]
+    fn pruning_forgets_only_missing_checkouts_whose_removal_loses_nothing() {
+        let (_directory, repository) = repository();
+        let listed = || list(&repository).unwrap();
+        let unguarded = |_: &Worktree| Ok(());
+        let branches = |trees: &[Worktree]| -> Vec<String> {
+            let mut names: Vec<_> = trees.iter().map(|tree| tree.branch.clone()).collect();
+            names.sort();
+            names
+        };
+
+        let live = create(&repository, "live", None).unwrap();
+        let gone = create(&repository, "gone", None).unwrap();
+        let emptied = create(&repository, "emptied", None).unwrap();
+        let replaced = create(&repository, "replaced", None).unwrap();
+        let locked = create(&repository, "locked", None).unwrap();
+        let open = create(&repository, "open", None).unwrap();
+        let detached = create(&repository, "detached", None).unwrap();
+        run(git(&detached.path).args(["checkout", "--detach"]));
+        commit(&detached.path, "held by nothing");
+        run(git(&repository.root)
+            .args(["worktree", "lock"])
+            .arg(&locked.path));
+        for tree in [&gone, &locked, &open, &detached] {
+            fs::remove_dir_all(&tree.path).unwrap();
+        }
+        // Emptied, and replaced by a folder that is no checkout: only the first is nobody's.
+        for tree in [&emptied, &replaced] {
+            fs::remove_dir_all(&tree.path).unwrap();
+            fs::create_dir(&tree.path).unwrap();
+        }
+        fs::write(replaced.path.join("notes"), "someone's file").unwrap();
+
+        let trees = listed();
+        // Neither folder is a checkout to inspect, and only the empty one can go.
+        let entry = |tree: &Worktree| trees.iter().find(|t| t.id == tree.id).unwrap();
+        assert!(loss(&repository, entry(&emptied)).unwrap().is_none());
+        assert!(loss(&repository, entry(&replaced)).unwrap().is_none());
+        let refusal = format!("{:#}", remove(&repository, entry(&replaced)).unwrap_err());
+        assert!(refusal.contains("holds other files"), "{refusal}");
+        let pruned = prune(
+            &repository,
+            &trees,
+            |tree| tree.path == open.path,
+            unguarded,
+        );
+        assert_eq!(branches(&pruned), ["emptied", "gone"]);
+        assert!(!emptied.path.exists() && replaced.path.join("notes").is_file());
+        let left = listed();
+        assert_eq!(left.len(), 6, "{left:?}");
+        assert!(left.iter().any(|tree| tree.id == live.id && !tree.prunable));
+        // Every branch outlives its checkout.
+        for branch in ["gone", "emptied"] {
+            run(git(&repository.root).args([
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{branch}"),
+            ]));
+        }
+
+        // The tab closed: its checkout goes too. A refused guard keeps what it guards.
+        let refused = |_: &Worktree| -> Result<()> { bail!("a check is running") };
+        assert!(prune(&repository, &left, |_| false, refused).is_empty());
+        let pruned = prune(&repository, &left, |_| false, unguarded);
+        assert_eq!(branches(&pruned), ["open"]);
+        // What is left would lose a commit, is locked, or is not Crit's to delete.
+        let left = listed();
+        assert!(prune(&repository, &left, |_| false, unguarded).is_empty());
+        assert_eq!(listed().len(), 5);
+    }
+
+    #[test]
+    fn a_removal_tells_what_it_would_lose_and_only_discard_deletes_it() {
+        let (_directory, repository) = repository();
+        let current = |tree: &Worktree| {
+            let trees = list(&repository).unwrap();
+            trees.into_iter().find(|t| t.id == tree.id).unwrap()
+        };
+        fs::write(repository.root.join("tracked"), "first").unwrap();
+        fs::write(repository.root.join("moved"), "a file to rename").unwrap();
+        run(git(&repository.root).args(["add", "tracked", "moved"]));
+        commit(&repository.root, "files");
+
+        // Uncommitted files: an edit, an untracked file and a staged rename, once each.
+        let tree = create(&repository, "feature/a", None).unwrap();
+        assert!(loss(&repository, &tree).unwrap().is_none());
+        fs::write(tree.path.join("tracked"), "edited").unwrap();
+        fs::write(tree.path.join("new file"), "untracked").unwrap();
+        run(git(&tree.path).args(["mv", "moved", "renamed"]));
+        let found = loss(&repository, &tree).unwrap();
+        assert_eq!((found.files, found.commits), (3, 0));
+        assert!(remove(&repository, &tree).is_err() && tree.path.join("new file").exists());
+        discard(&repository, &tree).unwrap();
+        assert!(!tree.path.exists());
+        run(git(&repository.root).args(["show-ref", "--verify", "refs/heads/feature/a"]));
+
+        // Commits that only a detached HEAD holds, whether or not the checkout is still there.
+        let tree = create(&repository, "feature/b", None).unwrap();
+        run(git(&tree.path).args(["checkout", "--detach"]));
+        assert!(loss(&repository, &current(&tree)).unwrap().is_none());
+        commit(&tree.path, "one");
+        commit(&tree.path, "two");
+        let detached = current(&tree);
+        let found = loss(&repository, &detached).unwrap();
+        assert_eq!((found.files, found.commits), (0, 2));
+        fs::remove_dir_all(&tree.path).unwrap();
+        let missing = current(&tree);
+        assert!(missing.prunable);
+        assert_eq!(loss(&repository, &missing).unwrap(), found);
+        assert!(remove(&repository, &missing).is_err());
+        // A lock is not among what a discard overrides.
+        run(git(&repository.root)
+            .args(["worktree", "lock", "--"])
+            .arg(&tree.path));
+        assert!(discard(&repository, &current(&tree)).is_err());
+        run(git(&repository.root)
+            .args(["worktree", "unlock", "--"])
+            .arg(&tree.path));
+        discard(&repository, &missing).unwrap();
+        assert_eq!(list(&repository).unwrap().len(), 1);
     }
 
     #[test]

@@ -12,17 +12,78 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
+/// What the confirmation says below the checkout's path, most important first, and the
+/// label of the key that confirms: none until Git has told what the removal would lose.
+fn consequences(app: &App, cleanup: &Cleanup, ink: &Ink) -> (Vec<(String, Style)>, &'static str) {
+    let Some(tree) = cleanup.tree() else {
+        return (Vec::new(), "");
+    };
+    let count = |number: usize, one: &str, many: &str| {
+        format!("{number} {}", if number == 1 { one } else { many })
+    };
+    let bold = Style::default().bold();
+    let plain = Style::default();
+    let mut lines = Vec::new();
+    let mut accept = "";
+    let mut detached = "Detached commit kept";
+    match &cleanup.loss {
+        None => lines.push(("Checking for changes…".into(), ink.secondary)),
+        Some(Err(error)) => lines.push((format!("Could not check it: {error}"), bold)),
+        Some(Ok(loss)) => {
+            accept = if loss.is_none() {
+                "y confirm"
+            } else {
+                "y delete anyway"
+            };
+            if loss.files > 0 {
+                let files = count(loss.files, "uncommitted file", "uncommitted files");
+                lines.push((format!("Deletes {files}"), bold));
+            }
+            if loss.commits > 0 {
+                let commits = count(loss.commits, "commit", "commits");
+                lines.push((format!("Drops {commits} that no branch holds"), bold));
+                detached = "";
+            }
+        }
+    }
+    // A checkout picked from the list has to have its tabs closed first.
+    let panes = app.cleanup_sessions(tree);
+    if cleanup.direct && panes > 0 {
+        let panes = count(panes, "open pane", "open panes");
+        lines.push((format!("Ends {panes}"), plain));
+    }
+    lines.push(if tree.prunable {
+        ("Directory is missing".into(), plain)
+    } else {
+        ("Deletes ignored files".into(), plain)
+    });
+    let retained = if tree.branch.is_empty() {
+        detached
+    } else {
+        "Git branch is kept"
+    };
+    if !retained.is_empty() {
+        lines.push((retained.into(), plain));
+    }
+    (lines, accept)
+}
+
 pub(crate) fn draw(frame: &mut Frame, app: &App, cleanup: &Cleanup) {
+    let ink = Ink::for_window(app);
+    let (consequences, confirm) = match cleanup.step {
+        CleanupStep::Confirm => consequences(app, cleanup, &ink),
+        _ => (Vec::new(), ""),
+    };
     let (title, height, min_content) = match cleanup.step {
         CleanupStep::Browse => (
             " Clean worktrees ",
             cleanup.trees.len().clamp(2, 12) as u16 + 6,
             4,
         ),
-        CleanupStep::Confirm => (" Confirm removal ", 10, 5),
+        // The question, the checkout's name and its path, then what removing it does.
+        CleanupStep::Confirm => (" Confirm removal ", 8 + consequences.len() as u16, 5),
         CleanupStep::Removing => (" Removing worktree ", 10, 1),
     };
-    let ink = Ink::for_window(app);
     let bounds = frame.area();
     let panel = ink.dialog(
         frame,
@@ -104,15 +165,10 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, cleanup: &Cleanup) {
         }
         CleanupStep::Confirm => {
             if let Some(tree) = cleanup.tree() {
-                let (question, warning) = if tree.prunable {
-                    ("Remove Git registration?", "Directory is missing")
+                let question = if tree.prunable {
+                    "Remove Git registration?"
                 } else {
-                    ("Delete checkout?", "Deletes ignored files")
-                };
-                let retained = if tree.branch.is_empty() {
-                    "Detached commit kept"
-                } else {
-                    "Git branch is kept"
+                    "Delete checkout?"
                 };
                 let mut y = content.y;
                 if content.height >= 5 {
@@ -132,15 +188,15 @@ pub(crate) fn draw(frame: &mut Frame, app: &App, cleanup: &Cleanup) {
                     write(frame, line(content, y), &path(tree), ink.secondary);
                     y += 1;
                 }
-                for text in [warning, retained] {
+                for (text, style) in &consequences {
                     if y == content.bottom() {
                         break;
                     }
-                    write(frame, line(content, y), text, Style::default());
+                    write(frame, line(content, y), text, *style);
                     y += 1;
                 }
             }
-            ("", "y confirm", "Esc cancel")
+            ("", confirm, "Esc cancel")
         }
         CleanupStep::Removing => {
             if !content.is_empty()

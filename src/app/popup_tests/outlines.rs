@@ -178,7 +178,6 @@ fn popup_outlines_follow_the_visible_terminal_background() {
             for command in [
                 IntentCommand::Settings,
                 IntentCommand::OpenProject,
-                IntentCommand::NewWorktree,
                 IntentCommand::NewSession,
                 IntentCommand::CleanWorktrees,
             ] {
@@ -206,13 +205,6 @@ fn popup_outlines_follow_the_visible_terminal_background() {
                     NewTabStep::Folder(Box::new(folder_picker)),
                 ),
                 (
-                    "New tab branch",
-                    NewTabStep::Branch {
-                        input: String::new(),
-                        request: 1,
-                    },
-                ),
-                (
                     "New tab worktrees",
                     NewTabStep::Worktrees {
                         request: 1,
@@ -234,14 +226,6 @@ fn popup_outlines_follow_the_visible_terminal_background() {
                         target: 1,
                         input: "demo".into(),
                         request: 1,
-                    },
-                ),
-                (
-                    "Split",
-                    Modal::Split {
-                        layout: LayoutMode::Vertical,
-                        selected: 0,
-                        pointer: Default::default(),
                     },
                 ),
                 ("Switch project", Modal::SwitchProject { selected: 0 }),

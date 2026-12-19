@@ -93,7 +93,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                 .take(usize::from(content.height))
             {
                 let heading = match destination {
-                    NewTabDestination::NewWorktree => group
+                    NewTabDestination::ExistingWorktree => group
                         .map(|name| format!("Worktrees · {}", name.replace(char::is_control, "�"))),
                     NewTabDestination::HostCheckout(0) => {
                         group.map(|_| "Run on a paired device".to_owned())
@@ -117,7 +117,6 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
                     }
                     NewTabDestination::Home => ("Home", "~"),
                     NewTabDestination::Folder => ("Open folder", "Tab GitHub · ⇧Tab GitLab"),
-                    NewTabDestination::NewWorktree => ("New branch", "›"),
                     NewTabDestination::ExistingWorktree => ("Open worktree", "›"),
                     NewTabDestination::HostCheckout(host)
                     | NewTabDestination::SendCheckout(host) => {
@@ -182,30 +181,6 @@ pub(super) fn draw(frame: &mut Frame, app: &App, picker: &NewTabPicker) {
         NewTabStep::Folder(folder) => {
             folder_page(frame, content, picker, folder, &ink);
             folder.source_action()
-        }
-        NewTabStep::Branch { input, .. } => {
-            let mut y = content.y;
-            if content.height >= 2 {
-                write(
-                    frame,
-                    line(content, y),
-                    "New branch",
-                    Style::default().bold(),
-                );
-                y += 1 + u16::from(content.height >= 5);
-            }
-            if content.height >= 3 {
-                write(frame, line(content, y), "Branch name", ink.secondary);
-                y += 1;
-            }
-            edit(
-                frame,
-                line(content, y),
-                input,
-                "Existing or new branch",
-                &ink,
-            );
-            "Enter create"
         }
         NewTabStep::Worktrees {
             trees, selected, ..
@@ -404,17 +379,12 @@ fn footer_controls(
 
     let hint = if busy {
         ""
+    } else if picker.programs.len() <= 1 {
+        "↑↓ choose"
+    } else if usize::from(area.width) >= close.width() + submit.width() + 25 {
+        "↑↓ choose  ←→ program"
     } else {
-        let vertical = !matches!(picker.step, NewTabStep::Branch { .. });
-        match (vertical, picker.programs.len() > 1) {
-            (true, true) if usize::from(area.width) >= close.width() + submit.width() + 25 => {
-                "↑↓ choose  ←→ program"
-            }
-            (true, true) => "↑↓  ←→",
-            (true, false) => "↑↓ choose",
-            (false, true) => "←→ program",
-            (false, false) => "",
-        }
+        "↑↓  ←→"
     };
     let actions = footer(frame, area, hint, submit, close, ink);
     picker.pointer.add(actions.accept, NewTabHit::Accept);

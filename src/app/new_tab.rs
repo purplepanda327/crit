@@ -5,7 +5,6 @@ pub enum NewTabDestination {
     Automatic,
     Home,
     Folder,
-    NewWorktree,
     ExistingWorktree,
     /// On the paired device `hosts[i]`: the project's main checkout there, as it is.
     HostCheckout(usize),
@@ -16,17 +15,12 @@ pub enum NewTabDestination {
 const DESTINATIONS: &[NewTabDestination] = &[
     NewTabDestination::Home,
     NewTabDestination::Folder,
-    NewTabDestination::NewWorktree,
     NewTabDestination::ExistingWorktree,
 ];
 
 pub enum NewTabStep {
     Destinations,
     Folder(Box<ProjectPicker>),
-    Branch {
-        input: String,
-        request: u64,
-    },
     Worktrees {
         request: u64,
         trees: Option<Vec<Worktree>>,
@@ -53,7 +47,6 @@ pub struct NewTabPicker {
     project_root: PathBuf,
     folder_request: u64,
     repository: Option<worktree::Repository>,
-    origin: String,
     /// The project's main checkout, by which paired devices know the project.
     checkout: PathBuf,
 }
@@ -61,7 +54,6 @@ pub struct NewTabPicker {
 enum Outcome {
     Stay,
     Opened,
-    Creating,
 }
 
 impl NewTabPicker {
@@ -112,7 +104,6 @@ impl NewTabPicker {
             folder_request: app.new_request(),
             base,
             repository,
-            origin: app.focused().tree.id.clone(),
         })
     }
 
@@ -137,7 +128,6 @@ impl NewTabPicker {
         }
         match &self.step {
             NewTabStep::Destinations => Some(self.folder_request),
-            NewTabStep::Branch { request, .. } => Some(*request),
             NewTabStep::Folder(picker) => Some(picker.request),
             _ => None,
         }
@@ -167,15 +157,10 @@ impl NewTabPicker {
         if matches!(self.step, NewTabStep::Destinations) && !text.trim().is_empty() {
             self.browse_folders(jobs)?;
         }
-        let inserted = match &mut self.step {
-            NewTabStep::Folder(picker) => picker.paste(text),
-            NewTabStep::Branch { input, .. } => {
-                let previous = input.len();
-                paste_input(input, text, 256);
-                !input[previous..].trim().is_empty()
-            }
-            _ => return Ok(false),
+        let NewTabStep::Folder(picker) = &mut self.step else {
+            return Ok(false);
         };
+        let inserted = picker.paste(text);
         self.pointer.invalidate();
         self.error = None;
         Ok(inserted)
@@ -264,12 +249,6 @@ impl NewTabPicker {
                         NewTabDestination::Folder => {
                             self.browse_folders(&app.jobs)?;
                         }
-                        NewTabDestination::NewWorktree => {
-                            self.step = NewTabStep::Branch {
-                                input: String::new(),
-                                request: app.new_request(),
-                            };
-                        }
                         NewTabDestination::ExistingWorktree => {
                             let repository = self
                                 .repository
@@ -324,35 +303,6 @@ impl NewTabPicker {
                     // Local folder selection keeps its existing switch-to-tab behavior.
                     let fresh_tab = folder.source().is_some();
                     self.open_path(app, path, fresh_tab)?;
-                }
-            }
-            NewTabStep::Branch { input, .. } => {
-                if key.code == KeyCode::Enter {
-                    let branch = input.trim();
-                    anyhow::ensure!(!branch.is_empty(), "Enter a branch name");
-                    let repository = self
-                        .repository
-                        .clone()
-                        .context("Open a Git project first")?;
-                    anyhow::ensure!(
-                        project_slots(&app.project, &app.saved_projects).any(
-                            |(_, project)| project.common_dir()
-                                == Some(repository.common_dir.as_path())
-                                && project.workspaces.iter().any(|ws| ws.tree.id == self.origin
-                                    && ws.tree.path == repository.root)
-                        ),
-                        "The original workspace closed or moved. Reopen New tab in the desired checkout."
-                    );
-                    let program = if self.explicit_program {
-                        self.programs[self.program]
-                    } else {
-                        app.local_default_agent()
-                    };
-                    app.queue_worktree(&repository, branch, None, program)?;
-                    self.pointer.invalidate();
-                    return Ok(Outcome::Creating);
-                } else {
-                    edit_input(key, input, 256);
                 }
             }
             NewTabStep::Worktrees {
@@ -417,15 +367,6 @@ impl App {
         }
 
         match picker.key(self, key) {
-            Ok(Outcome::Creating) => {
-                let project = picker.repository.as_ref().unwrap().common_dir.clone();
-                self.pending_creations.push_back((
-                    project,
-                    picker.origin.clone(),
-                    Modal::NewTab(picker),
-                ));
-                return;
-            }
             Ok(Outcome::Opened) => {
                 return;
             }

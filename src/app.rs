@@ -512,7 +512,6 @@ pub const COMMANDS: &[(&str, IntentCommand)] = &[
     ("Open project folder", IntentCommand::OpenProject),
     ("Open existing worktree", IntentCommand::OpenWorktree),
     ("Switch project", IntentCommand::SwitchProject),
-    ("New branch / worktree", IntentCommand::NewWorktree),
     ("New agent / shell session", IntentCommand::NewSession),
     ("Split side by side", IntentCommand::SplitVertical),
     ("Split top and bottom", IntentCommand::SplitHorizontal),
@@ -616,11 +615,6 @@ pub enum AgentTarget {
     OpenProject {
         path: PathBuf,
     },
-    NewWorktree {
-        repository: worktree::Repository,
-        branch: String,
-        split: Option<LayoutMode>,
-    },
     Checkout {
         project: PathBuf,
         tree: Worktree,
@@ -668,14 +662,6 @@ pub enum Modal {
     SwitchProject {
         selected: usize,
     },
-    NewWorktree {
-        input: String,
-        request: u64,
-        pending_paste: Option<PickerPaste>,
-        /// When set, the created worktree opens as the second pane of this layout.
-        split: Option<LayoutMode>,
-        repository: worktree::Repository,
-    },
     ChooseAgent {
         choices: Vec<AgentKind>,
         selected: usize,
@@ -688,11 +674,6 @@ pub enum Modal {
         selected: usize,
         agent: Option<AgentKind>,
         project: PathBuf,
-    },
-    Split {
-        layout: LayoutMode,
-        selected: usize,
-        pointer: NewTabPointer,
     },
     Preview {
         urls: Vec<(String, String)>,
@@ -712,7 +693,6 @@ impl Modal {
         match self {
             Self::NewTab(picker) => Some(&mut picker.pending_paste),
             Self::OpenProject(picker) => Some(&mut picker.pending_paste),
-            Self::NewWorktree { pending_paste, .. } => Some(pending_paste),
             _ => None,
         }
     }
@@ -721,7 +701,6 @@ impl Modal {
         match self {
             Self::NewTab(picker) => Some(&picker.pointer),
             Self::OpenProject(picker) => Some(&picker.pointer),
-            Self::Split { pointer, .. } => Some(pointer),
             Self::Settings(dialog) => Some(&dialog.pointer),
             Self::Commands(palette) => Some(&palette.pointer),
             Self::MoveJob(job) => Some(&job.pointer),
@@ -738,9 +717,6 @@ impl Modal {
         match self {
             Self::NewTab(picker) => picker.mouse_key(mouse),
             Self::OpenProject(picker) => picker.mouse_key(mouse),
-            Self::Split {
-                pointer, selected, ..
-            } => pointer.list_key(mouse, selected, 2, KeyCode::Enter),
             Self::Settings(dialog) => dialog.mouse_key(mouse),
             Self::MoveJob(job) => {
                 job.pointer
@@ -1722,23 +1698,34 @@ enum Job {
         branch: String,
         base: Option<String>,
         agent: Option<AgentKind>,
-        split: Option<LayoutMode>,
     },
     List {
         request: u64,
         repository: worktree::Repository,
         agent: Option<AgentKind>,
     },
-    RefreshMetadata(Vec<worktree::Repository>),
+    /// Lists each repository's checkouts again, forgetting those whose folder is gone unless
+    /// a tab is `open` on it.
+    RefreshMetadata {
+        repositories: Vec<worktree::Repository>,
+        open: Vec<PathBuf>,
+    },
     Check {
         tree: Worktree,
         operation: CheckOperation,
         owner: Option<checks::Owner>,
         source: Option<PathBuf>,
     },
+    /// Find what removing `tree` would lose.
+    Inspect {
+        repository: worktree::Repository,
+        tree: Worktree,
+    },
     Remove {
         repository: worktree::Repository,
         tree: Worktree,
+        /// Delete what `worktree::loss` reports along with the checkout.
+        discard: bool,
     },
     /// One pass over the sandbox, keeping the workspaces open in this window.
     CleanSandbox {
@@ -2020,14 +2007,18 @@ impl App {
             return;
         }
         self.metadata_checked = Instant::now();
-        let repositories: Vec<_> = std::iter::once(&self.project)
-            .chain(&self.saved_projects)
+        let projects = || std::iter::once(&self.project).chain(&self.saved_projects);
+        let repositories: Vec<_> = projects()
             .filter_map(|project| project.repository.clone())
+            .collect();
+        let open = projects()
+            .flat_map(|project| &project.workspaces)
+            .map(|workspace| workspace.tree.path.clone())
             .collect();
         if !repositories.is_empty()
             && self
                 .jobs
-                .try_send(Job::RefreshMetadata(repositories))
+                .try_send(Job::RefreshMetadata { repositories, open })
                 .is_ok()
         {
             self.metadata_pending = true;
@@ -2073,9 +2064,10 @@ impl App {
             };
             if project.trees != *trees {
                 project.trees.clone_from(trees);
-
+                // The sidebar lists them.
+                changed = true;
                 if let Some(Modal::Cleanup(cleanup)) = &mut self.modal {
-                    changed |= cleanup.refresh(project);
+                    cleanup.refresh(project);
                 }
             }
             let (updated, moved) = project.refresh_workspaces(trees, true);
@@ -2209,7 +2201,6 @@ impl App {
             Modal::OpenProject(picker) if !picker.pending => {
                 Some(ClipboardTarget::Dialog(picker.request))
             }
-            Modal::NewWorktree { request, .. } => Some(ClipboardTarget::Dialog(*request)),
             Modal::Commands(palette) => Some(ClipboardTarget::Dialog(palette.request)),
             Modal::Find(find) => Some(ClipboardTarget::Dialog(find.request)),
             _ => None,
@@ -2233,7 +2224,6 @@ impl App {
                 }
                 &mut picker.pending_paste
             }
-            Modal::NewWorktree { pending_paste, .. } => pending_paste,
             _ => return Some(target),
         };
         Some(PickerPaste::start(pending))
@@ -2244,16 +2234,6 @@ impl App {
             Some(Modal::OpenProject(picker)) if !picker.pending => picker.paste(text),
             Some(Modal::NewTab(picker)) if picker.clipboard_request().is_some() => {
                 picker.paste(text, &self.jobs)?
-            }
-            Some(Modal::NewWorktree {
-                input,
-                pending_paste,
-                ..
-            }) => {
-                *pending_paste = None;
-                let before = input.len();
-                paste_input(input, text, 256);
-                !input[before..].trim().is_empty()
             }
             _ => return Ok(()),
         };
@@ -3236,23 +3216,9 @@ impl App {
         self.project.show_full(workspace, selected);
     }
 
+    /// Splits the focused tab with a shell, turns an existing split this way, or goes back to
+    /// full width from a split that already lies this way.
     fn split(&mut self, layout: LayoutMode) -> Result<()> {
-        if self.project.repository.is_none() {
-            return self.quick_split(layout);
-        }
-        if !self.project.tiled && self.project.layout == layout {
-            self.full_width();
-            return Ok(());
-        }
-        self.modal = Some(Modal::Split {
-            layout,
-            selected: 0,
-            pointer: NewTabPointer::default(),
-        });
-        Ok(())
-    }
-
-    fn quick_split(&mut self, layout: LayoutMode) -> Result<()> {
         if self.project.tiled || self.project.layout == LayoutMode::Full {
             self.split_terminal(layout)?;
         } else if self.project.layout == layout {
@@ -3284,26 +3250,6 @@ impl App {
         self.project.tiled = false;
         self.project.layout = layout;
         self.project.remember_terminal_split();
-        Ok(())
-    }
-    /// Shows `index` next to the focused worktree; `focus_new` moves focus into it.
-    fn split_with(
-        &mut self,
-        layout: LayoutMode,
-        index: usize,
-        focus_new: bool,
-        agent: Option<AgentKind>,
-    ) -> Result<()> {
-        self.full_width();
-        self.project.secondary = Some(index);
-        self.project.focus_secondary = focus_new;
-        self.project.tiled = false;
-        self.project.layout = layout;
-        if let Some(agent) = agent {
-            self.spawn(index, agent.as_str(), None)?;
-        } else {
-            self.ensure_session(index)?;
-        }
         Ok(())
     }
     fn default_agent(&self) -> AgentKind {
@@ -3361,54 +3307,9 @@ impl App {
         Ok(())
     }
 
-    fn queue_worktree(
-        &self,
-        repository: &worktree::Repository,
-        branch: &str,
-        split: Option<LayoutMode>,
-        agent: AgentKind,
-    ) -> Result<()> {
-        self.jobs
-            .try_send(Job::Create {
-                repository: repository.clone(),
-                branch: branch.to_owned(),
-                base: None,
-                agent: Some(agent),
-                split,
-            })
-            .context("command queue is busy")
-    }
-
     fn accept_agent(&mut self, target: AgentTarget, agent: AgentKind) -> Result<()> {
         match target {
             AgentTarget::OpenProject { path } => self.open_path(path, Some(agent), false)?,
-            AgentTarget::NewWorktree {
-                repository,
-                branch,
-                split,
-            } => {
-                self.queue_worktree(&repository, &branch, split, agent)?;
-                let origin = project_slots(&self.project, &self.saved_projects)
-                    .filter(|(_, project)| {
-                        project.common_dir() == Some(repository.common_dir.as_path())
-                    })
-                    .flat_map(|(_, project)| &project.workspaces)
-                    .find(|workspace| workspace.tree.path == repository.root)
-                    .map(|workspace| workspace.tree.id.clone())
-                    .unwrap_or_else(|| repository.root.to_string_lossy().into_owned());
-                let request = self.new_request();
-                self.pending_creations.push_back((
-                    repository.common_dir.clone(),
-                    origin,
-                    Modal::NewWorktree {
-                        pending_paste: None,
-                        request,
-                        repository,
-                        input: branch,
-                        split,
-                    },
-                ));
-            }
             AgentTarget::Checkout { project, tree } => {
                 self.open_checkout(&project, &tree, Some(agent))?
             }
@@ -3832,7 +3733,6 @@ impl App {
                         branch,
                         base,
                         agent,
-                        split: None,
                     })
                     .context("command queue is busy")?;
             }
@@ -3855,7 +3755,6 @@ impl App {
         if matches!(
             command,
             OpenWorktree
-                | NewWorktree
                 | RequestCheck
                 | ReleaseCheck
                 | RebuildCheck
@@ -3906,15 +3805,6 @@ impl App {
                 1 => self.switch_project(0, None)?,
                 _ => self.modal = Some(Modal::SwitchProject { selected: 0 }),
             },
-            NewWorktree => {
-                self.modal = Some(Modal::NewWorktree {
-                    pending_paste: None,
-                    request: self.new_request(),
-                    repository: self.focused_repository()?,
-                    input: String::new(),
-                    split: None,
-                })
-            }
             NewSession => self.choose_agent(AgentTarget::Session {
                 workspace: self.focused().instance,
                 session: self.focused_session().map(|session| session.id),
@@ -4201,8 +4091,8 @@ impl App {
                     self.select_session(selected);
                 }
             }
-            Action::SplitVertical => self.quick_split(LayoutMode::Vertical)?,
-            Action::SplitHorizontal => self.quick_split(LayoutMode::Horizontal)?,
+            Action::SplitVertical => self.split(LayoutMode::Vertical)?,
+            Action::SplitHorizontal => self.split(LayoutMode::Horizontal)?,
             Action::CycleLayout if self.project.tiled => {
                 self.project.tiled = false;
                 self.workspace_changed();
@@ -4472,22 +4362,6 @@ impl App {
                         self.switch_project(*selected, None)?;
                     }
                 }
-                Modal::NewWorktree {
-                    input,
-                    split,
-                    repository,
-                    ..
-                } => match key.code {
-                    KeyCode::Enter if !input.trim().is_empty() => {
-                        self.choose_agent(AgentTarget::NewWorktree {
-                            repository: repository.clone(),
-                            branch: input.trim().to_owned(),
-                            split: *split,
-                        })?;
-                        retain = false;
-                    }
-                    _ => edit_input(key, input, 256),
-                },
                 Modal::ChooseAgent {
                     choices,
                     selected,
@@ -4526,25 +4400,6 @@ impl App {
                                     tree: picked.clone(),
                                 })?;
                             }
-                        }
-                        retain = false;
-                    }
-                }
-                Modal::Split {
-                    layout, selected, ..
-                } => {
-                    navigate(key, selected, 2);
-                    if key.code == KeyCode::Enter {
-                        if *selected == 0 {
-                            self.modal = Some(Modal::NewWorktree {
-                                pending_paste: None,
-                                request: self.new_request(),
-                                repository: self.focused_repository()?,
-                                input: String::new(),
-                                split: Some(*layout),
-                            });
-                        } else if *selected == 1 {
-                            self.split_terminal(*layout)?;
                         }
                         retain = false;
                     }
@@ -4641,7 +4496,7 @@ impl App {
                                         !target.is_main,
                                         "This is the main checkout, not a linked worktree. Choose Yes to close the tab without deleting the repository."
                                     );
-                                    self.queue_removal(repository, target)
+                                    self.queue_removal(repository, target, false)
                                 })();
                                 self.modal = Some(Modal::Removal {
                                     tree,
@@ -4886,9 +4741,7 @@ impl App {
                             paste_input(&mut dialog.input, &text, 4096);
                         }
                         Some(Modal::Rename { input, .. }) => paste_input(input, &text, 96),
-                        Some(
-                            Modal::OpenProject(_) | Modal::NewTab(_) | Modal::NewWorktree { .. },
-                        ) => {
+                        Some(Modal::OpenProject(_) | Modal::NewTab(_)) => {
                             self.paste_picker(&text, false)?;
                         }
                         Some(Modal::Find(find)) => {
@@ -5602,7 +5455,6 @@ impl App {
                 preparation_error,
                 result,
                 agent,
-                split,
             } => {
                 let pending = self
                     .pending_creations
@@ -5661,12 +5513,7 @@ impl App {
                                 .as_ref()
                                 .is_none_or(|(_, origin, _)| *origin == self.focused().tree.id)
                         {
-                            match split {
-                                Some(layout) if index != self.focused_index() => {
-                                    self.split_with(layout, index, true, agent)?;
-                                }
-                                _ => self.select_workspace(index, agent)?,
-                            }
+                            self.select_workspace(index, agent)?;
                         } else if let Some(agent) = agent {
                             self.spawn(index, agent.as_str(), None)?;
                         }
@@ -5686,9 +5533,6 @@ impl App {
                             if let Modal::Intent(dialog) = &mut modal {
                                 Arc::make_mut(&mut dialog.conversation).pop();
                                 dialog.error = error.take();
-                            } else if let Modal::NewTab(picker) = &mut modal {
-                                picker.error = error.take();
-                                picker.pointer.invalidate();
                             }
                             self.modal = Some(modal);
                         }
@@ -5794,6 +5638,14 @@ impl App {
                             }
                         }
                     }
+                }
+            }
+            Event::Inspected { tree, result } => {
+                let Some(Modal::Cleanup(dialog)) = &mut self.modal else {
+                    return Ok(false);
+                };
+                if !dialog.inspected(&tree, result) {
+                    return Ok(false);
                 }
             }
             Event::Removed {
@@ -6123,6 +5975,9 @@ fn check_event(
     }
 }
 
+/// How long a missing checkout that could not be forgotten waits for the next attempt.
+const PRUNE_RETRY: Duration = Duration::from_secs(600);
+
 /// Runs queued filesystem jobs; long-lived check operations run independently.
 fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncSender<Job>> {
     let (jobs, rx) = mpsc::sync_channel(16);
@@ -6131,6 +5986,9 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
         .spawn(move || {
             // Polls list a repository again only after something Git would list changed.
             let mut listing_cache = worktree::ListingCache::default();
+            // Missing checkouts that were not forgotten, by repository, id and commit, and
+            // when that was last tried.
+            let mut unpruned: HashMap<_, Instant> = HashMap::new();
             let searches = project_search::Searches::default();
             let hosted_listings = hosting::Listings::default();
             while let Ok(job) = rx.recv() {
@@ -6188,7 +6046,6 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                         branch,
                         base,
                         agent,
-                        split,
                     } => {
                         let result = worktree::create(&repository, &branch, base.as_deref())
                             .map_err(|error| format!("{error:#}"));
@@ -6203,7 +6060,6 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                             source: repository.root,
                             project: repository.common_dir,
                             agent,
-                            split,
                         }
                     }
                     Job::List {
@@ -6221,23 +6077,61 @@ fn start_worker(tx: SyncSender<Event>, sandbox: Option<Sandbox>) -> Result<SyncS
                             .map_err(|e| format!("{e:#}")),
                         project: repository.common_dir,
                     },
-                    Job::RefreshMetadata(repositories) => {
+                    Job::RefreshMetadata { repositories, open } => {
                         let mut listings = Vec::new();
                         for repository in repositories {
                             // Checkout can temporarily make Git metadata unreadable.
                             // Keep the previous labels and retry silently.
                             // An unchanged repository is left out: its labels stand.
-                            if let Ok(Some(found)) = listing_cache.refresh(&repository) {
+                            if let Ok(Some(mut found)) = listing_cache.refresh(&repository) {
+                                // A checkout whose folder is gone is forgotten here, so it is
+                                // never listed. One that had to stay is tried again only
+                                // after `PRUNE_RETRY`, or once it changes.
+                                let kept = |tree: &Worktree| {
+                                    (repository.common_dir.clone(), tree.id.clone(), tree.head.clone())
+                                };
+                                let now = Instant::now();
+                                unpruned.retain(|_, tried| now.duration_since(*tried) < PRUNE_RETRY);
+                                let pruned = worktree::prune(
+                                    &repository,
+                                    &found,
+                                    |tree| open.contains(&tree.path) || unpruned.contains_key(&kept(tree)),
+                                    |tree| checks::removal_guard(&repository, tree),
+                                );
+                                found.retain(|tree| !pruned.contains(tree));
+                                for tree in &pruned {
+                                    // Its scratch has nothing left to serve.
+                                    if let Some(sandbox) = &sandbox {
+                                        let _ = sandbox.remove_workspace(&tree.path);
+                                    }
+                                }
+                                for tree in &found {
+                                    if tree.prunable && !open.contains(&tree.path) {
+                                        unpruned.entry(kept(tree)).or_insert(now);
+                                    }
+                                }
                                 listings.push((repository.common_dir, found));
                             }
                         }
                         // Sent even when empty: it ends the poll (`metadata_pending`).
                         Event::Metadata(listings)
                     }
-                    Job::Remove { repository, tree } => {
+                    Job::Inspect { repository, tree } => Event::Inspected {
+                        result: worktree::loss(&repository, &tree).map_err(|e| format!("{e:#}")),
+                        tree: tree.id,
+                    },
+                    Job::Remove {
+                        repository,
+                        tree,
+                        discard,
+                    } => {
                         let result = (|| -> Result<()> {
                             let _guard = checks::removal_guard(&repository, &tree)?;
-                            worktree::remove(&repository, &tree)
+                            if discard {
+                                worktree::discard(&repository, &tree)
+                            } else {
+                                worktree::remove(&repository, &tree)
+                            }
                         })();
                         // The checkout's scratch has nothing left to serve. One that stays only
                         // warns: the checkout itself is gone.
@@ -8190,50 +8084,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_new_tab_keeps_the_branch_input_and_validation_message_visible() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        let (mut app, _jobs, _events) = interaction_app();
-        app.action(Action::NewTab).unwrap();
-        let Some(Modal::NewTab(picker)) = &mut app.modal else {
-            unreachable!()
-        };
-        picker.programs = vec![AgentKind::Claude, AgentKind::Shell];
-        picker.program = 0;
-        picker.step = NewTabStep::Branch {
-            input: "topic/界".into(),
-            request: 1,
-        };
-        picker.error = Some("Git rejected the branch because a reference already exists".into());
-
-        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
-        terminal
-            .draw(|frame| {
-                ui::draw(frame, &mut app);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..10)
-            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect();
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("New tab") && row.contains("Claude Code")),
-            "{}",
-            rows.join("\n")
-        );
-        assert!(rows.iter().any(|row| row.contains("topic/界")));
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("Git rej") && row.contains("exists"))
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("Enter") && row.contains("Esc"))
-        );
-    }
-
-    #[test]
     fn new_tab_click_opens_the_displayed_folder_and_ignores_unpaired_releases() {
         let (mut app, jobs, _events) = interaction_app();
         app.action(Action::NewTab).unwrap();
@@ -8464,6 +8314,12 @@ mod tests {
         assert!(
             matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.step == CleanupStep::Confirm && dialog.tree().unwrap().id == "feature/login")
         );
+        // Nothing is removed before Git has told what that would lose.
+        input(&mut app, KeyCode::Char('y'));
+        assert!(
+            matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.step == CleanupStep::Confirm)
+        );
+        inspected(&mut app, &jobs, worktree::Loss::default());
         // Completion of a preceding row's cleanup must not shift confirmation to its neighbour.
         app.handle(Event::Removed {
             tree: "other".into(),
@@ -8492,11 +8348,13 @@ mod tests {
         app.alert = None;
         app.project.workspaces.pop();
         input(&mut app, KeyCode::Enter);
+        inspected(&mut app, &jobs, worktree::Loss::default());
         input(&mut app, KeyCode::Char('y'));
-        let Job::Remove { tree, .. } = jobs.try_recv().unwrap() else {
+        let Job::Remove { tree, discard, .. } = jobs.try_recv().unwrap() else {
             panic!("expected removal")
         };
         assert_eq!(tree.id, feature.id);
+        assert!(!discard, "a clean checkout is removed without force");
         input(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
         assert!(
@@ -9171,7 +9029,7 @@ mod tests {
         app.refresh_metadata();
         assert!(matches!(
             queued.try_recv().unwrap(),
-            Job::RefreshMetadata(_)
+            Job::RefreshMetadata { .. }
         ));
         app.metadata_checked = Instant::now() - App::METADATA_INTERVAL;
         app.refresh_metadata();
@@ -9183,7 +9041,7 @@ mod tests {
         app.refresh_metadata();
         assert!(matches!(
             queued.try_recv().unwrap(),
-            Job::RefreshMetadata(_)
+            Job::RefreshMetadata { .. }
         ));
     }
 
@@ -9199,11 +9057,11 @@ mod tests {
         assert!(queued.try_recv().is_err());
         app.metadata_checked = Instant::now() - App::UNFOCUSED_METADATA_INTERVAL;
         app.refresh_metadata();
-        assert!(matches!(queued.try_recv(), Ok(Job::RefreshMetadata(_))));
+        assert!(matches!(queued.try_recv(), Ok(Job::RefreshMetadata { .. })));
         assert!(!app.handle(Event::Metadata(Vec::new())).unwrap());
         // Focus coming back polls at once, though the last poll has only just ended.
         assert!(app.handle(focus_event(true)).unwrap());
-        assert!(matches!(queued.try_recv(), Ok(Job::RefreshMetadata(_))));
+        assert!(matches!(queued.try_recv(), Ok(Job::RefreshMetadata { .. })));
         assert_eq!(app.metadata_interval(), Duration::from_secs(1));
     }
 
@@ -11135,12 +10993,10 @@ mod tests {
         wait_for_file(&output, b"from the clipboard");
 
         // An open dialog takes the text instead, exactly as a native paste would.
-        app.modal = Some(Modal::NewWorktree {
-            pending_paste: None,
+        app.modal = Some(Modal::Rename {
+            target: 1,
             request: app.new_request(),
             input: String::new(),
-            split: None,
-            repository: app.focused_repository().unwrap(),
         });
         app.handle(Event::ClipboardText {
             target: app.clipboard_target().unwrap(),
@@ -11148,7 +11004,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input == "feature/login")
+            matches!(&app.modal, Some(Modal::Rename { input, .. }) if input == "feature/login")
         );
 
         app.handle(Event::ClipboardText {
@@ -11206,24 +11062,25 @@ mod tests {
         // Asked with no dialog open; a dialog has opened since.
         app.project.active = 0;
         app.alert = None;
-        app.modal = Some(Modal::NewWorktree {
-            pending_paste: None,
-            request: app.new_request(),
-            input: String::new(),
-            split: None,
-            repository: app.focused_repository().unwrap(),
-        });
+        let rename = |app: &mut App| {
+            app.modal = Some(Modal::Rename {
+                target: 1,
+                request: app.new_request(),
+                input: String::new(),
+            });
+        };
+        rename(&mut app);
         app.handle(text(ClipboardTarget::Session(1))).unwrap();
-        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input.is_empty()));
+        assert!(matches!(&app.modal, Some(Modal::Rename { input, .. }) if input.is_empty()));
 
-        // A second branch form, even for the same checkout, must not inherit the paste.
+        // A second form, even for the same pane, must not inherit the paste.
         let first_form = app.clipboard_target().unwrap();
         app.alert = None;
         app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        app.run_command(IntentCommand::NewWorktree).unwrap();
+        rename(&mut app);
         app.handle(text(first_form)).unwrap();
-        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input.is_empty()));
+        assert!(matches!(&app.modal, Some(Modal::Rename { input, .. }) if input.is_empty()));
 
         // Asked from a dialog that has closed since: the terminal behind it must not get it.
         app.modal = None;
@@ -11276,19 +11133,8 @@ mod tests {
     #[test]
     fn native_mode_failures_do_not_restore_the_origin_dialog() {
         let (mut app, queued, _events) = interaction_app();
-        // A failed creation would bring back the branch dialog.
-        app.modal = Some(Modal::NewWorktree {
-            pending_paste: None,
-            request: app.new_request(),
-            input: "taken".into(),
-            split: None,
-            repository: app.focused_repository().unwrap(),
-        });
-        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        queued.recv().unwrap();
+        // A failed creation would bring back the request that asked for it.
+        ask_for_branch(&mut app, &queued, "taken");
         app.native_keys = true;
         app.handle(Event::Created {
             project: PathBuf::from("/interaction-fixture/.git"),
@@ -11296,7 +11142,6 @@ mod tests {
             preparation_error: None,
             result: Err("branch is already checked out".into()),
             agent: None,
-            split: None,
         })
         .unwrap();
         assert!(app.modal.is_none());
@@ -11896,34 +11741,23 @@ mod tests {
     }
 
     #[test]
-    fn canceling_new_tab_or_its_branch_form_keeps_live_tabs_untouched() {
+    fn canceling_new_tab_keeps_live_tabs_untouched() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, queued, _events) = interaction_app();
         let session = sleeping_session(&app, directory.path(), 1);
         app.project.workspaces[0].sessions.push(session);
         app.next_session = 2;
         app.agent_override = Some(AgentKind::Omp);
-        for branch_form in [false, true] {
-            app.action(Action::NewTab).unwrap();
-            if branch_form {
-                for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
-                    app.modal_key(KeyEvent::new(code, KeyModifiers::NONE))
-                        .unwrap();
-                }
-                assert!(
-                    matches!(&app.modal, Some(Modal::NewTab(picker)) if matches!(picker.step, NewTabStep::Destinations) && picker.selected == 2)
-                );
-            }
-            app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-                .unwrap();
-            assert!(app.modal.is_none());
-            assert_eq!(app.project.workspaces.len(), 2);
-            assert_eq!(app.focused_index(), 0);
-            assert_eq!(app.focused_session().unwrap().id, 1);
-            assert!(app.focused_session().unwrap().alive.load(Ordering::Acquire));
-            assert_eq!(app.next_session, 2);
-            assert!(queued.try_recv().is_err());
-        }
+        app.action(Action::NewTab).unwrap();
+        app.modal_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.modal.is_none());
+        assert_eq!(app.project.workspaces.len(), 2);
+        assert_eq!(app.focused_index(), 0);
+        assert_eq!(app.focused_session().unwrap().id, 1);
+        assert!(app.focused_session().unwrap().alive.load(Ordering::Acquire));
+        assert_eq!(app.next_session, 2);
+        assert!(queued.try_recv().is_err());
     }
 
     #[test]
@@ -11978,56 +11812,6 @@ mod tests {
             && matches!(&p.step, NewTabStep::Folder(f) if f.input == "/draft/folder"))
         );
         assert!(app.alert.is_none());
-    }
-
-    #[test]
-    fn new_tab_branch_failure_restores_program_and_editable_branch() {
-        let (mut app, queued, _events) = interaction_app();
-        let press = |app: &mut App, key| {
-            app.modal_key(KeyEvent::new(key, KeyModifiers::NONE))
-                .unwrap()
-        };
-        app.action(Action::NewTab).unwrap();
-        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Right] {
-            press(&mut app, code);
-        }
-        let target = app.clipboard_target().unwrap();
-        app.handle(Event::ClipboardText {
-            target,
-            result: Ok("feature/again".into()),
-        })
-        .unwrap();
-        press(&mut app, KeyCode::Enter);
-        let Job::Create {
-            repository,
-            branch,
-            agent,
-            ..
-        } = queued.try_recv().unwrap()
-        else {
-            panic!("expected worktree creation");
-        };
-        assert_eq!(branch, "feature/again");
-        assert_eq!(agent, Some(AgentKind::Omp));
-        assert!(app.modal.is_none());
-        app.handle(Event::Created {
-            project: repository.common_dir,
-            source: repository.root,
-            result: Err("already exists".into()),
-            preparation_error: None,
-            agent,
-            split: None,
-        })
-        .unwrap();
-        assert!(app.pending_creations.is_empty());
-        assert!(
-            matches!(&app.modal, Some(Modal::NewTab(p)) if p.error.as_deref() == Some("already exists") && p.programs[p.program] == AgentKind::Omp
-            && matches!(&p.step, NewTabStep::Branch {input, ..} if input == "feature/again"))
-        );
-        press(&mut app, KeyCode::Backspace);
-        assert!(
-            matches!(&app.modal, Some(Modal::NewTab(p)) if p.error.is_none() && matches!(&p.step, NewTabStep::Branch {input, ..} if input == "feature/agai"))
-        );
     }
 
     #[test]
@@ -12182,43 +11966,6 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(&app.modal, Some(Modal::OpenProject(picker)) if picker.input == "/gone"));
-
-        app.modal = None;
-        app.alert = None;
-        app.run_command(IntentCommand::NewWorktree).unwrap();
-        app.handle(Event::Input(crossterm::event::Event::Paste("ta".into())))
-            .unwrap();
-        let target = start_paste(&mut app);
-        app.modal_key(enter).unwrap();
-        assert!(jobs.try_recv().is_err());
-        app.handle(Event::ClipboardText {
-            target,
-            result: Ok("ken".into()),
-        })
-        .unwrap();
-        let Job::Create {
-            repository,
-            branch,
-            agent,
-            split,
-            ..
-        } = jobs.try_recv().unwrap()
-        else {
-            panic!("expected worktree creation");
-        };
-        assert_eq!(branch, "taken");
-        assert_eq!(agent, Some(AgentKind::Shell));
-        app.handle(Event::Created {
-            project: repository.common_dir,
-            source: repository.root,
-            result: Err("already exists".into()),
-            preparation_error: None,
-            agent,
-            split,
-        })
-        .unwrap();
-        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input == "taken"));
-        assert!(app.pending_creations.is_empty());
     }
 
     #[test]
@@ -12466,11 +12213,12 @@ mod tests {
         moved.id = "other-moved".into();
         moved.path = PathBuf::from("/interaction-fixture/other-moved");
 
-        // Two unopened checkouts on the branch are ambiguous, so nothing is guessed.
+        // Two unopened checkouts on the branch are ambiguous, so nothing is guessed. The
+        // sidebar lists both, which alone is worth a redraw.
         let mut twin = moved.clone();
         twin.id = "other-twin".into();
         assert!(
-            !app.handle(metadata(vec![main.clone(), moved.clone(), twin]))
+            app.handle(metadata(vec![main.clone(), moved.clone(), twin]))
                 .unwrap()
         );
         assert_eq!(app.project.workspaces[1].tree.id, "other");
@@ -12575,6 +12323,47 @@ mod tests {
         } else {
             crossterm::event::Event::FocusLost
         })
+    }
+
+    /// Asks Crit for a worktree on `branch`, up to its creation being queued.
+    fn ask_for_branch(app: &mut App, queued: &mpsc::Receiver<Job>, branch: &str) {
+        app.open_intent().unwrap();
+        queued.recv().unwrap();
+        let Some(Modal::Intent(dialog)) = &mut app.modal else {
+            panic!("expected interpreter dialog");
+        };
+        dialog.input = format!("Create branch {branch}");
+        dialog.loading = false;
+        dialog.pending = true;
+        Arc::make_mut(&mut dialog.conversation).push(serde_json::json!({
+            "role": "user", "content": dialog.input,
+        }));
+        let request = dialog.request;
+        app.handle(Event::IntentResolved {
+            request,
+            result: Ok(Plan::CreateWorktree {
+                branch: branch.into(),
+                base: None,
+                agent: None,
+            }),
+        })
+        .unwrap();
+        assert!(app.modal.is_none());
+        assert!(
+            matches!(queued.recv().unwrap(), Job::Create { branch: queued, .. } if queued == branch)
+        );
+    }
+
+    /// Git's answer to the inspection that the review of a checkout queued.
+    pub(super) fn inspected(app: &mut App, jobs: &mpsc::Receiver<Job>, loss: worktree::Loss) {
+        let Job::Inspect { tree, .. } = jobs.try_recv().unwrap() else {
+            panic!("expected an inspection")
+        };
+        app.handle(Event::Inspected {
+            tree: tree.id,
+            result: Ok(loss),
+        })
+        .unwrap();
     }
 
     /// A live pane running `/bin/sleep`.
@@ -12761,39 +12550,6 @@ mod tests {
     }
 
     #[test]
-    fn split_menu_wraps_between_new_worktree_and_terminal() {
-        let (mut app, queued, _events) = interaction_app();
-        for layout in [LayoutMode::Vertical, LayoutMode::Horizontal] {
-            app.split(layout).unwrap();
-            for (code, expected) in [
-                (KeyCode::Up, 1),
-                (KeyCode::Up, 0),
-                (KeyCode::Down, 1),
-                (KeyCode::Down, 0),
-                (KeyCode::BackTab, 1),
-                (KeyCode::Tab, 0),
-                (KeyCode::End, 1),
-                (KeyCode::Home, 0),
-            ] {
-                app.modal_key(KeyEvent::new(code, KeyModifiers::NONE))
-                    .unwrap();
-                assert!(
-                    matches!(&app.modal, Some(Modal::Split { selected, .. }) if *selected == expected)
-                );
-            }
-            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-            assert!(
-                matches!(&app.modal, Some(Modal::NewWorktree { input, split: Some(pending), .. })
-                    if input.is_empty() && *pending == layout)
-            );
-            assert!(queued.try_recv().is_err());
-        }
-    }
-
-    #[test]
     fn split_terminal_opens_a_shell_beside_the_focused_agent() {
         let directory = tempfile::tempdir().unwrap();
         let (mut app, _queued, _events) = interaction_app();
@@ -12803,13 +12559,9 @@ mod tests {
         agent.kind = "omp".into();
         app.project.workspaces[0].sessions.push(agent);
         app.next_session = 2;
-        app.modal = Some(Modal::Split {
-            layout: LayoutMode::Vertical,
-            selected: 1,
-            pointer: NewTabPointer::default(),
-        });
-        app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
+        // In a Git project too, the command splits at once: nothing asks about a worktree.
+        app.run_command(IntentCommand::SplitVertical).unwrap();
+        assert!(app.modal.is_none());
         let sessions = &app.project.workspaces[0].sessions;
         assert_eq!(sessions.len(), 2);
         assert_eq!(
@@ -12993,7 +12745,7 @@ mod tests {
         let repository = app.project.repository.take();
         let selected = COMMANDS
             .iter()
-            .position(|(_, command)| *command == IntentCommand::NewWorktree)
+            .position(|(_, command)| *command == IntentCommand::OpenWorktree)
             .unwrap();
         app.modal = Some(Modal::Commands(CommandPalette {
             selected,
@@ -13010,28 +12762,21 @@ mod tests {
                 base: PathBuf::new(),
             })
             .unwrap();
-        app.modal = Some(Modal::NewWorktree {
-            pending_paste: None,
-            request: app.new_request(),
-            input: "typed-branch".into(),
-            split: Some(LayoutMode::Vertical),
-            repository: app.focused_repository().unwrap(),
-        });
-        app.modal_key(enter).unwrap();
-        assert!(matches!(&app.modal, Some(Modal::ChooseAgent {
-            target: AgentTarget::NewWorktree { branch, split: Some(LayoutMode::Vertical), .. }, ..
-        }) if branch == "typed-branch"));
+        // The choice of a program stays for another try while the queue is busy.
+        let folder = Path::new("/typed/folder");
+        let chosen = |app: &App| {
+            matches!(&app.modal, Some(Modal::ChooseAgent {
+                target: AgentTarget::OpenProject { path }, ..
+            }) if path == folder)
+        };
+        let path = folder.to_owned();
+        app.choose_agent(AgentTarget::OpenProject { path }).unwrap();
+        assert!(chosen(&app));
         assert!(app.modal_key(enter).is_err());
-        assert!(matches!(&app.modal, Some(Modal::ChooseAgent {
-            target: AgentTarget::NewWorktree { branch, .. }, ..
-        }) if branch == "typed-branch"));
-        assert!(app.pending_creations.is_empty());
+        assert!(chosen(&app));
         queued.recv().unwrap();
         app.modal_key(enter).unwrap();
-        assert!(
-            matches!(queued.recv().unwrap(), Job::Create { branch, .. } if branch == "typed-branch")
-        );
-        assert!(app.modal.is_none());
+        assert!(matches!(queued.recv().unwrap(), Job::OpenProject { path, .. } if path == folder));
         app.jobs
             .try_send(Job::Projects {
                 request: 0,
@@ -13053,49 +12798,29 @@ mod tests {
     }
 
     #[test]
-    fn failed_creation_restores_branch_and_split_without_overwriting_new_dialogs() {
+    fn failed_creation_restores_the_request_without_overwriting_new_dialogs() {
         let (mut app, queued, _events) = interaction_app();
-        let submit = |app: &mut App| {
-            app.modal = Some(Modal::NewWorktree {
-                pending_paste: None,
-                request: app.new_request(),
-                input: "existing-branch".into(),
-                split: Some(LayoutMode::Horizontal),
-                repository: app.focused_repository().unwrap(),
-            });
-            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-            app.modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-        };
         let failed = || Event::Created {
             project: PathBuf::from("/interaction-fixture/.git"),
             source: PathBuf::from("/interaction-fixture/main"),
             preparation_error: None,
             result: Err("branch already checked out".into()),
             agent: None,
-            split: Some(LayoutMode::Horizontal),
         };
-        submit(&mut app);
-        queued.recv().unwrap();
+        ask_for_branch(&mut app, &queued, "existing-branch");
         app.handle(failed()).unwrap();
         assert!(app.pending_creations.is_empty());
         assert!(
-            matches!(&app.modal, Some(Modal::NewWorktree { input, split: Some(LayoutMode::Horizontal), .. }) if input == "existing-branch")
+            matches!(&app.modal, Some(Modal::Intent(dialog)) if dialog.input == "Create branch existing-branch")
         );
-        app.modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
-            .unwrap();
-        assert!(
-            matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input == "existing-branc")
-        );
-        submit(&mut app);
-        queued.recv().unwrap();
+        app.modal = None;
+        ask_for_branch(&mut app, &queued, "existing-branch");
         app.modal = Some(Modal::Confirm(Confirm::Quit(Default::default())));
         app.handle(failed()).unwrap();
         assert!(matches!(app.modal, Some(Modal::Confirm(Confirm::Quit(_)))));
         assert!(app.pending_creations.is_empty());
-        submit(&mut app);
-        queued.recv().unwrap();
+        app.modal = None;
+        ask_for_branch(&mut app, &queued, "existing-branch");
         app.project.active = 1;
         app.handle(failed()).unwrap();
         assert!(
@@ -13116,7 +12841,6 @@ mod tests {
             preparation_error: None,
             result: Ok(tree),
             agent: None,
-            split: Some(LayoutMode::Vertical),
         })
         .unwrap();
         assert_eq!(app.focused().tree.id, "main");
@@ -13179,12 +12903,10 @@ mod tests {
             app.modal.is_none(),
             "hidden shortcuts must not open invisible dialogs"
         );
-        app.modal = Some(Modal::NewWorktree {
-            pending_paste: None,
+        app.modal = Some(Modal::Rename {
+            target: 1,
             request: app.new_request(),
             input: "kept".into(),
-            split: None,
-            repository: app.focused_repository().unwrap(),
         });
         app.handle(input(KeyCode::Char('x'))).unwrap();
         app.handle(Event::Input(crossterm::event::Event::Paste(
@@ -13192,7 +12914,7 @@ mod tests {
         )))
         .unwrap();
         app.handle(input(KeyCode::Enter)).unwrap();
-        assert!(matches!(&app.modal, Some(Modal::NewWorktree { input, .. }) if input == "kept"));
+        assert!(matches!(&app.modal, Some(Modal::Rename { input, .. }) if input == "kept"));
         assert!(queued.try_recv().is_err());
         app.handle(input(KeyCode::F(12))).unwrap();
         assert!(app.native_keys);
@@ -13208,36 +12930,13 @@ mod tests {
     #[test]
     fn failed_interpreted_creation_restores_editable_request_and_error() {
         let (mut app, queued, _events) = interaction_app();
-        app.open_intent().unwrap();
-        queued.recv().unwrap();
-        let Some(Modal::Intent(dialog)) = &mut app.modal else {
-            panic!("expected interpreter dialog");
-        };
-        dialog.input = "Create branch taken".into();
-        dialog.loading = false;
-        dialog.pending = true;
-        Arc::make_mut(&mut dialog.conversation).push(serde_json::json!({
-            "role": "user", "content": dialog.input,
-        }));
-        let request = dialog.request;
-        app.handle(Event::IntentResolved {
-            request,
-            result: Ok(Plan::CreateWorktree {
-                branch: "taken".into(),
-                base: None,
-                agent: None,
-            }),
-        })
-        .unwrap();
-        assert!(app.modal.is_none());
-        assert!(matches!(queued.recv().unwrap(), Job::Create { branch, .. } if branch == "taken"));
+        ask_for_branch(&mut app, &queued, "taken");
         app.handle(Event::Created {
             project: PathBuf::from("/interaction-fixture/.git"),
             source: PathBuf::from("/interaction-fixture/main"),
             preparation_error: None,
             result: Err("branch is already checked out".into()),
             agent: None,
-            split: None,
         })
         .unwrap();
         let Some(Modal::Intent(dialog)) = &app.modal else {
@@ -13369,6 +13068,7 @@ mod tests {
         jobs.send(Job::Remove {
             repository,
             tree: tree.clone(),
+            discard: false,
         })
         .unwrap();
         let Event::Removed {
@@ -13944,7 +13644,6 @@ mod tests {
         };
         for command in [
             IntentCommand::OpenWorktree,
-            IntentCommand::NewWorktree,
             IntentCommand::RequestCheck,
             IntentCommand::ReleaseCheck,
             IntentCommand::RebuildCheck,

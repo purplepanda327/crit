@@ -1,5 +1,5 @@
 use crate::{
-    app::{CheckOperation, IntentTarget, LayoutMode, Project},
+    app::{CheckOperation, IntentTarget, Project},
     checks::View,
     integration::AgentUpdate,
     intent::{Agent, Plan},
@@ -94,7 +94,6 @@ pub enum Event {
         source: PathBuf,
         preparation_error: Option<String>,
         agent: Option<Agent>,
-        split: Option<LayoutMode>,
         result: Result<Worktree, String>,
     },
     Worktrees {
@@ -107,6 +106,11 @@ pub enum Event {
     /// successfully, keyed by its common directory. Unchanged repositories and failures leave the
     /// last known metadata intact.
     Metadata(Vec<(PathBuf, Vec<Worktree>)>),
+    /// What removing the checkout `tree` would lose, for the dialog that asks before it does.
+    Inspected {
+        tree: String,
+        result: Result<crate::worktree::Loss, String>,
+    },
     Removed {
         tree: String,
         result: Result<(), String>,

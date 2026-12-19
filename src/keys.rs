@@ -37,9 +37,15 @@ A single pane fills the terminal below the tabs. Split panes show their names.
 The ⋯ menu opens commands, and + opens a new tab.
 The sidebar lists every open chat by device and project in place of the tabs. » at the top
 left shows it and « hides it, in windows at least 80 columns wide. Click a chat
-to open it, + beside a project to start a worktree (a session in a plain folder), and “by
+to open it, + beside a project to start a session there, and “by
 project” to group by what needs you instead. “◆ 1 needs you” opens the next chat waiting
 for an answer. A waiting chat shows what it asks when its program reports that.
+Below a project's chats are its checkouts that have no tab: click one to open it. 🗑 at the
+end of a linked worktree's row removes that checkout once you confirm, and first tells what
+uncommitted files or commits on no branch would go with it. The branch is kept.
+A worktree whose folder is gone is forgotten by itself when nothing is lost with it.
+One that holds a commit on no branch, is locked, or has a tab open stays, as “missing”.
+Crit has no form that makes a worktree: ask your agent for one, or ask Crit with F1.
 Drag the sidebar's edge to resize it.
 When a shell or agent ends, or Ctrl+Shift+W closes a pane, only that instance ends:
 a split's other pane goes full width, and the last tab closes Crit.
@@ -55,9 +61,7 @@ non-main worktree with no active or blocked check runtime using it; the branch s
 Ordinary folders stay.
 Deletion shows progress or a persistent refusal; Enter goes back and Esc dismisses.
 Branch labels follow external Git switches and renames without restarting sessions.
-Use Split in the command palette to open a worktree beside a Git checkout.
-New worktree asks for a branch name.
-Split terminal opens a shell in the same folder, including outside Git, whatever
+A split opens a shell in the same folder, including outside Git, whatever
 the focused pane runs. No branch or checkout is created. Closing a split session
 leaves its peer at full width.
 F2 lists all reported jobs. Left/Right filters by device. Up/Down selects a job.

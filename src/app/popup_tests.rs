@@ -1,4 +1,7 @@
-use super::{tests::interaction_app, *};
+use super::{
+    tests::{inspected, interaction_app},
+    *,
+};
 use ratatui::{Terminal, backend::TestBackend};
 
 mod outlines;
@@ -111,6 +114,11 @@ fn compact_cleanup_reviews_the_clicked_row_and_rejects_footer_click_through() {
     assert!(matches!(&app.modal, Some(Modal::Cleanup(dialog))
             if dialog.step == CleanupStep::Confirm && dialog.tree().unwrap().id == "branch-5"));
 
+    // Until Git has told what the removal would lose, there is nothing to confirm.
+    draw(&mut app, &mut terminal);
+    locate(&terminal, "Checking for changes");
+    assert!(matches!(&app.modal, Some(Modal::Cleanup(dialog)) if dialog.hits_accept().is_empty()));
+    inspected(&mut app, &jobs, worktree::Loss::default());
     draw(&mut app, &mut terminal);
     locate(&terminal, "Deletes ignored files");
     locate(&terminal, "Git branch is kept");
@@ -122,6 +130,7 @@ fn compact_cleanup_reviews_the_clicked_row_and_rejects_footer_click_through() {
     draw(&mut app, &mut terminal);
     let enter = locate(&terminal, "Enter  Esc back");
     press(&mut app, enter);
+    inspected(&mut app, &jobs, worktree::Loss::default());
     draw(&mut app, &mut terminal);
     let yes = locate(&terminal, "y confirm");
     assert_eq!(enter.1, yes.1);

@@ -14,6 +14,11 @@ pub(crate) struct Cleanup {
     pub trees: Vec<Worktree>,
     pub selected: usize,
     pub step: CleanupStep,
+    /// Opened on one checkout, as the sidebar's 🗑 does: there is no list to go back to, and
+    /// the dialog closes with that checkout's removal.
+    pub direct: bool,
+    /// What removing the checkout under review would lose, once Git has told.
+    pub loss: Option<std::result::Result<worktree::Loss, String>>,
     hits: Cell<CleanupHits>,
     review_click: Option<(u16, u16, Instant)>,
 }
@@ -27,26 +32,42 @@ struct CleanupHits {
 }
 
 impl Cleanup {
+    /// The linked checkouts of `project`, starting at the one of its tab `workspace`.
     pub(super) fn new(project: &Project, workspace: usize) -> Self {
-        let trees: Vec<_> = project
-            .trees
-            .iter()
-            .filter(|tree| !tree.is_main && !tree.bare)
-            .cloned()
-            .collect();
-        let selected = trees
-            .iter()
-            .position(|tree| tree.id == project.workspaces[workspace].tree.id)
-            .unwrap_or(0);
+        let mut dialog = Self::listing(project);
+        let open = project.workspaces.get(workspace);
+        let selected = open.and_then(|tab| dialog.position(&tab.tree.id));
+        dialog.selected = selected.unwrap_or(0);
+        dialog
+    }
+
+    /// The dialog for one linked checkout of `project`, or `None` if `tree` is not one.
+    fn for_tree(project: &Project, tree: &str) -> Option<Self> {
+        let mut dialog = Self::listing(project);
+        dialog.selected = dialog.position(tree)?;
+        dialog.direct = true;
+        Some(dialog)
+    }
+
+    fn listing(project: &Project) -> Self {
         Self {
             project: project.order,
             name: project.name.clone(),
-            trees,
-            selected,
+            trees: (project.trees.iter())
+                .filter(|tree| !tree.is_main && !tree.bare)
+                .cloned()
+                .collect(),
+            selected: 0,
             step: CleanupStep::Browse,
+            direct: false,
+            loss: None,
             hits: Cell::default(),
             review_click: None,
         }
+    }
+
+    fn position(&self, tree: &str) -> Option<usize> {
+        self.trees.iter().position(|listed| listed.id == tree)
     }
 
     pub fn tree(&self) -> Option<&Worktree> {
@@ -73,9 +94,40 @@ impl Cleanup {
         self.hits.set(CleanupHits::default());
     }
 
+    /// Where a click confirms, in the last frame.
+    #[cfg(test)]
+    pub(super) fn hits_accept(&self) -> Rect {
+        self.hits.get().footer.accept
+    }
+
     fn set_step(&mut self, step: CleanupStep) {
         self.step = step;
         self.clear_hits();
+    }
+
+    /// Leaves the review of a checkout: for the list, or for good where the dialog has none.
+    /// Returns whether the dialog stays open.
+    fn leave_review(&mut self) -> bool {
+        if !self.direct {
+            self.set_step(CleanupStep::Browse);
+        }
+        !self.direct
+    }
+
+    /// Takes Git's report on the checkout under review; returns whether it was awaited.
+    pub(super) fn inspected(
+        &mut self,
+        tree: &str,
+        result: std::result::Result<worktree::Loss, String>,
+    ) -> bool {
+        let awaited = self.step == CleanupStep::Confirm
+            && self.loss.is_none()
+            && self.tree().is_some_and(|picked| picked.id == tree);
+        if awaited {
+            self.loss = Some(result);
+            self.clear_hits();
+        }
+        awaited
     }
 
     /// The rendered dialog owns all pointer events, including its confirmation footer.
@@ -205,8 +257,15 @@ impl App {
             !self.pending_removals.contains_key(&tree.id),
             "This worktree is already being removed."
         );
+        // The checkout's own tab closes with it. A list of checkouts ends no chat.
+        let own: usize = project
+            .workspaces
+            .iter()
+            .filter(|tab| dialog.direct && tab.tree.id == tree.id)
+            .map(|tab| tab.sessions.len())
+            .sum();
         anyhow::ensure!(
-            self.cleanup_sessions(tree) == 0,
+            self.cleanup_sessions(tree) == own,
             "This checkout has open panes. Close its open tabs before removing it."
         );
         let repository = project
@@ -223,11 +282,7 @@ impl App {
             return true;
         }
         if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') {
-            if dialog.step == CleanupStep::Confirm {
-                dialog.set_step(CleanupStep::Browse);
-                return true;
-            }
-            return false;
+            return dialog.step == CleanupStep::Confirm && dialog.leave_review();
         }
         let review = match dialog.step {
             CleanupStep::Browse => {
@@ -249,52 +304,103 @@ impl App {
             CleanupStep::Confirm
                 if matches!(key.code, KeyCode::Char('n' | 'N') | KeyCode::Enter) =>
             {
-                dialog.set_step(CleanupStep::Browse);
-                return true;
+                return dialog.leave_review();
             }
+            // Nothing is deleted before its loss is known and shown.
             CleanupStep::Confirm
                 if key.kind == KeyEventKind::Press
-                    && matches!(key.code, KeyCode::Char('y' | 'Y')) =>
+                    && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                    && matches!(dialog.loss, Some(Ok(_))) =>
             {
                 false
             }
             _ => return true,
         };
+        if review {
+            self.review_cleanup(dialog)
+        } else {
+            self.confirm_cleanup(dialog)
+        }
+    }
+
+    /// Opens the removal dialog on one linked checkout, as the sidebar's 🗑 does.
+    pub(super) fn trash_checkout(&mut self, project: u64, tree: &str) {
+        let Some(slot) = self.project_slot(project) else {
+            return;
+        };
+        let Some(mut dialog) = Cleanup::for_tree(self.project_at(slot), tree) else {
+            return;
+        };
+        if self.review_cleanup(&mut dialog) {
+            self.modal = Some(Modal::Cleanup(dialog));
+        }
+    }
+
+    /// Shows the selected checkout for confirmation and asks Git what its removal would lose.
+    /// Returns whether the dialog stays open.
+    fn review_cleanup(&mut self, dialog: &mut Cleanup) -> bool {
         let Some(picked) = dialog.tree() else {
             return true;
         };
-        let target = self.cleanup_target(dialog, picked);
-        match target {
+        let inspection = self
+            .cleanup_target(dialog, picked)
+            .and_then(|(repository, tree)| {
+                let job = Job::Inspect {
+                    repository,
+                    tree: tree.clone(),
+                };
+                self.jobs.try_send(job).context("command queue is busy")?;
+                Ok(tree)
+            });
+        match inspection {
+            Ok(tree) => {
+                dialog.trees[dialog.selected] = tree;
+                dialog.loss = None;
+                dialog.set_step(CleanupStep::Confirm);
+                true
+            }
             Err(error) => {
                 self.show_error(format!("{error:#}"));
-                dialog.set_step(CleanupStep::Browse);
+                dialog.leave_review()
             }
-            Ok((_, target)) if review => {
-                dialog.trees[dialog.selected] = target;
-                dialog.set_step(CleanupStep::Confirm);
-            }
-            Ok((_, target)) if !target.matches_removal(picked) => {
-                dialog.trees[dialog.selected] = target;
-                dialog.set_step(CleanupStep::Browse);
-                self.show_error(
-                    "The checkout changed. Review its current branch before removing it.",
-                );
-            }
-            Ok((repository, tree)) => match self.queue_removal(repository, tree) {
-                Ok(()) => dialog.set_step(CleanupStep::Removing),
-                Err(error) => {
-                    dialog.set_step(CleanupStep::Browse);
-                    self.show_error(format!("{error:#}"));
-                }
-            },
         }
-        true
     }
 
+    /// Removes the checkout that was confirmed, with the loss the dialog showed. Returns
+    /// whether the dialog stays open.
+    fn confirm_cleanup(&mut self, dialog: &mut Cleanup) -> bool {
+        let (Some(picked), Some(Ok(loss))) = (dialog.tree(), &dialog.loss) else {
+            return true;
+        };
+        let discard = !loss.is_none();
+        let queued = match self.cleanup_target(dialog, picked) {
+            Ok((_, tree)) if !tree.matches_removal(picked) => {
+                dialog.trees[dialog.selected] = tree;
+                Err(anyhow::anyhow!(
+                    "The checkout changed. Review its current branch before removing it."
+                ))
+            }
+            Ok((repository, tree)) => self.queue_removal(repository, tree, discard),
+            Err(error) => Err(error),
+        };
+        match queued {
+            Ok(()) => {
+                dialog.set_step(CleanupStep::Removing);
+                true
+            }
+            Err(error) => {
+                self.show_error(format!("{error:#}"));
+                dialog.leave_review()
+            }
+        }
+    }
+
+    /// Starts removing a checkout. `discard` also deletes what `worktree::loss` reports.
     pub(super) fn queue_removal(
         &mut self,
         repository: worktree::Repository,
         tree: Worktree,
+        discard: bool,
     ) -> Result<()> {
         let id = tree.id.clone();
         let path = tree.path.clone();
@@ -306,7 +412,11 @@ impl App {
             "This worktree is already being removed."
         );
         self.jobs
-            .try_send(Job::Remove { repository, tree })
+            .try_send(Job::Remove {
+                repository,
+                tree,
+                discard,
+            })
             .context("command queue is busy")?;
         self.pending_removals.insert(id.clone(), path);
         for tab in self.all_workspaces_mut().filter(|w| w.tree.id == id) {
@@ -336,6 +446,11 @@ impl App {
             return false;
         };
         let selected = dialog.tree().is_some_and(|picked| picked.id == tree);
+        if selected && dialog.direct {
+            // A refusal is shown as an error. The next 🗑 inspects the checkout again.
+            self.modal = None;
+            return true;
+        }
         if selected {
             dialog.set_step(CleanupStep::Browse);
         }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::tests::{interaction_app, sleeping_session};
+use crate::app::tests::{inspected, interaction_app, sleeping_session};
 use crate::link::PeerView;
 use crate::program_status::{Detail, State, Summary};
 use ratatui::{
@@ -13,7 +13,7 @@ struct Window {
     app: App,
     screen: Screen<TestBackend>,
     clock: Duration,
-    _jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     _events: mpsc::Receiver<Event>,
     _folder: tempfile::TempDir,
 }
@@ -83,7 +83,7 @@ impl Window {
             app,
             screen,
             clock: Duration::from_secs(60),
-            _jobs: jobs,
+            jobs,
             _events: events,
             _folder: folder,
         };
@@ -329,8 +329,16 @@ fn plus_starts_work_in_that_project() {
     let [git, folder] = plus[..] else {
         panic!("expected one + for each project")
     };
+    // In a Git project too it starts a session where the project is open. A worktree is made
+    // only on request, by an agent or by Ask Crit.
     window.press(git);
-    assert!(matches!(window.app.modal, Some(Modal::NewWorktree { .. })));
+    assert!(matches!(
+        window.app.modal,
+        Some(Modal::ChooseAgent {
+            target: AgentTarget::Session { .. },
+            ..
+        })
+    ));
     // A dialog owns the pointer.
     window.press(folder);
     assert_eq!(window.focused(), Some(1));
@@ -1511,4 +1519,243 @@ fn any_moment_of_a_motion_stays_within_the_sidebar() {
         assert_eq!(window.app.sidebar.scroll, scroll);
         assert!(window.cells() == moved);
     }
+}
+
+impl Window {
+    /// Has Git list the open checkouts of the fixture's project and three that have no tab:
+    /// one on a branch, one detached, and one whose directory is gone.
+    fn list_checkouts(&mut self) {
+        let other = self.app.project.workspaces[1].tree.clone();
+        let spare = |id: &str, branch: &str, prunable| Worktree {
+            id: id.into(),
+            path: other.path.with_file_name(id),
+            branch: branch.into(),
+            head: "1".repeat(40),
+            prunable,
+            ..other.clone()
+        };
+        let open = self.app.project.workspaces.iter();
+        let mut trees: Vec<_> = open.map(|work| work.tree.clone()).collect();
+        trees.extend([
+            spare("spare", "spare", false),
+            spare("wb1", "", false),
+            spare("gone", "gone", true),
+        ]);
+        self.app.project.trees = trees;
+        self.draw();
+    }
+
+    /// Where the 🗑 of each row is, with the checkout it removes.
+    fn trashes(&self) -> Vec<(String, (u16, u16))> {
+        let hits = self.app.sidebar.hits.iter();
+        hits.filter_map(|(area, target)| match target {
+            Target::Trash { tree, .. } => Some((tree.clone(), (area.x + 1, area.y))),
+            _ => None,
+        })
+        .collect()
+    }
+
+    fn trash(&mut self, tree: &str) {
+        let trashes = self.trashes();
+        let (_, at) = trashes.iter().find(|(id, _)| id == tree).unwrap();
+        self.press(*at);
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.app
+            .modal_key(KeyEvent::new(code, KeyModifiers::NONE))
+            .unwrap();
+        self.draw();
+    }
+
+    fn screen(&self) -> String {
+        let height = self.screen.size().unwrap().height;
+        (0..height).map(|y| self.row(y) + "\n").collect()
+    }
+}
+
+#[test]
+fn every_checkout_is_listed_and_a_linked_one_ends_in_a_trash() {
+    // Its cell stays under the `+` only while the glyph takes one column.
+    assert_eq!("🗑".width(), 1);
+    let mut window = Window::new(120, 30);
+    assert!(window.trashes().is_empty(), "Git lists no checkout yet");
+    window.list_checkouts();
+    assert_eq!(
+        &window.list()[..8],
+        [
+            " fixture                 +",
+            "▎~ main  claude        ···",
+            " ◆ other  needs approval 🗑",
+            "   spare                 🗑",
+            "   wb1  detached         🗑",
+            "   gone  missing         🗑",
+            "",
+            " notes                   +",
+        ]
+    );
+    // A repository keeps its main checkout, and a plain folder has none to remove.
+    let trees: Vec<_> = window.trashes().into_iter().map(|(tree, _)| tree).collect();
+    assert_eq!(trees, ["other", "spare", "wb1", "gone"]);
+
+    // The rest of a row opens the checkout, if it is still there.
+    window.click("spare");
+    assert!(matches!(
+        &window.app.modal,
+        Some(Modal::ChooseAgent { target: AgentTarget::Checkout { tree, .. }, .. })
+            if tree.id == "spare"
+    ));
+    window.app.modal = None;
+    window.click("gone");
+    assert!(window.app.modal.is_none());
+    let alert = window.app.alert.take().unwrap();
+    assert!(alert.text.contains("missing"), "{}", alert.text);
+
+    // The order by activity is of chats alone.
+    window.click("by project");
+    let list = window.list().join("\n");
+    assert!(window.trashes().is_empty(), "{list}");
+    assert!(!list.contains("spare") && !list.contains('🗑'), "{list}");
+    window.click("by activity");
+    assert_eq!(window.trashes().len(), 4);
+
+    // In pane-key mode a dialog would not get the keyboard, and each of these takes one.
+    window.app.native_keys = true;
+    window.draw();
+    assert!(window.trashes().is_empty() && window.line("spare").is_none());
+}
+
+#[test]
+fn a_trash_asks_first_and_names_the_work_that_would_be_lost() {
+    let mut window = Window::new(120, 30);
+    window.list_checkouts();
+    let reviewing = |window: &Window, tree: &str| {
+        matches!(&window.app.modal, Some(Modal::Cleanup(dialog))
+            if dialog.direct
+                && dialog.step == CleanupStep::Confirm
+                && dialog.tree().unwrap().id == tree)
+    };
+    let shows = |window: &Window, texts: &[&str]| {
+        let screen = window.screen();
+        for text in texts {
+            assert!(
+                screen.contains(text),
+                "{text:?} is not on screen:\n{screen}"
+            );
+        }
+    };
+    let removed = |window: &mut Window, tree: &str, result| {
+        let tree = tree.into();
+        let scratch = None;
+        let event = Event::Removed {
+            tree,
+            result,
+            scratch,
+        };
+        window.app.handle(event).unwrap();
+        window.draw();
+    };
+
+    // Uncommitted work. Until Git has told of it there is nothing to confirm.
+    window.trash("spare");
+    assert!(reviewing(&window, "spare"));
+    shows(&window, &["Delete checkout?", "Checking for changes"]);
+    window.key(KeyCode::Char('y'));
+    assert!(reviewing(&window, "spare"));
+    let dirty = worktree::Loss {
+        files: 2,
+        commits: 0,
+    };
+    inspected(&mut window.app, &window.jobs, dirty);
+    window.draw();
+    let warned = [
+        "Deletes 2 uncommitted files",
+        "Git branch is kept",
+        "y delete anyway",
+    ];
+    shows(&window, &warned);
+    // Backing out keeps everything, and there is no list of checkouts to go back to.
+    window.key(KeyCode::Enter);
+    assert!(window.app.modal.is_none() && window.jobs.try_recv().is_err());
+    window.trash("spare");
+    inspected(&mut window.app, &window.jobs, dirty);
+    window.key(KeyCode::Char('y'));
+    assert!(matches!(
+        window.jobs.try_recv(),
+        Ok(Job::Remove { tree, discard: true, .. }) if tree.id == "spare"
+    ));
+    assert!(window.line("spare  removing").is_some());
+    assert!(!window.trashes().iter().any(|(tree, _)| tree == "spare"));
+    removed(&mut window, "spare", Ok(()));
+    assert!(window.app.modal.is_none() && window.line("spare").is_none());
+
+    // Commits that only a detached checkout holds.
+    window.trash("wb1");
+    let unheld = worktree::Loss {
+        files: 0,
+        commits: 3,
+    };
+    inspected(&mut window.app, &window.jobs, unheld);
+    window.draw();
+    shows(
+        &window,
+        &["Drops 3 commits that no branch holds", "y delete anyway"],
+    );
+    assert!(!window.screen().contains("Detached commit kept"));
+    window.key(KeyCode::Esc);
+    assert!(window.app.modal.is_none());
+
+    // A directory that is gone has nothing in it to lose.
+    window.trash("gone");
+    inspected(&mut window.app, &window.jobs, worktree::Loss::default());
+    window.draw();
+    shows(
+        &window,
+        &[
+            "Remove Git registration?",
+            "Directory is missing",
+            "y confirm",
+        ],
+    );
+    window.key(KeyCode::Esc);
+
+    // A refusal says why, and so does a checkout that cannot be removed at all.
+    window.trash("wb1");
+    inspected(&mut window.app, &window.jobs, worktree::Loss::default());
+    window.key(KeyCode::Char('y'));
+    assert!(matches!(
+        window.jobs.try_recv(),
+        Ok(Job::Remove { discard: false, .. })
+    ));
+    removed(
+        &mut window,
+        "wb1",
+        Err("refusing to remove dirty worktree".into()),
+    );
+    assert!(window.app.modal.is_none() && window.line("wb1").is_some());
+    assert!(window.app.alert.take().unwrap().text.contains("dirty"));
+    let trees = &mut window.app.project.trees;
+    trees
+        .iter_mut()
+        .find(|tree| tree.id == "wb1")
+        .unwrap()
+        .locked = true;
+    window.draw();
+    window.trash("wb1");
+    assert!(window.app.modal.is_none() && window.jobs.try_recv().is_err());
+    assert!(window.app.alert.take().unwrap().text.contains("locked"));
+
+    // The checkout of an open tab: its chat ends with it.
+    window.trash("other");
+    inspected(&mut window.app, &window.jobs, worktree::Loss::default());
+    window.draw();
+    shows(&window, &["Ends 1 open pane", "y confirm"]);
+    window.key(KeyCode::Char('y'));
+    assert!(matches!(
+        window.jobs.try_recv(),
+        Ok(Job::Remove { tree, discard: false, .. }) if tree.id == "other"
+    ));
+    removed(&mut window, "other", Ok(()));
+    assert!(window.app.modal.is_none() && window.line("other").is_none());
+    assert_eq!(window.app.project.workspaces.len(), 1);
 }

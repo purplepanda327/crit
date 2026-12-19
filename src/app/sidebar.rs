@@ -6,6 +6,7 @@ use crate::link::{DeviceId, JobState};
 use crate::ui::TabIndicator;
 use crossterm::event::MouseEvent;
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A narrower window keeps its tab row instead.
@@ -27,6 +28,16 @@ pub(crate) enum Target {
     Session(u64),
     /// A workspace without a session, by `Workspace::instance`.
     Workspace(u64),
+    /// A checkout without a tab, by its `Project::order` and its `Worktree::id`.
+    Tree {
+        project: u64,
+        tree: String,
+    },
+    /// Remove the linked checkout that a row stands for, after its dialog has asked.
+    Trash {
+        project: u64,
+        tree: String,
+    },
     Job(ChatId),
     /// Start something in the project with this `Project::order`.
     New(u64),
@@ -133,6 +144,8 @@ pub(crate) struct Row<'a> {
     pub status: Option<Status<'a>>,
     pub active: bool,
     pub target: Target,
+    /// What the 🗑 at the end of the row does, on the rows that have one.
+    pub trash: Option<Target>,
     pub key: u64,
 }
 
@@ -292,12 +305,71 @@ impl App {
                 .or(selected)
                 .or(first)
                 .map_or(Target::Workspace(work.instance), Target::Session),
+            trash: self.trash(project, &work.tree),
             key: key((work.instance, first)),
         })
     }
 
+    /// What the 🗑 of a row for `tree` does. Every linked checkout that Git lists has one, and
+    /// its dialog tells why one cannot go; a repository keeps its main checkout.
+    fn trash(&self, project: &Project, tree: &Worktree) -> Option<Target> {
+        let linked = project.repository.is_some()
+            && project
+                .trees
+                .iter()
+                .any(|listed| listed.id == tree.id && !listed.is_main && !listed.bare);
+        // In pane-key mode its dialog would not get the keyboard.
+        (linked && !self.native_keys && !self.pending_removals.contains_key(&tree.id)).then(|| {
+            Target::Trash {
+                project: project.order,
+                tree: tree.id.clone(),
+            }
+        })
+    }
+
+    /// A row for a checkout that has no tab, so that none stays on disk unseen.
+    fn tree_row<'a>(
+        &'a self,
+        project: &'a Project,
+        tree: &'a Worktree,
+        name: &Cow<'a, str>,
+    ) -> Row<'a> {
+        let detached = tree.branch.is_empty();
+        // Detached checkouts have no name of their own: the folder tells them apart.
+        let label = tree
+            .path
+            .file_name()
+            .filter(|_| detached)
+            .map_or(Cow::Borrowed(tree.label()), OsStr::to_string_lossy);
+        let detail = if self.pending_removals.contains_key(&tree.id) {
+            "removing"
+        } else if tree.prunable {
+            "missing"
+        } else if detached {
+            "detached"
+        } else {
+            ""
+        };
+        Row {
+            label,
+            detail: Cow::Borrowed(detail),
+            shared: detached,
+            project: name.clone(),
+            device: None,
+            status: None,
+            active: false,
+            target: Target::Tree {
+                project: project.order,
+                tree: tree.id.clone(),
+            },
+            trash: self.trash(project, tree),
+            key: key(("checkout", project.order, &tree.id)),
+        }
+    }
+
     /// Every open chat, in the order of the list, or those on the device that the tab row's
-    /// filter chose. Needs `tab_views` to be current.
+    /// filter chose. In project order, the checkouts without a tab follow each project's
+    /// chats. Needs `tab_views` to be current.
     pub(crate) fn sidebar_entries(&self, order: Order, filtered: bool) -> Vec<Entry<'_>> {
         let shown = |device| !filtered || self.chat_strip.in_scope(device);
         let mut entries = Vec::new();
@@ -354,11 +426,24 @@ impl App {
                 new: (!self.native_keys).then_some(project.order),
                 key: key(("project", project.order)),
             });
+            let mut shown = Vec::new();
             for view in self.tab_views.iter().filter(|view| view.project == slot) {
                 if let Some(row) = self.tab_row(view, &name) {
+                    shown.push(&project.workspaces[view.workspace].tree.id);
                     entries.extend(heading.take());
                     entries.push(Entry::Row(row));
                 }
+            }
+            // Opening one takes a dialog, which in pane-key mode would not get the keyboard.
+            let rest = project.trees.iter().filter(|tree| {
+                project.repository.is_some()
+                    && !self.native_keys
+                    && !tree.bare
+                    && !shown.contains(&&tree.id)
+            });
+            for tree in rest {
+                entries.extend(heading.take());
+                entries.push(Entry::Row(self.tree_row(project, tree, &name)));
             }
         }
     }
@@ -399,6 +484,7 @@ impl App {
                     device: None,
                     job: job.id.clone(),
                 }),
+                trash: None,
                 key: key(job.id.as_str()),
             }));
         }
@@ -442,6 +528,7 @@ impl App {
                 status: job_status(job.state),
                 active: viewer.is_some() && viewer == focused,
                 key: key((&job.device, job.id.as_str())),
+                trash: None,
                 target: viewer.map_or_else(
                     || {
                         Target::Job(ChatId {
@@ -464,6 +551,7 @@ impl App {
                 status: None,
                 active: Some(pane.id) == focused,
                 target: Target::Session(pane.id),
+                trash: None,
                 key: key((&host.device, host.job.as_str())),
             });
         }
@@ -607,6 +695,27 @@ impl App {
         waiting.into_iter().nth(next).map(|(_, target)| target)
     }
 
+    /// Opens a tab on a checkout that the sidebar lists without one.
+    fn open_listed_checkout(&mut self, order: u64, id: &str) -> Result<()> {
+        let Some(slot) = self.project_slot(order) else {
+            return Ok(());
+        };
+        let project = self.project_at(slot);
+        let tree = project.trees.iter().find(|tree| tree.id == id);
+        let (Some(common), Some(tree)) = (project.common_dir(), tree) else {
+            return Ok(());
+        };
+        if !tree.is_checkout() {
+            self.show_alert(
+                "Worktree",
+                "This checkout's directory is missing. Its 🗑 removes what Git still keeps of it.",
+            );
+            return Ok(());
+        }
+        let (project, tree) = (common.to_path_buf(), tree.clone());
+        self.choose_agent(AgentTarget::Checkout { project, tree })
+    }
+
     fn open_sidebar_target(&mut self, target: &Target) -> Result<()> {
         match target {
             Target::Session(id) => {
@@ -633,17 +742,15 @@ impl App {
                     self.focus_tab(slot, workspace, None)?;
                 }
             }
+            Target::Tree { project, tree } => self.open_listed_checkout(*project, tree)?,
+            Target::Trash { project, tree } => self.trash_checkout(*project, tree),
             Target::Job(chat) => self.open_chat(chat)?,
             Target::New(order) => {
                 if let Some(slot) = self.project_slot(*order) {
                     if let Some(index) = slot {
                         self.switch_project(index, None)?;
                     }
-                    self.run_command(if self.project.repository.is_some() {
-                        IntentCommand::NewWorktree
-                    } else {
-                        IntentCommand::NewSession
-                    })?;
+                    self.run_command(IntentCommand::NewSession)?;
                 }
             }
             Target::Order => self.toggle_sidebar_order(),
@@ -664,6 +771,12 @@ fn by_activity(entries: Vec<Entry<'_>>) -> Vec<Entry<'_>> {
     let mut groups: [Vec<Row<'_>>; 4] = Default::default();
     for entry in entries {
         if let Entry::Row(mut row) = entry {
+            // This order is of chats: a checkout without one has no state, and no row here
+            // stands for a checkout.
+            if matches!(row.target, Target::Tree { .. }) {
+                continue;
+            }
+            row.trash = None;
             if row.shared {
                 row.label = Cow::Owned(format!("{} {}", row.label, row.detail));
             }

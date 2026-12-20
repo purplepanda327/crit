@@ -132,7 +132,6 @@ impl Window {
                     .map(|c| match c {
                         '\u{2800}'..='\u{28ff}' => '~',
                         '◇' => '◆',
-                        '•' => '·',
                         c => c,
                     })
                     .collect();
@@ -198,7 +197,7 @@ fn every_chat_is_listed_by_device_and_project_in_place_of_the_tabs() {
         &window.list()[..8],
         [
             " fixture                 +",
-            "▎~ main  claude        ···",
+            "▎~ main  claude",
             " ◆ other    needs approval",
             "",
             " notes                   +",
@@ -248,7 +247,7 @@ fn every_chat_is_listed_by_device_and_project_in_place_of_the_tabs() {
     assert_eq!(
         &list[start + 1..start + 10],
         [
-            " ~ My named chat       ···",
+            " ~ My named chat",
             "",
             " harbor",
             " ◆ release-notes   waiting",
@@ -307,7 +306,7 @@ fn activity_order_groups_by_what_needs_you() {
             " ✓ shell  notes",
             "",
             " working",
-            "▎~ main  fixture       ···",
+            "▎~ main  fixture",
             "",
         ]
     );
@@ -599,7 +598,7 @@ fn the_device_filter_keeps_its_place_and_hides_the_other_devices() {
     assert!(window.row(0).starts_with(" « macbook ▾ "));
     let list = window.list();
     assert!(list[0].starts_with(" macbook ──"), "{list:#?}");
-    assert_eq!(list[1..4], [" harbor", " ~ docs  codex         ···", ""]);
+    assert_eq!(list[1..4], [" harbor", " ~ docs  codex", ""]);
     assert!(list[4..].iter().all(String::is_empty));
     // The title and the count still speak for every device.
     assert!(window.row(0).contains("│ fixture / main "));
@@ -642,7 +641,7 @@ fn work_chats_of_a_paired_device_are_labelled() {
         list[start + 1..start + 6],
         [
             " [Work]",
-            " ~ Chat                ···",
+            " ~ Chat",
             "",
             " harbor [Work]",
             "   docs  claude",
@@ -704,7 +703,6 @@ fn colours_follow_the_terminal_and_only_a_status_has_its_own() {
                 );
                 if cell.symbol() != " "
                     && cell.fg != Color::Reset
-                    && !["•", "·"].contains(&cell.symbol())
                     && blend(cell.fg, background, foreground).is_none()
                 {
                     status.insert(format!("{:?}", cell.fg));
@@ -750,11 +748,13 @@ fn colours_follow_the_terminal_and_only_a_status_has_its_own() {
 #[test]
 fn a_name_that_draws_wider_than_it_measures_stays_in_its_column() {
     let mut window = Window::new(120, 30);
-    for (pairs, ending) in [(8, " ···"), (17, "")] {
+    for (pairs, ending) in [(8, " 42%"), (17, "")] {
         let pane = &mut window.app.project.workspaces[0].sessions[0];
         pane.label = Some("لا".repeat(pairs));
         if ending.is_empty() {
             pane.program_status = None;
+        } else {
+            pane.program_status.as_mut().unwrap().detail.progress = Some(42);
         }
         window.app.tab_views.clear();
         window.draw();
@@ -1234,31 +1234,24 @@ fn the_highlight_glides_to_the_focused_chat_and_stays_on_it() {
 }
 
 #[test]
-fn working_dots_light_up_in_turn_and_give_way_to_a_percentage() {
+fn a_working_chat_shows_its_spinner_alone_until_it_reports_a_percentage() {
     let mut window = Window::new(120, 30);
     window.draw();
-    let y = window.line("main").unwrap() as u16 + 2;
-    let mut turns = Vec::new();
+    let line = window.line("main").unwrap();
+    let mut marks = std::collections::BTreeSet::new();
     for _ in 0..16 {
         let tick = window.frame(125).unwrap();
         assert!(tick <= Duration::from_millis(125));
+        // One mark that it works, and nothing after its name to say so again.
+        assert_eq!(window.list()[line], "▎~ main  claude");
         let buffer = window.screen.backend().buffer();
-        let light = [23, 24, 25].map(|x| {
-            assert_eq!(buffer[(x, y)].symbol(), "•");
-            blend(buffer[(x, y)].fg, [32; 3], [144, 191, 255]).unwrap()
-        });
-        turns.push((0..3).find(|&dot| light[dot] > 0.9));
+        marks.insert(buffer[(1, line as u16 + 2)].symbol().to_owned());
     }
-    turns.dedup();
-    let cycle = [Some(0), Some(1), Some(2), None];
-    let start = cycle.iter().position(|turn| *turn == turns[0]).unwrap();
-    for (at, turn) in turns.iter().enumerate() {
-        assert_eq!(*turn, cycle[(start + at) % 4], "{turns:?}");
-    }
+    assert!(marks.len() > 2, "{marks:?}");
     let pane = &mut window.app.project.workspaces[0].sessions[0];
     pane.program_status.as_mut().unwrap().detail.progress = Some(42);
     window.draw();
-    assert!(window.list()[1].ends_with(" 42%"));
+    assert_eq!(window.list()[line], "▎~ main  claude        42%");
 }
 
 #[test]
@@ -1585,7 +1578,7 @@ fn every_checkout_is_listed_and_a_linked_one_ends_in_a_trash() {
         &window.list()[..8],
         [
             " fixture                 +",
-            "▎~ main  claude        ···",
+            "▎~ main  claude",
             " ◆ other  needs approval 🗑",
             "   spare                 🗑",
             "   wb1  detached         🗑",

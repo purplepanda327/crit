@@ -61,17 +61,6 @@ fn beat(clock: Duration) -> (&'static str, Duration) {
     }
 }
 
-/// How brightly each of a working chat's dots is lit: in turn, each leaving a trail, once a
-/// second. They change with the spinner.
-fn dots(clock: Duration) -> [f32; 3] {
-    let (step, _) = phase(clock, SPINNER_STEP);
-    std::array::from_fn(|dot| match (step + 8 - 2 * dot) % 8 {
-        0 | 1 => 1.0,
-        2 | 3 => 0.65,
-        _ => 0.4,
-    })
-}
-
 /// The full reason when it fits beside the label, or one word.
 fn words(status: Status<'_>) -> (&'static str, &'static str) {
     match (status.mark, status.kind) {
@@ -467,18 +456,12 @@ fn draw_row<F: Fn(Color) -> Style>(
             put_clipped(buffer, end, area.y, &shown, room, paint.word(color));
             end -= 2;
         } else if matches!(status.mark, TabIndicator::Working) {
-            let percent = status.progress.map(|done| format!("{done}%"));
-            let width = percent.as_ref().map_or(3, |text| text.len() as u16);
-            if least == 0 || fits(width, least) {
-                end -= width;
-                if let Some(text) = percent {
-                    buffer.set_string(end, area.y, text, paint.word(color));
-                } else {
-                    for (x, light) in (end..).zip(dots(paint.clock)) {
-                        buffer.set_string(x, area.y, "•", paint.word(color));
-                        fade(buffer, Rect::new(x, area.y, 1, 1), paint.palette, light);
-                    }
-                }
+            // The spinner already says that it works. Only how far along it is adds to that.
+            if let Some(percent) = status.progress.map(|done| format!("{done}%"))
+                && (least == 0 || fits(percent.len() as u16, least))
+            {
+                end -= percent.len() as u16;
+                buffer.set_string(end, area.y, percent, paint.word(color));
                 end -= 2;
             }
         } else if paint.order == Order::Project

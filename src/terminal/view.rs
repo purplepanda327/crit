@@ -305,13 +305,23 @@ impl FittedView {
         // Other TUIs can contain independently wrapping panels, or a single
         // fixed-coordinate surface such as a picker.
         if !(codex && transcript::active_composer(screen)) {
+            if let Some(dialog) = grid::painted_dialog(screen) {
+                return Some(grid::fit(
+                    screen,
+                    height,
+                    width,
+                    offset,
+                    column,
+                    Some(dialog),
+                ));
+            }
             if (screen.alternate_screen() || screen.history_rows() == 0)
                 && let Some(view) = panels::fit(screen, height, width, offset)
             {
                 return Some(view);
             }
             if grid::is_grid(screen) {
-                return Some(grid::fit(screen, height, width, offset, column));
+                return Some(grid::fit(screen, height, width, offset, column, None));
             }
         }
         let history = screen.history_rows();
@@ -1475,6 +1485,170 @@ mod tests {
                 Some(Position::new(39, 5))
             );
         }
+    }
+
+    #[test]
+    fn a_painted_model_picker_keeps_its_header_choices_and_footer_aligned() {
+        use unicode_width::UnicodeWidthStr;
+
+        let mut parser = vt100::Parser::new(44, 210, 0);
+        parser.process(b"\x1b[?1049h\x1b[48;5;233m\x1b[2J\x1b[0m");
+        for y in 1..=44 {
+            parser.process(format!("\x1b[{y};209H\x1b[48;5;234m█\x1b[0m").as_bytes());
+        }
+        for y in 8..=34 {
+            let (color, text) = match y {
+                9 => (
+                    235,
+                    "    Search models                                    esc",
+                ),
+                12 => (237, "┃   Selected Model"),
+                13 => (235, "    Other Model"),
+                33 => (
+                    236,
+                    "    connect integration ctrl+a           favorite ctrl+f",
+                ),
+                32 | 34 => (236, ""),
+                _ => (235, ""),
+            };
+            let padding = 60 - UnicodeWidthStr::width(text);
+            parser.process(
+                format!(
+                    "\x1b[{y};76H\x1b[48;5;{color}m{text}{}\x1b[0m",
+                    " ".repeat(padding)
+                )
+                .as_bytes(),
+            );
+        }
+        parser.process(b"\x1b[9;80H");
+
+        for (height, width) in [(44, 170), (38, 88), (30, 66), (48, 230)] {
+            let fit = FittedView::new(parser.screen(), height, width, None, None, false).unwrap();
+            let (y, x) = fit.screen.cursor_position();
+            assert_eq!(fit.source(x, y), Some(Position::new(79, 8)));
+            let lines: Vec<_> = fit.screen.rows(0, width).collect();
+            let col = usize::from(x);
+            assert!(lines[usize::from(y)][col..].starts_with("Search models"));
+            assert!(lines[usize::from(y) + 3].contains("Selected Model"));
+            assert!(lines[usize::from(y) + 4][col..].starts_with("Other Model"));
+            assert!(lines[usize::from(y) + 24][col..].starts_with("connect integration ctrl+a"));
+            for (row, color) in [(y, 235), (y + 3, 237), (y + 24, 236)] {
+                for edge in [x - 4, x + 55] {
+                    assert_eq!(
+                        fit.screen.cell(row, edge).unwrap().bgcolor(),
+                        vt100::Color::Idx(color)
+                    );
+                }
+            }
+        }
+        let narrow = FittedView::new(parser.screen(), 38, 38, None, Some(22), false).unwrap();
+        assert!(narrow.screen.contents().contains("favorite ctrl+f"));
+        assert_eq!(narrow.columns(), Some((22, 22)));
+    }
+
+    #[test]
+    fn opencode_slash_choices_and_status_stay_on_single_rows() {
+        let mut parser = vt100::Parser::new(44, 150, 0);
+        parser.process(b"\x1b[?1049h");
+        let items = [
+            (24, "/models", "Switch model"),
+            (25, "/variants", "Switch model variant"),
+            (
+                25,
+                "/automation",
+                "Create an automation, or list, pause, resume and delete this project's automations",
+            ),
+            (
+                25,
+                "/btw",
+                "One-shot answer from the session's context without adding to the conversation",
+            ),
+        ];
+        for (index, &(color, command, details)) in items.iter().enumerate() {
+            let text = format!(" {command:<16}{details}");
+            parser.process(
+                format!(
+                    "\x1b[{};3H┃\x1b[48;5;{color}m{text:<144}\x1b[0m┃",
+                    33 + index
+                )
+                .as_bytes(),
+            );
+        }
+        for (y, text) in (37..=40).zip(["", "/mod", "", "Build"]) {
+            parser.process(format!("\x1b[{y};3H┃\x1b[48;5;25m  {text:<143}\x1b[0m").as_bytes());
+        }
+        parser.process(
+            format!(
+                "\x1b[41;3H╹{}\x1b[42;3H{:<107}shift+tab agents  ctrl+p commands\x1b[38;10H",
+                "▀".repeat(145),
+                "/home/example/development/a-very-long-project-checkout:feature-branch",
+            )
+            .as_bytes(),
+        );
+
+        for width in [60, 74, 176] {
+            let view = FittedView::new(parser.screen(), 32, width, None, None, false).unwrap();
+            let lines: Vec<_> = view.screen.rows(0, width).collect();
+            let first = lines
+                .iter()
+                .position(|line| line.contains("/models"))
+                .unwrap();
+            for (index, &(color, command, _)) in items.iter().enumerate() {
+                let y = (first + index) as u16;
+                assert!(lines[usize::from(y)].contains(command));
+                assert_eq!(view.screen.cell(y, width - 3).unwrap().contents(), "┃");
+                assert_eq!(
+                    view.screen.cell(y, width - 4).unwrap().bgcolor(),
+                    vt100::Color::Idx(color)
+                );
+                assert_eq!(
+                    view.source(width - 3, y),
+                    Some(Position::new(147, 32 + index as u16))
+                );
+            }
+            let status = lines
+                .iter()
+                .find(|line| line.contains("feature-branch"))
+                .unwrap();
+            assert!(status.contains("ctrl+p commands"));
+            let (y, x) = view.screen.cursor_position();
+            assert_eq!(view.source(x, y), Some(Position::new(9, 37)));
+            assert!(lines[usize::from(y)].contains("/mod"));
+        }
+    }
+
+    #[test]
+    fn wide_transcript_tables_keep_their_inset_and_wrap_ids_at_delimiters() {
+        let mut parser = vt100::Parser::new(16, 110, 0);
+        parser.process(b"\x1b[?1049h");
+        let model = "us.example.first-model.longer-version-1";
+        for (y, row) in [
+            format!("     ┌{}┬{}┐", "─".repeat(42), "─".repeat(48)),
+            format!("     │ {:<41}│ {model:<47}│", "Gateway model identifier"),
+            format!("     └{}┴{}┘", "─".repeat(42), "─".repeat(48)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            parser.process(format!("\x1b[{};1H{row}", y + 1).as_bytes());
+        }
+        parser.process(b"\x1b[15;1Hinput> ");
+        let view = FittedView::new(parser.screen(), 16, 52, None, None, false).unwrap();
+        let lines: Vec<_> = view.screen.rows(0, 52).collect();
+        assert!(lines.iter().any(|row| row.starts_with("     ┌")));
+        let pieces: Vec<_> = lines
+            .iter()
+            .filter_map(|row| row.split('│').nth(2))
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .collect();
+        assert!(pieces.len() > 1);
+        assert!(
+            pieces[..pieces.len() - 1]
+                .iter()
+                .all(|part| part.ends_with(['.', '-']))
+        );
+        assert_eq!(pieces.concat(), model);
     }
 
     #[test]

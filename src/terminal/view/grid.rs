@@ -3,6 +3,7 @@
 //! keep their relative positions and let the viewer pan across the remaining grid.
 
 use super::{CellMap, FittedView, Layout, blank, horizontal_rule};
+use ratatui::layout::Rect;
 use vt100::{Cell, Row, Screen};
 
 fn vertical(cell: &Cell) -> bool {
@@ -66,6 +67,63 @@ pub(super) fn is_grid(screen: &Screen) -> bool {
     false
 }
 
+/// A painted modal can cover another layout's columns. Its own edges are
+/// aligned across the header, choices and footer, even when their colors differ.
+pub(super) fn painted_dialog(screen: &Screen) -> Option<Rect> {
+    if !screen.alternate_screen() {
+        return None;
+    }
+    let (height, width) = screen.size();
+    let (cy, cx) = screen.cursor_position();
+    let middle = usize::from(width / 2);
+    let rows: Vec<_> = screen.visible_rows().map(Row::as_slice).collect();
+    for (y, row) in rows.iter().enumerate() {
+        let color = row[middle].bgcolor();
+        let Some(left) = row[..middle].iter().rposition(|c| c.bgcolor() != color) else {
+            continue;
+        };
+        let Some(right) = row[middle..].iter().position(|c| c.bgcolor() != color) else {
+            continue;
+        };
+        let left = left + 1;
+        let right = middle + right;
+        if left.abs_diff(usize::from(width) - right) > 1
+            || right - left < 12
+            || !row[left..right].iter().all(blank)
+        {
+            continue;
+        }
+        let same_edges = |cells: &[Cell]| {
+            cells[left - 1].bgcolor() != cells[left].bgcolor()
+                && cells[right - 1].bgcolor() != cells[right].bgcolor()
+        };
+        let end = rows[y + 1..]
+            .iter()
+            .position(|row| !same_edges(row))
+            .map_or(usize::from(height), |n| y + 1 + n);
+        if end - y < 3
+            || !rows[end - 1][left..right].iter().all(blank)
+            || !rows[y + 1..end - 1]
+                .iter()
+                .any(|row| row[left..right].iter().any(|c| !blank(c)))
+        {
+            continue;
+        }
+        let rect = Rect::new(
+            left as u16,
+            y as u16,
+            (right - left) as u16,
+            (end - y) as u16,
+        );
+        if screen.hide_cursor()
+            || (rect.x <= cx && cx < rect.right() && rect.y <= cy && cy < rect.bottom())
+        {
+            return Some(rect);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 struct Track {
     source: usize,
@@ -118,6 +176,20 @@ fn fit_axis(elastic: &[bool], size: usize) -> Vec<Track> {
     tracks
 }
 
+fn crop_around(len: usize, start: usize, end: usize, size: usize) -> Vec<Track> {
+    // Trim from the edges so the dialog and the cells behind it share a
+    // single translation. Keep any overflowing dialog cells available to pan.
+    let gutter = len - (end - start);
+    let trim = (len - size).min(gutter);
+    let before = (trim * start + gutter / 2).checked_div(gutter).unwrap_or(0);
+    (before..len - (trim - before))
+        .map(|source| Track {
+            source,
+            repeated: false,
+        })
+        .collect()
+}
+
 pub(super) struct GridView {
     rows: Vec<GridRow>,
     cols: Vec<Vec<Track>>,
@@ -161,11 +233,17 @@ fn separator(row: &Row) -> bool {
         .all(|c| blank(c) && c.bgcolor() == cells[0].bgcolor())
 }
 
-fn columns(rows: &[&Row], width: u16, cursor: Option<usize>) -> Vec<Track> {
+fn columns(
+    rows: &[&Row],
+    width: u16,
+    cursor: Option<usize>,
+    protected: std::ops::Range<usize>,
+) -> Vec<Track> {
     let source = rows[0].as_slice().len();
     let mut free = vec![false; source];
     if source != usize::from(width) && source > 2 {
         free[1..source - 1].fill(true);
+        free[protected].fill(false);
         if let Some(x) = cursor {
             free[x] = false;
         }
@@ -224,11 +302,16 @@ fn locate(tracks: &[Track], source: usize) -> Option<usize> {
         .position(|t| t.source == source && !t.repeated)
 }
 
-fn row_tracks(live: &[&Row], height: usize, cursor: Option<usize>) -> Vec<Track> {
+fn row_tracks(
+    live: &[&Row],
+    height: usize,
+    cursor: Option<usize>,
+    protected: std::ops::Range<usize>,
+) -> Vec<Track> {
     let mut free_rows = vec![false; live.len()];
     for (y, row) in live.iter().enumerate() {
         let cells = row.as_slice();
-        if height != live.len() && cursor != Some(y) {
+        if height != live.len() && cursor != Some(y) && !protected.contains(&y) {
             // Keep isolated painted strips and changes in a panel's outline.
             free_rows[y] = cells
                 .iter()
@@ -273,7 +356,7 @@ fn column_maps(
     width: u16,
 ) -> (Vec<usize>, Vec<Vec<Track>>) {
     let mut bands = vec![0; live.len()];
-    let mut cols = vec![columns(live, width, cursor.map(|(_, x)| x))];
+    let mut cols = vec![columns(live, width, cursor.map(|(_, x)| x), 0..0)];
     // If all columns fit, keep one map even across separators. Otherwise a wide
     // transcript or a centered footer should not push a separate picker offscreen.
     if cols[0].len() > usize::from(width) && blank_rows.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -282,7 +365,7 @@ fn column_maps(
             let range = first..first + run.len();
             bands[range.clone()].fill(cols.len());
             let cx = cursor.filter(|(y, _)| range.contains(y)).map(|(_, x)| x);
-            cols.push(columns(&live[range.clone()], width, cx));
+            cols.push(columns(&live[range.clone()], width, cx, 0..0));
             first = range.end;
         }
     }
@@ -307,6 +390,7 @@ pub(super) fn fit(
     width: u16,
     offset: Option<usize>,
     column: Option<usize>,
+    dialog: Option<Rect>,
 ) -> FittedView {
     let source_width = screen.size().1;
     let history = screen.history_rows();
@@ -315,17 +399,42 @@ pub(super) fn fit(
     let cursor =
         (!screen.hide_cursor()).then_some((usize::from(cy), usize::from(cx.min(source_width - 1))));
 
-    let rows = row_tracks(&live, usize::from(height), cursor.map(|(y, _)| y));
-    // Pickers commonly paint the focused row themselves and hide the hardware cursor.
-    let focus = cursor.or_else(|| {
-        live.iter()
-            .enumerate()
-            .find_map(|(y, row)| choice(row).map(|x| (y, x)))
-    });
     let width_usize = usize::from(width);
     let height_usize = usize::from(height);
-    let blank_rows: Vec<_> = live.iter().map(|row| separator(row)).collect();
-    let (bands, mut cols) = column_maps(&live, &blank_rows, cursor, width);
+    let (rows, blank_rows, bands, mut cols) = if let Some(dialog) = dialog {
+        let vertical = usize::from(dialog.y)..usize::from(dialog.bottom());
+        let horizontal = usize::from(dialog.x)..usize::from(dialog.right());
+        let outside = (0..live.len()).map(|y| !vertical.contains(&y)).collect();
+        let rows = if height_usize <= live.len() {
+            crop_around(live.len(), vertical.start, vertical.end, height_usize)
+        } else {
+            row_tracks(&live, height_usize, cursor.map(|(y, _)| y), vertical)
+        };
+        let cols = if width <= source_width {
+            crop_around(
+                usize::from(source_width),
+                horizontal.start,
+                horizontal.end,
+                width_usize,
+            )
+        } else {
+            columns(&live, width, cursor.map(|(_, x)| x), horizontal)
+        };
+        (rows, outside, vec![0; live.len()], vec![cols])
+    } else {
+        let rows = row_tracks(&live, height_usize, cursor.map(|(y, _)| y), 0..0);
+        let blank_rows: Vec<_> = live.iter().map(|row| separator(row)).collect();
+        let (bands, cols) = column_maps(&live, &blank_rows, cursor, width);
+        (rows, blank_rows, bands, cols)
+    };
+    // Pickers commonly paint the focused row themselves and hide the hardware cursor.
+    let focus = cursor
+        .or_else(|| dialog.map(|rect| (usize::from(rect.y + rect.height / 2), usize::from(rect.x))))
+        .or_else(|| {
+            live.iter()
+                .enumerate()
+                .find_map(|(y, row)| choice(row).map(|x| (y, x)))
+        });
     let bottom = history + rows.len().saturating_sub(height_usize);
     let top = match offset {
         Some(n) => bottom.saturating_sub(n),

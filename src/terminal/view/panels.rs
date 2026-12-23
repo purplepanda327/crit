@@ -7,6 +7,7 @@ use std::ops::Range;
 
 mod cards;
 mod centered;
+mod opencode;
 mod tabs;
 
 struct Grid<'a> {
@@ -319,7 +320,14 @@ impl Grid<'_> {
         let mut result = Vec::new();
         let mut y = rows.start;
         while y < rows.end {
-            if !inside_card && let Some(body) = self.card_body(y, &cols) {
+            if !inside_card
+                && let Some(row) = self
+                    .command_row(y, &cols, width)
+                    .or_else(|| self.composer_status(y, &cols, width))
+            {
+                result.push(row);
+                y += 1;
+            } else if !inside_card && let Some(body) = self.card_body(y, &cols) {
                 let rail = body.start - 1;
                 let end = (y + 1..rows.end)
                     .find(|&r| {
@@ -361,7 +369,7 @@ impl Grid<'_> {
                     lines.push((y, next));
                     y += 1;
                 }
-                self.words(&lines, &cols, width, self.cursor, &mut result);
+                self.words(&lines, &cols, width, self.cursor, false, &mut result);
             } else {
                 let cursor = self
                     .cursor
@@ -452,6 +460,7 @@ impl Grid<'_> {
         cols: &Range<usize>,
         width: u16,
         cursor: Option<(usize, u16)>,
+        break_identifiers: bool,
         out: &mut Vec<ViewRow>,
     ) {
         let Some((first_y, first)) = lines.first() else {
@@ -485,7 +494,7 @@ impl Grid<'_> {
                     x += 1;
                     continue;
                 }
-                let n = if space {
+                let mut n = if space {
                     1
                 } else {
                     cells[x..ink.end]
@@ -493,6 +502,14 @@ impl Grid<'_> {
                         .position(blank)
                         .unwrap_or(ink.end - x)
                 };
+                let room = usize::from(width - indent);
+                if break_identifiers
+                    && n > room
+                    && let Some(at) =
+                        (x..x + room).rfind(|&c| matches!(cells[c].contents(), "." | "-" | "/"))
+                {
+                    n = at + 1 - x;
+                }
                 if row.width > indent
                     && usize::from(row.width) + usize::from(separator.is_some()) + n
                         > usize::from(width)
@@ -617,7 +634,14 @@ impl Grid<'_> {
             ink.start = ink.start.min(caret);
         }
         let left = ink.start.saturating_sub(padding).max(field.start);
-        self.words(&[(y, ink)], &(left..field.end), width, self.cursor, out);
+        self.words(
+            &[(y, ink)],
+            &(left..field.end),
+            width,
+            self.cursor,
+            true,
+            out,
+        );
     }
 
     fn draw_table(
@@ -650,6 +674,13 @@ impl Grid<'_> {
                 out.extend(rows.map(|y| self.source_row(y, left..left + usize::from(width))));
                 return;
             }
+            let minimum = edges.len() + 3 * (edges.len() - 1) + edges[0] - used.start + used.end
+                - edges.last().unwrap()
+                - 1;
+            // Keep the transcript's inset when the columns still have room.
+            used.start -= (used.start - cols.start)
+                .min(usize::from(width) / 8)
+                .min(usize::from(width).saturating_sub(minimum));
             &used
         } else {
             cols

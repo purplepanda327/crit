@@ -14,11 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             platform: macos
             arch: arm64
             target: aarch64-apple-darwin
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             platform: macos
             arch: x86_64
             target: x86_64-apple-darwin

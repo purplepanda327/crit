@@ -765,6 +765,7 @@ impl Window {
             command.env(key, value);
         }
         command.env_remove("CLAUDE_CONFIG_DIR");
+        command.env_remove("NO_COLOR");
         let child = pty.slave.spawn_command(command).unwrap();
         drop(pty.slave);
         let writer = pty.master.take_writer().unwrap();
@@ -2422,6 +2423,94 @@ exec /bin/sleep 30
     viewer.drive(b"returned\r", "draft> returned");
     viewer.drive(b"", "original conversation");
     hosted.drive(b"", "draft> returned");
+}
+
+#[test]
+fn a_linked_model_picker_stays_centered_over_chat_when_the_viewer_grows() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = Profile::new(temp.path(), "host");
+    let reader = Profile::new(temp.path(), "reader");
+    host.ok(&["init"]);
+    reader.ok(&["init"]);
+    pair(&reader, &host, "Host", "Reader");
+    Window::seed(&host, "project", "opencode");
+    Window::seed(&reader, "other", "shell");
+    fs::write(
+        host.home.join("bin/opencode"),
+        r#"#!/bin/sh
+case "$1" in --version) echo 2.0.0; exit 0;; api) echo '{"data":[]}'; exit 0;; esac
+/bin/stty -echo
+set -- $(/bin/stty size)
+left=$((($2 - 60) / 2 + 1))
+transcript='A long transcript line extends past the picker on both sides of the screen.'
+paint_chat() {
+    printf '\033[48;5;233m\033[2J\033[2;1HOriginal conversation'
+    y=3
+    while [ "$y" -le 18 ]; do
+        printf '\033[%s;2H%s' "$y" "$transcript"
+        y=$((y + 1))
+    done
+    printf '\033[0m'
+}
+paint_row() {
+    printf '\033[%s;%sH\033[48;5;%sm%-60s\033[0m' "$1" "$left" "$2" "$3"
+}
+printf '\033]7501;state=idle\007\033[?1049h'
+paint_chat
+paint_row 7 235 ''
+paint_row 8 235 '    Search models                                    esc'
+paint_row 9 235 ''
+paint_row 10 237 '    Selected model'
+paint_row 11 235 '    Other model'
+paint_row 12 236 ''
+paint_row 13 236 '    connect integration ctrl+a           favorite ctrl+f'
+paint_row 14 236 ''
+printf '\033[8;%sH' "$((left + 4))"
+read -r text
+paint_chat
+printf '\033[21;1HDraft: %s' "$text"
+exec /bin/sleep 30
+"#,
+    )
+    .unwrap();
+    let mut hosted = Window::open_at(&host, 30, 110);
+    hosted.drive(b"", "Search models");
+    let mut viewer = Window::open_at(&reader, 20, 72);
+    let title = "Host: project";
+    viewer.wait_for_frame(b"", title, Duration::from_secs(10), |s| {
+        Window::top_row(s).contains(title).then_some(())
+    });
+    viewer.click_top(title);
+    for (rows, cols) in [(20, 72), (36, 164), (19, 68), (38, 186)] {
+        viewer.resize_to(rows, cols);
+        viewer.wait_for_frame(b"", "centered model picker", Duration::from_secs(5), |s| {
+            let lines: Vec<_> = s.rows(0, cols).collect();
+            let (y, line) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.contains("Search models"))?;
+            let x = line.split_once("Search models")?.0.width() as u16 - 4;
+            if (x * 2 + 60).abs_diff(cols) > 2
+                || !lines.get(y + 2)?.contains("Selected model")
+                || !lines.get(y + 3)?.contains("Other model")
+                || !lines.get(y + 5)?.contains("favorite ctrl+f")
+            {
+                return None;
+            }
+            for (row, color) in [(y, 235), (y + 2, 237), (y + 3, 235), (y + 5, 236)] {
+                if !(x..x + 60).all(|col| {
+                    s.cell(row as u16, col).unwrap().bgcolor() == vt100::Color::Idx(color)
+                }) || s.cell(row as u16, x + 60)?.bgcolor() == vt100::Color::Idx(color)
+                {
+                    return None;
+                }
+            }
+            Some(())
+        });
+    }
+    viewer.drive(b"returned\r", "Draft: returned");
+    viewer.drive(b"", "Original conversation");
+    hosted.drive(b"", "Draft: returned");
 }
 
 #[test]

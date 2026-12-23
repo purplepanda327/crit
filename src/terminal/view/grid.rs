@@ -193,6 +193,7 @@ fn crop_around(len: usize, start: usize, end: usize, size: usize) -> Vec<Track> 
 pub(super) struct GridView {
     rows: Vec<GridRow>,
     cols: Vec<Vec<Track>>,
+    inset: usize,
     pub(super) left: usize,
     pub(super) max_left: usize,
 }
@@ -208,7 +209,7 @@ struct GridRow {
 impl GridView {
     fn cell(&self, x: u16, y: u16, pointer: bool) -> Option<(usize, u16)> {
         let row = self.rows.get(usize::from(y))?;
-        let x = usize::from(x);
+        let x = usize::from(x).checked_sub(self.inset)?;
         if !row.visible.contains(&x) {
             return None;
         }
@@ -233,17 +234,11 @@ fn separator(row: &Row) -> bool {
         .all(|c| blank(c) && c.bgcolor() == cells[0].bgcolor())
 }
 
-fn columns(
-    rows: &[&Row],
-    width: u16,
-    cursor: Option<usize>,
-    protected: std::ops::Range<usize>,
-) -> Vec<Track> {
+fn columns(rows: &[&Row], width: u16, cursor: Option<usize>) -> Vec<Track> {
     let source = rows[0].as_slice().len();
     let mut free = vec![false; source];
     if source != usize::from(width) && source > 2 {
         free[1..source - 1].fill(true);
-        free[protected].fill(false);
         if let Some(x) = cursor {
             free[x] = false;
         }
@@ -356,7 +351,7 @@ fn column_maps(
     width: u16,
 ) -> (Vec<usize>, Vec<Vec<Track>>) {
     let mut bands = vec![0; live.len()];
-    let mut cols = vec![columns(live, width, cursor.map(|(_, x)| x), 0..0)];
+    let mut cols = vec![columns(live, width, cursor.map(|(_, x)| x))];
     // If all columns fit, keep one map even across separators. Otherwise a wide
     // transcript or a centered footer should not push a separate picker offscreen.
     if cols[0].len() > usize::from(width) && blank_rows.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -365,7 +360,7 @@ fn column_maps(
             let range = first..first + run.len();
             bands[range.clone()].fill(cols.len());
             let cx = cursor.filter(|(y, _)| range.contains(y)).map(|(_, x)| x);
-            cols.push(columns(&live[range.clone()], width, cx, 0..0));
+            cols.push(columns(&live[range.clone()], width, cx));
             first = range.end;
         }
     }
@@ -401,6 +396,13 @@ pub(super) fn fit(
 
     let width_usize = usize::from(width);
     let height_usize = usize::from(height);
+    // Translate the whole frame when a viewer grows past the host's width.
+    // A busy backdrop may have no columns that can stretch on both sides.
+    let inset = if dialog.is_some() {
+        usize::from(width.saturating_sub(source_width)) / 2
+    } else {
+        0
+    };
     let (rows, blank_rows, bands, mut cols) = if let Some(dialog) = dialog {
         let vertical = usize::from(dialog.y)..usize::from(dialog.bottom());
         let horizontal = usize::from(dialog.x)..usize::from(dialog.right());
@@ -410,16 +412,12 @@ pub(super) fn fit(
         } else {
             row_tracks(&live, height_usize, cursor.map(|(y, _)| y), vertical)
         };
-        let cols = if width <= source_width {
-            crop_around(
-                usize::from(source_width),
-                horizontal.start,
-                horizontal.end,
-                width_usize,
-            )
-        } else {
-            columns(&live, width, cursor.map(|(_, x)| x), horizontal)
-        };
+        let cols = crop_around(
+            usize::from(source_width),
+            horizontal.start,
+            horizontal.end,
+            usize::from(width.min(source_width)),
+        );
         (rows, outside, vec![0; live.len()], vec![cols])
     } else {
         let rows = row_tracks(&live, height_usize, cursor.map(|(y, _)| y), 0..0);
@@ -514,7 +512,7 @@ pub(super) fn fit(
         }
         let y = locate(&visible_rows, history + cy)?;
         let x = locate(&cols[visible_bands[y]], cx)?;
-        Some((y as u16, x as u16))
+        Some((y as u16, (inset + x) as u16))
     });
     let rows = visible_rows
         .iter()
@@ -545,6 +543,7 @@ pub(super) fn fit(
     let grid = GridView {
         rows,
         cols,
+        inset,
         left,
         max_left,
     };

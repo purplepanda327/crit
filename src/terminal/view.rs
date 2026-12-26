@@ -999,6 +999,37 @@ mod tests {
     }
 
     #[test]
+    fn a_fitted_chat_keeps_the_latest_reply_next_to_its_draft() {
+        let mut parser = vt100::Parser::new(44, 110, 0);
+        parser.process(b"\x1b[?1049h\x1b[48;5;233m\x1b[2J\x1b[2;5HAn earlier message\x1b[9;5HThe latest reply\x1b[0m");
+        for (y, text) in (39..).zip(["", "a draft", "", "Build · Model"]) {
+            parser.process(
+                format!("\x1b[{y};3H\x1b[48;5;233m┃\x1b[48;5;237m  {text:<103}\x1b[0m").as_bytes(),
+            );
+        }
+        parser.process(b"\x1b[44;2HStatus\x1b[40;13H");
+
+        for (height, width) in [(44, 202), (30, 202), (52, 110), (18, 74)] {
+            let view = FittedView::new(parser.screen(), height, width, None, None, false).unwrap();
+            let lines: Vec<_> = view.screen.rows(0, width).collect();
+            let reply = lines
+                .iter()
+                .position(|r| r.contains("The latest reply"))
+                .unwrap();
+            let composer = lines.iter().position(|r| r.starts_with("  ┃")).unwrap();
+            let (y, x) = view.screen.cursor_position();
+            assert!(
+                (1..=3).contains(&(composer - reply)),
+                "size {height}x{width}"
+            );
+            assert_eq!(view.source(x, y), Some(Position::new(12, 39)));
+            assert!(lines[usize::from(y)].contains("a draft"));
+            assert!(lines.last().unwrap().contains("Status"));
+            assert_eq!(view.max_offset, 0);
+        }
+    }
+
+    #[test]
     fn a_centered_composer_keeps_its_natural_width_and_reflows_below_it() {
         let mut parser = vt100::Parser::new(40, 140, 0);
         parser.process(b"\x1b[?1049h\x1b[13;61HLOGO  LOGO\x1b[38;133H1.0");

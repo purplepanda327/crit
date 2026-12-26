@@ -252,6 +252,21 @@ impl Grid<'_> {
         }
         content.extend(self.flow(rows.start..input, cols.clone(), area.width));
         let height = space - footer.len();
+        if input < rows.end
+            && let Some(last) = content.iter().rposition(|row| !row.padding)
+        {
+            // Keep at most one trailing padding row. Any room left after
+            // reflow belongs above the oldest visible message.
+            let mut filler = ViewRow::new();
+            filler.fill = content
+                .get(last + 1)
+                .and_then(|row| row.cell(0))
+                .filter(|&(y, x)| blank(&self.rows[y][usize::from(x)]));
+            filler.synthetic = true;
+            content.truncate(last + 2);
+            let extra = height.saturating_sub(content.len());
+            content.splice(..0, std::iter::repeat_n(filler, extra));
+        }
         let (mut visible, from_bottom, maximum) = place(content, height, offset, true);
         scroll.area = Rect::new(area.x, area.y, area.width, height as u16);
         scroll.offset = from_bottom;
